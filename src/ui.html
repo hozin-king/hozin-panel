@@ -120,6 +120,8 @@ function fillBanners(w,u){
   if(html!==lastWarn){lastWarn=html;box.innerHTML=html}
 }
 function scopeLabel(scope){return scope==='container'?'kuota container':'host node (bukan kuota kamu)'}
+function fmtUp(sec){sec=Math.max(0,Math.floor(sec||0));const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60);
+  return (d?d+' hari ':'')+h+' jam '+m+' menit'}
 function fillStatus(s){
   const set=(id,v)=>{const e=$(id);if(e)e.textContent=v};
   const bar=(id,p)=>{const e=$(id);if(e)e.style.width=Math.min(100,p)+'%'};
@@ -131,17 +133,24 @@ function fillStatus(s){
   set('st-disk-t','Disk ('+scopeLabel(s.disk_scope)+')');
   set('st-disk',fmt(s.disk_used)+' / '+fmt(s.disk_total));
   bar('st-disk-bar',s.disk_total?s.disk_used/s.disk_total*100:0);
-  set('st-up',Math.floor(s.uptime/3600)+' jam '+Math.floor(s.uptime%3600/60)+' menit');
+  set('st-srvup-t',s.server_uptime_scope==='host'?'Uptime server (host node)':'Uptime server');
+  set('st-srvup',fmtUp(s.server_uptime));
+  set('st-srvup-note',s.server_uptime_scope==='host'
+    ?'Sandbox/container tidak punya uptime sendiri; ini umur host node, restart sandbox tidak meresetnya.'
+    :'Sejak server ini menyala.');
+  set('st-up',fmtUp(s.panel_uptime??s.uptime));
 }
 async function beranda(){
-  skeleton(4);
+  skeleton(5);
   const s=await apiJ('GET','/api/status');if(cur!=='beranda')return;$('host').textContent=s.host;
   const card=(tid,vid,bid)=>`<div class="card"><div class="muted" id="${tid}"></div><h2 id="${vid}"></h2><div class="bar"><i id="${bid}"></i></div></div>`;
   $('main').innerHTML='<div id="banners"></div><div class="grid">'
     +card('st-cpu-t','st-cpu','st-cpu-bar')
     +card('st-ram-t','st-ram','st-ram-bar')
     +card('st-disk-t','st-disk','st-disk-bar')
-    +`<div class="card"><div class="muted">Panel nyala</div><h2 id="st-up"></h2>
+    +`<div class="card"><div class="muted" id="st-srvup-t">Uptime server</div><h2 id="st-srvup"></h2>
+      <p class="muted" id="st-srvup-note"></p></div>`
+    +`<div class="card"><div class="muted">Uptime panel</div><h2 id="st-up"></h2>
       <p class="muted">Statistik diperbarui otomatis tiap 2 detik.</p></div>`
     +`</div><div class="card"><b>Cara pakai cepat</b><p class="muted">Pasang aplikasi dari menu Pasang Aplikasi. Buat situs di menu Situs Web (statis, PHP, atau proxy ke app lokal), lalu buka lewat alamat /s/nama-situs/ atau domain yang diarahkan ke server ini. Proses lama (bot, server game) jalankan dari menu Aplikasi supaya tetap jalan dan log-nya tercatat.</p></div>`;
   lastWarn='\u0000';
@@ -209,27 +218,76 @@ async function runTerm(){
 async function pasang(){
   skeleton(6);
   const j=await apiJ('GET','/api/recipes');
-  const wp=await apiJ('GET','/api/wordpress').catch(()=>({installed:false}));
-  const wpCard=wp.installed?`<div class="card"><b>WordPress</b> <span class="muted">situs ${esc(wp.site)} · database ${esc(wp.db)} · user ${esc(wp.user)}</span>
-    <p>${wp.mariadb_running?'<span class="ok">● MariaDB jalan</span>':'<span class="muted">○ MariaDB berhenti</span>'} ${wp.php_running?'<span class="ok">● PHP jalan</span>':'<span class="muted">○ PHP berhenti</span>'}</p>
-    ${wp.pass?`<p><b>Password database (tampil sekali, simpan sekarang):</b><br><code>${esc(wp.pass)}</code></p>`:''}
+  const wp=await apiJ('GET','/api/wordpress').catch(()=>({installed:false,db_mode:'local',db_port:3306}));
+  const ext=wp.db_mode==='external';
+  const wpCard=`<div class="card"><b>WordPress (sekali klik)</b>
+    ${wp.installed?`<span class="muted">situs ${esc(wp.site)} · database ${esc(wp.db)} · user ${esc(wp.user)} · ${ext?'eksternal '+esc(wp.db_host)+':'+wp.db_port+(wp.db_ssl?' · TLS':''):'MariaDB lokal'}</span>
+    <p>${wp.db_running?`<span class="ok">● Database ${ext?'eksternal terjangkau':'MariaDB jalan'}</span>`:`<span class="muted">○ Database ${ext?'eksternal tidak terjangkau':'MariaDB berhenti'}</span>`} ${wp.php_running?'<span class="ok">● PHP jalan</span>':'<span class="muted">○ PHP berhenti</span>'}</p>
+    ${wp.pass?`<p><b>Password database lokal (tampil sekali, simpan sekarang):</b><br><code>${esc(wp.pass)}</code></p>`:''}`:''}
+    <p class="muted">Pilih database: <b>MariaDB lokal</b> dibuatkan panel di server ini, atau
+    <b>MySQL eksternal</b> (mis. MySQL Altare di menu Storage) supaya server ini lebih ringan —
+    MariaDB lokal tidak dipasang/dijalankan. Buat database dulu di Altare, lalu salin host/port/nama/user/password-nya ke sini.
+    MySQL Altare mewajibkan TLS, jadi centang SSL. Pasang ulang mempertahankan pilihan; password kosong = pakai yang tersimpan
+    (password tidak pernah ditampilkan lagi setelah simpan).</p>
+    <div class="grid" style="margin-top:10px">
+      <input id="wpname" placeholder="nama situs (contoh: blog)" value="${esc(wp.site||'wordpress')}">
+      <select id="wpdbmode" onchange="wpMode()">
+        <option value="local" ${ext?'':'selected'}>Database: MariaDB lokal</option>
+        <option value="external" ${ext?'selected':''}>Database: MySQL eksternal (Altare)</option>
+      </select>
+    </div>
+    <div id="wpext" style="display:${ext?'block':'none'}">
+      <div class="grid" style="margin-top:10px">
+        <input id="wpdbhost" placeholder="host database (dari Altare)" value="${ext?esc(wp.db_host):''}">
+        <input id="wpdbport" type="number" placeholder="port (3306)" value="${ext?wp.db_port:3306}">
+        <input id="wpdbname" placeholder="nama database" value="${ext?esc(wp.db):''}">
+        <input id="wpdbuser" placeholder="user database" value="${ext?esc(wp.user):''}">
+        <input id="wpdbpass" type="password" autocomplete="new-password"
+          placeholder="${wp.installed&&ext?'password (kosongkan bila tidak diganti)':'password database'}">
+        <label><input type="checkbox" id="wpdbssl" style="width:auto" ${(!wp.installed||wp.db_ssl)?'checked':''}>
+          SSL/TLS wajib (MySQL Altare: ya)</label>
+      </div>
+      <textarea id="wpdbca" rows="3" style="margin-top:10px"
+        placeholder="Sertifikat CA (PEM) — opsional, untuk verifikasi sertifikat server${wp.db_ssl_ca?'. CA sudah tersimpan; kosongkan untuk mempertahankannya.':''}"></textarea>
+      <p class="muted">Tanpa CA: koneksi terenkripsi TLS, tapi identitas server tidak diverifikasi penuh.
+      Dengan CA: sertifikat server diverifikasi (MYSQL_SSL_CA).</p>
+      <div class="row"><button class="alt" onclick="wpTestDb()">Tes koneksi</button><span id="wptestmsg"></span></div>
+    </div>
     <p class="muted">Buka WordPress hanya lewat HTTPS. Selesaikan halaman install WordPress untuk membuat akun admin.</p>
-    <div class="row"><button onclick="window.open('/','_blank')">Buka WordPress</button>
+    <div class="row">
+    ${wp.installed?`<button onclick="window.open('/','_blank')">Buka WordPress</button>
     <button class="alt" onclick="wpAct('start')">Start</button>
     <button class="alt" onclick="wpAct('restart')">Restart</button>
-    <button class="alt" onclick="wpAct('stop')">Stop</button>
-    <button class="alt" onclick="installLog('wordpress')">Log</button></div></div>`:'';
-  $('main').innerHTML=wpCard+`<div class="grid">${j.items.map(r=>`<div class="card"><b>${esc(r.name)}</b>
+    <button class="alt" onclick="wpAct('stop')">Stop</button>`:''}
+    <button onclick="installWp()">${wp.installed?'Pasang ulang / terapkan database':'Pasang WordPress'}</button>
+    <button class="alt" onclick="installLog('wordpress')">Log</button></div></div>`;
+  $('main').innerHTML=wpCard+`<div class="grid">${j.items.filter(r=>r.id!=='wordpress').map(r=>`<div class="card"><b>${esc(r.name)}</b>
     <p class="muted">${esc(r.note)}</p>
     <p>${r.installed?'<span class="ok">● Terpasang</span>':r.state==='running'?'<span>⏳ Memasang…</span>':'<span class="muted">○ Belum terpasang</span>'}</p>
-    <div class="row"><button ${r.state==='running'?'disabled':''} onclick="${r.id==='wordpress'?'installWp()':`install('${r.id}')`}">${r.installed?'Pasang ulang':'Pasang'}</button>
+    <div class="row"><button ${r.state==='running'?'disabled':''} onclick="install('${r.id}')">${r.installed?'Pasang ulang':'Pasang'}</button>
     <button class="alt" onclick="installLog('${r.id}')">Log</button></div></div>`).join('')}</div><div id="ilog"></div>`;
+}
+function wpMode(){$('wpext').style.display=$('wpdbmode').value==='external'?'block':'none'}
+function wpForm(){
+  const mode=$('wpdbmode').value;
+  const f={id:'wordpress',name:$('wpname').value,db_mode:mode};
+  if(mode==='external'){
+    f.db_host=$('wpdbhost').value;f.db_port=$('wpdbport').value;
+    f.db_name=$('wpdbname').value;f.db_user=$('wpdbuser').value;
+    f.db_pass=$('wpdbpass').value;f.db_ssl=$('wpdbssl').checked?'1':'0';
+    f.db_ssl_ca=$('wpdbca').value;
+  }
+  return f;
+}
+async function wpTestDb(){
+  $('wptestmsg').textContent='Mengetes koneksi (TLS bila dicentang)…';
+  try{const j=await apiJ('POST','/api/wordpress/test-db',wpForm());
+    $('wptestmsg').innerHTML='<span class="ok">'+esc(j.msg)+'</span>'}
+  catch(e){$('wptestmsg').innerHTML='<span class="bad">'+esc(e.message)+'</span>'}
 }
 async function install(id){await apiJ('POST','/api/install',{id});pasang();installLog(id)}
 async function installWp(){
-  const name=prompt('Nama situs WordPress (huruf kecil, contoh: blog):','wordpress');
-  if(name===null)return;
-  try{await apiJ('POST','/api/install',{id:'wordpress',name})}catch(e){alert(e.message);return}
+  try{await apiJ('POST','/api/install',wpForm())}catch(e){alert(e.message);return}
   pasang();installLog('wordpress');
 }
 async function wpAct(a){try{await apiJ('POST','/api/wordpress/action',{action:a})}catch(e){alert(e.message)}pasang()}
@@ -286,19 +344,22 @@ async function aplikasi(){
     <input id="aname" placeholder="nama (contoh: bot-wa)">
     <input id="acmd" placeholder="perintah (contoh: python3 bot.py)">
     <input id="acwd" placeholder="folder kerja (kosong = /root)">
+    <label><input type="checkbox" id="aauto" style="width:auto"> Auto-start saat panel/server menyala</label>
   </div><p><button onclick="addApp()">Tambah</button></p>
-  <p class="muted">Proses jalan di latar belakang, log tercatat. Kalau panel/server restart, proses perlu distart lagi dari sini.</p></div>
-  ${j.items.map(a=>`<div class="card"><b>${esc(a.name)}</b> ${a.running?'<span class="ok">● jalan</span>':'<span class="muted">○ berhenti</span>'}
+  <p class="muted">Proses jalan di latar belakang, log tercatat. Yang ditandai auto-start dijalankan panel otomatis setelah restart sandbox/server (hook .sandbox/start.sh menjalankan panel, panel menjalankan WordPress + aplikasi auto-start).</p></div>
+  ${j.items.map(a=>`<div class="card"><b>${esc(a.name)}</b> ${a.running?'<span class="ok">● jalan</span>':'<span class="muted">○ berhenti</span>'} ${a.autostart?'<span class="ok">· auto-start</span>':''}
     <p class="muted" style="font-family:monospace">${esc(a.command)}<br>di ${esc(a.cwd)}</p>
     <div class="row">
       <button onclick="appAct('${esc(a.name)}','start')">Start</button>
       <button class="alt" onclick="appAct('${esc(a.name)}','restart')">Restart</button>
       <button class="alt" onclick="appAct('${esc(a.name)}','stop')">Stop</button>
       <button class="alt" onclick="appLog('${esc(a.name)}')">Log</button>
+      <button class="alt" onclick="appAuto('${esc(a.name)}',${a.autostart?0:1})">${a.autostart?'Matikan auto-start':'Aktifkan auto-start'}</button>
       <button class="danger" onclick="delApp('${esc(a.name)}')">Hapus</button>
     </div></div>`).join('')||'<div class="card muted">Belum ada aplikasi.</div>'}<div id="alog"></div>`;
 }
-async function addApp(){await apiJ('POST','/api/apps',{name:$('aname').value,command:$('acmd').value,cwd:$('acwd').value});aplikasi()}
+async function addApp(){await apiJ('POST','/api/apps',{name:$('aname').value,command:$('acmd').value,cwd:$('acwd').value,autostart:$('aauto').checked?'1':'0'});aplikasi()}
+async function appAuto(n,on){await apiJ('POST','/api/apps/autostart',{name:n,autostart:on?'1':'0'});aplikasi()}
 async function delApp(n){if(!confirm('Hapus aplikasi '+n+'?'))return;await apiJ('POST','/api/apps/delete',{name:n});aplikasi()}
 async function appAct(n,a){try{await apiJ('POST','/api/apps/action',{name:n,action:a})}catch(e){alert(e.message)}aplikasi()}
 async function appLog(n){const j=await apiJ('GET','/api/apps/log?name='+encodeURIComponent(n));
@@ -350,6 +411,9 @@ async function sistem(){
   <p class="muted">Update mengunduh binary baru dari GitHub Releases, memverifikasi checksum SHA-256,
   membackup binary lama, lalu restart panel sendiri. Kalau binary baru gagal jalan, panel otomatis
   rollback ke versi lama. Password, situs, dan pengaturan tidak berubah.</p>
+  <p class="muted">Auto-start: hook <code>.sandbox/start.sh</code> menjalankan panel saat sandbox/server
+  menyala (port & kuota tersimpan di panel, tanpa env ulang), lalu panel menjalankan WordPress
+  (MariaDB lokal bila mode lokal) dan aplikasi yang ditandai auto-start di menu Aplikasi.</p>
   <p class="muted">Update manual satu baris dari terminal/SSH:</p>
   <pre>curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/update.sh | sh</pre>
   </div>

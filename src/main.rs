@@ -70,7 +70,7 @@ const UPDATE_REPO: &str = "hozin-king/hozin-panel";
 // ---------- State ----------
 #[derive(Clone)]
 struct Site { name: String, folder: String, kind: String, port: u16, domain: String, primary: bool }
-struct App { name: String, command: String, cwd: String }
+struct App { name: String, command: String, cwd: String, autostart: bool }
 struct State {
     home: PathBuf,
     pass_hash: String, // salt:hash
@@ -91,8 +91,16 @@ struct State {
 }
 #[derive(Clone, Default)]
 struct UpdateInfo { checked: u64, latest: String, notes: String, url: String, checksum_url: String, available: bool, state: String, error: String }
-#[derive(Clone, Default)]
-struct Wp { site: String, db: String, user: String, pass: String }
+#[derive(Clone)]
+struct Wp { site: String, db: String, user: String, pass: String,
+            db_mode: String, db_host: String, db_port: u16,
+            db_ssl: bool, db_ssl_ca: bool } // db_mode: local|external
+impl Default for Wp {
+    fn default() -> Self { Wp { site: String::new(), db: String::new(), user: String::new(),
+        pass: String::new(), db_mode: "local".into(), db_host: "127.0.0.1".into(), db_port: 3306,
+        db_ssl: false, db_ssl_ca: false } }
+}
+impl Wp { fn external(&self) -> bool { self.db_mode == "external" } }
 #[derive(Clone, Default)]
 struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)> } // hash, kedaluwarsa, ip terakhir
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
@@ -110,7 +118,7 @@ impl State {
     }
     fn save_apps(&self) {
         let s = self.apps.lock().unwrap();
-        let txt: Vec<String> = s.iter().map(|x| format!("{}\t{}\t{}", x.name, x.command, x.cwd)).collect();
+        let txt: Vec<String> = s.iter().map(|x| format!("{}\t{}\t{}\t{}", x.name, x.command, x.cwd, if x.autostart {"auto"} else {""})).collect();
         let _ = fs::write(self.conf("apps.tsv"), txt.join("\n"));
     }
 }
@@ -223,7 +231,7 @@ const RECIPES: &[Recipe] = &[
     Recipe { id:"git", name:"Git", check:"git", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git", note:"Clone repo" },
     Recipe { id:"mariadb", name:"MariaDB (MySQL)", check:"mariadb", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server && mkdir -p /run/mysqld && chown mysql:mysql /run/mysqld && (mysqld_safe --skip-grant-tables=0 >/var/log/mariadb.log 2>&1 &) && sleep 5 && echo 'MariaDB jalan di 127.0.0.1:3306'", note:"Database MySQL-compatible, jalan manual tanpa systemd" },
     Recipe { id:"postgres", name:"PostgreSQL", check:"psql", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql && su postgres -c '/usr/lib/postgresql/*/bin/pg_ctl -D /etc/postgresql/*/main start' || service postgresql start || echo 'cek manual: pg_lsclusters'", note:"Database PostgreSQL" },
-    Recipe { id:"wordpress", name:"WordPress (sekali klik)", check:"wordpress-panel", install:"", note:"PHP + MariaDB + WordPress resmi, database & wp-config otomatis. Buka lewat HTTPS." },
+    Recipe { id:"wordpress", name:"WordPress (sekali klik)", check:"wordpress-panel", install:"", note:"PHP + WordPress resmi, database MariaDB lokal atau MySQL eksternal (mis. Altare), wp-config otomatis. Buka lewat HTTPS." },
     Recipe { id:"redis", name:"Redis", check:"redis-server", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server && (redis-server --daemonize yes --protected-mode no --bind 127.0.0.1) && echo 'Redis jalan di 127.0.0.1:6379'", note:"Cache/database in-memory" },
 ];
 fn which(cmd: &str) -> bool {
@@ -434,13 +442,18 @@ fn sys_stats(home: &Path) -> SysStats {
         Some((lim, used)) if lim > 0 && (host_mt == 0 || lim < host_mt) => (lim, used.min(lim), "container"),
         _ => (host_mt, host_mt.saturating_sub(host_ma), "host"),
     };
+    let conf = panel_conf(home);
     let quota_gb: f64 = std::env::var("PANEL_DISK_QUOTA_GB").ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| conf.get("disk_quota_gb").cloned())
         .and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
     let (disk_total, disk_used, disk_scope) = if quota_gb > 0.0 {
         // PANEL_DISK_PATH bisa terpasang tapi kosong (install.sh meneruskannya
         // apa adanya) - itu yang membuat du gagal dan terpakai tampil 0 B.
         let path = std::env::var("PANEL_DISK_PATH").ok()
-            .filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "/root".into());
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| conf.get("disk_path").cloned().filter(|v| !v.trim().is_empty()))
+            .unwrap_or_else(|| "/root".into());
         ((quota_gb * 1_073_741_824.0) as u64, du_cached(&path), "container")
     } else {
         let (dt, da) = disk_info(home);
@@ -454,6 +467,142 @@ fn sys_stats(home: &Path) -> SysStats {
 fn stats_json(s: &SysStats) -> String {
     format!("\"cpu\":{:.1},\"cpu_cores\":{:.2},\"cpu_scope\":\"{}\",\"mem_total\":{},\"mem_used\":{},\"mem_scope\":\"{}\",\"disk_total\":{},\"disk_used\":{},\"disk_scope\":\"{}\"",
         s.cpu, s.cpu_cores, s.cpu_scope, s.mem_total, s.mem_used, s.mem_scope, s.disk_total, s.disk_used, s.disk_scope)
+}
+/// Uptime dari /proc/uptime. Di container/sandbox angka ini umur kernel
+/// HOST node (restart sandbox tidak meresetnya), jadi scope-nya jujur
+/// "host" bila panel terdeteksi jalan di container, "server" bila tidak.
+fn server_uptime() -> (u64, &'static str) {
+    // PANEL_UPTIME_FILE: override untuk pengujian
+    let path = std::env::var("PANEL_UPTIME_FILE").ok()
+        .filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "/proc/uptime".into());
+    let secs = fs::read_to_string(&path).ok()
+        .and_then(|t| t.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+        .map(|v| v as u64).unwrap_or(0);
+    let in_container = Path::new("/.dockerenv").exists()
+        || Path::new("/run/.containerenv").exists()
+        || std::env::var("container").map(|v| !v.is_empty()).unwrap_or(false)
+        || cgroup_mem().is_some() || cgroup_cpu_cores().is_some()
+        || fs::read_to_string("/proc/self/cgroup").map(|t| t.lines().any(|l| {
+            l.strip_prefix("0::").map(|r| r.trim() != "/").unwrap_or(false)
+        })).unwrap_or(false);
+    (secs, if in_container { "host" } else { "server" })
+}
+fn uptime_json() -> String {
+    let (server, scope) = server_uptime();
+    let panel = panel_started().elapsed().as_secs();
+    // "uptime" lama dipertahankan sebagai alias uptime panel
+    format!("\"uptime\":{},\"panel_uptime\":{},\"server_uptime\":{},\"server_uptime_scope\":\"{}\"",
+        panel, panel, server, scope)
+}
+
+// ---------- Konfigurasi panel & auto-start ----------
+/// panel.conf (mode 600): port + kuota disk tersimpan, supaya restart/
+/// update/hook autostart tidak perlu env ulang.
+fn panel_conf(home: &Path) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for line in fs::read_to_string(home.join("panel.conf")).unwrap_or_default().lines() {
+        if let Some((k, v)) = line.split_once('=') { m.insert(k.trim().into(), v.trim().into()); }
+    }
+    m
+}
+fn panel_conf_save(home: &Path, port: u16) {
+    let old = panel_conf(home);
+    let pick = |env: &str, key: &str| std::env::var(env).ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| old.get(key).cloned()).unwrap_or_default();
+    let quota = pick("PANEL_DISK_QUOTA_GB", "disk_quota_gb");
+    let dpath = pick("PANEL_DISK_PATH", "disk_path");
+    let txt = format!("port={}\ndisk_quota_gb={}\ndisk_path={}\n", port, quota, dpath);
+    let path = home.join("panel.conf");
+    let _ = fs::write(&path, txt);
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
+}
+fn sandbox_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("PANEL_SANDBOX_DIR") {
+        if !d.trim().is_empty() { return PathBuf::from(d); }
+    }
+    if let Ok(h) = std::env::var("HOME") {
+        if !h.trim().is_empty() { return PathBuf::from(h).join(".sandbox"); }
+    }
+    PathBuf::from("/root/.sandbox")
+}
+const HOOK_BEGIN: &str = "# >>> hozin-panel autostart >>>";
+const HOOK_END: &str = "# <<< hozin-panel autostart <<<";
+fn hook_block(exe: &Path, home: &Path) -> String {
+    let log = exe.parent().map(|d| d.join("panel.log")).unwrap_or_else(|| home.join("panel.log"));
+    format!("{begin}\n# Ditulis Hozin Panel: jalankan panel saat sandbox/server start (Altare: ./.sandbox/start.sh).\n# Port & kuota dibaca panel dari panel.conf. Blok ini diperbarui otomatis, jangan edit manual.\nif [ -x {exe} ] && ! pgrep -x hozin-panel >/dev/null 2>&1; then\n  PANEL_HOME={home} nohup {exe} >> {log} 2>&1 &\nfi\n{end}\n",
+        begin = HOOK_BEGIN, end = HOOK_END,
+        exe = shell_quote(&exe.to_string_lossy()),
+        home = shell_quote(&home.to_string_lossy()),
+        log = shell_quote(&log.to_string_lossy()))
+}
+/// Pasang/perbarui hook di .sandbox/start.sh secara idempotent:
+/// perintah lain milik pengguna dipertahankan, berkas lama dicadangkan
+/// ke start.sh.bak hanya bila isinya benar-benar berubah.
+fn install_autostart_hook(home: &Path) -> Result<bool, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = sandbox_dir();
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join("start.sh");
+    let old = fs::read_to_string(&file).unwrap_or_default();
+    // buang blok lama, pertahankan sisanya apa adanya
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_block = false;
+    for line in old.lines() {
+        if line.trim() == HOOK_BEGIN { in_block = true; continue; }
+        if line.trim() == HOOK_END { in_block = false; continue; }
+        if !in_block { kept.push(line); }
+    }
+    while kept.last().map(|l| l.trim().is_empty()).unwrap_or(false) { kept.pop(); }
+    let mut new = String::new();
+    if kept.is_empty() {
+        new.push_str("#!/bin/sh\n# Startup sandbox. Perintahmu sendiri boleh ditambah di berkas ini;\n# blok hozin-panel di bawah diperbarui otomatis oleh panel.\n");
+    } else {
+        new.push_str(&kept.join("\n"));
+        new.push('\n');
+        if !new.starts_with("#!") { new = format!("#!/bin/sh\n{}", new); }
+    }
+    new.push_str(&hook_block(&exe, home));
+    if new == old { return Ok(false); }
+    if !old.is_empty() {
+        let _ = fs::copy(&file, dir.join("start.sh.bak"));
+    }
+    fs::write(&file, &new).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o755)); }
+    Ok(true)
+}
+fn autostart_hook_installed() -> bool {
+    fs::read_to_string(sandbox_dir().join("start.sh"))
+        .map(|t| t.contains(HOOK_BEGIN)).unwrap_or(false)
+}
+/// Saat panel start: jalankan WordPress (MariaDB lokal bila mode lokal,
+/// PHP situsnya) dan aplikasi yang ditandai auto-start.
+fn autostart_all(st: Arc<State>) {
+    std::thread::sleep(Duration::from_millis(300));
+    let wp = st.wp.lock().unwrap().clone();
+    if !wp.site.is_empty() {
+        let site = st.sites.lock().unwrap().iter().find(|s| s.name == wp.site).cloned();
+        match site {
+            Some(s) => match ensure_wp_db(&st, &s).and_then(|_| ensure_php(&st, &s)) {
+                Ok(()) => elog(&st, &format!("auto-start WordPress '{}' jalan (database {})",
+                    wp.site, if wp.external() { "eksternal" } else { "MariaDB lokal" })),
+                Err(e) => elog(&st, &format!("PERINGATAN auto-start WordPress gagal: {}", e)),
+            },
+            None => elog(&st, "PERINGATAN auto-start WordPress: situs tidak ada di daftar situs"),
+        }
+    }
+    let apps: Vec<App> = st.apps.lock().unwrap().iter()
+        .filter(|a| a.autostart)
+        .map(|a| App { name: a.name.clone(), command: a.command.clone(), cwd: a.cwd.clone(), autostart: true })
+        .collect();
+    for a in apps {
+        match start_proc(&st, &format!("app:{}", a.name), &a.command, &a.cwd) {
+            Ok(()) => elog(&st, &format!("auto-start aplikasi '{}' jalan", a.name)),
+            Err(e) => elog(&st, &format!("PERINGATAN auto-start aplikasi '{}' gagal: {}", a.name, e)),
+        }
+    }
 }
 
 // ---------- Proses ----------
@@ -524,6 +673,49 @@ fn serve_static(stream: &mut TcpStream, folder: &str, rel: &str) {
         Err(_) => respond(stream, 404, "text/html; charset=utf-8", b"<h1>404</h1>", ""),
     }
 }
+/// Host publik asli dari reverse proxy di depan panel (mis. HTTPS Altare:
+/// Host yang sampai ke panel bisa alamat upstream us-dal02...:27981,
+/// sedangkan host publik ada di X-Forwarded-Host / Forwarded).
+fn forwarded_host(req: &Req) -> Option<String> {
+    let valid = |h: &str| !h.is_empty() && h.len() <= 255
+        && h.chars().all(|c| c.is_alphanumeric() || ".-:[]".contains(c));
+    if let Some(v) = req.headers.get("x-forwarded-host") {
+        let h = v.split(',').next().unwrap_or("").trim().to_string();
+        if valid(&h) { return Some(h); }
+    }
+    if let Some(v) = req.headers.get("forwarded") {
+        for part in v.split(';') {
+            if let Some(h) = part.trim().strip_prefix("host=") {
+                let h = h.trim().trim_matches('"').to_string();
+                if valid(&h) { return Some(h); }
+            }
+        }
+    }
+    None
+}
+/// Skema publik asli. Tanpa header proto tapi ada X-Forwarded-Host,
+/// panel hampir pasti di belakang terminator TLS (Altare/Cloudflare):
+/// anggap https supaya aset WordPress tidak jadi mixed-content http.
+fn forwarded_proto(req: &Req) -> String {
+    if let Some(v) = req.headers.get("x-forwarded-proto") {
+        let p = v.split(',').next().unwrap_or("").trim().to_lowercase();
+        if p == "https" || p == "http" { return p; }
+    }
+    if let Some(v) = req.headers.get("forwarded") {
+        for part in v.split(';') {
+            if let Some(p) = part.trim().strip_prefix("proto=") {
+                let p = p.trim().trim_matches('"').to_lowercase();
+                if p == "https" || p == "http" { return p; }
+            }
+        }
+    }
+    if req.headers.get("x-forwarded-ssl").map(|v| v.to_lowercase()) == Some("on".into())
+        || req.headers.get("x-forwarded-scheme").map(|v| v.to_lowercase()) == Some("https".into()) {
+        return "https".into();
+    }
+    if forwarded_host(req).is_some() { return "https".into(); }
+    "http".into()
+}
 fn proxy(stream: &mut TcpStream, req: &Req, port: u16, rel_path: &str, prefix: &str) {
     let mut up = match TcpStream::connect(("127.0.0.1", port)) {
         Ok(s) => s,
@@ -531,12 +723,18 @@ fn proxy(stream: &mut TcpStream, req: &Req, port: u16, rel_path: &str, prefix: &
     };
     up.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let path = if req.qs.is_empty() { rel_path.to_string() } else { format!("{}?{}", rel_path, req.qs) };
-    let orig_host = req.headers.get("host").cloned().unwrap_or_else(|| format!("127.0.0.1:{}", port));
-    let proto = req.headers.get("x-forwarded-proto").cloned().unwrap_or_else(|| "http".into());
+    // Teruskan Host + skema PUBLIK asli ke PHP/app, bukan alamat upstream
+    // panel (us-dal02...:27981) - kalau tidak, WordPress membuat URL aset
+    // http://upstream/... yang diblokir browser sebagai mixed content.
+    let orig_host = forwarded_host(req)
+        .or_else(|| req.headers.get("host").cloned())
+        .unwrap_or_else(|| format!("127.0.0.1:{}", port));
+    let proto = forwarded_proto(req);
     let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nX-Forwarded-Host: {}\r\nX-Forwarded-Proto: {}\r\n", req.method, path, orig_host, orig_host, proto);
     if !prefix.is_empty() { head.push_str(&format!("X-Panel-Prefix: {}\r\n", prefix)); }
     for (k, v) in &req.headers {
-        if k != "host" && k != "connection" && k != "x-forwarded-host" && k != "x-forwarded-proto" && k != "x-panel-prefix" {
+        if k != "host" && k != "connection" && k != "x-forwarded-host" && k != "x-forwarded-proto"
+            && k != "forwarded" && k != "x-forwarded-ssl" && k != "x-forwarded-scheme" && k != "x-panel-prefix" {
             head.push_str(&format!("{}: {}\r\n", k, v));
         }
     }
@@ -582,23 +780,145 @@ fn serve_site(st: &Arc<State>, stream: &mut TcpStream, req: &Req, site: &Site, r
 
 // ---------- WordPress sekali klik ----------
 fn wp_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("wordpress.conf") }
+fn wp_ca_path(st: &Arc<State>) -> PathBuf { st.home.join("wordpress-db-ca.pem") }
 fn wp_load(st: &Arc<State>) {
     let t = fs::read_to_string(wp_conf_path(st)).unwrap_or_default();
     let mut w = Wp::default();
     for line in t.lines() {
         if let Some((k, v)) = line.split_once('=') {
             match k { "site" => w.site = v.into(), "db" => w.db = v.into(),
-                      "user" => w.user = v.into(), "pass" => w.pass = v.into(), _ => {} }
+                      "user" => w.user = v.into(), "pass" => w.pass = v.into(),
+                      "db_mode" => w.db_mode = if v == "external" { "external".into() } else { "local".into() },
+                      "db_host" => w.db_host = v.into(),
+                      "db_port" => w.db_port = v.parse().unwrap_or(3306),
+                      "db_ssl" => w.db_ssl = v == "1",
+                      "db_ssl_ca" => w.db_ssl_ca = v == "1",
+                      _ => {} }
         }
     }
+    if w.db_host.is_empty() { w.db_host = "127.0.0.1".into(); }
+    if w.db_port == 0 { w.db_port = 3306; }
+    if w.db_ssl_ca && !wp_ca_path(st).exists() { w.db_ssl_ca = false; }
     *st.wp.lock().unwrap() = w;
 }
 fn wp_save(st: &Arc<State>) {
     let w = st.wp.lock().unwrap().clone();
-    let txt = format!("site={}\ndb={}\nuser={}\npass={}\n", w.site, w.db, w.user, w.pass);
+    let txt = format!("site={}\ndb={}\nuser={}\npass={}\ndb_mode={}\ndb_host={}\ndb_port={}\ndb_ssl={}\ndb_ssl_ca={}\n",
+        w.site, w.db, w.user, w.pass, w.db_mode, w.db_host, w.db_port,
+        if w.db_ssl {1} else {0}, if w.db_ssl_ca {1} else {0});
     let _ = fs::write(wp_conf_path(st), txt);
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(wp_conf_path(st), fs::Permissions::from_mode(0o600)); }
+}
+/// Pilihan database dari form kartu WordPress.
+#[derive(Clone)]
+struct WpDbChoice { mode: String, host: String, port: u16, db: String, user: String,
+                    pass: String, ssl: bool, ssl_ca_pem: String }
+impl WpDbChoice { fn external(&self) -> bool { self.mode == "external" } }
+fn wp_choice_from_form(st: &Arc<State>, f: &HashMap<String, String>) -> Result<WpDbChoice, String> {
+    let mode = f.get("db_mode").cloned().unwrap_or_else(|| "local".into());
+    if mode != "external" {
+        return Ok(WpDbChoice { mode: "local".into(), host: "127.0.0.1".into(), port: 3306,
+            db: String::new(), user: String::new(), pass: String::new(), ssl: false, ssl_ca_pem: String::new() });
+    }
+    let clean = |k: &str| f.get(k).cloned().unwrap_or_default().trim().to_string();
+    let host = clean("db_host");
+    let db = clean("db_name");
+    let user = clean("db_user");
+    let mut pass = f.get("db_pass").cloned().unwrap_or_default();
+    let ssl = f.get("db_ssl").map(|v| v == "1").unwrap_or(false);
+    let ssl_ca_pem = f.get("db_ssl_ca").cloned().unwrap_or_default().trim().to_string();
+    let port: u16 = clean("db_port").parse().unwrap_or(3306);
+    if host.is_empty() || db.is_empty() || user.is_empty() {
+        return Err("Database eksternal: host, nama database, dan user wajib diisi".into());
+    }
+    if port == 0 { return Err("Port database tidak valid".into()); }
+    for (label, v) in [("host", &host), ("nama database", &db), ("user", &user)] {
+        if v.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"' || c == ';' || c == '\\') {
+            return Err(format!("{} database mengandung karakter tidak valid", label));
+        }
+    }
+    if pass.chars().any(|c| c == '\n' || c == '\r') {
+        return Err("Password database tidak boleh mengandung baris baru".into());
+    }
+    if !ssl_ca_pem.is_empty() && !ssl_ca_pem.contains("BEGIN CERTIFICATE") {
+        return Err("Sertifikat CA harus format PEM (-----BEGIN CERTIFICATE-----)".into());
+    }
+    if pass.is_empty() {
+        // pasang ulang: pakai password tersimpan bila tujuannya sama persis
+        let w = st.wp.lock().unwrap().clone();
+        if w.external() && w.db_host == host && w.db_port == port && w.db == db && w.user == user
+            && !w.pass.is_empty() {
+            pass = w.pass.clone();
+        } else {
+            return Err("Password database eksternal wajib diisi".into());
+        }
+    }
+    Ok(WpDbChoice { mode, host, port, db, user, pass, ssl: ssl || !ssl_ca_pem.is_empty(), ssl_ca_pem })
+}
+/// Tes koneksi MySQL eksternal sungguhan (login + pilih database + SELECT 1)
+/// lewat PHP mysqli, termasuk TLS bila diminta. Kredensial lewat environment,
+/// tidak pernah masuk argv/log. Hasil jujur: gagal = pesan server apa adanya
+/// (tanpa password).
+fn wp_test_external(c: &WpDbChoice, ca_file: Option<&Path>) -> Result<String, String> {
+    if !which("php") {
+        return Err("PHP belum terpasang, tes koneksi belum bisa jalan. Pasang WordPress (PHP ikut terpasang) atau pasang PHP dulu dari menu Pasang Aplikasi.".into());
+    }
+    let script = r#"
+mysqli_report(MYSQLI_REPORT_OFF);
+$host=getenv('WP_T_HOST'); $port=(int)getenv('WP_T_PORT');
+$db=getenv('WP_T_DB'); $user=getenv('WP_T_USER'); $pass=getenv('WP_T_PASS');
+$ssl=getenv('WP_T_SSL')==='1'; $ca=getenv('WP_T_CA');
+$m=mysqli_init();
+if(!$m){fwrite(STDERR,"mysqli_init gagal\n");exit(2);}
+$m->options(MYSQLI_OPT_CONNECT_TIMEOUT,8);
+$flags=0;
+if($ssl){
+  if($ca){$m->ssl_set(null,null,$ca,null,null);}
+  $flags|=MYSQLI_CLIENT_SSL;
+}
+$ok=@$m->real_connect($host,$user,$pass,$db,$port,null,$flags);
+if(!$ok){fwrite(STDERR,"koneksi ditolak: ".$m->connect_error." (kode ".$m->connect_errno.")\n");exit(3);}
+$r=$m->query("SELECT 1");
+if(!$r){fwrite(STDERR,"login ok tapi SELECT gagal: ".$m->error."\n");exit(4);}
+$cipher='';
+if($ssl){$res=$m->query("SHOW SESSION STATUS LIKE 'Ssl_cipher'");
+  if($res&&($row=$res->fetch_assoc())){$cipher=$row['Value'];}}
+echo "OK".($cipher?" TLS ".$cipher:"")."\n";
+"#;
+    let mut cmd = Command::new("php");
+    cmd.arg("-r").arg(script)
+        .env("WP_T_HOST", &c.host).env("WP_T_PORT", c.port.to_string())
+        .env("WP_T_DB", &c.db).env("WP_T_USER", &c.user).env("WP_T_PASS", &c.pass)
+        .env("WP_T_SSL", if c.ssl {"1"} else {"0"})
+        .env("WP_T_CA", ca_file.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default())
+        .stdin(Stdio::null());
+    let out = cmd.output().map_err(|e| format!("tes koneksi gagal jalan: {}", e))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.success() && stdout.starts_with("OK") {
+        let tls = if c.ssl {
+            if stdout.len() > 3 { format!(" lewat {}", stdout[3..].trim()) }
+            else { " lewat TLS".to_string() }
+        } else { String::new() };
+        let verify = if c.ssl && ca_file.is_some() { " Sertifikat server diverifikasi dengan CA yang diberikan." }
+            else if c.ssl { " Tanpa CA: koneksi terenkripsi, identitas server tidak diverifikasi penuh." }
+            else { "" };
+        Ok(format!("Koneksi database {}:{}/{} berhasil{} (login + SELECT 1 ok).{}",
+            c.host, c.port, c.db, tls, verify))
+    } else {
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        Err(format!("Koneksi database {}:{}/{} gagal: {}", c.host, c.port, c.db,
+            if msg.is_empty() { "tidak ada pesan dari server".to_string() } else { msg }))
+    }
+}
+/// Tulis CA sementara untuk tes (mode 600), kembalikan path-nya.
+fn wp_write_ca_temp(st: &Arc<State>, pem: &str) -> Result<PathBuf, String> {
+    let p = st.home.join("wordpress-db-ca-test.pem");
+    fs::write(&p, format!("{}\n", pem.trim())).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600)); }
+    Ok(p)
 }
 fn mariadb_datadir(st: &Arc<State>) -> PathBuf { st.home.join("mariadb-data") }
 fn mariadb_socket(st: &Arc<State>) -> PathBuf { st.home.join("mariadb.sock") }
@@ -640,8 +960,20 @@ fn stop_mariadb(st: &Arc<State>) -> Result<(), String> {
     } else { Ok(()) }
 }
 fn ensure_wp_db(st: &Arc<State>, site: &Site) -> Result<(), String> {
-    let is_wp = { let w = st.wp.lock().unwrap(); !w.site.is_empty() && w.site == site.name };
-    if is_wp { ensure_mariadb(st) } else { Ok(()) }
+    // Database eksternal: tidak ada MariaDB lokal yang perlu dijalankan.
+    let need_local = { let w = st.wp.lock().unwrap();
+        !w.site.is_empty() && w.site == site.name && !w.external() };
+    if need_local { ensure_mariadb(st) } else { Ok(()) }
+}
+fn wp_db_running(st: &Arc<State>) -> bool {
+    let w = st.wp.lock().unwrap().clone();
+    if w.site.is_empty() { return false; }
+    if !w.external() { return mariadb_running(); }
+    use std::net::ToSocketAddrs;
+    match (w.db_host.as_str(), w.db_port).to_socket_addrs() {
+        Ok(mut addrs) => addrs.any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(800)).is_ok()),
+        Err(_) => false,
+    }
 }
 fn wp_log(st: &Arc<State>, msg: &str) {
     let logdir = st.home.join("logs");
@@ -662,7 +994,8 @@ fn wp_run(st: &Arc<State>, label: &str, cmd: &str, envs: &[(&str, &str)]) -> Res
     let status = c.status().map_err(|e| e.to_string())?;
     if status.success() { Ok(()) } else { Err(format!("{} gagal (cek log pasang WordPress)", label)) }
 }
-fn wp_install(st: Arc<State>, name: String) {
+fn php_sq(s: &str) -> String { s.replace('\\', "\\\\").replace('\'', "\\'") }
+fn wp_install(st: Arc<State>, name: String, choice: WpDbChoice) {
     let result = (|| -> Result<String, String> {
         let existing = st.wp.lock().unwrap().clone();
         if !existing.site.is_empty() && existing.site != name {
@@ -670,44 +1003,99 @@ fn wp_install(st: Arc<State>, name: String) {
         }
         let folder = st.home.join("sites").join(&name);
         let _ = fs::create_dir_all(&folder);
-        // 1) PHP + ekstensi + MariaDB
-        if !which("php") || (!which("mariadbd") && !which("mysqld")) {
-            wp_run(&st, "Pasang PHP, ekstensi & MariaDB",
-                "(apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update || echo apt-update-sebagian-gagal-lanjut) && DEBIAN_FRONTEND=noninteractive apt-get install -y php php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-soap mariadb-server curl ca-certificates tar",
+        let external = choice.external();
+        // 1) PHP + ekstensi. MariaDB lokal HANYA bila mode lokal dipilih;
+        //    mode eksternal tidak memasang/menjalankan MariaDB lokal.
+        let php_ok = which("php") && Command::new("sh")
+            .arg("-c").arg("php -m 2>/dev/null | grep -qi '^mysqli$'")
+            .status().map(|s| s.success()).unwrap_or(false);
+        let need_apt = !php_ok || (!external && !which("mariadbd") && !which("mysqld"));
+        if need_apt {
+            let pkgs = if external {
+                "php php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-soap curl ca-certificates tar"
+            } else {
+                "php php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-soap mariadb-server curl ca-certificates tar"
+            };
+            wp_run(&st, if external { "Pasang PHP & ekstensi (tanpa MariaDB lokal)" } else { "Pasang PHP, ekstensi & MariaDB" },
+                &format!("(apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update || echo apt-update-sebagian-gagal-lanjut) && DEBIAN_FRONTEND=noninteractive apt-get install -y {}", pkgs),
                 &[])?;
         } else {
-            wp_log(&st, "PHP & MariaDB sudah ada, lewati apt.");
+            wp_log(&st, if external { "PHP sudah ada, lewati apt. MariaDB lokal tidak dipasang/dijalankan (database eksternal)." }
+                        else { "PHP & MariaDB sudah ada, lewati apt." });
         }
-        // 2) datadir MariaDB di folder panel
-        let datadir = mariadb_datadir(&st);
-        if !datadir.join("mysql").exists() {
-            let _ = fs::create_dir_all(&datadir);
-            wp_run(&st, "Buat datadir MariaDB",
-                &format!("(mariadb-install-db --datadir={} --auth-root-authentication-method=normal --skip-test-db --user=root || mysql_install_db --datadir={} --user=root)",
-                    shell_quote(&datadir.to_string_lossy()), shell_quote(&datadir.to_string_lossy())), &[])?;
-        }
-        ensure_mariadb(&st)?;
-        wp_log(&st, "MariaDB jalan di 127.0.0.1:3306");
-        // 3) database + user (password acak, tidak ditulis ke log)
-        let (db, user, pass) = if existing.site == name && !existing.pass.is_empty() {
-            (existing.db.clone(), existing.user.clone(), existing.pass.clone())
+        // 2) database: eksternal dites dulu (TLS bila diminta) SEBELUM
+        //    apa pun disimpan; lokal dibuatkan database + user acak.
+        let (db, user, pass, db_host, db_port, db_ssl, db_ssl_ca) = if external {
+            // CA: pakai yang baru diberikan, atau yang tersimpan bila form kosong
+            let ca_temp;
+            let ca_ref: Option<PathBuf> = if !choice.ssl_ca_pem.is_empty() {
+                ca_temp = wp_write_ca_temp(&st, &choice.ssl_ca_pem)?;
+                Some(ca_temp)
+            } else if existing.external() && existing.db_ssl_ca && wp_ca_path(&st).exists() {
+                Some(wp_ca_path(&st))
+            } else { None };
+            wp_log(&st, &format!("\n=== Tes koneksi database eksternal {}:{}/{} {} ===",
+                choice.host, choice.port, choice.db,
+                if choice.ssl { "(TLS wajib)" } else { "(tanpa TLS)" }));
+            let test = wp_test_external(&choice, ca_ref.as_deref());
+            match &test {
+                Ok(msg) => wp_log(&st, msg),
+                Err(e) => wp_log(&st, e),
+            }
+            test?; // gagal = berhenti, config lama tidak diubah
+            // tes lulus: simpan CA permanen (mode 600) bila baru diberikan
+            let mut has_ca = false;
+            if !choice.ssl_ca_pem.is_empty() {
+                fs::write(wp_ca_path(&st), format!("{}\n", choice.ssl_ca_pem.trim()))
+                    .map_err(|e| e.to_string())?;
+                #[cfg(unix)]
+                { use std::os::unix::fs::PermissionsExt;
+                  let _ = fs::set_permissions(wp_ca_path(&st), fs::Permissions::from_mode(0o600)); }
+                has_ca = true;
+            } else if ca_ref.is_some() {
+                has_ca = true; // CA lama dipertahankan
+            }
+            if let Some(t) = &ca_ref {
+                if *t != wp_ca_path(&st) { let _ = fs::remove_file(t); }
+            }
+            // hemat RAM: hentikan MariaDB lokal panel bila sedang jalan
+            if proc_running(&st, "mariadb") {
+                wp_log(&st, "Menghentikan MariaDB lokal panel (database sekarang eksternal).");
+                let _ = stop_mariadb(&st);
+            }
+            (choice.db.clone(), choice.user.clone(), choice.pass.clone(),
+             choice.host.clone(), choice.port, choice.ssl, has_ca)
         } else {
-            let suffix: String = name.chars().map(|c| if c == '-' { '_' } else { c }).collect();
-            (format!("wp_{}", suffix), format!("wp_{}", suffix.chars().take(28).collect::<String>()),
-             rand_token()[..32].to_string())
+            let datadir = mariadb_datadir(&st);
+            if !datadir.join("mysql").exists() {
+                let _ = fs::create_dir_all(&datadir);
+                wp_run(&st, "Buat datadir MariaDB",
+                    &format!("(mariadb-install-db --datadir={} --auth-root-authentication-method=normal --skip-test-db --user=root || mysql_install_db --datadir={} --user=root)",
+                        shell_quote(&datadir.to_string_lossy()), shell_quote(&datadir.to_string_lossy())), &[])?;
+            }
+            ensure_mariadb(&st)?;
+            wp_log(&st, "MariaDB lokal jalan di 127.0.0.1:3306");
+            let (db, user, pass) = if existing.site == name && !existing.external() && !existing.pass.is_empty() {
+                (existing.db.clone(), existing.user.clone(), existing.pass.clone())
+            } else {
+                let suffix: String = name.chars().map(|c| if c == '-' { '_' } else { c }).collect();
+                (format!("wp_{}", suffix), format!("wp_{}", suffix.chars().take(28).collect::<String>()),
+                 rand_token()[..32].to_string())
+            };
+            let sql = "CREATE DATABASE IF NOT EXISTS $WP_DB CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; \
+                       CREATE USER IF NOT EXISTS '$WP_USER'@'127.0.0.1' IDENTIFIED BY '$WP_PASS'; \
+                       CREATE USER IF NOT EXISTS '$WP_USER'@'localhost' IDENTIFIED BY '$WP_PASS'; \
+                       ALTER USER '$WP_USER'@'127.0.0.1' IDENTIFIED BY '$WP_PASS'; \
+                       ALTER USER '$WP_USER'@'localhost' IDENTIFIED BY '$WP_PASS'; \
+                       GRANT ALL PRIVILEGES ON $WP_DB.* TO '$WP_USER'@'127.0.0.1'; \
+                       GRANT ALL PRIVILEGES ON $WP_DB.* TO '$WP_USER'@'localhost'; FLUSH PRIVILEGES;";
+            wp_run(&st, "Buat database & user WordPress lokal",
+                &format!("mariadb --socket={} -u root -e \"{}\" || mariadb -h 127.0.0.1 -u root -e \"{}\"",
+                    shell_quote(&mariadb_socket(&st).to_string_lossy()), sql, sql),
+                &[("WP_DB", &db), ("WP_USER", &user), ("WP_PASS", &pass)])?;
+            (db, user, pass, "127.0.0.1".to_string(), 3306u16, false, false)
         };
-        let sql = "CREATE DATABASE IF NOT EXISTS $WP_DB CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; \
-                   CREATE USER IF NOT EXISTS '$WP_USER'@'127.0.0.1' IDENTIFIED BY '$WP_PASS'; \
-                   CREATE USER IF NOT EXISTS '$WP_USER'@'localhost' IDENTIFIED BY '$WP_PASS'; \
-                   ALTER USER '$WP_USER'@'127.0.0.1' IDENTIFIED BY '$WP_PASS'; \
-                   ALTER USER '$WP_USER'@'localhost' IDENTIFIED BY '$WP_PASS'; \
-                   GRANT ALL PRIVILEGES ON $WP_DB.* TO '$WP_USER'@'127.0.0.1'; \
-                   GRANT ALL PRIVILEGES ON $WP_DB.* TO '$WP_USER'@'localhost'; FLUSH PRIVILEGES;";
-        wp_run(&st, "Buat database & user WordPress",
-            &format!("mariadb --socket={} -u root -e \"{}\" || mariadb -h 127.0.0.1 -u root -e \"{}\"",
-                shell_quote(&mariadb_socket(&st).to_string_lossy()), sql, sql),
-            &[("WP_DB", &db), ("WP_USER", &user), ("WP_PASS", &pass)])?;
-        // 4) unduh WordPress resmi terbaru
+        // 3) unduh WordPress resmi terbaru
         if !folder.join("wp-includes").join("version.php").exists() {
             let tmp = st.home.join("wp-download");
             let _ = fs::remove_dir_all(&tmp);
@@ -722,15 +1110,32 @@ fn wp_install(st: Arc<State>, name: String) {
         } else {
             wp_log(&st, "File WordPress sudah ada, lewati unduh.");
         }
-        // 5) wp-config.php (salt acak, mode 600)
-        let salt = |st: &Arc<State>| { let _ = st; format!("{}{}", rand_token(), rand_token()) };
+        // 4) wp-config.php (salt acak, mode 600; SSL eksternal bila diminta)
+        let salt = || format!("{}{}", rand_token(), rand_token());
+        let host_port = if db_host.contains(':') && !db_host.starts_with('[') {
+            format!("[{}]:{}", db_host, db_port)
+        } else { format!("{}:{}", db_host, db_port) };
+        let ssl_block = if external && db_ssl {
+            let mut b = String::from(
+                "// Database eksternal mewajibkan TLS (mis. MySQL Altare ssl-mode=REQUIRED).\n\
+                 define( 'MYSQL_CLIENT_FLAGS', MYSQLI_CLIENT_SSL );\n");
+            if db_ssl_ca {
+                b.push_str(&format!(
+                    "// Verifikasi sertifikat server dengan CA yang diberikan pemilik.\n\
+                     define( 'MYSQL_SSL_CA', '{}' );\n",
+                    php_sq(&wp_ca_path(&st).to_string_lossy())));
+            } else {
+                b.push_str("// Tanpa CA: koneksi terenkripsi, identitas server tidak diverifikasi penuh.\n");
+            }
+            b
+        } else { String::new() };
         let cfg = format!(r#"<?php
 // Dibuat otomatis oleh Hozin Panel. Berisi password database - jangan dibagikan.
 define( 'DB_NAME', '{db}' );
 define( 'DB_USER', '{user}' );
 define( 'DB_PASSWORD', '{pass}' );
-define( 'DB_HOST', '127.0.0.1:3306' );
-define( 'DB_CHARSET', 'utf8mb4' );
+define( 'DB_HOST', '{host_port}' );
+{ssl_block}define( 'DB_CHARSET', 'utf8mb4' );
 define( 'DB_COLLATE', '' );
 define( 'AUTH_KEY', '{s1}' );
 define( 'SECURE_AUTH_KEY', '{s2}' );
@@ -743,29 +1148,41 @@ define( 'NONCE_SALT', '{s8}' );
 $table_prefix = 'wp_';
 define( 'FS_METHOD', 'direct' );
 define( 'DISALLOW_FILE_EDIT', true );
-if ( isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] ) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https' ) {{
+// Di belakang HTTPS Altare/reverse proxy: host & skema publik ada di
+// X-Forwarded-Host / X-Forwarded-Proto, BUKAN Host upstream panel
+// (mis. us-dal02...:27981). Tanpa ini URL aset jadi http://upstream
+// dan diblokir browser sebagai mixed content (halaman tanpa CSS).
+$wp_fwd_proto = isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] )
+    ? strtolower( trim( explode( ',', $_SERVER['HTTP_X_FORWARDED_PROTO'] )[0] ) ) : '';
+$wp_fwd_host = isset( $_SERVER['HTTP_X_FORWARDED_HOST'] )
+    ? trim( explode( ',', $_SERVER['HTTP_X_FORWARDED_HOST'] )[0] ) : '';
+if ( $wp_fwd_host !== '' && ! preg_match( '/^[A-Za-z0-9.\-:\[\]]+$/', $wp_fwd_host ) ) {{ $wp_fwd_host = ''; }}
+if ( $wp_fwd_proto === 'https' || ( $wp_fwd_proto === '' && $wp_fwd_host !== '' ) ) {{
     $_SERVER['HTTPS'] = 'on';
     define( 'FORCE_SSL_ADMIN', true );
 }}
 // Alamat dinamis: jalan di domain sendiri maupun /s/nama-situs/ di alamat panel.
-if ( isset( $_SERVER['HTTP_HOST'] ) ) {{
+$wp_host = $wp_fwd_host !== '' ? $wp_fwd_host
+    : ( isset( $_SERVER['HTTP_HOST'] ) ? $_SERVER['HTTP_HOST'] : '' );
+if ( $wp_host !== '' ) {{
     $wp_scheme = ( isset( $_SERVER['HTTPS'] ) && $_SERVER['HTTPS'] === 'on' ) ? 'https' : 'http';
     $wp_prefix = isset( $_SERVER['HTTP_X_PANEL_PREFIX'] ) ? $_SERVER['HTTP_X_PANEL_PREFIX'] : '';
-    define( 'WP_HOME', $wp_scheme . '://' . $_SERVER['HTTP_HOST'] . $wp_prefix );
+    define( 'WP_HOME', $wp_scheme . '://' . $wp_host . $wp_prefix );
     define( 'WP_SITEURL', WP_HOME );
 }}
 if ( ! defined( 'ABSPATH' ) ) {{ define( 'ABSPATH', __DIR__ . '/' ); }}
 require_once ABSPATH . 'wp-settings.php';
 "#,
-            db = db, user = user, pass = pass,
-            s1 = salt(&st), s2 = salt(&st), s3 = salt(&st), s4 = salt(&st),
-            s5 = salt(&st), s6 = salt(&st), s7 = salt(&st), s8 = salt(&st));
+            db = php_sq(&db), user = php_sq(&user), pass = php_sq(&pass),
+            host_port = php_sq(&host_port), ssl_block = ssl_block,
+            s1 = salt(), s2 = salt(), s3 = salt(), s4 = salt(),
+            s5 = salt(), s6 = salt(), s7 = salt(), s8 = salt());
         fs::write(folder.join("wp-config.php"), cfg).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         { use std::os::unix::fs::PermissionsExt;
           let _ = fs::set_permissions(folder.join("wp-config.php"), fs::Permissions::from_mode(0o600)); }
         wp_log(&st, "wp-config.php tertulis (mode 600).");
-        // 6) daftarkan situs PHP + simpan kredensial (mode 600)
+        // 5) daftarkan situs PHP + simpan kredensial (mode 600, tersembunyi)
         let port = {
             let mut sites = st.sites.lock().unwrap();
             if let Some(s) = sites.iter().find(|s| s.name == name) {
@@ -783,14 +1200,21 @@ require_once ABSPATH . 'wp-settings.php';
             }
         };
         st.save_sites();
-        { let mut w = st.wp.lock().unwrap(); *w = Wp { site: name.clone(), db, user, pass }; }
+        { let mut w = st.wp.lock().unwrap();
+          *w = Wp { site: name.clone(), db, user, pass,
+                    db_mode: if external { "external".into() } else { "local".into() },
+                    db_host, db_port, db_ssl, db_ssl_ca }; }
         wp_save(&st);
-        *st.wp_show_pass.lock().unwrap() = true;
+        // password acak lokal ditampilkan sekali; password eksternal milik
+        // pengguna sendiri tidak pernah ditampilkan lagi setelah simpan
+        *st.wp_show_pass.lock().unwrap() = !external;
         let site = Site { name: name.clone(), folder: folder.to_string_lossy().into_owned(),
                           kind: "php".into(), port, domain: String::new(), primary: true };
         ensure_php(&st, &site)?;
-        wp_log(&st, &format!("WordPress siap sebagai situs '{}' (port PHP {}). Buka lewat HTTPS, lalu selesaikan halaman install WordPress.", name, port));
-        elog(&st, &format!("WordPress terpasang sebagai situs {}", name));
+        wp_log(&st, &format!("WordPress siap sebagai situs '{}' (port PHP {}, database {}). Buka lewat HTTPS, lalu selesaikan halaman install WordPress.",
+            name, port, if external { "eksternal" } else { "MariaDB lokal" }));
+        elog(&st, &format!("WordPress terpasang sebagai situs {} (database {})",
+            name, if external { "eksternal" } else { "lokal" }));
         Ok(name)
     })();
     match result {
@@ -973,7 +1397,7 @@ fn make_session(st: &Arc<State>, req: &Req) -> (String, String) {
     (tok, dev)
 }
 fn session_cookies(req: &Req, tok: &str, dev: &str) -> String {
-    let secure = if req.headers.get("x-forwarded-proto").map(|v| v.as_str()) == Some("https") { "; Secure" } else { "" };
+    let secure = if forwarded_proto(req) == "https" { "; Secure" } else { "" };
     format!("Set-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{}\r\nSet-Cookie: panel_device={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7776000{}\r\n",
         tok, secure, dev, secure)
 }
@@ -998,9 +1422,9 @@ fn warnings(st: &Arc<State>) -> Vec<String> {
         }
     }
     {
-        let wp_site = st.wp.lock().unwrap().site.clone();
-        if !wp_site.is_empty() && !mariadb_running() {
-            w.push("WordPress terpasang tapi MariaDB tidak jalan. Start dari menu Pasang Aplikasi.".into());
+        let wp = st.wp.lock().unwrap().clone();
+        if !wp.site.is_empty() && !wp.external() && !mariadb_running() {
+            w.push("WordPress terpasang tapi MariaDB lokal tidak jalan. Start dari menu Pasang Aplikasi.".into());
         }
     }
     {
@@ -1320,7 +1744,8 @@ fn agent_path(st: &Arc<State>, p: &str) -> Result<PathBuf, String> {
     }
     if !norm.starts_with(&base) { return Err("Agen hanya boleh mengakses folder panel".into()); }
     if norm.ends_with("password.hash") || norm.ends_with("telegram.conf") || norm.ends_with("agent.conf")
-        || norm.ends_with("wordpress.conf") || norm.ends_with("otp.conf") || norm.ends_with("wp-config.php") || norm.to_string_lossy().contains("/mariadb-data/") {
+        || norm.ends_with("wordpress.conf") || norm.ends_with("otp.conf") || norm.ends_with("wp-config.php")
+        || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.to_string_lossy().contains("/mariadb-data/") {
         return Err("File rahasia panel tidak bisa diakses agen".into());
     }
     Ok(norm)
@@ -1353,8 +1778,8 @@ fn handle_agent(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 .map(|s| format!("{{\"name\":\"{}\",\"kind\":\"{}\",\"port\":{},\"folder\":\"{}\"}}", jesc(&s.name), s.kind, s.port, jesc(&s.folder))).collect();
             let apps: Vec<String> = st.apps.lock().unwrap().iter()
                 .map(|a| format!("{{\"name\":\"{}\",\"running\":{}}}", jesc(&a.name), proc_running(st, &format!("app:{}", a.name)))).collect();
-            json(stream, 200, format!("{{\"ok\":true,\"mode\":\"{}\",{},\"warnings\":[{}],\"sites\":[{}],\"apps\":[{}]}}",
-                mode, stats_json(&ss), w.join(","), sites.join(","), apps.join(",")));
+            json(stream, 200, format!("{{\"ok\":true,\"mode\":\"{}\",{},{},\"warnings\":[{}],\"sites\":[{}],\"apps\":[{}]}}",
+                mode, stats_json(&ss), uptime_json(), w.join(","), sites.join(","), apps.join(",")));
         }
         ("GET", "/api/agent/logs") => {
             elog(st, "AGEN membaca log");
@@ -1501,9 +1926,11 @@ fn is_secret(st: &Arc<State>, p: &str) -> bool {
     let canon = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     canon == st.home.join("password.hash") || canon == st.home.join("telegram.conf")
         || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf")
+        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf")
         || canon.starts_with(st.home.join("mariadb-data"))
         || p.ends_with("password.hash") || p.ends_with("telegram.conf")
         || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf")
+        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf")
         || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
 }
 // ---------- API ----------
@@ -1648,7 +2075,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             elog(st, &format!("pengaturan OTP diubah: {}", if enabled {"aktif"} else {"mati"}));
             respond(stream, 200, "application/json", b"{\"ok\":true}",
                 &format!("Set-Cookie: panel_device={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7776000{}\r\n",
-                    dev, if req.headers.get("x-forwarded-proto").map(|v| v.as_str()) == Some("https") { "; Secure" } else { "" }));
+                    dev, if forwarded_proto(req) == "https" { "; Secure" } else { "" }));
         }
         ("POST", "/api/otp-test") => {
             let email = st.otp.lock().unwrap().email.clone();
@@ -1666,10 +2093,8 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         ("GET", "/api/status") => {
             let ss = sys_stats(&st.home);
             let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
-            // uptime panel sendiri, bukan uptime host node
-            let up = panel_started().elapsed().as_secs();
-            json(stream, 200, format!("{{\"ok\":true,{},\"host\":\"{}\",\"uptime\":{},\"cores\":{:.2},\"version\":\"{}\"}}",
-                stats_json(&ss), jesc(&host), up, ss.cpu_cores, VERSION));
+            json(stream, 200, format!("{{\"ok\":true,{},\"host\":\"{}\",{},\"cores\":{:.2},\"autostart\":{},\"version\":\"{}\"}}",
+                stats_json(&ss), jesc(&host), uptime_json(), ss.cpu_cores, autostart_hook_installed(), VERSION));
         }
         // ---- File manager ----
         ("GET", "/api/files") => {
@@ -1795,6 +2220,9 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 let name = f.get("name").cloned().unwrap_or_else(|| "wordpress".into()).trim().to_lowercase()
                     .chars().filter(|c| c.is_alphanumeric() || *c == '-').collect::<String>();
                 let name = if name.is_empty() { "wordpress".to_string() } else { name };
+                let choice = match wp_choice_from_form(st, &f) {
+                    Ok(c) => c, Err(e) => { err(stream, 400, &e); return; }
+                };
                 {
                     let mut s = st.install_state.lock().unwrap();
                     if s.get("wordpress").map(|v| v.as_str()) == Some("running") { err(stream, 400, "Sedang dipasang"); return; }
@@ -1803,7 +2231,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 let _ = fs::write(st.home.join("logs").join("install-wordpress.log"), "=== pasang wordpress ===
 ");
                 let st2 = st.clone();
-                std::thread::spawn(move || wp_install(st2, name));
+                std::thread::spawn(move || wp_install(st2, name, choice));
                 json(stream, 200, "{\"ok\":true}".into());
                 return;
             }
@@ -1846,10 +2274,41 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let w = st.wp.lock().unwrap().clone();
             let state = st.install_state.lock().unwrap().get("wordpress").cloned().unwrap_or_default();
             let show = { let mut s = st.wp_show_pass.lock().unwrap(); let v = *s; if v { *s = false; } v };
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"site\":\"{}\",\"db\":\"{}\",\"user\":\"{}\",\"pass\":\"{}\",\"state\":\"{}\",\"mariadb_running\":{},\"php_running\":{}}}",
-                !w.site.is_empty(), jesc(&w.site), jesc(&w.db), jesc(&w.user),
-                if show { jesc(&w.pass) } else { String::new() }, state, mariadb_running(),
+            // password eksternal tidak pernah ditampilkan; password acak lokal sekali saja
+            let pass = if show && !w.external() { jesc(&w.pass) } else { String::new() };
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"site\":\"{}\",\"db\":\"{}\",\"user\":\"{}\",\"pass\":\"{}\",\"state\":\"{}\",\"db_mode\":\"{}\",\"db_host\":\"{}\",\"db_port\":{},\"db_ssl\":{},\"db_ssl_ca\":{},\"db_running\":{},\"mariadb_running\":{},\"php_running\":{}}}",
+                !w.site.is_empty(), jesc(&w.site), jesc(&w.db), jesc(&w.user), pass, state,
+                w.db_mode, jesc(&w.db_host), w.db_port, w.db_ssl, w.db_ssl_ca,
+                wp_db_running(st), mariadb_running(),
                 !w.site.is_empty() && proc_running(st, &format!("php:{}", w.site))));
+        }
+        ("POST", "/api/wordpress/test-db") => {
+            // Tes saja, tidak menyimpan apa pun (password/CA tidak disimpan di sini).
+            let choice = match wp_choice_from_form(st, &f) {
+                Ok(c) if c.external() => c,
+                Ok(_) => { err(stream, 400, "Pilih database eksternal dulu untuk tes koneksi"); return; }
+                Err(e) => { err(stream, 400, &e); return; }
+            };
+            let ca_temp;
+            let ca_ref: Option<PathBuf> = if !choice.ssl_ca_pem.is_empty() {
+                match wp_write_ca_temp(st, &choice.ssl_ca_pem) {
+                    Ok(p) => { ca_temp = p; Some(ca_temp) }
+                    Err(e) => { err(stream, 500, &e); return; }
+                }
+            } else {
+                let w = st.wp.lock().unwrap().clone();
+                if w.external() && w.db_ssl_ca && wp_ca_path(st).exists() { Some(wp_ca_path(st)) } else { None }
+            };
+            let r = wp_test_external(&choice, ca_ref.as_deref());
+            if let Some(t) = &ca_ref {
+                if *t != wp_ca_path(st) { let _ = fs::remove_file(t); }
+            }
+            match r {
+                Ok(msg) => { elog(st, &format!("tes koneksi database eksternal {}:{} berhasil", choice.host, choice.port));
+                             json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&msg))); }
+                Err(e) => { elog(st, &format!("PERINGATAN tes koneksi database eksternal {}:{} gagal", choice.host, choice.port));
+                            err(stream, 502, &e); }
+            }
         }
         ("POST", "/api/wordpress/action") => {
             let action = f.get("action").cloned().unwrap_or_default();
@@ -1857,11 +2316,17 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             if w.site.is_empty() { err(stream, 404, "WordPress belum terpasang"); return; }
             let site = st.sites.lock().unwrap().iter().find(|s| s.name == w.site)
                 .map(|s| Site { name: s.name.clone(), folder: s.folder.clone(), kind: s.kind.clone(), port: s.port, domain: s.domain.clone(), primary: s.primary });
+            // mode eksternal: Start/Stop/Restart hanya PHP, MariaDB lokal tidak disentuh
+            let start = |st: &Arc<State>, s: &Site| -> Result<(), String> {
+                if w.external() { ensure_php(st, s) } else { ensure_mariadb(st).and_then(|_| ensure_php(st, s)) }
+            };
             let r = match (action.as_str(), site) {
-                ("start", Some(s)) => ensure_mariadb(st).and_then(|_| ensure_php(st, &s)),
-                ("stop", _) => { let _ = stop_proc(st, &format!("php:{}", w.site)); stop_mariadb(st) }
+                ("start", Some(s)) => start(st, &s),
+                ("stop", _) => { let _ = stop_proc(st, &format!("php:{}", w.site));
+                    if w.external() { Ok(()) } else { stop_mariadb(st) } }
                 ("restart", Some(s)) => { let _ = stop_proc(st, &format!("php:{}", w.site));
-                    let _ = stop_mariadb(st); ensure_mariadb(st).and_then(|_| ensure_php(st, &s)) }
+                    if !w.external() { let _ = stop_mariadb(st); }
+                    start(st, &s) }
                 _ => Err("Aksi tidak dikenal / situs tidak ada".into()),
             };
             match r { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e) }
@@ -1951,8 +2416,8 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         ("GET", "/api/apps") => {
             let apps = st.apps.lock().unwrap();
             let items: Vec<String> = apps.iter().map(|a| format!(
-                "{{\"name\":\"{}\",\"command\":\"{}\",\"cwd\":\"{}\",\"running\":{}}}",
-                jesc(&a.name), jesc(&a.command), jesc(&a.cwd), proc_running(st, &format!("app:{}", a.name)))).collect();
+                "{{\"name\":\"{}\",\"command\":\"{}\",\"cwd\":\"{}\",\"running\":{},\"autostart\":{}}}",
+                jesc(&a.name), jesc(&a.command), jesc(&a.cwd), proc_running(st, &format!("app:{}", a.name)), a.autostart)).collect();
             json(stream, 200, format!("{{\"ok\":true,\"items\":[{}]}}", items.join(",")));
         }
         ("POST", "/api/apps") => {
@@ -1960,10 +2425,11 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let command = f.get("command").cloned().unwrap_or_default();
             let cwd = f.get("cwd").cloned().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "/root".into());
             if name.is_empty() || command.trim().is_empty() { err(stream, 400, "Nama & perintah wajib diisi"); return; }
+            let autostart = f.get("autostart").map(|v| v == "1").unwrap_or(false);
             {
                 let mut apps = st.apps.lock().unwrap();
                 apps.retain(|a| a.name != name);
-                apps.push(App { name, command, cwd });
+                apps.push(App { name, command, cwd, autostart });
             }
             st.save_apps();
             json(stream, 200, "{\"ok\":true}".into());
@@ -1973,6 +2439,20 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let _ = stop_proc(st, &format!("app:{}", name));
             st.apps.lock().unwrap().retain(|a| a.name != name);
             st.save_apps();
+            json(stream, 200, "{\"ok\":true}".into());
+        }
+        ("POST", "/api/apps/autostart") => {
+            let name = f.get("name").cloned().unwrap_or_default();
+            let on = f.get("autostart").map(|v| v == "1").unwrap_or(false);
+            let found = {
+                let mut apps = st.apps.lock().unwrap();
+                match apps.iter_mut().find(|a| a.name == name) {
+                    Some(a) => { a.autostart = on; true } None => false,
+                }
+            };
+            if !found { err(stream, 404, "Aplikasi tidak ada"); return; }
+            st.save_apps();
+            elog(st, &format!("auto-start aplikasi '{}' {}", name, if on { "diaktifkan" } else { "dimatikan" }));
             json(stream, 200, "{\"ok\":true}".into());
         }
         ("POST", "/api/apps/action") => {
@@ -2179,7 +2659,16 @@ fn main() {
         .unwrap_or_else(|_| PathBuf::from("/root/panel-data"));
     let _ = fs::create_dir_all(home.join("sites"));
     let _ = fs::create_dir_all(home.join("logs"));
-    let port: u16 = std::env::var("PANEL_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(7681);
+    // Port: env PANEL_PORT > panel.conf tersimpan > 7681. Untuk --update,
+    // port tersimpan menang supaya update manual tanpa env tidak pindah port.
+    let conf = panel_conf(&home);
+    let conf_port: Option<u16> = conf.get("port").and_then(|v| v.parse().ok()).filter(|p| *p != 0);
+    let env_port: Option<u16> = std::env::var("PANEL_PORT").ok().and_then(|v| v.parse().ok()).filter(|p| *p != 0);
+    let port: u16 = if args.iter().any(|a| a == "--update") {
+        conf_port.or(env_port).unwrap_or(7681)
+    } else {
+        env_port.or(conf_port).unwrap_or(7681)
+    };
     // password: PANEL_PASSWORD hanya dipakai saat pertama kali (belum ada password),
     // atau bila PANEL_PASSWORD_FORCE=1. Install ulang tidak menimpa password lama.
     let passfile = home.join("password.hash");
@@ -2223,7 +2712,7 @@ fn main() {
         fs::read_to_string(home.join("apps.tsv")).unwrap_or_default().lines()
             .filter_map(|l| {
                 let v: Vec<&str> = l.split('\t').collect();
-                if v.len() >= 3 { Some(App { name: v[0].into(), command: v[1].into(), cwd: v[2].into() }) } else { None }
+                if v.len() >= 3 { Some(App { name: v[0].into(), command: v[1].into(), cwd: v[2].into(), autostart: v.get(3).copied().unwrap_or("") == "auto" }) } else { None }
             }).collect()
     };
     let st = Arc::new(State {
@@ -2272,7 +2761,14 @@ fn main() {
         }
     }
     { let st4 = st.clone(); std::thread::spawn(move || update_scheduler(st4)); }
+    panel_conf_save(&st.home, port);
+    match install_autostart_hook(&st.home) {
+        Ok(true) => elog(&st, "hook auto-start .sandbox/start.sh dipasang/diperbarui"),
+        Ok(false) => {}
+        Err(e) => elog(&st, &format!("PERINGATAN hook auto-start gagal dipasang: {}", e)),
+    }
     elog(&st, &format!("panel v{} mulai di port {}", VERSION, port));
+    { let st5 = st.clone(); std::thread::spawn(move || autostart_all(st5)); }
     let listener = TcpListener::bind(("0.0.0.0", port)).expect("gagal bind port panel");
     println!("Panel Server jalan di http://0.0.0.0:{} (data: {})", port, st.home.display());
     for stream in listener.incoming() {
