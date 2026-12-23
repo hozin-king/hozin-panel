@@ -70,6 +70,27 @@ curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/install
 
 Opsi lain: `PANEL_PORT=7681`, `PANEL_DIR=/root/hozin-panel`.
 
+## HTTPS di Altare (wajib sebelum login)
+
+Panel sendiri jalan HTTP di port-nya. **Jangan login lewat alamat HTTP
+publik** (mis. `http://us-dal02.altare.global:27981`) — password terkirim
+tanpa enkripsi dan bisa disadap di tengah jalan. Pasang HTTPS bawaan
+Altare dulu:
+
+1. Di [console.altare.gg](https://console.altare.gg), buka server kamu →
+   menu **Network** → tab **Domains**.
+2. Tambah nama baru (mis. `panel`), pilih **Port** = port panel kamu
+   (port tambahan yang sudah dialokasikan, mis. `...:27981`).
+3. Pilih tipe **HTTPS** (bukan A record / SRV), lalu **Add domain**.
+4. Buka alamat yang muncul, mis. `https://panel-xxxx.go.tryaltare.ai`,
+   dan login di situ. Cookie sesi otomatis jadi `Secure` di HTTPS.
+
+Catatan: port utama sandbox dipakai SSH; panel butuh port tambahan
+(Always Free: beli slot port 11,25 bolts di Manage team resources, lalu
+Network → New allocation, dan jalankan panel di port itu dengan
+`PANEL_PORT=<port>`). Di luar Altare, taruh panel di belakang reverse
+proxy/tunnel HTTPS (Caddy, Nginx, Cloudflare Tunnel) dengan cara yang sama.
+
 ## Update (patch / bug / keamanan)
 
 Tiga cara, semuanya memverifikasi checksum SHA-256, membackup binary lama,
