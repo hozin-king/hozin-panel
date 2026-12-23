@@ -60,6 +60,11 @@ fn rand_token() -> String {
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+fn panel_started() -> Instant {
+    use std::sync::OnceLock;
+    static START: OnceLock<Instant> = OnceLock::new();
+    *START.get_or_init(Instant::now)
+}
 const UPDATE_REPO: &str = "hozin-king/hozin-panel";
 
 // ---------- State ----------
@@ -215,17 +220,135 @@ fn which(cmd: &str) -> bool {
 }
 
 // ---------- Status ----------
-fn cpu_pct() -> f64 {
-    let read = || -> (u64, u64) {
-        let t = fs::read_to_string("/proc/stat").unwrap_or_default();
-        let l = t.lines().next().unwrap_or("");
-        let v: Vec<u64> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
-        if v.len() >= 4 { (v[3] + v.get(4).copied().unwrap_or(0), v.iter().sum()) } else { (0, 0) }
-    };
-    let (i1, t1) = read();
-    std::thread::sleep(Duration::from_millis(200));
-    let (i2, t2) = read();
-    if t2 > t1 { 100.0 * (1.0 - (i2 - i1) as f64 / (t2 - t1) as f64) } else { 0.0 }
+fn read_u64(p: &Path) -> Option<u64> {
+    fs::read_to_string(p).ok()?.trim().parse().ok()
+}
+/// Folder cgroup proses ini lalu leluhurnya sampai /sys/fs/cgroup (v2),
+/// supaya limit yang dipasang di cgroup induk tetap terbaca.
+fn cgroup_dirs() -> Vec<PathBuf> {
+    // PANEL_CGROUP_DIR: override untuk setup cgroup tidak standar / pengujian
+    if let Ok(d) = std::env::var("PANEL_CGROUP_DIR") {
+        if !d.is_empty() { return vec![PathBuf::from(d)]; }
+    }
+    let mut dirs = Vec::new();
+    if let Ok(t) = fs::read_to_string("/proc/self/cgroup") {
+        for l in t.lines() {
+            if let Some(rest) = l.strip_prefix("0::") {
+                let mut d = PathBuf::from("/sys/fs/cgroup").join(rest.trim_start_matches('/'));
+                loop {
+                    dirs.push(d.clone());
+                    if d == Path::new("/sys/fs/cgroup") { break; }
+                    match d.parent() { Some(p) => d = p.to_path_buf(), None => break }
+                }
+            }
+        }
+    }
+    if dirs.is_empty() { dirs.push(PathBuf::from("/sys/fs/cgroup")); }
+    dirs
+}
+/// (limit RAM container, RAM terpakai container) dari cgroup v2/v1, bila ada.
+fn cgroup_mem() -> Option<(u64, u64)> {
+    let dirs = cgroup_dirs();
+    let mut limit: Option<u64> = None;
+    for d in &dirs {
+        if let Ok(t) = fs::read_to_string(d.join("memory.max")) {
+            let t = t.trim();
+            if t != "max" {
+                if let Ok(v) = t.parse::<u64>() { limit = Some(limit.map_or(v, |l: u64| l.min(v))); }
+            }
+        }
+    }
+    if let Some(lim) = limit {
+        let cur = dirs.iter().find_map(|d| read_u64(&d.join("memory.current"))).unwrap_or(0);
+        // inactive_file = cache yang bisa dibuang, bukan RAM yang benar-benar dipakai
+        let inactive = dirs.iter().find_map(|d| {
+            fs::read_to_string(d.join("memory.stat")).ok().and_then(|t| {
+                t.lines().find(|l| l.starts_with("inactive_file "))
+                    .and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<u64>().ok())
+            })
+        }).unwrap_or(0);
+        return Some((lim, cur.saturating_sub(inactive)));
+    }
+    // cgroup v1
+    let lim = read_u64(Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"))?;
+    if lim >= (1u64 << 60) { return None; } // nilai "tanpa limit" v1 sangat besar
+    let used = read_u64(Path::new("/sys/fs/cgroup/memory/memory.usage_in_bytes")).unwrap_or(0);
+    Some((lim, used))
+}
+/// Kuota CPU container dalam core (mis. 1.25) dari cpu.max cgroup, bila ada.
+fn cgroup_cpu_cores() -> Option<f64> {
+    let mut cores: Option<f64> = None;
+    for d in cgroup_dirs() {
+        if let Ok(t) = fs::read_to_string(d.join("cpu.max")) {
+            let mut it = t.split_whitespace();
+            if let (Some(q), Some(p)) = (it.next(), it.next()) {
+                if q != "max" {
+                    if let (Ok(q), Ok(p)) = (q.parse::<f64>(), p.parse::<f64>()) {
+                        if p > 0.0 { let c = q / p; cores = Some(cores.map_or(c, |x: f64| x.min(c))); }
+                    }
+                }
+            }
+        }
+    }
+    if cores.is_some() { return cores; }
+    let q = read_u64(Path::new("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"))? as f64;
+    let p = read_u64(Path::new("/sys/fs/cgroup/cpu/cpu.cfs_period_us"))? as f64;
+    if q > 0.0 && p > 0.0 { Some(q / p) } else { None }
+}
+fn cgroup_cpu_usage_usec() -> Option<u64> {
+    for d in cgroup_dirs() {
+        if let Ok(t) = fs::read_to_string(d.join("cpu.stat")) {
+            for l in t.lines() {
+                if let Some(v) = l.strip_prefix("usage_usec ") { return v.trim().parse().ok(); }
+            }
+        }
+    }
+    read_u64(Path::new("/sys/fs/cgroup/cpu/cpuacct.usage")).map(|ns| ns / 1000)
+}
+fn host_cpu_counters() -> (u64, u64) {
+    let t = fs::read_to_string("/proc/stat").unwrap_or_default();
+    let l = t.lines().next().unwrap_or("");
+    let v: Vec<u64> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+    if v.len() >= 4 { (v[3] + v.get(4).copied().unwrap_or(0), v.iter().sum()) } else { (0, 0) }
+}
+/// Persen CPU dari selisih dua sampel; sampel disimpan supaya polling
+/// 2 detik memberi angka nyata tanpa tidur. Sampel pertama tidur 200 ms.
+fn cpu_pct(cores_quota: Option<f64>) -> f64 {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(Instant, u64, u64, u64)>> = Mutex::new(None);
+    let sample = || { let (idle, total) = host_cpu_counters();
+        (Instant::now(), cgroup_cpu_usage_usec().unwrap_or(0), idle, total) };
+    let mut last = LAST.lock().unwrap();
+    let cur = sample();
+    match *last {
+        Some(prev) if cur.0.duration_since(prev.0) >= Duration::from_millis(100) => {
+            *last = Some(cur);
+            cpu_pct_calc(prev, cur, cores_quota)
+        }
+        _ => {
+            *last = Some(cur);
+            drop(last);
+            std::thread::sleep(Duration::from_millis(200));
+            let cur2 = sample();
+            let mut last = LAST.lock().unwrap();
+            let prev = last.unwrap();
+            *last = Some(cur2);
+            cpu_pct_calc(prev, cur2, cores_quota)
+        }
+    }
+}
+fn cpu_pct_calc(prev: (Instant, u64, u64, u64), cur: (Instant, u64, u64, u64), cores_quota: Option<f64>) -> f64 {
+    if let Some(cores) = cores_quota {
+        if cur.1 > prev.1 && cores > 0.0 {
+            let dt = cur.0.duration_since(prev.0).as_micros() as f64;
+            if dt > 0.0 { return ((cur.1 - prev.1) as f64 / (dt * cores) * 100.0).min(999.0); }
+        }
+        return 0.0;
+    }
+    if cur.3 > prev.3 {
+        return 100.0 * (1.0 - (cur.2 - prev.2) as f64 / (cur.3 - prev.3) as f64);
+    }
+    0.0
 }
 fn mem_info() -> (u64, u64) {
     let t = fs::read_to_string("/proc/meminfo").unwrap_or_default();
@@ -248,6 +371,57 @@ fn disk_info(path: &Path) -> (u64, u64) {
         }
     }
     (0, 0)
+}
+/// Ukuran folder (du) dengan cache 60 detik, untuk kuota disk container.
+fn du_cached(path: &str) -> u64 {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(Instant, String, u64)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    if let Some((t, p, v)) = &*c {
+        if p == path && t.elapsed() < Duration::from_secs(60) { return *v; }
+    }
+    let v = Command::new("du").args(["-sb", path]).output().ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().and_then(|x| x.parse::<u64>().ok()))
+        .unwrap_or(0);
+    *c = Some((Instant::now(), path.to_string(), v));
+    v
+}
+pub struct SysStats {
+    pub cpu: f64, pub cpu_cores: f64, pub cpu_scope: &'static str,
+    pub mem_total: u64, pub mem_used: u64, pub mem_scope: &'static str,
+    pub disk_total: u64, pub disk_used: u64, pub disk_scope: &'static str,
+}
+/// Statistik jujur: kuota container (cgroup) bila terbaca; kalau tidak,
+/// angka host node ditandai scope "host" supaya UI tidak menampilkannya
+/// seolah kuota milik pengguna.
+fn sys_stats(home: &Path) -> SysStats {
+    let cores_quota = cgroup_cpu_cores();
+    let (cpu_cores, cpu_scope) = match cores_quota {
+        Some(c) => (c, "container"),
+        None => (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64, "host"),
+    };
+    let (host_mt, host_ma) = mem_info();
+    let (mem_total, mem_used, mem_scope) = match cgroup_mem() {
+        Some((lim, used)) if lim > 0 && (host_mt == 0 || lim < host_mt) => (lim, used.min(lim), "container"),
+        _ => (host_mt, host_mt.saturating_sub(host_ma), "host"),
+    };
+    let quota_gb: f64 = std::env::var("PANEL_DISK_QUOTA_GB").ok()
+        .and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
+    let (disk_total, disk_used, disk_scope) = if quota_gb > 0.0 {
+        let path = std::env::var("PANEL_DISK_PATH").unwrap_or_else(|_| "/root".into());
+        ((quota_gb * 1_073_741_824.0) as u64, du_cached(&path), "container")
+    } else {
+        let (dt, da) = disk_info(home);
+        (dt, dt.saturating_sub(da), "host")
+    };
+    SysStats {
+        cpu: cpu_pct(cores_quota), cpu_cores, cpu_scope,
+        mem_total, mem_used, mem_scope, disk_total, disk_used, disk_scope,
+    }
+}
+fn stats_json(s: &SysStats) -> String {
+    format!("\"cpu\":{:.1},\"cpu_cores\":{:.2},\"cpu_scope\":\"{}\",\"mem_total\":{},\"mem_used\":{},\"mem_scope\":\"{}\",\"disk_total\":{},\"disk_used\":{},\"disk_scope\":\"{}\"",
+        s.cpu, s.cpu_cores, s.cpu_scope, s.mem_total, s.mem_used, s.mem_scope, s.disk_total, s.disk_used, s.disk_scope)
 }
 
 // ---------- Proses ----------
@@ -378,10 +552,9 @@ fn elog(st: &Arc<State>, msg: &str) {
 }
 fn warnings(st: &Arc<State>) -> Vec<String> {
     let mut w = Vec::new();
-    let (mt, ma) = mem_info();
-    if mt > 0 && (mt - ma) as f64 / mt as f64 > 0.90 { w.push("RAM terpakai di atas 90%".into()); }
-    let (dt, da) = disk_info(&st.home);
-    if dt > 0 && (dt - da) as f64 / dt as f64 > 0.85 { w.push("Disk terpakai di atas 85%".into()); }
+    let ss = sys_stats(&st.home);
+    if ss.mem_total > 0 && ss.mem_used as f64 / ss.mem_total as f64 > 0.90 { w.push("RAM terpakai di atas 90%".into()); }
+    if ss.disk_scope == "container" && ss.disk_total > 0 && ss.disk_used as f64 / ss.disk_total as f64 > 0.85 { w.push("Disk terpakai di atas 85%".into()); }
     {
         let sites = st.sites.lock().unwrap();
         if sites.iter().any(|s| s.kind == "php") && !which("php") {
@@ -731,15 +904,14 @@ fn handle_agent(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/agent/status") => {
             elog(st, "AGEN membaca status");
-            let (mt, ma) = mem_info();
-            let (dt, da) = disk_info(&st.home);
+            let ss = sys_stats(&st.home);
             let w: Vec<String> = warnings(st).iter().map(|x| format!("\"{}\"", jesc(x))).collect();
             let sites: Vec<String> = st.sites.lock().unwrap().iter()
                 .map(|s| format!("{{\"name\":\"{}\",\"kind\":\"{}\",\"port\":{},\"folder\":\"{}\"}}", jesc(&s.name), s.kind, s.port, jesc(&s.folder))).collect();
             let apps: Vec<String> = st.apps.lock().unwrap().iter()
                 .map(|a| format!("{{\"name\":\"{}\",\"running\":{}}}", jesc(&a.name), proc_running(st, &format!("app:{}", a.name)))).collect();
-            json(stream, 200, format!("{{\"ok\":true,\"mode\":\"{}\",\"cpu\":{:.1},\"mem_total\":{},\"mem_used\":{},\"disk_total\":{},\"disk_used\":{},\"warnings\":[{}],\"sites\":[{}],\"apps\":[{}]}}",
-                mode, cpu_pct(), mt, mt.saturating_sub(ma), dt, dt.saturating_sub(da), w.join(","), sites.join(","), apps.join(",")));
+            json(stream, 200, format!("{{\"ok\":true,\"mode\":\"{}\",{},\"warnings\":[{}],\"sites\":[{}],\"apps\":[{}]}}",
+                mode, stats_json(&ss), w.join(","), sites.join(","), apps.join(",")));
         }
         ("GET", "/api/agent/logs") => {
             elog(st, "AGEN membaca log");
@@ -946,14 +1118,12 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             respond(stream, 200, "application/json", b"{\"ok\":true}", "Set-Cookie: panel_session=; Path=/; Max-Age=0\r\n");
         }
         ("GET", "/api/status") => {
-            let (mt, ma) = mem_info();
-            let (dt, da) = disk_info(&st.home);
+            let ss = sys_stats(&st.home);
             let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
-            let up = fs::read_to_string("/proc/uptime").unwrap_or_default()
-                .split_whitespace().next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) as u64;
-            json(stream, 200, format!("{{\"ok\":true,\"cpu\":{:.1},\"mem_total\":{},\"mem_used\":{},\"disk_total\":{},\"disk_used\":{},\"host\":\"{}\",\"uptime\":{},\"cores\":{},\"version\":\"{}\"}}",
-                cpu_pct(), mt, mt.saturating_sub(ma), dt, dt.saturating_sub(da), jesc(&host), up,
-                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1), VERSION));
+            // uptime panel sendiri, bukan uptime host node
+            let up = panel_started().elapsed().as_secs();
+            json(stream, 200, format!("{{\"ok\":true,{},\"host\":\"{}\",\"uptime\":{},\"cores\":{:.2},\"version\":\"{}\"}}",
+                stats_json(&ss), jesc(&host), up, ss.cpu_cores, VERSION));
         }
         // ---- File manager ----
         ("GET", "/api/files") => {
@@ -1385,6 +1555,7 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     respond(stream, 404, "text/html; charset=utf-8", b"<h1>404</h1>", "");
 }
 fn main() {
+    let _ = panel_started();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") { println!("hozin-panel v{}", VERSION); return; }
     let home = std::env::var("PANEL_HOME").map(PathBuf::from)
