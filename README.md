@@ -19,15 +19,33 @@ UI bahasa Indonesia.
 - **Pasang aplikasi sekali klik** — Python, Node.js, PHP + PHP-FPM, Nginx,
   FFmpeg, Git, MariaDB, PostgreSQL, Redis. Log pemasangan tampil langsung.
 - **WordPress sekali klik** — dari menu Pasang Aplikasi: PHP + ekstensi,
-  MariaDB (datadir di folder panel, tanpa systemd), WordPress resmi terbaru
-  (checksum SHA-1 diverifikasi), database + user dengan password acak
-  (tampil sekali di panel, tersimpan mode 600), `wp-config.php` dengan salt
-  acak (mode 600, tidak bisa diunduh/diedit dari file manager maupun API
-  agen, tidak ikut backup Telegram). Terdaftar sebagai situs PHP, bisa
-  start/stop/restart (MariaDB + PHP) dari panel, dan jalan di domain sendiri
-  maupun `/s/nama-situs/`. Satu WordPress per panel. **Buka hanya lewat
-  HTTPS**, lalu selesaikan halaman install WordPress untuk membuat akun
-  admin. Setelah panel/server restart, tekan Start lagi di kartu WordPress.
+  WordPress resmi terbaru (checksum SHA-1 diverifikasi), `wp-config.php`
+  dengan salt acak (mode 600, tidak bisa diunduh/diedit dari file manager
+  maupun API agen, tidak ikut backup Telegram). Terdaftar sebagai situs
+  PHP dan situs utama, bisa start/stop/restart dari panel, dan jalan di
+  domain sendiri maupun `/s/nama-situs/`. Satu WordPress per panel.
+  **Buka hanya lewat HTTPS**, lalu selesaikan halaman install WordPress
+  untuk membuat akun admin. Setelah restart sandbox/server, panel +
+  WordPress jalan lagi sendiri lewat hook auto-start. Dua pilihan database:
+  - **MariaDB lokal** — datadir di folder panel (tanpa systemd), database +
+    user dengan password acak (tampil sekali di panel, tersimpan mode 600).
+  - **MySQL eksternal** (mis. MySQL Altare di menu Storage) — isi
+    host/port/nama database/user/password di kartu WordPress, tekan
+    **Tes koneksi** (login + `SELECT 1` sungguhan lewat PHP mysqli, hasil
+    jujur; tes tidak menyimpan apa pun), lalu pasang. MariaDB lokal
+    **tidak dipasang/dijalankan** di mode ini (dan dihentikan bila sedang
+    jalan), jadi server lebih ringan. MySQL Altare mewajibkan TLS
+    (`ssl-mode=REQUIRED`): centang **SSL/TLS wajib** — `wp-config.php`
+    mendefinisikan `MYSQL_CLIENT_FLAGS` dengan `MYSQLI_CLIENT_SSL` dan tes
+    koneksi memakai TLS. Sertifikat CA (PEM) opsional: bila diberikan,
+    disimpan mode 600 tersembunyi dari file manager/API agen dan
+    `wp-config.php` mendefinisikan `MYSQL_SSL_CA` untuk verifikasi
+    sertifikat server; tanpa CA koneksi tetap terenkripsi tapi identitas
+    server tidak diverifikasi penuh. Password eksternal tersimpan mode 600
+    di `wordpress.conf` (tersembunyi) dan **tidak pernah ditampilkan lagi**
+    di UI/log setelah simpan. Pasang ulang mempertahankan pilihan database
+    (password/CA kosong = pakai yang tersimpan); tes koneksi yang gagal
+    membatalkan pemasangan tanpa mengubah config lama.
 - **Hosting web** — situs statis, situs **PHP** (php built-in server per
   situs, di-proxy panel), atau reverse proxy ke app lokal (port berapa pun).
   Situs dibuka lewat `/s/nama-situs/` atau langsung di domain yang diarahkan
@@ -35,9 +53,25 @@ UI bahasa Indonesia.
   utama (tandai di menu Situs Web, WordPress otomatis jadi utama). Belum ada
   situs utama: root menampilkan halaman "Belum ada situs", panel tidak dibuka
   di root. API panel tetap `/api/...` di belakang login/token agen.
+  Proxy panel meneruskan **Host + skema publik asli**
+  (`X-Forwarded-Host`/`X-Forwarded-Proto` dari HTTPS Altare/reverse proxy)
+  ke PHP/app, dan `wp-config.php` memakainya untuk `WP_HOME`/`WP_SITEURL`
+  dinamis — URL aset WordPress jadi `https://domain-publik/...`, bukan
+  `http://alamat-upstream:port/...` yang diblokir sebagai mixed content.
 - **Manajer proses** — start/stop/restart aplikasi (bot, server game, dll)
-  lengkap dengan log.
-- **Status & peringatan real-time** — CPU/RAM/disk diperbarui otomatis
+  lengkap dengan log, plus tanda **auto-start** per aplikasi.
+- **Auto-start setelah restart sandbox/server** — install (dan panel saat
+  start) memasang hook di `.sandbox/start.sh` (startup Altare) secara
+  idempotent: blok panel diperbarui otomatis, perintah lain di berkas itu
+  dipertahankan, berkas lama dicadangkan ke `start.sh.bak`. Port & kuota
+  disk disimpan di `panel-data/panel.conf` (mode 600), jadi hook/update/
+  restart tidak perlu env ulang. Saat panel menyala, ia otomatis
+  menjalankan WordPress (MariaDB lokal bila mode lokal + PHP situsnya)
+  dan aplikasi yang ditandai auto-start.
+- **Status & peringatan real-time** — CPU/RAM/disk, **Uptime server**
+  (dari `/proc/uptime`; di container/sandbox angka ini umur host node dan
+  diberi label jujur "host node", restart sandbox tidak meresetnya) dan
+  **Uptime panel** terpisah, semuanya diperbarui otomatis
   tiap 2 detik tanpa refresh (ada skeleton loading + indikator
   langsung/terputus), log kejadian panel ikut ter-update sendiri,
   peringatan RAM/disk penuh, gagal login berulang, backup gagal.
@@ -72,6 +106,28 @@ UI bahasa Indonesia.
   Endpoint terbatas: status, log, file di folder panel, perintah dari daftar
   izin, start/stop aplikasi, backup sekarang. Semua aksi agen tercatat di log.
   Default mati sampai pemilik mengaktifkan dan membuat token.
+
+## Media eksternal U3 (opsional)
+
+Di Altare, menu **Storage → U3** menyediakan object storage kompatibel S3
+(kuota terpisah dari disk server, mis. 10 GB di Always Free). Panel
+**tidak memaksa** dan tidak memasang plugin apa pun untuk ini; WordPress
+tetap menyimpan media di disk server secara default. Bila ingin media
+WordPress di U3 supaya disk server ringan:
+
+1. Di console Altare → Storage → U3, buat bucket dan access key.
+2. Di WordPress, pasang sendiri plugin offload media S3 pilihanmu
+   (mis. plugin "media offload" yang mendukung endpoint S3 kustom),
+   lalu isi endpoint, bucket, dan access key dari console Altare di
+   pengaturan plugin itu.
+3. Kredensial U3 disimpan plugin di database WordPress — bukan di panel.
+   Jaga access key seperti password; tentukan sendiri bucket publik
+   (media bisa dibuka langsung) atau privat (plugin membuat URL bertanda
+   tangan) sesuai kebutuhan.
+
+Catatan jujur: backup Telegram panel hanya membackup folder situs +
+config, media yang sudah dioffload ke U3 tidak ikut — andalkan backup
+bucket dari penyedia atau unduh berkala sendiri.
 
 ## Pasang (satu perintah)
 
@@ -166,8 +222,11 @@ Tidak ada dependensi crate sama sekali — hanya standard library Rust.
 
 - Terminal bukan PTY interaktif: perintah sekali jalan, program interaktif
   (vim, top, prompt) tidak cocok. Pakai SSH untuk itu.
-- Proses aplikasi & situs PHP tidak auto-start setelah server/panel restart;
-  start lagi dari panel. (Backup Telegram terjadwal jalan selama panel jalan.)
+- Auto-start bergantung hook `.sandbox/start.sh` benar-benar dijalankan
+  penyedia saat server start (Altare: ya). Aplikasi yang tidak ditandai
+  auto-start dan situs PHP non-WordPress tidak dijalankan otomatis
+  (situs PHP menyala saat pertama dibuka). Backup Telegram terjadwal
+  jalan selama panel jalan.
 - Satu port publik: semua situs berbagi port panel lewat `/s/nama/` atau
   Host/domain. HTTPS diserahkan ke tunnel/reverse proxy di depannya.
 - Backup Telegram memakai `curl` + `tar` di server (dipasang install.sh).
