@@ -24,8 +24,17 @@ UI bahasa Indonesia.
   ke server ini.
 - **Manajer proses** — start/stop/restart aplikasi (bot, server game, dll)
   lengkap dengan log.
-- **Status & peringatan** — CPU/RAM/disk, log kejadian panel, peringatan
-  RAM/disk penuh, gagal login berulang, backup gagal.
+- **Status & peringatan real-time** — CPU/RAM/disk diperbarui otomatis
+  tiap 2 detik tanpa refresh (ada skeleton loading + indikator
+  langsung/terputus), log kejadian panel ikut ter-update sendiri,
+  peringatan RAM/disk penuh, gagal login berulang, backup gagal.
+  Statistik membaca **kuota container** dari cgroup (`memory.max`,
+  `memory.current`, `cpu.max`) bila tersedia — bukan angka host node.
+  Kalau kuota tidak terbaca, kartu diberi label jujur
+  "host node (bukan kuota kamu)". Kuota disk tidak bisa dibaca dari
+  cgroup; set `PANEL_DISK_QUOTA_GB=15` saat install supaya kartu Disk
+  menampilkan kuota kamu (terpakai dihitung dari folder `/root`,
+  bisa diganti `PANEL_DISK_PATH`).
 - **Auto backup ke Telegram** — atur bot token + chat ID di panel, jadwal
   tiap N jam, arsip folder situs + config dikirim ke Telegram.
   Ada tombol tes kirim dan backup sekarang.
@@ -68,7 +77,8 @@ curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/install
   curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/install.sh | PANEL_PASSWORD='passwordbaru' PANEL_PASSWORD_FORCE=1 sh
   ```
 
-Opsi lain: `PANEL_PORT=7681`, `PANEL_DIR=/root/hozin-panel`.
+Opsi lain: `PANEL_PORT=7681`, `PANEL_DIR=/root/hozin-panel`,
+`PANEL_DISK_QUOTA_GB=15` (kuota disk container untuk statistik).
 
 ## HTTPS di Altare (wajib sebelum login)
 

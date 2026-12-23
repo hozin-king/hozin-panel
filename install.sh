@@ -14,6 +14,8 @@
 #     curl -fsSL .../install.sh | PANEL_PASSWORD='passwordbaru' PANEL_PASSWORD_FORCE=1 sh
 #
 # Opsi lain: PANEL_PORT=7681  PANEL_DIR=/root/hozin-panel
+#   PANEL_DISK_QUOTA_GB=15  (kuota disk container, supaya statistik disk
+#   menampilkan kuota kamu, bukan disk host node; terpakai dihitung dari /root)
 set -e
 REPO="${PANEL_REPO:-hozin-king/hozin-panel}"
 PORT="${PANEL_PORT:-7681}"
@@ -68,6 +70,7 @@ fi
 start_panel() {
   cd "$DIR"
   PANEL_HOME="$DIR/panel-data" PANEL_PORT="$PORT" \
+  PANEL_DISK_QUOTA_GB="$PANEL_DISK_QUOTA_GB" PANEL_DISK_PATH="$PANEL_DISK_PATH" \
   PANEL_PASSWORD="$PANEL_PASSWORD" PANEL_PASSWORD_FORCE="$PANEL_PASSWORD_FORCE" \
     nohup ./hozin-panel >> "$DIR/panel.log" 2>&1 &
 }
