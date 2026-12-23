@@ -18,10 +18,23 @@ UI bahasa Indonesia.
   proses lama pakai menu Aplikasi).
 - **Pasang aplikasi sekali klik** — Python, Node.js, PHP + PHP-FPM, Nginx,
   FFmpeg, Git, MariaDB, PostgreSQL, Redis. Log pemasangan tampil langsung.
+- **WordPress sekali klik** — dari menu Pasang Aplikasi: PHP + ekstensi,
+  MariaDB (datadir di folder panel, tanpa systemd), WordPress resmi terbaru
+  (checksum SHA-1 diverifikasi), database + user dengan password acak
+  (tampil sekali di panel, tersimpan mode 600), `wp-config.php` dengan salt
+  acak (mode 600, tidak bisa diunduh/diedit dari file manager maupun API
+  agen, tidak ikut backup Telegram). Terdaftar sebagai situs PHP, bisa
+  start/stop/restart (MariaDB + PHP) dari panel, dan jalan di domain sendiri
+  maupun `/s/nama-situs/`. Satu WordPress per panel. **Buka hanya lewat
+  HTTPS**, lalu selesaikan halaman install WordPress untuk membuat akun
+  admin. Setelah panel/server restart, tekan Start lagi di kartu WordPress.
 - **Hosting web** — situs statis, situs **PHP** (php built-in server per
   situs, di-proxy panel), atau reverse proxy ke app lokal (port berapa pun).
   Situs dibuka lewat `/s/nama-situs/` atau langsung di domain yang diarahkan
-  ke server ini.
+  ke server ini. **Panel login ada di `/admin`**; root `/` menampilkan situs
+  utama (tandai di menu Situs Web, WordPress otomatis jadi utama). Belum ada
+  situs utama: root menampilkan halaman "Belum ada situs", panel tidak dibuka
+  di root. API panel tetap `/api/...` di belakang login/token agen.
 - **Manajer proses** — start/stop/restart aplikasi (bot, server game, dll)
   lengkap dengan log.
 - **Status & peringatan real-time** — CPU/RAM/disk diperbarui otomatis
@@ -38,6 +51,17 @@ UI bahasa Indonesia.
 - **Auto backup ke Telegram** — atur bot token + chat ID di panel, jadwal
   tiap N jam, arsip folder situs + config dikirim ke Telegram.
   Ada tombol tes kirim dan backup sekarang.
+- **OTP email perangkat baru (opsional)** — atur email tujuan + aktifkan di
+  menu Sistem. Login perangkat baru wajib kode 6 digit (10 menit, maks 5
+  percobaan); perangkat dikenal lewat cookie acak (hash tersimpan, 90 hari,
+  diperpanjang tiap login) dan perangkat yang mengaktifkan langsung dikenal.
+  Email dikirim **SMTP langsung dari server** (MX tujuan, port 25, EHLO,
+  tanpa relay) — bisa masuk spam/ditolak karena tanpa SPF/DKIM, ada tombol
+  email tes dan log peringatan bila gagal. Config `otp.conf` mode 600 dan
+  tersembunyi dari file manager/API agen. Jalan darurat lewat SSH/console:
+  jalankan binary panel dengan `--reset-otp` untuk mematikan OTP.
+  Override pengujian/relay sendiri: `PANEL_SMTP_HOST`, `PANEL_SMTP_PORT`,
+  `PANEL_SMTP_FROM`.
 - Header keamanan (CSP, nosniff, frame, referrer), path traversal ditolak.
 - **Update otomatis** — panel mengecek rilis terbaru di GitHub tiap 6 jam,
   menampilkan pemberitahuan di Beranda + menu **Sistem**, dan tombol

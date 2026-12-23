@@ -79,12 +79,12 @@ start_panel
 i=0; OK=0
 while [ $i -lt 15 ]; do
   sleep 1
-  if curl -s -o /dev/null "http://127.0.0.1:$PORT/"; then OK=1; break; fi
+  if curl -s -o /dev/null "http://127.0.0.1:$PORT/admin"; then OK=1; break; fi
   i=$((i+1))
 done
 if [ "$OK" = 1 ]; then
   echo "Panel jalan di port $PORT."
-  echo "Buka lewat alamat tunnel kamu yang sudah ada (port $PORT), lalu login."
+  echo "Panel: /admin di alamat server ini (port $PORT), lalu login. Root / untuk situs utama."
   echo "Log: $DIR/panel.log"
 else
   echo "Panel baru gagal jalan, rollback ke binary lama..."
@@ -95,7 +95,7 @@ else
     chmod +x "$DIR/hozin-panel"
     PANEL_PASSWORD="" start_panel
     sleep 2
-    curl -s -o /dev/null "http://127.0.0.1:$PORT/" && echo "Rollback berhasil, panel versi lama jalan lagi."
+    curl -s -o /dev/null "http://127.0.0.1:$PORT/admin" && echo "Rollback berhasil, panel versi lama jalan lagi."
   fi
   echo "Cek log: $DIR/panel.log"
   tail -20 "$DIR/panel.log" || true
