@@ -17,7 +17,12 @@ UI bahasa Indonesia.
 - **Terminal web** — jalankan perintah, lihat output (maks 60 detik,
   proses lama pakai menu Aplikasi).
 - **Pasang aplikasi sekali klik** — Python, Node.js, PHP + PHP-FPM, Nginx,
-  FFmpeg, Git, MariaDB, PostgreSQL, Redis. Log pemasangan tampil langsung.
+  FFmpeg, Git, MariaDB, PostgreSQL, Redis. Log pemasangan tampil langsung
+  dengan hasil akhir jelas (berhasil/gagal + kode keluar). Status terpasang
+  dideteksi dari PATH **dan lokasi umum** (`/usr/sbin`, `/usr/local/bin`,
+  dst. — proses panel dari start.sh sering ber-PATH sempit) dan diperbarui
+  real-time tanpa refresh; setelah pasang, binary diverifikasi benar-benar
+  ketemu, kalau tidak statusnya gagal, bukan "belum terpasang" diam-diam.
 - **WordPress sekali klik** — dari menu Pasang Aplikasi: PHP + ekstensi,
   WordPress resmi terbaru (checksum SHA-1 diverifikasi), `wp-config.php`
   dengan salt acak (mode 600, tidak bisa diunduh/diedit dari file manager
@@ -45,7 +50,10 @@ UI bahasa Indonesia.
     di `wordpress.conf` (tersembunyi) dan **tidak pernah ditampilkan lagi**
     di UI/log setelah simpan. Pasang ulang mempertahankan pilihan database
     (password/CA kosong = pakai yang tersimpan); tes koneksi yang gagal
-    membatalkan pemasangan tanpa mengubah config lama.
+    membatalkan pemasangan tanpa mengubah config lama. Setelah terpasang,
+    kartu WordPress tampil **ringkas** (status situs/database/PHP +
+    Buka situs/Start/Stop/Restart); form database disembunyikan di balik
+    tombol **Ubah database**.
 - **Hosting web** — situs statis, situs **PHP** (php built-in server per
   situs, di-proxy panel), atau reverse proxy ke app lokal (port berapa pun).
   Situs dibuka lewat `/s/nama-situs/` atau langsung di domain yang diarahkan
