@@ -20,10 +20,14 @@ pre{background:#05080f;padding:12px;border-radius:8px;overflow:auto;max-height:4
 a{color:#7fb0ff;cursor:pointer}.muted{color:#8fa3c4;font-size:13px}.ok{color:#4ade80}.bad{color:#f87171}
 #login{max-width:360px;margin:12vh auto}
 </style></head><body>
-<div id="login" class="card" style="display:none">
+<div id="login" class="card">
 <h2>Panel Server</h2><p class="muted">Masuk dengan password panel.</p>
-<input id="pw" type="password" placeholder="Password" onkeydown="if(event.key=='Enter')login()">
-<p><button onclick="login()" style="width:100%">Masuk</button></p><p id="lerr" class="bad"></p>
+<form method="post" action="/api/login" onsubmit="return loginSubmit(event)">
+<input type="hidden" name="form" value="1">
+<input id="pw" name="password" type="password" placeholder="Password" autocomplete="current-password">
+<p><button type="submit" style="width:100%">Masuk</button></p><p id="lerr" class="bad"></p>
+</form>
+<p class="muted">Demi keamanan, login hanya lewat HTTPS. Jangan masukkan password lewat alamat HTTP publik.</p>
 </div>
 <div id="app" style="display:none">
 <header><b>Panel Server</b><span id="host" class="muted"></span><span style="flex:1"></span>
@@ -43,6 +47,7 @@ async function api(method,path,body,raw){
 }
 async function apiJ(m,p,b){const r=await api(m,p,b);const j=await r.json();if(!j.ok)throw new Error(j.error||'gagal');return j}
 function showLogin(){$('login').style.display='block';$('app').style.display='none'}
+function loginSubmit(e){e.preventDefault();login();return false}
 async function login(){
   try{await apiJ('POST','/api/login',{password:$('pw').value});$('login').style.display='none';$('app').style.display='block';tab('beranda')}
   catch(e){$('lerr').textContent=e.message}
@@ -51,7 +56,7 @@ async function logout(){await api('POST','/api/logout');showLogin()}
 const TABS=[['beranda','Beranda'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
 let cur='';
 function tab(t){cur=t;$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}</button>`).join('');
-  ({beranda,file,terminal,pasang,situs,aplikasi,backup,agen,sistem,log}[t])()}}
+  ({beranda,file,terminal,pasang,situs,aplikasi,backup,agen,sistem,log}[t])()}
 async function beranda(){
   $('main').innerHTML='<div class="card">Memuat status…</div>';
   const s=await apiJ('GET','/api/status');$('host').textContent=s.host;
@@ -129,7 +134,7 @@ async function runTerm(){
 // ---- Pasang ----
 async function pasang(){
   const j=await apiJ('GET','/api/recipes');
-  $('main').innerHTML=warnHtml+`<div class="grid">${j.items.map(r=>`<div class="card"><b>${esc(r.name)}</b>
+  $('main').innerHTML=`<div class="grid">${j.items.map(r=>`<div class="card"><b>${esc(r.name)}</b>
     <p class="muted">${esc(r.note)}</p>
     <p>${r.installed?'<span class="ok">● Terpasang</span>':r.state==='running'?'<span>⏳ Memasang…</span>':'<span class="muted">○ Belum terpasang</span>'}</p>
     <div class="row"><button ${r.state==='running'?'disabled':''} onclick="install('${r.id}')">${r.installed?'Pasang ulang':'Pasang'}</button>
@@ -293,5 +298,5 @@ async function agentToken(){
 }
 async function agentRevoke(){if(!confirm('Cabut token agen? Stella tidak bisa akses lagi.'))return;await apiJ('POST','/api/agent-token/revoke');agen()}
 // ---- mulai ----
-(async()=>{try{await apiJ('GET','/api/status');$('app').style.display='block';tab('beranda')}catch(e){showLogin()}})();
+(async()=>{const er=new URLSearchParams(location.search).get('err');if(er)$('lerr').textContent=er==='kunci'?'Terlalu banyak gagal login. Coba lagi dalam beberapa menit.':'Password salah';try{await apiJ('GET','/api/status');$('app').style.display='block';tab('beranda')}catch(e){showLogin()}})();
 </script></body></html>

@@ -189,7 +189,7 @@ fn read_req(stream: &mut TcpStream) -> Option<Req> {
     Some(Req { method, path, qs, headers, body, ip })
 }
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], extra: &str) {
-    let status = match code { 200=>"OK",201=>"Created",302=>"Found",400=>"Bad Request",401=>"Unauthorized",404=>"Not Found",500=>"Internal Server Error",502=>"Bad Gateway",_=>"OK" };
+    let status = match code { 200=>"OK",201=>"Created",302=>"Found",303=>"See Other",400=>"Bad Request",401=>"Unauthorized",404=>"Not Found",500=>"Internal Server Error",502=>"Bad Gateway",_=>"OK" };
     let head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: no-referrer\r\n{}\r\n", code, status, ctype, body.len(), extra);
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
@@ -895,7 +895,11 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let fails = st.login_fails.lock().unwrap();
             if let Some((n, until)) = fails.get(&req.ip) {
                 if *n >= 5 && *until > Instant::now() {
-                    err(stream, 401, "Terlalu banyak gagal login. Coba lagi dalam beberapa menit.");
+                    if form(&req.body).contains_key("form") {
+                        respond(stream, 303, "text/plain", b"", "Location: /?err=kunci\r\n");
+                    } else {
+                        err(stream, 401, "Terlalu banyak gagal login. Coba lagi dalam beberapa menit.");
+                    }
                     return;
                 }
             }
@@ -908,8 +912,13 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let tok = rand_token();
             st.sessions.lock().unwrap().insert(tok.clone(), (Instant::now() + Duration::from_secs(7 * 24 * 3600), "/root".into()));
             let secure = if req.headers.get("x-forwarded-proto").map(|v| v.as_str()) == Some("https") { "; Secure" } else { "" };
-            respond(stream, 200, "application/json", b"{\"ok\":true}",
-                &format!("Set-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{}\r\n", tok, secure));
+            if f.contains_key("form") {
+                respond(stream, 303, "text/plain", b"",
+                    &format!("Location: /\r\nSet-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{}\r\n", tok, secure));
+            } else {
+                respond(stream, 200, "application/json", b"{\"ok\":true}",
+                    &format!("Set-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{}\r\n", tok, secure));
+            }
         } else {
             let n = {
                 let mut fails = st.login_fails.lock().unwrap();
@@ -920,7 +929,11 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             };
             elog(st, &format!("PERINGATAN login gagal dari {} (ke-{})", req.ip, n));
             std::thread::sleep(Duration::from_millis(800 + (n as u64) * 200));
-            err(stream, 401, "Password salah");
+            if f.contains_key("form") {
+                respond(stream, 303, "text/plain", b"", "Location: /?err=salah\r\n");
+            } else {
+                err(stream, 401, "Password salah");
+            }
         }
         return;
     }
