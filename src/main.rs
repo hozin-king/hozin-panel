@@ -221,21 +221,58 @@ fn json(stream: &mut TcpStream, code: u16, body: String) { respond(stream, code,
 fn err(stream: &mut TcpStream, code: u16, msg: &str) { json(stream, code, format!("{{\"ok\":false,\"error\":\"{}\"}}", jesc(msg))); }
 
 // ---------- Resep pasang aplikasi ----------
-struct Recipe { id: &'static str, name: &'static str, check: &'static str, install: &'static str, note: &'static str }
+struct Recipe { id: &'static str, name: &'static str, check: &'static [&'static str], install: &'static str, note: &'static str }
 const RECIPES: &[Recipe] = &[
-    Recipe { id:"python", name:"Python 3 + pip", check:"python3", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-pip python3-venv", note:"Untuk bot & script Python" },
-    Recipe { id:"node", name:"Node.js 20", check:"node", install:"apt-get update && apt-get install -y curl ca-certificates && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs", note:"Untuk app JavaScript/TypeScript" },
-    Recipe { id:"php", name:"PHP + PHP-FPM", check:"php", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y php php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip", note:"Untuk situs PHP (panel memakai php built-in server per situs)" },
-    Recipe { id:"nginx", name:"Nginx", check:"nginx", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx", note:"Web server (tanpa systemd, jalankan manual: nginx)" },
-    Recipe { id:"ffmpeg", name:"FFmpeg", check:"ffmpeg", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg", note:"Untuk streaming/konversi video" },
-    Recipe { id:"git", name:"Git", check:"git", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git", note:"Clone repo" },
-    Recipe { id:"mariadb", name:"MariaDB (MySQL)", check:"mariadb", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server && mkdir -p /run/mysqld && chown mysql:mysql /run/mysqld && (mysqld_safe --skip-grant-tables=0 >/var/log/mariadb.log 2>&1 &) && sleep 5 && echo 'MariaDB jalan di 127.0.0.1:3306'", note:"Database MySQL-compatible, jalan manual tanpa systemd" },
-    Recipe { id:"postgres", name:"PostgreSQL", check:"psql", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql && su postgres -c '/usr/lib/postgresql/*/bin/pg_ctl -D /etc/postgresql/*/main start' || service postgresql start || echo 'cek manual: pg_lsclusters'", note:"Database PostgreSQL" },
-    Recipe { id:"wordpress", name:"WordPress (sekali klik)", check:"wordpress-panel", install:"", note:"PHP + WordPress resmi, database MariaDB lokal atau MySQL eksternal (mis. Altare), wp-config otomatis. Buka lewat HTTPS." },
-    Recipe { id:"redis", name:"Redis", check:"redis-server", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server && (redis-server --daemonize yes --protected-mode no --bind 127.0.0.1) && echo 'Redis jalan di 127.0.0.1:6379'", note:"Cache/database in-memory" },
+    Recipe { id:"python", name:"Python 3 + pip", check:&["python3","python"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-pip python3-venv", note:"Untuk bot & script Python" },
+    Recipe { id:"node", name:"Node.js 20", check:&["node","nodejs"], install:"apt-get update && apt-get install -y curl ca-certificates && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs", note:"Untuk app JavaScript/TypeScript" },
+    Recipe { id:"php", name:"PHP + PHP-FPM", check:&["php"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y php php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip", note:"Untuk situs PHP (panel memakai php built-in server per situs)" },
+    Recipe { id:"nginx", name:"Nginx", check:&["nginx"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx", note:"Web server (tanpa systemd, jalankan manual: nginx)" },
+    Recipe { id:"ffmpeg", name:"FFmpeg", check:&["ffmpeg"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg", note:"Untuk streaming/konversi video" },
+    Recipe { id:"git", name:"Git", check:&["git"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git", note:"Clone repo" },
+    Recipe { id:"mariadb", name:"MariaDB (MySQL)", check:&["mariadb","mysql","mariadbd","mysqld"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server && mkdir -p /run/mysqld && chown mysql:mysql /run/mysqld && (mysqld_safe --skip-grant-tables=0 >/var/log/mariadb.log 2>&1 &) && sleep 5 && echo 'MariaDB jalan di 127.0.0.1:3306'", note:"Database MySQL-compatible, jalan manual tanpa systemd" },
+    Recipe { id:"postgres", name:"PostgreSQL", check:&["psql","postgres"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql && su postgres -c '/usr/lib/postgresql/*/bin/pg_ctl -D /etc/postgresql/*/main start' || service postgresql start || echo 'cek manual: pg_lsclusters'", note:"Database PostgreSQL" },
+    Recipe { id:"wordpress", name:"WordPress (sekali klik)", check:&["wordpress-panel"], install:"", note:"PHP + WordPress resmi, database MariaDB lokal atau MySQL eksternal (mis. Altare), wp-config otomatis. Buka lewat HTTPS." },
+    Recipe { id:"redis", name:"Redis", check:&["redis-server","redis-cli"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server && (redis-server --daemonize yes --protected-mode no --bind 127.0.0.1) && echo 'Redis jalan di 127.0.0.1:6379'", note:"Cache/database in-memory" },
 ];
-fn which(cmd: &str) -> bool {
-    Command::new("sh").arg("-c").arg(format!("command -v {} >/dev/null 2>&1", cmd)).status().map(|s| s.success()).unwrap_or(false)
+/// PATH lengkap untuk deteksi & proses anak. Proses panel yang start dari
+/// start.sh/nohup sering hanya punya PATH sempit (tanpa /usr/sbin, tempat
+/// nginx/mariadbd tinggal) — itu yang membuat status "Belum terpasang"
+/// tidak berubah walau apt berhasil.
+const COMMON_BIN_DIRS: &[&str] = &[
+    "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin",
+    "/opt/bin", "/root/.local/bin",
+];
+fn full_path() -> String {
+    let mut dirs: Vec<String> = std::env::var("PATH").unwrap_or_default()
+        .split(':').filter(|d| !d.is_empty()).map(|d| d.to_string()).collect();
+    for d in COMMON_BIN_DIRS { if !dirs.iter().any(|x| x == d) { dirs.push(d.to_string()); } }
+    dirs.join(":")
+}
+fn is_executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    { p.is_file() }
+}
+/// Cari binary di PATH proses + lokasi umum. PANEL_EXTRA_BIN_DIRS (dipisah ':')
+/// untuk lokasi tidak standar / pengujian deteksi.
+fn which_path(cmd: &str) -> Option<PathBuf> {
+    if cmd.contains('/') {
+        let p = PathBuf::from(cmd);
+        return if is_executable(&p) { Some(p) } else { None };
+    }
+    let mut dirs: Vec<PathBuf> = full_path().split(':').filter(|d| !d.is_empty()).map(PathBuf::from).collect();
+    if let Ok(extra) = std::env::var("PANEL_EXTRA_BIN_DIRS") {
+        for d in extra.split(':').filter(|d| !d.is_empty()) { dirs.push(PathBuf::from(d)); }
+    }
+    dirs.iter().map(|d| d.join(cmd)).find(|p| is_executable(p))
+}
+fn which(cmd: &str) -> bool { which_path(cmd).is_some() }
+fn recipe_binary(r: &Recipe) -> Option<PathBuf> {
+    r.check.iter().find_map(|c| which_path(c))
 }
 
 // ---------- Status ----------
@@ -2207,11 +2244,18 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         ("GET", "/api/recipes") => {
             let states = st.install_state.lock().unwrap().clone();
             let wp_installed = !st.wp.lock().unwrap().site.is_empty();
-            let items: Vec<String> = RECIPES.iter().map(|r| format!(
-                "{{\"id\":\"{}\",\"name\":\"{}\",\"note\":\"{}\",\"installed\":{},\"state\":\"{}\"}}",
-                r.id, jesc(r.name), jesc(r.note),
-                if r.id == "wordpress" { wp_installed } else { which(r.check) },
-                states.get(r.id).cloned().unwrap_or_default())).collect();
+            let items: Vec<String> = RECIPES.iter().map(|r| {
+                let bin = recipe_binary(r);
+                let installed = if r.id == "wordpress" { wp_installed } else { bin.is_some() };
+                let mut state = states.get(r.id).cloned().unwrap_or_default();
+                // Pasang pernah "done" tapi binary tidak ketemu = gagal, jangan
+                // tampilkan seolah berhasil / belum terpasang tanpa penjelasan.
+                if state == "done" && !installed { state = "error".into(); }
+                format!(
+                "{{\"id\":\"{}\",\"name\":\"{}\",\"note\":\"{}\",\"installed\":{},\"state\":\"{}\",\"path\":\"{}\"}}",
+                r.id, jesc(r.name), jesc(r.note), installed, state,
+                jesc(&bin.map(|b| b.to_string_lossy().into_owned()).unwrap_or_default()))
+            }).collect();
             json(stream, 200, format!("{{\"ok\":true,\"items\":[{}]}}", items.join(",")));
         }
         ("POST", "/api/install") => {
@@ -2243,6 +2287,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             }
             let st2 = st.clone();
             let (rid, cmd) = (id.clone(), recipe.install.to_string());
+            let checks: Vec<String> = recipe.check.iter().map(|c| c.to_string()).collect();
             std::thread::spawn(move || {
                 let logdir = st2.home.join("logs");
                 let _ = fs::create_dir_all(&logdir);
@@ -2253,13 +2298,32 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                     let l2 = l.try_clone().ok()?;
                     Command::new("sh").arg("-c").arg(&cmd)
                         .env("DEBIAN_FRONTEND", "noninteractive")
+                        .env("PATH", full_path())
                         .stdin(Stdio::null()).stdout(Stdio::from(l)).stderr(Stdio::from(l2))
                         .status().ok()
                 });
-                let ok = status.map(|s| s.success()).unwrap_or(false);
+                let code = status.and_then(|s| s.code());
+                let cmd_ok = status.map(|s| s.success()).unwrap_or(false);
+                // Verifikasi hasil: binary harus benar-benar ketemu (PATH +
+                // lokasi umum). apt exit 0 tapi binary absen = gagal.
+                let found = checks.iter().find_map(|c| which_path(c));
+                let ok = cmd_ok && found.is_some();
                 if let Ok(mut l) = OpenOptions::new().append(true).open(&logpath) {
-                    let _ = writeln!(l, "\n=== {} ===", if ok { "SELESAI" } else { "GAGAL" });
+                    let _ = writeln!(l, "\nKode keluar perintah pasang: {}",
+                        code.map(|c| c.to_string()).unwrap_or_else(|| "tidak diketahui".into()));
+                    match &found {
+                        Some(b) => { let _ = writeln!(l, "Binary terdeteksi: {}", b.display()); }
+                        None => { let _ = writeln!(l, "Binary TIDAK ditemukan ({}) di PATH/lokasi umum.", checks.join(", ")); }
+                    }
+                    if ok {
+                        let _ = writeln!(l, "=== BERHASIL: {} terpasang ===", rid);
+                    } else if cmd_ok {
+                        let _ = writeln!(l, "=== GAGAL: perintah selesai tapi {} tidak terdeteksi terpasang ===", rid);
+                    } else {
+                        let _ = writeln!(l, "=== GAGAL: perintah pasang {} error (lihat log di atas) ===", rid);
+                    }
                 }
+                elog(&st2, &format!("pasang {}: {}", rid, if ok { "berhasil" } else { "gagal" }));
                 st2.install_state.lock().unwrap().insert(rid, if ok { "done".into() } else { "error".into() });
             });
             json(stream, 200, "{\"ok\":true}".into());

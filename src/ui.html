@@ -98,6 +98,7 @@ async function poll(){
       const u=await apiJ('GET','/api/update').catch(()=>null);
       fillBanners(w,u);
     }
+    if(cur==='pasang')pollPasang();
     if(cur==='log'){
       const j=await apiJ('GET','/api/logs');
       const pre=$('logpre');
@@ -215,15 +216,18 @@ async function runTerm(){
   $('tout').textContent=termHist.join('\n');$('tout').scrollTop=1e9;
 }
 // ---- Pasang ----
+function recipeStatus(r){
+  if(r.state==='running')return '<span>⏳ Memasang…</span>';
+  if(r.installed)return '<span class="ok">● Terpasang</span>'+(r.path?' <span class="muted">'+esc(r.path)+'</span>':'');
+  if(r.state==='error')return '<span class="bad">● Gagal dipasang — lihat Log</span>';
+  return '<span class="muted">○ Belum terpasang</span>';
+}
 async function pasang(){
   skeleton(6);
   const j=await apiJ('GET','/api/recipes');
   const wp=await apiJ('GET','/api/wordpress').catch(()=>({installed:false,db_mode:'local',db_port:3306}));
   const ext=wp.db_mode==='external';
-  const wpCard=`<div class="card"><b>WordPress (sekali klik)</b>
-    ${wp.installed?`<span class="muted">situs ${esc(wp.site)} · database ${esc(wp.db)} · user ${esc(wp.user)} · ${ext?'eksternal '+esc(wp.db_host)+':'+wp.db_port+(wp.db_ssl?' · TLS':''):'MariaDB lokal'}</span>
-    <p>${wp.db_running?`<span class="ok">● Database ${ext?'eksternal terjangkau':'MariaDB jalan'}</span>`:`<span class="muted">○ Database ${ext?'eksternal tidak terjangkau':'MariaDB berhenti'}</span>`} ${wp.php_running?'<span class="ok">● PHP jalan</span>':'<span class="muted">○ PHP berhenti</span>'}</p>
-    ${wp.pass?`<p><b>Password database lokal (tampil sekali, simpan sekarang):</b><br><code>${esc(wp.pass)}</code></p>`:''}`:''}
+  const wpFormHtml=`
     <p class="muted">Pilih database: <b>MariaDB lokal</b> dibuatkan panel di server ini, atau
     <b>MySQL eksternal</b> (mis. MySQL Altare di menu Storage) supaya server ini lebih ringan —
     MariaDB lokal tidak dipasang/dijalankan. Buat database dulu di Altare, lalu salin host/port/nama/user/password-nya ke sini.
@@ -255,17 +259,51 @@ async function pasang(){
     </div>
     <p class="muted">Buka WordPress hanya lewat HTTPS. Selesaikan halaman install WordPress untuk membuat akun admin.</p>
     <div class="row">
-    ${wp.installed?`<button onclick="window.open('/','_blank')">Buka WordPress</button>
-    <button class="alt" onclick="wpAct('start')">Start</button>
-    <button class="alt" onclick="wpAct('restart')">Restart</button>
-    <button class="alt" onclick="wpAct('stop')">Stop</button>`:''}
     <button onclick="installWp()">${wp.installed?'Pasang ulang / terapkan database':'Pasang WordPress'}</button>
-    <button class="alt" onclick="installLog('wordpress')">Log</button></div></div>`;
+    <button class="alt" onclick="installLog('wordpress')">Log</button></div>`;
+  // Sudah terpasang: tampil ringkas saja, form database di balik tombol Ubah database.
+  const wpCard=wp.installed?`<div class="card"><b>WordPress</b>
+    <p>situs <b>${esc(wp.site)}</b> · database ${ext?'MySQL eksternal '+esc(wp.db_host)+':'+wp.db_port+(wp.db_ssl?' · TLS':''):'MariaDB lokal'} (${esc(wp.db)})</p>
+    <p><span id="wp-db-st">${wp.db_running?`<span class="ok">● Database ${ext?'eksternal terjangkau':'MariaDB jalan'}</span>`:`<span class="bad">○ Database ${ext?'eksternal tidak terjangkau':'MariaDB berhenti'}</span>`}</span>
+    <span id="wp-php-st">${wp.php_running?'<span class="ok">● PHP jalan</span>':'<span class="muted">○ PHP berhenti</span>'}</span></p>
+    ${wp.pass?`<p><b>Password database lokal (tampil sekali, simpan sekarang):</b><br><code>${esc(wp.pass)}</code></p>`:''}
+    <div class="row">
+    <button onclick="window.open('/','_blank')">Buka situs</button>
+    <button class="alt" onclick="wpAct('start')">Start</button>
+    <button class="alt" onclick="wpAct('stop')">Stop</button>
+    <button class="alt" onclick="wpAct('restart')">Restart</button>
+    <button class="alt" onclick="wpToggleForm()">Ubah database</button>
+    <button class="alt" onclick="installLog('wordpress')">Log</button></div>
+    <div id="wpform" style="display:none">${wpFormHtml}</div></div>`
+  :`<div class="card"><b>WordPress (sekali klik)</b>${wpFormHtml}</div>`;
   $('main').innerHTML=wpCard+`<div class="grid">${j.items.filter(r=>r.id!=='wordpress').map(r=>`<div class="card"><b>${esc(r.name)}</b>
     <p class="muted">${esc(r.note)}</p>
-    <p>${r.installed?'<span class="ok">● Terpasang</span>':r.state==='running'?'<span>⏳ Memasang…</span>':'<span class="muted">○ Belum terpasang</span>'}</p>
-    <div class="row"><button ${r.state==='running'?'disabled':''} onclick="install('${r.id}')">${r.installed?'Pasang ulang':'Pasang'}</button>
+    <p id="st-${r.id}">${recipeStatus(r)}</p>
+    <div class="row"><button id="btn-${r.id}" ${r.state==='running'?'disabled':''} onclick="install('${r.id}')">${r.installed?'Pasang ulang':'Pasang'}</button>
     <button class="alt" onclick="installLog('${r.id}')">Log</button></div></div>`).join('')}</div><div id="ilog"></div>`;
+}
+function wpToggleForm(){const f=$('wpform');if(f)f.style.display=f.style.display==='none'?'block':'none'}
+// Perbarui status kartu di tempat (tanpa render ulang, form & log tidak hilang).
+async function pollPasang(){
+  if(cur!=='pasang')return;
+  try{
+    const j=await apiJ('GET','/api/recipes');
+    let wpRunning=false;
+    for(const r of j.items){
+      if(r.id==='wordpress'){wpRunning=r.state==='running';continue}
+      const st=$('st-'+r.id),btn=$('btn-'+r.id);
+      if(st)st.innerHTML=recipeStatus(r);
+      if(btn){btn.disabled=r.state==='running';btn.textContent=r.installed?'Pasang ulang':'Pasang'}
+    }
+    if(wpRunning||$('wp-db-st')){
+      const wp=await apiJ('GET','/api/wordpress').catch(()=>null);
+      if(wp&&$('wp-db-st')){
+        const ext=wp.db_mode==='external';
+        $('wp-db-st').innerHTML=wp.db_running?`<span class="ok">● Database ${ext?'eksternal terjangkau':'MariaDB jalan'}</span>`:`<span class="bad">○ Database ${ext?'eksternal tidak terjangkau':'MariaDB berhenti'}</span>`;
+        $('wp-php-st').innerHTML=wp.php_running?'<span class="ok">● PHP jalan</span>':'<span class="muted">○ PHP berhenti</span>';
+      }
+    }
+  }catch(e){}
 }
 function wpMode(){$('wpext').style.display=$('wpdbmode').value==='external'?'block':'none'}
 function wpForm(){
@@ -285,18 +323,30 @@ async function wpTestDb(){
     $('wptestmsg').innerHTML='<span class="ok">'+esc(j.msg)+'</span>'}
   catch(e){$('wptestmsg').innerHTML='<span class="bad">'+esc(e.message)+'</span>'}
 }
-async function install(id){await apiJ('POST','/api/install',{id});pasang();installLog(id)}
+async function install(id){
+  try{await apiJ('POST','/api/install',{id})}catch(e){alert(e.message);return}
+  const st=$('st-'+id);if(st)st.innerHTML='<span>⏳ Memasang…</span>';
+  const btn=$('btn-'+id);if(btn)btn.disabled=true;
+  installLog(id);
+}
 async function installWp(){
   try{await apiJ('POST','/api/install',wpForm())}catch(e){alert(e.message);return}
-  pasang();installLog('wordpress');
+  installLog('wordpress');
 }
-async function wpAct(a){try{await apiJ('POST','/api/wordpress/action',{action:a})}catch(e){alert(e.message)}pasang()}
+async function wpAct(a){try{await apiJ('POST','/api/wordpress/action',{action:a})}catch(e){alert(e.message)}pollPasang()}
 let logTimer=null;
-async function installLog(id){
+async function installLog(id,keep){
   clearInterval(logTimer);
+  const label={running:'⏳ memasang…',done:'<span class="ok">● berhasil</span>',error:'<span class="bad">● gagal</span>'};
   const show=async()=>{const j=await apiJ('GET','/api/install-log?id='+id);
-    $('ilog').innerHTML=`<div class="card"><b>Log pasang ${esc(id)}</b> <span class="muted">${esc(j.state)}</span><pre>${esc(j.log)}</pre></div>`;
-    if(j.state!=='running'){clearInterval(logTimer);if(cur==='pasang')pasang()}};
+    const box=$('ilog');if(!box){clearInterval(logTimer);return}
+    box.innerHTML=`<div class="card"><b>Log pasang ${esc(id)}</b> ${label[j.state]||''}<pre>${esc(j.log)}</pre></div>`;
+    if(j.state!=='running'){
+      clearInterval(logTimer);
+      if(cur==='pasang')pollPasang();
+      // WordPress baru selesai: render ulang jadi kartu ringkas, log tetap dibuka.
+      if(id==='wordpress'&&!keep&&cur==='pasang'){await pasang();installLog(id,true)}
+    }};
   show();logTimer=setInterval(show,3000);
 }
 // ---- Situs ----
