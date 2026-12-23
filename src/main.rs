@@ -68,7 +68,8 @@ fn panel_started() -> Instant {
 const UPDATE_REPO: &str = "hozin-king/hozin-panel";
 
 // ---------- State ----------
-struct Site { name: String, folder: String, kind: String, port: u16, domain: String }
+#[derive(Clone)]
+struct Site { name: String, folder: String, kind: String, port: u16, domain: String, primary: bool }
 struct App { name: String, command: String, cwd: String }
 struct State {
     home: PathBuf,
@@ -83,9 +84,18 @@ struct State {
     agent: Mutex<Agent>,
     port: u16,
     update: Mutex<UpdateInfo>,
+    wp: Mutex<Wp>,
+    wp_show_pass: Mutex<bool>,
+    otp: Mutex<Otp>,
+    otp_pending: Mutex<HashMap<String, OtpPending>>,
 }
 #[derive(Clone, Default)]
 struct UpdateInfo { checked: u64, latest: String, notes: String, url: String, checksum_url: String, available: bool, state: String, error: String }
+#[derive(Clone, Default)]
+struct Wp { site: String, db: String, user: String, pass: String }
+#[derive(Clone, Default)]
+struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)> } // hash, kedaluwarsa, ip terakhir
+struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
 impl Default for Agent { fn default() -> Self { Agent { mode: "off".into(), token_hash: String::new() } } }
@@ -95,7 +105,7 @@ impl State {
     fn conf(&self, name: &str) -> PathBuf { self.home.join(name) }
     fn save_sites(&self) {
         let s = self.sites.lock().unwrap();
-        let txt: Vec<String> = s.iter().map(|x| format!("{}\t{}\t{}\t{}\t{}", x.name, x.folder, x.kind, x.port, x.domain)).collect();
+        let txt: Vec<String> = s.iter().map(|x| format!("{}\t{}\t{}\t{}\t{}\t{}", x.name, x.folder, x.kind, x.port, x.domain, if x.primary {"utama"} else {""})).collect();
         let _ = fs::write(self.conf("sites.tsv"), txt.join("\n"));
     }
     fn save_apps(&self) {
@@ -213,6 +223,7 @@ const RECIPES: &[Recipe] = &[
     Recipe { id:"git", name:"Git", check:"git", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git", note:"Clone repo" },
     Recipe { id:"mariadb", name:"MariaDB (MySQL)", check:"mariadb", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server && mkdir -p /run/mysqld && chown mysql:mysql /run/mysqld && (mysqld_safe --skip-grant-tables=0 >/var/log/mariadb.log 2>&1 &) && sleep 5 && echo 'MariaDB jalan di 127.0.0.1:3306'", note:"Database MySQL-compatible, jalan manual tanpa systemd" },
     Recipe { id:"postgres", name:"PostgreSQL", check:"psql", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql && su postgres -c '/usr/lib/postgresql/*/bin/pg_ctl -D /etc/postgresql/*/main start' || service postgresql start || echo 'cek manual: pg_lsclusters'", note:"Database PostgreSQL" },
+    Recipe { id:"wordpress", name:"WordPress (sekali klik)", check:"wordpress-panel", install:"", note:"PHP + MariaDB + WordPress resmi, database & wp-config otomatis. Buka lewat HTTPS." },
     Recipe { id:"redis", name:"Redis", check:"redis-server", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server && (redis-server --daemonize yes --protected-mode no --bind 127.0.0.1) && echo 'Redis jalan di 127.0.0.1:6379'", note:"Cache/database in-memory" },
 ];
 fn which(cmd: &str) -> bool {
@@ -380,9 +391,27 @@ fn du_cached(path: &str) -> u64 {
     if let Some((t, p, v)) = &*c {
         if p == path && t.elapsed() < Duration::from_secs(60) { return *v; }
     }
-    let v = Command::new("du").args(["-sb", path]).output().ok()
+    let mut v = Command::new("du").args(["-sb", path]).output().ok()
         .and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().and_then(|x| x.parse::<u64>().ok()))
         .unwrap_or(0);
+    if v == 0 {
+        // du tidak ada / gagal (mis. path kosong dari env): hitung sendiri
+        fn walk(p: &Path, total: &mut u64, depth: u32) {
+            if depth > 40 { return; }
+            if let Ok(rd) = fs::read_dir(p) {
+                for e in rd.flatten() {
+                    let path = e.path();
+                    if let Ok(md) = e.metadata() {
+                        if md.is_dir() && !md.file_type().is_symlink() { walk(&path, total, depth + 1); }
+                        else { *total += md.len(); }
+                    }
+                }
+            }
+        }
+        let mut total = 0u64;
+        walk(Path::new(path), &mut total, 0);
+        v = total;
+    }
     *c = Some((Instant::now(), path.to_string(), v));
     v
 }
@@ -408,7 +437,10 @@ fn sys_stats(home: &Path) -> SysStats {
     let quota_gb: f64 = std::env::var("PANEL_DISK_QUOTA_GB").ok()
         .and_then(|v| v.trim().parse().ok()).unwrap_or(0.0);
     let (disk_total, disk_used, disk_scope) = if quota_gb > 0.0 {
-        let path = std::env::var("PANEL_DISK_PATH").unwrap_or_else(|_| "/root".into());
+        // PANEL_DISK_PATH bisa terpasang tapi kosong (install.sh meneruskannya
+        // apa adanya) - itu yang membuat du gagal dan terpakai tampil 0 B.
+        let path = std::env::var("PANEL_DISK_PATH").ok()
+            .filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "/root".into());
         ((quota_gb * 1_073_741_824.0) as u64, du_cached(&path), "container")
     } else {
         let (dt, da) = disk_info(home);
@@ -492,16 +524,21 @@ fn serve_static(stream: &mut TcpStream, folder: &str, rel: &str) {
         Err(_) => respond(stream, 404, "text/html; charset=utf-8", b"<h1>404</h1>", ""),
     }
 }
-fn proxy(stream: &mut TcpStream, req: &Req, port: u16, rel_path: &str) {
+fn proxy(stream: &mut TcpStream, req: &Req, port: u16, rel_path: &str, prefix: &str) {
     let mut up = match TcpStream::connect(("127.0.0.1", port)) {
         Ok(s) => s,
         Err(e) => { respond(stream, 502, "text/html; charset=utf-8", format!("<h1>502</h1><p>App di port {} tidak merespons: {}</p>", port, e).as_bytes(), ""); return; }
     };
     up.set_read_timeout(Some(Duration::from_secs(30))).ok();
     let path = if req.qs.is_empty() { rel_path.to_string() } else { format!("{}?{}", rel_path, req.qs) };
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n", req.method, path, port);
+    let orig_host = req.headers.get("host").cloned().unwrap_or_else(|| format!("127.0.0.1:{}", port));
+    let proto = req.headers.get("x-forwarded-proto").cloned().unwrap_or_else(|| "http".into());
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nX-Forwarded-Host: {}\r\nX-Forwarded-Proto: {}\r\n", req.method, path, orig_host, orig_host, proto);
+    if !prefix.is_empty() { head.push_str(&format!("X-Panel-Prefix: {}\r\n", prefix)); }
     for (k, v) in &req.headers {
-        if k != "host" && k != "connection" { head.push_str(&format!("{}: {}\r\n", k, v)); }
+        if k != "host" && k != "connection" && k != "x-forwarded-host" && k != "x-forwarded-proto" && k != "x-panel-prefix" {
+            head.push_str(&format!("{}: {}\r\n", k, v));
+        }
     }
     head.push_str("\r\n");
     if up.write_all(head.as_bytes()).is_err() || up.write_all(&req.body).is_err() {
@@ -530,17 +567,416 @@ fn ensure_php(st: &Arc<State>, site: &Site) -> Result<(), String> {
     Err("PHP server tidak kunjung siap, cek log situs".into())
 }
 fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
-fn serve_site(st: &Arc<State>, stream: &mut TcpStream, req: &Req, site: &Site, rel: &str) {
+fn serve_site(st: &Arc<State>, stream: &mut TcpStream, req: &Req, site: &Site, rel: &str, prefix: &str) {
     match site.kind.as_str() {
-        "php" => match ensure_php(st, site) {
-            Ok(()) => proxy(stream, req, site.port, if rel.is_empty() { "/" } else { rel }),
+        "php" => match ensure_wp_db(st, site).and_then(|_| ensure_php(st, site)) {
+            Ok(()) => proxy(stream, req, site.port, if rel.is_empty() { "/" } else { rel }, prefix),
             Err(e) => respond(stream, 502, "text/html; charset=utf-8", format!("<h1>PHP belum siap</h1><p>{}</p>", e).as_bytes(), ""),
         },
-        "proxy" => proxy(stream, req, site.port, if rel.is_empty() { "/" } else { rel }),
+        "proxy" => proxy(stream, req, site.port, if rel.is_empty() { "/" } else { rel }, prefix),
         _ => serve_static(stream, &site.folder, rel),
     }
 }
 
+
+
+// ---------- WordPress sekali klik ----------
+fn wp_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("wordpress.conf") }
+fn wp_load(st: &Arc<State>) {
+    let t = fs::read_to_string(wp_conf_path(st)).unwrap_or_default();
+    let mut w = Wp::default();
+    for line in t.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k { "site" => w.site = v.into(), "db" => w.db = v.into(),
+                      "user" => w.user = v.into(), "pass" => w.pass = v.into(), _ => {} }
+        }
+    }
+    *st.wp.lock().unwrap() = w;
+}
+fn wp_save(st: &Arc<State>) {
+    let w = st.wp.lock().unwrap().clone();
+    let txt = format!("site={}\ndb={}\nuser={}\npass={}\n", w.site, w.db, w.user, w.pass);
+    let _ = fs::write(wp_conf_path(st), txt);
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(wp_conf_path(st), fs::Permissions::from_mode(0o600)); }
+}
+fn mariadb_datadir(st: &Arc<State>) -> PathBuf { st.home.join("mariadb-data") }
+fn mariadb_socket(st: &Arc<State>) -> PathBuf { st.home.join("mariadb.sock") }
+fn mariadb_running() -> bool { TcpStream::connect(("127.0.0.1", 3306)).is_ok() }
+fn ensure_mariadb(st: &Arc<State>) -> Result<(), String> {
+    if mariadb_running() { return Ok(()); }
+    if !which("mariadbd") && !which("mysqld") {
+        return Err("MariaDB belum terpasang. Pasang WordPress dari menu Pasang Aplikasi.".into());
+    }
+    if !proc_running(st, "mariadb") {
+        let datadir = mariadb_datadir(st);
+        if !datadir.join("mysql").exists() {
+            return Err("Datadir MariaDB belum dibuat. Pasang WordPress dari menu Pasang Aplikasi.".into());
+        }
+        let bin = if which("mariadbd") { "mariadbd" } else { "mysqld" };
+        let cmd = format!("{} --datadir={} --socket={} --pid-file={} --bind-address=127.0.0.1 --port=3306 --user=root --skip-name-resolve",
+            bin, shell_quote(&datadir.to_string_lossy()), shell_quote(&mariadb_socket(st).to_string_lossy()),
+            shell_quote(&st.home.join("mariadb.pid").to_string_lossy()));
+        start_proc(st, "mariadb", &cmd, &st.home.to_string_lossy())?;
+    }
+    for _ in 0..150 {
+        if mariadb_running() { return Ok(()); }
+        if !proc_running(st, "mariadb") { break; }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err("MariaDB tidak kunjung siap, cek log mariadb".into())
+}
+fn stop_mariadb(st: &Arc<State>) -> Result<(), String> {
+    if proc_running(st, "mariadb") {
+        let _ = Command::new("sh").arg("-c")
+            .arg(format!("mariadb-admin --socket={} -u root shutdown 2>/dev/null || mysqladmin --socket={} -u root shutdown 2>/dev/null",
+                shell_quote(&mariadb_socket(st).to_string_lossy()), shell_quote(&mariadb_socket(st).to_string_lossy())))
+            .status();
+        for _ in 0..25 { if !mariadb_running() { break; } std::thread::sleep(Duration::from_millis(200)); }
+        if proc_running(st, "mariadb") { let _ = stop_proc(st, "mariadb"); }
+        Ok(())
+    } else if mariadb_running() {
+        Err("MariaDB jalan di luar panel, tidak dihentikan dari sini".into())
+    } else { Ok(()) }
+}
+fn ensure_wp_db(st: &Arc<State>, site: &Site) -> Result<(), String> {
+    let is_wp = { let w = st.wp.lock().unwrap(); !w.site.is_empty() && w.site == site.name };
+    if is_wp { ensure_mariadb(st) } else { Ok(()) }
+}
+fn wp_log(st: &Arc<State>, msg: &str) {
+    let logdir = st.home.join("logs");
+    let _ = fs::create_dir_all(&logdir);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(logdir.join("install-wordpress.log")) {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+fn wp_run(st: &Arc<State>, label: &str, cmd: &str, envs: &[(&str, &str)]) -> Result<(), String> {
+    wp_log(st, &format!("\n=== {} ===", label));
+    let logpath = st.home.join("logs").join("install-wordpress.log");
+    let log = OpenOptions::new().append(true).open(&logpath).map_err(|e| e.to_string())?;
+    let log2 = log.try_clone().map_err(|e| e.to_string())?;
+    let mut c = Command::new("sh");
+    c.arg("-c").arg(cmd).env("DEBIAN_FRONTEND", "noninteractive")
+        .stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(log2));
+    for (k, v) in envs { c.env(k, v); }
+    let status = c.status().map_err(|e| e.to_string())?;
+    if status.success() { Ok(()) } else { Err(format!("{} gagal (cek log pasang WordPress)", label)) }
+}
+fn wp_install(st: Arc<State>, name: String) {
+    let result = (|| -> Result<String, String> {
+        let existing = st.wp.lock().unwrap().clone();
+        if !existing.site.is_empty() && existing.site != name {
+            return Err(format!("WordPress sudah terpasang sebagai situs '{}'. Satu WordPress per panel.", existing.site));
+        }
+        let folder = st.home.join("sites").join(&name);
+        let _ = fs::create_dir_all(&folder);
+        // 1) PHP + ekstensi + MariaDB
+        if !which("php") || (!which("mariadbd") && !which("mysqld")) {
+            wp_run(&st, "Pasang PHP, ekstensi & MariaDB",
+                "(apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update || echo apt-update-sebagian-gagal-lanjut) && DEBIAN_FRONTEND=noninteractive apt-get install -y php php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-soap mariadb-server curl ca-certificates tar",
+                &[])?;
+        } else {
+            wp_log(&st, "PHP & MariaDB sudah ada, lewati apt.");
+        }
+        // 2) datadir MariaDB di folder panel
+        let datadir = mariadb_datadir(&st);
+        if !datadir.join("mysql").exists() {
+            let _ = fs::create_dir_all(&datadir);
+            wp_run(&st, "Buat datadir MariaDB",
+                &format!("(mariadb-install-db --datadir={} --auth-root-authentication-method=normal --skip-test-db --user=root || mysql_install_db --datadir={} --user=root)",
+                    shell_quote(&datadir.to_string_lossy()), shell_quote(&datadir.to_string_lossy())), &[])?;
+        }
+        ensure_mariadb(&st)?;
+        wp_log(&st, "MariaDB jalan di 127.0.0.1:3306");
+        // 3) database + user (password acak, tidak ditulis ke log)
+        let (db, user, pass) = if existing.site == name && !existing.pass.is_empty() {
+            (existing.db.clone(), existing.user.clone(), existing.pass.clone())
+        } else {
+            let suffix: String = name.chars().map(|c| if c == '-' { '_' } else { c }).collect();
+            (format!("wp_{}", suffix), format!("wp_{}", suffix.chars().take(28).collect::<String>()),
+             rand_token()[..32].to_string())
+        };
+        let sql = "CREATE DATABASE IF NOT EXISTS $WP_DB CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; \
+                   CREATE USER IF NOT EXISTS '$WP_USER'@'127.0.0.1' IDENTIFIED BY '$WP_PASS'; \
+                   CREATE USER IF NOT EXISTS '$WP_USER'@'localhost' IDENTIFIED BY '$WP_PASS'; \
+                   ALTER USER '$WP_USER'@'127.0.0.1' IDENTIFIED BY '$WP_PASS'; \
+                   ALTER USER '$WP_USER'@'localhost' IDENTIFIED BY '$WP_PASS'; \
+                   GRANT ALL PRIVILEGES ON $WP_DB.* TO '$WP_USER'@'127.0.0.1'; \
+                   GRANT ALL PRIVILEGES ON $WP_DB.* TO '$WP_USER'@'localhost'; FLUSH PRIVILEGES;";
+        wp_run(&st, "Buat database & user WordPress",
+            &format!("mariadb --socket={} -u root -e \"{}\" || mariadb -h 127.0.0.1 -u root -e \"{}\"",
+                shell_quote(&mariadb_socket(&st).to_string_lossy()), sql, sql),
+            &[("WP_DB", &db), ("WP_USER", &user), ("WP_PASS", &pass)])?;
+        // 4) unduh WordPress resmi terbaru
+        if !folder.join("wp-includes").join("version.php").exists() {
+            let tmp = st.home.join("wp-download");
+            let _ = fs::remove_dir_all(&tmp);
+            let _ = fs::create_dir_all(&tmp);
+            wp_run(&st, "Unduh WordPress resmi terbaru",
+                &format!("curl -fsSL https://wordpress.org/latest.tar.gz -o {}/latest.tar.gz && \
+                          curl -fsSL https://wordpress.org/latest.tar.gz.sha1 -o {}/latest.sha1 && \
+                          echo \"$(cat {}/latest.sha1)  {}/latest.tar.gz\" | sha1sum -c - && \
+                          tar -xzf {}/latest.tar.gz -C {} && cp -a {}/wordpress/. {}/ && rm -rf {}",
+                    tmp.display(), tmp.display(), tmp.display(), tmp.display(), tmp.display(), tmp.display(), tmp.display(),
+                    shell_quote(&folder.to_string_lossy()), shell_quote(&tmp.to_string_lossy())), &[])?;
+        } else {
+            wp_log(&st, "File WordPress sudah ada, lewati unduh.");
+        }
+        // 5) wp-config.php (salt acak, mode 600)
+        let salt = |st: &Arc<State>| { let _ = st; format!("{}{}", rand_token(), rand_token()) };
+        let cfg = format!(r#"<?php
+// Dibuat otomatis oleh Hozin Panel. Berisi password database - jangan dibagikan.
+define( 'DB_NAME', '{db}' );
+define( 'DB_USER', '{user}' );
+define( 'DB_PASSWORD', '{pass}' );
+define( 'DB_HOST', '127.0.0.1:3306' );
+define( 'DB_CHARSET', 'utf8mb4' );
+define( 'DB_COLLATE', '' );
+define( 'AUTH_KEY', '{s1}' );
+define( 'SECURE_AUTH_KEY', '{s2}' );
+define( 'LOGGED_IN_KEY', '{s3}' );
+define( 'NONCE_KEY', '{s4}' );
+define( 'AUTH_SALT', '{s5}' );
+define( 'SECURE_AUTH_SALT', '{s6}' );
+define( 'LOGGED_IN_SALT', '{s7}' );
+define( 'NONCE_SALT', '{s8}' );
+$table_prefix = 'wp_';
+define( 'FS_METHOD', 'direct' );
+define( 'DISALLOW_FILE_EDIT', true );
+if ( isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] ) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https' ) {{
+    $_SERVER['HTTPS'] = 'on';
+    define( 'FORCE_SSL_ADMIN', true );
+}}
+// Alamat dinamis: jalan di domain sendiri maupun /s/nama-situs/ di alamat panel.
+if ( isset( $_SERVER['HTTP_HOST'] ) ) {{
+    $wp_scheme = ( isset( $_SERVER['HTTPS'] ) && $_SERVER['HTTPS'] === 'on' ) ? 'https' : 'http';
+    $wp_prefix = isset( $_SERVER['HTTP_X_PANEL_PREFIX'] ) ? $_SERVER['HTTP_X_PANEL_PREFIX'] : '';
+    define( 'WP_HOME', $wp_scheme . '://' . $_SERVER['HTTP_HOST'] . $wp_prefix );
+    define( 'WP_SITEURL', WP_HOME );
+}}
+if ( ! defined( 'ABSPATH' ) ) {{ define( 'ABSPATH', __DIR__ . '/' ); }}
+require_once ABSPATH . 'wp-settings.php';
+"#,
+            db = db, user = user, pass = pass,
+            s1 = salt(&st), s2 = salt(&st), s3 = salt(&st), s4 = salt(&st),
+            s5 = salt(&st), s6 = salt(&st), s7 = salt(&st), s8 = salt(&st));
+        fs::write(folder.join("wp-config.php"), cfg).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt;
+          let _ = fs::set_permissions(folder.join("wp-config.php"), fs::Permissions::from_mode(0o600)); }
+        wp_log(&st, "wp-config.php tertulis (mode 600).");
+        // 6) daftarkan situs PHP + simpan kredensial (mode 600)
+        let port = {
+            let mut sites = st.sites.lock().unwrap();
+            if let Some(s) = sites.iter().find(|s| s.name == name) {
+                let p = s.port;
+                for x in sites.iter_mut() { x.primary = x.name == name; }
+                p
+            }
+            else {
+                let used: Vec<u16> = sites.iter().map(|s| s.port).collect();
+                let p = (8100..8200).find(|p| !used.contains(p)).unwrap_or(8199);
+                for x in sites.iter_mut() { x.primary = false; }
+                sites.push(Site { name: name.clone(), folder: folder.to_string_lossy().into_owned(),
+                                  kind: "php".into(), port: p, domain: String::new(), primary: true });
+                p
+            }
+        };
+        st.save_sites();
+        { let mut w = st.wp.lock().unwrap(); *w = Wp { site: name.clone(), db, user, pass }; }
+        wp_save(&st);
+        *st.wp_show_pass.lock().unwrap() = true;
+        let site = Site { name: name.clone(), folder: folder.to_string_lossy().into_owned(),
+                          kind: "php".into(), port, domain: String::new(), primary: true };
+        ensure_php(&st, &site)?;
+        wp_log(&st, &format!("WordPress siap sebagai situs '{}' (port PHP {}). Buka lewat HTTPS, lalu selesaikan halaman install WordPress.", name, port));
+        elog(&st, &format!("WordPress terpasang sebagai situs {}", name));
+        Ok(name)
+    })();
+    match result {
+        Ok(_) => { st.install_state.lock().unwrap().insert("wordpress".into(), "done".into()); }
+        Err(e) => {
+            wp_log(&st, &format!("\n=== GAGAL: {} ===", e));
+            elog(&st, &format!("PERINGATAN pasang WordPress gagal: {}", e));
+            st.install_state.lock().unwrap().insert("wordpress".into(), "error".into());
+        }
+    }
+}
+
+
+// ---------- OTP email (SMTP langsung, tanpa relay) ----------
+fn otp_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("otp.conf") }
+fn otp_load(st: &Arc<State>) {
+    let t = fs::read_to_string(otp_conf_path(st)).unwrap_or_default();
+    let mut o = Otp::default();
+    for line in t.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "email" => o.email = v.into(),
+                "enabled" => o.enabled = v == "1",
+                "device" => {
+                    let parts: Vec<&str> = v.split(':').collect();
+                    if parts.len() >= 2 {
+                        o.devices.push((parts[0].into(), parts[1].parse().unwrap_or(0),
+                                        parts.get(2).copied().unwrap_or("").into()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    o.devices.retain(|(_, exp, _)| *exp > now());
+    *st.otp.lock().unwrap() = o;
+}
+fn otp_save(st: &Arc<State>) {
+    let o = st.otp.lock().unwrap().clone();
+    let mut txt = format!("email={}\nenabled={}\n", o.email, if o.enabled {1} else {0});
+    for (h, exp, ip) in &o.devices { txt.push_str(&format!("device={}:{}:{}\n", h, exp, ip)); }
+    let _ = fs::write(otp_conf_path(st), txt);
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(otp_conf_path(st), fs::Permissions::from_mode(0o600)); }
+}
+fn device_token(req: &Req) -> Option<String> {
+    let cookie = req.headers.get("cookie")?;
+    for part in cookie.split(';') {
+        if let Some(v) = part.trim().strip_prefix("panel_device=") { return Some(v.to_string()); }
+    }
+    None
+}
+fn device_known(st: &Arc<State>, req: &Req) -> bool {
+    let tok = match device_token(req) { Some(t) if !t.is_empty() => t, _ => return false };
+    let h = hex(&sha256(tok.as_bytes()));
+    let mut o = st.otp.lock().unwrap();
+    o.devices.retain(|(_, exp, _)| *exp > now());
+    if let Some(d) = o.devices.iter_mut().find(|(dh, _, _)| *dh == h) {
+        d.1 = now() + 90 * 24 * 3600; // masa tenggang perangkat dikenal diperpanjang
+        d.2 = req.ip.clone();
+        drop(o); otp_save(st);
+        true
+    } else { false }
+}
+fn register_device(st: &Arc<State>, req: &Req) -> String {
+    // pakai cookie perangkat yang ada bila ada, selain itu buat baru
+    let tok = device_token(req).filter(|t| !t.is_empty()).unwrap_or_else(rand_token);
+    let h = hex(&sha256(tok.as_bytes()));
+    {
+        let mut o = st.otp.lock().unwrap();
+        o.devices.retain(|(dh, exp, _)| dh != &h && *exp > now());
+        o.devices.push((h, now() + 90 * 24 * 3600, req.ip.clone()));
+    }
+    otp_save(st);
+    tok
+}
+fn smtp_read(stream: &mut TcpStream) -> Result<String, String> {
+    let mut buf = Vec::new(); let mut tmp = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut tmp).map_err(|e| format!("SMTP baca gagal: {}", e))?;
+        if n == 0 { break; }
+        buf.extend_from_slice(&tmp[..n]);
+        let t = String::from_utf8_lossy(&buf).into_owned();
+        // baris terakhir "250 " (spasi) = selesai, "250-" = lanjut
+        if t.lines().last().map(|l| l.len() >= 4 && l.as_bytes()[3] == b' ').unwrap_or(false) { break; }
+        if buf.len() > 65536 { break; }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+fn smtp_cmd(stream: &mut TcpStream, cmd: &str, expect: &str) -> Result<String, String> {
+    stream.write_all(format!("{}\r\n", cmd).as_bytes()).map_err(|e| e.to_string())?;
+    let r = smtp_read(stream)?;
+    if r.starts_with(expect) { Ok(r) } else { Err(format!("SMTP menolak {}: {}", cmd.split(' ').next().unwrap_or(""), r.trim())) }
+}
+fn mx_hosts(domain: &str) -> Vec<String> {
+    // PANEL_SMTP_HOST: override untuk relay sendiri / pengujian SMTP palsu lokal
+    if let Ok(h) = std::env::var("PANEL_SMTP_HOST") {
+        if !h.trim().is_empty() { return vec![h.trim().to_string()]; }
+    }
+    for tool in ["dig", "nslookup", "host"] {
+        let args: Vec<&str> = match tool {
+            "dig" => vec!["+short", "MX", domain],
+            "nslookup" => vec!["-type=mx", domain],
+            _ => vec!["-t", "MX", domain],
+        };
+        if let Ok(o) = Command::new(tool).args(&args).output() {
+            let t = String::from_utf8_lossy(&o.stdout).into_owned();
+            let mut hosts: Vec<(u32, String)> = Vec::new();
+            for line in t.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                // dig: "10 mail.example.com." ; nslookup/host: "... mail exchanger = 10 mail.example.com."
+                if parts.len() >= 2 {
+                    if let Ok(prio) = parts[0].parse::<u32>() {
+                        hosts.push((prio, parts[1].trim_end_matches('.').to_string()));
+                    } else if let Some(pos) = parts.iter().position(|x| *x == "=") {
+                        if let (Some(p), Some(h)) = (parts.get(pos + 1), parts.get(pos + 2)) {
+                            if let Ok(prio) = p.parse::<u32>() {
+                                hosts.push((prio, h.trim_end_matches('.').to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+            if !hosts.is_empty() {
+                hosts.sort();
+                return hosts.into_iter().map(|(_, h)| h).collect();
+            }
+        }
+    }
+    vec![domain.to_string()]
+}
+fn send_email(to: &str, subject: &str, body: &str) -> Result<(), String> {
+    let domain = to.rsplit('@').next().unwrap_or("").trim().to_lowercase();
+    if domain.is_empty() || !to.contains('@') { return Err("Alamat email tujuan tidak valid".into()); }
+    let port: u16 = std::env::var("PANEL_SMTP_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
+    let hostname = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
+    let hostname = if hostname.is_empty() { "panel".to_string() } else { hostname };
+    let from = std::env::var("PANEL_SMTP_FROM").ok().filter(|v| v.contains('@'))
+        .unwrap_or_else(|| format!("panel@{}", hostname));
+    let mut last_err = String::new();
+    for host in mx_hosts(&domain) {
+        match send_email_via(&host, port, &hostname, &from, to, subject, body) {
+            Ok(()) => return Ok(()),
+            Err(e) => last_err = format!("{}: {}", host, e),
+        }
+    }
+    Err(format!("Gagal kirim email langsung (port {}): {}. Email bisa ditolak/masuk spam karena server ini tanpa SPF/DKIM/relay.", port, last_err))
+}
+fn send_email_via(host: &str, port: u16, hostname: &str, from: &str, to: &str, subject: &str, body: &str) -> Result<(), String> {
+    use std::net::ToSocketAddrs;
+    let addr = (host, port).to_socket_addrs().map_err(|e| e.to_string())?
+        .next().ok_or("host SMTP tidak ter-resolve")?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(15))
+        .map_err(|e| format!("konek gagal: {}", e))?;
+    stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(15))).ok();
+    let greet = smtp_read(&mut stream)?;
+    if !greet.starts_with("220") { return Err(format!("sambutan SMTP: {}", greet.trim())); }
+    smtp_cmd(&mut stream, &format!("EHLO {}", hostname), "250")?;
+    smtp_cmd(&mut stream, &format!("MAIL FROM:<{}>", from), "250")?;
+    smtp_cmd(&mut stream, &format!("RCPT TO:<{}>", to), "250")?;
+    smtp_cmd(&mut stream, "DATA", "354")?;
+    let msg = format!("From: Hozin Panel <{}>\r\nTo: <{}>\r\nSubject: {}\r\nDate: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n.\r\n",
+        from, to, subject, now(), body.replace('\n', "\r\n"));
+    stream.write_all(msg.as_bytes()).map_err(|e| e.to_string())?;
+    let r = smtp_read(&mut stream)?;
+    if !r.starts_with("250") { return Err(format!("DATA ditolak: {}", r.trim())); }
+    let _ = smtp_cmd(&mut stream, "QUIT", "221");
+    Ok(())
+}
+fn otp_code() -> String {
+    let mut buf = [0u8; 4];
+    if let Ok(mut f) = File::open("/dev/urandom") { let _ = f.read_exact(&mut buf); }
+    format!("{:06}", u32::from_be_bytes(buf) % 1_000_000)
+}
+fn make_session(st: &Arc<State>, req: &Req) -> (String, String) {
+    let tok = rand_token();
+    st.sessions.lock().unwrap().insert(tok.clone(), (Instant::now() + Duration::from_secs(7 * 24 * 3600), "/root".into()));
+    let dev = register_device(st, req);
+    (tok, dev)
+}
+fn session_cookies(req: &Req, tok: &str, dev: &str) -> String {
+    let secure = if req.headers.get("x-forwarded-proto").map(|v| v.as_str()) == Some("https") { "; Secure" } else { "" };
+    format!("Set-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{}\r\nSet-Cookie: panel_device={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7776000{}\r\n",
+        tok, secure, dev, secure)
+}
 
 // ---------- Log kejadian & peringatan ----------
 fn elog(st: &Arc<State>, msg: &str) {
@@ -559,6 +995,12 @@ fn warnings(st: &Arc<State>) -> Vec<String> {
         let sites = st.sites.lock().unwrap();
         if sites.iter().any(|s| s.kind == "php") && !which("php") {
             w.push("Ada situs PHP tapi PHP belum terpasang".into());
+        }
+    }
+    {
+        let wp_site = st.wp.lock().unwrap().site.clone();
+        if !wp_site.is_empty() && !mariadb_running() {
+            w.push("WordPress terpasang tapi MariaDB tidak jalan. Start dari menu Pasang Aplikasi.".into());
         }
     }
     {
@@ -633,7 +1075,7 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
     let archive = st.home.join(format!("backup-{}.tar.gz", stamp));
     // arsip: folder situs + config situs/app (tanpa password & token)
     let mut tar = Command::new("tar");
-    tar.arg("-czf").arg(&archive).arg("-C").arg(&st.home);
+    tar.arg("-czf").arg(&archive).arg("--exclude=wp-config.php").arg("-C").arg(&st.home);
     for item in ["sites", "sites.tsv", "apps.tsv"] {
         if st.home.join(item).exists() { tar.arg(item); }
     }
@@ -877,7 +1319,8 @@ fn agent_path(st: &Arc<State>, p: &str) -> Result<PathBuf, String> {
         }
     }
     if !norm.starts_with(&base) { return Err("Agen hanya boleh mengakses folder panel".into()); }
-    if norm.ends_with("password.hash") || norm.ends_with("telegram.conf") || norm.ends_with("agent.conf") {
+    if norm.ends_with("password.hash") || norm.ends_with("telegram.conf") || norm.ends_with("agent.conf")
+        || norm.ends_with("wordpress.conf") || norm.ends_with("otp.conf") || norm.ends_with("wp-config.php") || norm.to_string_lossy().contains("/mariadb-data/") {
         return Err("File rahasia panel tidak bisa diakses agen".into());
     }
     Ok(norm)
@@ -927,7 +1370,8 @@ fn handle_agent(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 Ok(dir) => match fs::read_dir(&dir) {
                     Ok(rd) => {
                         elog(st, &format!("AGEN daftar file {}", dir.display()));
-                        let items: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| format!(
+                        let items: Vec<String> = rd.filter_map(|e| e.ok())
+                            .filter(|e| !is_secret(st, &e.path().to_string_lossy())).map(|e| format!(
                             "{{\"name\":\"{}\",\"dir\":{},\"size\":{}}}", jesc(&e.file_name().to_string_lossy()),
                             e.path().is_dir(), e.metadata().map(|m| m.len()).unwrap_or(0))).collect();
                         json(stream, 200, format!("{{\"ok\":true,\"path\":\"{}\",\"items\":[{}]}}", jesc(&dir.to_string_lossy()), items.join(",")));
@@ -1056,7 +1500,11 @@ fn authed(st: &Arc<State>, req: &Req) -> Option<String> {
 fn is_secret(st: &Arc<State>, p: &str) -> bool {
     let canon = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     canon == st.home.join("password.hash") || canon == st.home.join("telegram.conf")
+        || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf")
+        || canon.starts_with(st.home.join("mariadb-data"))
         || p.ends_with("password.hash") || p.ends_with("telegram.conf")
+        || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf")
+        || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
 }
 // ---------- API ----------
 fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
@@ -1068,7 +1516,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             if let Some((n, until)) = fails.get(&req.ip) {
                 if *n >= 5 && *until > Instant::now() {
                     if form(&req.body).contains_key("form") {
-                        respond(stream, 303, "text/plain", b"", "Location: /?err=kunci\r\n");
+                        respond(stream, 303, "text/plain", b"", "Location: /admin?err=kunci\r\n");
                     } else {
                         err(stream, 401, "Terlalu banyak gagal login. Coba lagi dalam beberapa menit.");
                     }
@@ -1080,16 +1528,47 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         let pass = f.get("password").cloned().unwrap_or_default();
         if check_pass(st, &pass) {
             st.login_fails.lock().unwrap().remove(&req.ip);
+            let otp_cfg = st.otp.lock().unwrap().clone();
+            if otp_cfg.enabled && !otp_cfg.email.is_empty() && !device_known(st, req) {
+                // perangkat baru: kirim OTP 6 digit, kedaluwarsa 10 menit
+                let code = otp_code();
+                let challenge = rand_token();
+                {
+                    let mut p = st.otp_pending.lock().unwrap();
+                    p.retain(|_, v| v.expiry > Instant::now());
+                    p.insert(challenge.clone(), OtpPending {
+                        code_hash: hex(&sha256(code.as_bytes())),
+                        expiry: Instant::now() + Duration::from_secs(600),
+                        attempts: 0, ip: req.ip.clone(),
+                    });
+                }
+                let body = format!("Kode OTP login Hozin Panel kamu: {}\n\nBerlaku 10 menit. Kalau bukan kamu yang login, abaikan email ini dan ganti password panel.", code);
+                match send_email(&otp_cfg.email, "Kode OTP login Hozin Panel", &body) {
+                    Ok(()) => {
+                        elog(st, &format!("OTP terkirim untuk login perangkat baru dari {}", req.ip));
+                        if f.contains_key("form") {
+                            respond(stream, 200, "text/html; charset=utf-8",
+                                format!("<!doctype html><html lang=\"id\"><meta charset=utf-8><title>OTP</title><body style=\"font-family:sans-serif;background:#0f172a;color:#e2e8f0\"><form method=\"post\" action=\"/api/login/otp\" style=\"max-width:320px;margin:12vh auto\"><h2>Kode OTP</h2><p>Kode 6 digit dikirim ke email kamu (cek spam juga). Berlaku 10 menit.</p><input type=\"hidden\" name=\"form\" value=\"1\"><input type=\"hidden\" name=\"challenge\" value=\"{}\"><input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" placeholder=\"Kode OTP\" style=\"width:100%;padding:10px\"><p><button style=\"width:100%;padding:10px\">Verifikasi</button></p></form></body></html>", challenge).as_bytes(), "");
+                        } else {
+                            json(stream, 200, format!("{{\"ok\":false,\"otp_required\":true,\"challenge\":\"{}\",\"msg\":\"Kode OTP dikirim ke email (cek spam juga), berlaku 10 menit\"}}", challenge));
+                        }
+                    }
+                    Err(e) => {
+                        st.otp_pending.lock().unwrap().remove(&challenge);
+                        elog(st, &format!("PERINGATAN OTP gagal kirim dari {}: {}", req.ip, e));
+                        err(stream, 502, &format!("OTP gagal dikirim: {}. Perangkat yang sudah dikenal tetap bisa login. Jalan darurat lewat SSH/console server: jalankan binary panel dengan --reset-otp untuk mematikan OTP.", e));
+                    }
+                }
+                return;
+            }
             elog(st, &format!("login berhasil dari {}", req.ip));
-            let tok = rand_token();
-            st.sessions.lock().unwrap().insert(tok.clone(), (Instant::now() + Duration::from_secs(7 * 24 * 3600), "/root".into()));
-            let secure = if req.headers.get("x-forwarded-proto").map(|v| v.as_str()) == Some("https") { "; Secure" } else { "" };
+            let (tok, dev) = make_session(st, req);
             if f.contains_key("form") {
                 respond(stream, 303, "text/plain", b"",
-                    &format!("Location: /\r\nSet-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{}\r\n", tok, secure));
+                    &format!("Location: /admin\r\n{}", session_cookies(req, &tok, &dev)));
             } else {
                 respond(stream, 200, "application/json", b"{\"ok\":true}",
-                    &format!("Set-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{}\r\n", tok, secure));
+                    &session_cookies(req, &tok, &dev));
             }
         } else {
             let n = {
@@ -1102,9 +1581,46 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             elog(st, &format!("PERINGATAN login gagal dari {} (ke-{})", req.ip, n));
             std::thread::sleep(Duration::from_millis(800 + (n as u64) * 200));
             if f.contains_key("form") {
-                respond(stream, 303, "text/plain", b"", "Location: /?err=salah\r\n");
+                respond(stream, 303, "text/plain", b"", "Location: /admin?err=salah\r\n");
             } else {
                 err(stream, 401, "Password salah");
+            }
+        }
+        return;
+    }
+    if path == "/api/login/otp" && req.method == "POST" {
+        let f = form(&req.body);
+        let challenge = f.get("challenge").cloned().unwrap_or_default();
+        let code = f.get("code").cloned().unwrap_or_default();
+        let mut pending = st.otp_pending.lock().unwrap();
+        let entry = pending.get_mut(&challenge);
+        match entry {
+            None => { err(stream, 401, "Tantangan OTP tidak ada / kedaluwarsa. Login lagi."); }
+            Some(p) if p.expiry <= Instant::now() => {
+                pending.remove(&challenge);
+                err(stream, 401, "Kode OTP kedaluwarsa. Login lagi untuk kode baru.");
+            }
+            Some(p) => {
+                p.attempts += 1;
+                if p.attempts > 5 {
+                    pending.remove(&challenge);
+                    elog(st, &format!("PERINGATAN OTP dibatalkan, percobaan habis dari {}", req.ip));
+                    err(stream, 401, "Percobaan OTP habis. Login lagi untuk kode baru.");
+                } else if hex(&sha256(code.trim().as_bytes())) == p.code_hash {
+                    pending.remove(&challenge);
+                    drop(pending);
+                    elog(st, &format!("login OTP berhasil dari {}", req.ip));
+                    let (tok, dev) = make_session(st, req);
+                    if f.contains_key("form") {
+                        respond(stream, 303, "text/plain", b"",
+                            &format!("Location: /admin\r\n{}", session_cookies(req, &tok, &dev)));
+                    } else {
+                        respond(stream, 200, "application/json", b"{\"ok\":true}",
+                            &session_cookies(req, &tok, &dev));
+                    }
+                } else {
+                    err(stream, 401, "Kode OTP salah");
+                }
             }
         }
         return;
@@ -1113,6 +1629,36 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     let q = query(&req.qs);
     let f = form(&req.body);
     match (req.method.as_str(), path) {
+        ("GET", "/api/otp-settings") => {
+            let o = st.otp.lock().unwrap().clone();
+            json(stream, 200, format!("{{\"ok\":true,\"email\":\"{}\",\"enabled\":{},\"devices\":{}}}",
+                jesc(&o.email), o.enabled, o.devices.len()));
+        }
+        ("POST", "/api/otp-settings") => {
+            let email = f.get("email").cloned().unwrap_or_default().trim().to_lowercase();
+            let enabled = f.get("enabled").map(|v| v == "1").unwrap_or(false);
+            if enabled && !email.contains('@') { err(stream, 400, "Email tujuan wajib valid untuk mengaktifkan OTP"); return; }
+            {
+                let mut o = st.otp.lock().unwrap();
+                o.email = email; o.enabled = enabled;
+            }
+            otp_save(st);
+            // perangkat yang sedang dipakai ini langsung dikenal (jangan kunci pemilik keluar)
+            let dev = register_device(st, req);
+            elog(st, &format!("pengaturan OTP diubah: {}", if enabled {"aktif"} else {"mati"}));
+            respond(stream, 200, "application/json", b"{\"ok\":true}",
+                &format!("Set-Cookie: panel_device={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7776000{}\r\n",
+                    dev, if req.headers.get("x-forwarded-proto").map(|v| v.as_str()) == Some("https") { "; Secure" } else { "" }));
+        }
+        ("POST", "/api/otp-test") => {
+            let email = st.otp.lock().unwrap().email.clone();
+            if email.is_empty() { err(stream, 400, "Email tujuan belum diisi"); return; }
+            match send_email(&email, "Tes email Hozin Panel",
+                "Ini email tes dari Hozin Panel. Kalau email ini sampai, pengiriman OTP langsung dari server bekerja (tetap cek folder spam).") {
+                Ok(()) => json(stream, 200, "{\"ok\":true,\"msg\":\"Email tes terkirim, cek inbox/spam\"}".into()),
+                Err(e) => { elog(st, &format!("PERINGATAN tes email OTP gagal: {}", e)); err(stream, 502, &e); }
+            }
+        }
         ("POST", "/api/logout") => {
             st.sessions.lock().unwrap().remove(&tok);
             respond(stream, 200, "application/json", b"{\"ok\":true}", "Set-Cookie: panel_session=; Path=/; Max-Age=0\r\n");
@@ -1131,7 +1677,8 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             match fs::read_dir(&dir) {
                 Ok(rd) => {
                     let mut items: Vec<String> = Vec::new();
-                    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+                    let mut entries: Vec<_> = rd.filter_map(|e| e.ok())
+                        .filter(|e| !is_secret(st, &e.path().to_string_lossy())).collect();
                     entries.sort_by_key(|e| (!e.path().is_dir(), e.file_name().to_string_lossy().to_lowercase()));
                     for e in entries {
                         let md = e.metadata().ok();
@@ -1162,6 +1709,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         ("POST", "/api/file") => { // simpan (body = isi file mentah)
             let p = q.get("path").cloned().unwrap_or_default();
             if p.is_empty() { err(stream, 400, "Path kosong"); return; }
+            if is_secret(st, &p) { err(stream, 400, "File rahasia tidak bisa ditulis dari file manager"); return; }
             if let Some(parent) = Path::new(&p).parent() { let _ = fs::create_dir_all(parent); }
             match fs::write(&p, &req.body) {
                 Ok(()) => json(stream, 200, "{\"ok\":true}".into()),
@@ -1173,6 +1721,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let name = q.get("name").cloned().unwrap_or_default();
             let safe = Path::new(&name).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             if safe.is_empty() { err(stream, 400, "Nama file kosong"); return; }
+            if is_secret(st, &Path::new(&dir).join(&safe).to_string_lossy()) { err(stream, 400, "File rahasia tidak bisa ditimpa dari file manager"); return; }
             let _ = fs::create_dir_all(&dir);
             match fs::write(Path::new(&dir).join(&safe), &req.body) {
                 Ok(()) => json(stream, 200, format!("{{\"ok\":true,\"name\":\"{}\"}}", jesc(&safe))),
@@ -1206,6 +1755,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         ("POST", "/api/rename") => {
             let from = f.get("from").cloned().unwrap_or_default();
             let to = f.get("to").cloned().unwrap_or_default();
+            if is_secret(st, &from) || is_secret(st, &to) { err(stream, 400, "File rahasia panel tidak bisa diganti nama dari file manager"); return; }
             match fs::rename(&from, &to) { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e.to_string()) }
         }
         // ---- Terminal ----
@@ -1231,13 +1781,32 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         // ---- Installer ----
         ("GET", "/api/recipes") => {
             let states = st.install_state.lock().unwrap().clone();
+            let wp_installed = !st.wp.lock().unwrap().site.is_empty();
             let items: Vec<String> = RECIPES.iter().map(|r| format!(
                 "{{\"id\":\"{}\",\"name\":\"{}\",\"note\":\"{}\",\"installed\":{},\"state\":\"{}\"}}",
-                r.id, jesc(r.name), jesc(r.note), which(r.check), states.get(r.id).cloned().unwrap_or_default())).collect();
+                r.id, jesc(r.name), jesc(r.note),
+                if r.id == "wordpress" { wp_installed } else { which(r.check) },
+                states.get(r.id).cloned().unwrap_or_default())).collect();
             json(stream, 200, format!("{{\"ok\":true,\"items\":[{}]}}", items.join(",")));
         }
         ("POST", "/api/install") => {
             let id = f.get("id").cloned().unwrap_or_default();
+            if id == "wordpress" {
+                let name = f.get("name").cloned().unwrap_or_else(|| "wordpress".into()).trim().to_lowercase()
+                    .chars().filter(|c| c.is_alphanumeric() || *c == '-').collect::<String>();
+                let name = if name.is_empty() { "wordpress".to_string() } else { name };
+                {
+                    let mut s = st.install_state.lock().unwrap();
+                    if s.get("wordpress").map(|v| v.as_str()) == Some("running") { err(stream, 400, "Sedang dipasang"); return; }
+                    s.insert("wordpress".into(), "running".into());
+                }
+                let _ = fs::write(st.home.join("logs").join("install-wordpress.log"), "=== pasang wordpress ===
+");
+                let st2 = st.clone();
+                std::thread::spawn(move || wp_install(st2, name));
+                json(stream, 200, "{\"ok\":true}".into());
+                return;
+            }
             let recipe = match RECIPES.iter().find(|r| r.id == id) { Some(r) => r, None => { err(stream, 400, "Resep tidak dikenal"); return; } };
             {
                 let mut s = st.install_state.lock().unwrap();
@@ -1273,12 +1842,36 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let log = tail_log(st, &format!("install-{}", id), 200);
             json(stream, 200, format!("{{\"ok\":true,\"state\":\"{}\",\"log\":\"{}\"}}", state, jesc(&log)));
         }
+        ("GET", "/api/wordpress") => {
+            let w = st.wp.lock().unwrap().clone();
+            let state = st.install_state.lock().unwrap().get("wordpress").cloned().unwrap_or_default();
+            let show = { let mut s = st.wp_show_pass.lock().unwrap(); let v = *s; if v { *s = false; } v };
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"site\":\"{}\",\"db\":\"{}\",\"user\":\"{}\",\"pass\":\"{}\",\"state\":\"{}\",\"mariadb_running\":{},\"php_running\":{}}}",
+                !w.site.is_empty(), jesc(&w.site), jesc(&w.db), jesc(&w.user),
+                if show { jesc(&w.pass) } else { String::new() }, state, mariadb_running(),
+                !w.site.is_empty() && proc_running(st, &format!("php:{}", w.site))));
+        }
+        ("POST", "/api/wordpress/action") => {
+            let action = f.get("action").cloned().unwrap_or_default();
+            let w = st.wp.lock().unwrap().clone();
+            if w.site.is_empty() { err(stream, 404, "WordPress belum terpasang"); return; }
+            let site = st.sites.lock().unwrap().iter().find(|s| s.name == w.site)
+                .map(|s| Site { name: s.name.clone(), folder: s.folder.clone(), kind: s.kind.clone(), port: s.port, domain: s.domain.clone(), primary: s.primary });
+            let r = match (action.as_str(), site) {
+                ("start", Some(s)) => ensure_mariadb(st).and_then(|_| ensure_php(st, &s)),
+                ("stop", _) => { let _ = stop_proc(st, &format!("php:{}", w.site)); stop_mariadb(st) }
+                ("restart", Some(s)) => { let _ = stop_proc(st, &format!("php:{}", w.site));
+                    let _ = stop_mariadb(st); ensure_mariadb(st).and_then(|_| ensure_php(st, &s)) }
+                _ => Err("Aksi tidak dikenal / situs tidak ada".into()),
+            };
+            match r { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e) }
+        }
         // ---- Situs ----
         ("GET", "/api/sites") => {
             let sites = st.sites.lock().unwrap();
             let items: Vec<String> = sites.iter().map(|s| format!(
-                "{{\"name\":\"{}\",\"folder\":\"{}\",\"kind\":\"{}\",\"port\":{},\"domain\":\"{}\",\"running\":{}}}",
-                jesc(&s.name), jesc(&s.folder), s.kind, s.port, jesc(&s.domain),
+                "{{\"name\":\"{}\",\"folder\":\"{}\",\"kind\":\"{}\",\"port\":{},\"domain\":\"{}\",\"primary\":{},\"running\":{}}}",
+                jesc(&s.name), jesc(&s.folder), s.kind, s.port, jesc(&s.domain), s.primary,
                 s.kind == "php" && proc_running(st, &format!("php:{}", s.name)))).collect();
             json(stream, 200, format!("{{\"ok\":true,\"items\":[{}]}}", items.join(",")));
         }
@@ -1305,13 +1898,25 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                     let _ = fs::write(&idx_html, format!("<h1>Situs {} jalan!</h1>\n", name));
                 }
             }
+            let primary = f.get("primary").map(|v| v == "1").unwrap_or(false);
             {
                 let mut sites = st.sites.lock().unwrap();
+                let was_primary = sites.iter().any(|s| s.name == name && s.primary);
                 sites.retain(|s| s.name != name);
-                sites.push(Site { name: name.clone(), folder, kind, port, domain });
+                if primary { for x in sites.iter_mut() { x.primary = false; } }
+                sites.push(Site { name: name.clone(), folder, kind, port, domain, primary: primary || was_primary });
             }
             st.save_sites();
             json(stream, 200, format!("{{\"ok\":true,\"name\":\"{}\",\"port\":{}}}", jesc(&name), port));
+        }
+        ("POST", "/api/sites/primary") => {
+            let name = f.get("name").cloned().unwrap_or_default();
+            let mut sites = st.sites.lock().unwrap();
+            if !sites.iter().any(|s| s.name == name) { err(stream, 404, "Situs tidak ada"); return; }
+            for x in sites.iter_mut() { x.primary = x.name == name; }
+            drop(sites);
+            st.save_sites();
+            json(stream, 200, "{\"ok\":true}".into());
         }
         ("POST", "/api/sites/delete") => {
             let name = f.get("name").cloned().unwrap_or_default();
@@ -1324,7 +1929,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let name = f.get("name").cloned().unwrap_or_default();
             let action = f.get("action").cloned().unwrap_or_default();
             let site = st.sites.lock().unwrap().iter().find(|s| s.name == name)
-                .map(|s| Site { name: s.name.clone(), folder: s.folder.clone(), kind: s.kind.clone(), port: s.port, domain: s.domain.clone() });
+                .map(|s| Site { name: s.name.clone(), folder: s.folder.clone(), kind: s.kind.clone(), port: s.port, domain: s.domain.clone(), primary: s.primary });
             match site {
                 None => err(stream, 404, "Situs tidak ada"),
                 Some(s) => {
@@ -1519,19 +2124,14 @@ fn run_timeout(cmd: &str, cwd: &str, secs: u64) -> String {
 // ---------- Routing & main ----------
 const UI: &str = include_str!("ui.html");
 fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
-    // situs lewat domain (Host header)
-    let host = req.headers.get("host").cloned().unwrap_or_default();
-    let host = host.split(':').next().unwrap_or("").to_lowercase();
-    if !host.is_empty() && !req.path.starts_with("/api/") && req.path != "/" || (!host.is_empty() && req.path == "/") {
-        let site = st.sites.lock().unwrap().iter().find(|s| !s.domain.is_empty() && s.domain == host)
-            .map(|s| Site { name: s.name.clone(), folder: s.folder.clone(), kind: s.kind.clone(), port: s.port, domain: s.domain.clone() });
-        if let Some(s) = site {
-            // path panel tetap bisa diakses lewat /panel
-            if req.path != "/panel" && !req.path.starts_with("/api/") && !req.path.starts_with("/s/") {
-                serve_site(st, stream, req, &s, &req.path);
-                return;
-            }
-        }
+    // Panel di /admin. Root / untuk situs utama. API tetap /api/... (login/token).
+    if req.path == "/admin" || req.path == "/admin/" {
+        respond(stream, 200, "text/html; charset=utf-8", UI.as_bytes(), "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:\r\n");
+        return;
+    }
+    if req.path == "/panel" {
+        respond(stream, 302, "text/plain", b"", "Location: /admin\r\n");
+        return;
     }
     if req.path.starts_with("/api/agent/") { handle_agent(st, stream, req); return; }
     if req.path.starts_with("/api/") { handle_api(st, stream, req); return; }
@@ -1540,19 +2140,36 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             Some((n, r)) => (n.to_string(), format!("/{}", r)),
             None => (rest.to_string(), "/".to_string()),
         };
-        let site = st.sites.lock().unwrap().iter().find(|s| s.name == name)
-            .map(|s| Site { name: s.name.clone(), folder: s.folder.clone(), kind: s.kind.clone(), port: s.port, domain: s.domain.clone() });
+        let site = st.sites.lock().unwrap().iter().find(|s| s.name == name).cloned();
         match site {
-            Some(s) => serve_site(st, stream, req, &s, &rel),
+            Some(s) => serve_site(st, stream, req, &s, &rel, &format!("/s/{}", name)),
             None => respond(stream, 404, "text/html; charset=utf-8", b"<h1>Situs tidak ada</h1>", ""),
         }
         return;
     }
-    if req.path == "/" || req.path == "/panel" {
-        respond(stream, 200, "text/html; charset=utf-8", UI.as_bytes(), "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:\r\n");
-        return;
+    // Situs utama: domain yang cocok, atau yang ditandai utama,
+    // atau WordPress bila terpasang.
+    let host = req.headers.get("host").cloned().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or("").to_lowercase();
+    let wp_site = st.wp.lock().unwrap().site.clone();
+    let site = {
+        let sites = st.sites.lock().unwrap();
+        sites.iter().find(|s| !host.is_empty() && !s.domain.is_empty() && s.domain == host)
+            .or_else(|| sites.iter().find(|s| s.primary))
+            .or_else(|| sites.iter().find(|s| !wp_site.is_empty() && s.name == wp_site))
+            .cloned()
+    };
+    match site {
+        Some(s) => serve_site(st, stream, req, &s, &req.path, ""),
+        None => {
+            if req.path == "/" {
+                respond(stream, 200, "text/html; charset=utf-8",
+                    "<!doctype html><html lang=\"id\"><meta charset=utf-8><title>Belum ada situs</title><body style=\"font-family:sans-serif;background:#0f172a;color:#e2e8f0;display:grid;place-items:center;min-height:100vh;margin:0\"><div style=\"text-align:center\"><h1>Belum ada situs</h1><p>Situs utama belum dibuat.</p><p><a style=\"color:#60a5fa\" href=\"/admin\">Buka panel</a></p></div></body></html>".as_bytes(), "");
+            } else {
+                respond(stream, 404, "text/html; charset=utf-8", b"<h1>404 - Tidak ditemukan</h1>", "");
+            }
+        }
     }
-    respond(stream, 404, "text/html; charset=utf-8", b"<h1>404</h1>", "");
 }
 fn main() {
     let _ = panel_started();
@@ -1598,7 +2215,8 @@ fn main() {
             .filter_map(|l| {
                 let v: Vec<&str> = l.split('\t').collect();
                 if v.len() >= 4 { Some(Site { name: v[0].into(), folder: v[1].into(), kind: v[2].into(),
-                    port: v[3].parse().unwrap_or(8100), domain: v.get(4).copied().unwrap_or("").into() }) } else { None }
+                    port: v[3].parse().unwrap_or(8100), domain: v.get(4).copied().unwrap_or("").into(),
+                    primary: v.get(5).copied().unwrap_or("") == "utama" }) } else { None }
             }).collect()
     };
     let load_apps = |home: &Path| -> Vec<App> {
@@ -1620,10 +2238,23 @@ fn main() {
         agent: Mutex::new(Agent::default()),
         port,
         update: Mutex::new(UpdateInfo::default()),
+        wp: Mutex::new(Wp::default()),
+        wp_show_pass: Mutex::new(false),
+        otp: Mutex::new(Otp::default()),
+        otp_pending: Mutex::new(HashMap::new()),
     });
     agent_load(&st);
     tg_load(&st);
+    wp_load(&st);
+    otp_load(&st);
     { let st3 = st.clone(); std::thread::spawn(move || backup_scheduler(st3)); }
+    if args.iter().any(|a| a == "--reset-otp") {
+        // jalan darurat lewat SSH/console: matikan OTP + hapus perangkat dikenal
+        { let mut o = st.otp.lock().unwrap(); o.enabled = false; o.devices.clear(); }
+        otp_save(&st);
+        println!("OTP dimatikan dan perangkat dikenal dihapus. Restart panel bila masih jalan versi lama.");
+        return;
+    }
     if args.iter().any(|a| a == "--check-update") {
         match check_update(&st) {
             Ok(info) => {

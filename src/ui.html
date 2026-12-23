@@ -31,6 +31,9 @@ a{color:#7fb0ff;cursor:pointer}.muted{color:#8fa3c4;font-size:13px}.ok{color:#4a
 <input type="hidden" name="form" value="1">
 <input id="pw" name="password" type="password" placeholder="Password" autocomplete="current-password">
 <p><button type="submit" style="width:100%">Masuk</button></p><p id="lerr" class="bad"></p>
+<div id="otpbox" style="display:none"><p class="muted" id="otpmsg"></p>
+<input id="otpcode" inputmode="numeric" autocomplete="one-time-code" placeholder="Kode OTP 6 digit">
+<p><button type="button" style="width:100%" onclick="loginOtp()">Verifikasi OTP</button></p></div>
 </form>
 <p class="muted">Demi keamanan, login hanya lewat HTTPS. Jangan masukkan password lewat alamat HTTP publik.</p>
 </div>
@@ -53,8 +56,17 @@ async function api(method,path,body,raw){
 async function apiJ(m,p,b){const r=await api(m,p,b);const j=await r.json();if(!j.ok)throw new Error(j.error||'gagal');return j}
 function showLogin(){$('login').style.display='block';$('app').style.display='none'}
 function loginSubmit(e){e.preventDefault();login();return false}
+let otpChallenge='';
 async function login(){
-  try{await apiJ('POST','/api/login',{password:$('pw').value});$('login').style.display='none';$('app').style.display='block';tab('beranda');startPoll()}
+  try{const r=await api('POST','/api/login',{password:$('pw').value});const j=await r.json();
+    if(j.otp_required){otpChallenge=j.challenge;$('otpbox').style.display='block';$('otpmsg').textContent=j.msg;$('lerr').textContent='';return}
+    if(!j.ok)throw new Error(j.error||'gagal');
+    $('login').style.display='none';$('app').style.display='block';tab('beranda');startPoll()}
+  catch(e){$('lerr').textContent=e.message}
+}
+async function loginOtp(){
+  try{await apiJ('POST','/api/login/otp',{challenge:otpChallenge,code:$('otpcode').value});
+    $('login').style.display='none';$('app').style.display='block';tab('beranda');startPoll()}
   catch(e){$('lerr').textContent=e.message}
 }
 async function logout(){await api('POST','/api/logout');setLive(false);showLogin()}
@@ -197,13 +209,30 @@ async function runTerm(){
 async function pasang(){
   skeleton(6);
   const j=await apiJ('GET','/api/recipes');
-  $('main').innerHTML=`<div class="grid">${j.items.map(r=>`<div class="card"><b>${esc(r.name)}</b>
+  const wp=await apiJ('GET','/api/wordpress').catch(()=>({installed:false}));
+  const wpCard=wp.installed?`<div class="card"><b>WordPress</b> <span class="muted">situs ${esc(wp.site)} · database ${esc(wp.db)} · user ${esc(wp.user)}</span>
+    <p>${wp.mariadb_running?'<span class="ok">● MariaDB jalan</span>':'<span class="muted">○ MariaDB berhenti</span>'} ${wp.php_running?'<span class="ok">● PHP jalan</span>':'<span class="muted">○ PHP berhenti</span>'}</p>
+    ${wp.pass?`<p><b>Password database (tampil sekali, simpan sekarang):</b><br><code>${esc(wp.pass)}</code></p>`:''}
+    <p class="muted">Buka WordPress hanya lewat HTTPS. Selesaikan halaman install WordPress untuk membuat akun admin.</p>
+    <div class="row"><button onclick="window.open('/','_blank')">Buka WordPress</button>
+    <button class="alt" onclick="wpAct('start')">Start</button>
+    <button class="alt" onclick="wpAct('restart')">Restart</button>
+    <button class="alt" onclick="wpAct('stop')">Stop</button>
+    <button class="alt" onclick="installLog('wordpress')">Log</button></div></div>`:'';
+  $('main').innerHTML=wpCard+`<div class="grid">${j.items.map(r=>`<div class="card"><b>${esc(r.name)}</b>
     <p class="muted">${esc(r.note)}</p>
     <p>${r.installed?'<span class="ok">● Terpasang</span>':r.state==='running'?'<span>⏳ Memasang…</span>':'<span class="muted">○ Belum terpasang</span>'}</p>
-    <div class="row"><button ${r.state==='running'?'disabled':''} onclick="install('${r.id}')">${r.installed?'Pasang ulang':'Pasang'}</button>
+    <div class="row"><button ${r.state==='running'?'disabled':''} onclick="${r.id==='wordpress'?'installWp()':`install('${r.id}')`}">${r.installed?'Pasang ulang':'Pasang'}</button>
     <button class="alt" onclick="installLog('${r.id}')">Log</button></div></div>`).join('')}</div><div id="ilog"></div>`;
 }
 async function install(id){await apiJ('POST','/api/install',{id});pasang();installLog(id)}
+async function installWp(){
+  const name=prompt('Nama situs WordPress (huruf kecil, contoh: blog):','wordpress');
+  if(name===null)return;
+  try{await apiJ('POST','/api/install',{id:'wordpress',name})}catch(e){alert(e.message);return}
+  pasang();installLog('wordpress');
+}
+async function wpAct(a){try{await apiJ('POST','/api/wordpress/action',{action:a})}catch(e){alert(e.message)}pasang()}
 let logTimer=null;
 async function installLog(id){
   clearInterval(logTimer);
@@ -223,10 +252,11 @@ async function situs(){
     <input id="sfolder" placeholder="folder (kosong = otomatis)">
     <input id="sport" placeholder="port app/PHP (kosong = otomatis)" type="number">
     <input id="sdomain" placeholder="domain (opsional, contoh: blog.domainku.id)">
+    <label><input type="checkbox" id="sprimary" style="width:auto"> Jadikan situs utama (tampil di root /)</label>
   </div><p><button onclick="addSite()">Buat situs</button></p>
-  <p class="muted">Situs bisa dibuka lewat /s/nama-situs/ di alamat panel ini. Kalau domain diarahkan (DNS) ke server ini, situs juga terbuka langsung di domain itu.</p></div>
+  <p class="muted">Panel ada di /admin. Situs utama tampil di root / alamat ini. Situs lain dibuka lewat /s/nama-situs/.</p></div>
   ${j.items.map(s=>`<div class="card"><b>${esc(s.name)}</b> <span class="muted">${esc(s.kind)} · port ${s.port} · ${esc(s.folder)}${s.domain?' · '+esc(s.domain):''}</span>
-    ${s.kind==='php'?(s.running?' <span class="ok">● jalan</span>':' <span class="muted">○ berhenti</span>'):''}
+    ${s.primary?' <span class="ok">★ utama (root /)</span>':''}${s.kind==='php'?(s.running?' <span class="ok">● jalan</span>':' <span class="muted">○ berhenti</span>'):''}
     <div class="row" style="margin-top:8px">
       <button onclick="window.open('/s/${esc(s.name)}/','_blank')">Buka situs</button>
       <button class="alt" onclick="cwd='${esc(s.folder)}';tab('file')">File situs</button>
@@ -234,13 +264,15 @@ async function situs(){
       <button class="alt" onclick="siteAct('${esc(s.name)}','restart')">Restart</button>
       <button class="alt" onclick="siteAct('${esc(s.name)}','stop')">Stop</button>
       <button class="alt" onclick="siteLog('${esc(s.name)}')">Log</button>`:''}
+      ${s.primary?'':`<button class="alt" onclick="primarySite('${esc(s.name)}')">Jadikan utama</button>`}
       <button class="danger" onclick="delSite('${esc(s.name)}')">Hapus situs</button>
     </div></div>`).join('')||'<div class="card muted">Belum ada situs.</div>'}<div id="slog"></div>`;
 }
 async function addSite(){
-  await apiJ('POST','/api/sites',{name:$('sname').value,kind:$('skind').value,folder:$('sfolder').value,port:$('sport').value,domain:$('sdomain').value});
+  await apiJ('POST','/api/sites',{name:$('sname').value,kind:$('skind').value,folder:$('sfolder').value,port:$('sport').value,domain:$('sdomain').value,primary:$('sprimary').checked?'1':'0'});
   situs();
 }
+async function primarySite(n){await apiJ('POST','/api/sites/primary',{name:n});situs()}
 async function delSite(n){if(!confirm('Hapus situs '+n+'? File di folder tidak ikut terhapus.'))return;await apiJ('POST','/api/sites/delete',{name:n});situs()}
 async function siteAct(n,a){try{await apiJ('POST','/api/sites/action',{name:n,action:a})}catch(e){alert(e.message)}situs()}
 async function siteLog(n){const j=await apiJ('GET','/api/sites/log?name='+encodeURIComponent(n));
@@ -302,6 +334,7 @@ async function backupNow(){await saveBackup();$('bmsg').textContent='Membuat & m
 async function sistem(){
   skeleton(1);
   const u=await apiJ('GET','/api/update');
+  const otp=await apiJ('GET','/api/otp-settings').catch(()=>({email:'',enabled:false,devices:0}));
   $('main').innerHTML=`<div class="card"><b>Sistem &amp; update panel</b>
   <p>Versi panel sekarang: <b>v${esc(u.version)}</b></p>
   ${u.latest?`<p>Versi terbaru di GitHub: <b>v${esc(u.latest)}</b> ${u.available?'<span class="ok">— update tersedia</span>':'<span class="muted">— sudah terbaru</span>'}</p>`
@@ -319,8 +352,25 @@ async function sistem(){
   rollback ke versi lama. Password, situs, dan pengaturan tidak berubah.</p>
   <p class="muted">Update manual satu baris dari terminal/SSH:</p>
   <pre>curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/update.sh | sh</pre>
+  </div>
+  <div class="card"><b>OTP email perangkat baru</b>
+  <p class="muted">Login dari perangkat baru wajib kode OTP 6 digit ke email (berlaku 10 menit, maks 5 percobaan).
+  Perangkat ini langsung dikenal saat kamu mengaktifkan, dan dikenal 90 hari (diperpanjang tiap login).
+  Panel mengirim email <b>langsung dari server ini</b> (SMTP port 25, tanpa relay/SMTP eksternal):
+  email bisa masuk spam atau ditolak penerima karena tanpa SPF/DKIM. Tes dulu sebelum mengandalkan.</p>
+  <div class="grid" style="margin-top:10px">
+    <input id="otpemail" placeholder="email tujuan OTP" value="${esc(otp.email)}">
+    <label><input type="checkbox" id="otpenabled" style="width:auto" ${otp.enabled?'checked':''}> Aktifkan OTP perangkat baru</label>
+  </div>
+  <p class="muted">Perangkat dikenal: ${otp.devices}</p>
+  <div class="row"><button onclick="saveOtp()">Simpan</button>
+  <button class="alt" onclick="testOtp()">Kirim email tes</button><span id="otpmsg2"></span></div>
+  <p class="muted">Jalan darurat bila OTP tidak sampai dan perangkat dikenal hilang: lewat SSH/console server jalankan
+  binary panel dengan <code>--reset-otp</code> untuk mematikan OTP, lalu restart panel.</p>
   </div>`;
 }
+async function saveOtp(){try{await apiJ('POST','/api/otp-settings',{email:$('otpemail').value,enabled:$('otpenabled').checked?'1':'0'});$('otpmsg2').textContent='Tersimpan ✓'}catch(e){$('otpmsg2').textContent=e.message}}
+async function testOtp(){await saveOtp();$('otpmsg2').textContent='Mengirim…';try{const j=await apiJ('POST','/api/otp-test');$('otpmsg2').textContent=j.msg}catch(e){$('otpmsg2').textContent=e.message}}
 async function cekUpdate(){$('umsg').textContent='Mengecek GitHub…';try{await apiJ('POST','/api/update/check');sistem()}catch(e){$('umsg').textContent=e.message}}
 async function updateNow(){
   if(!confirm('Update panel sekarang? Panel restart sebentar, situs/app yang jalan dari panel ikut berhenti dan perlu distart lagi.'))return;
