@@ -1,0 +1,22 @@
+name: Build & Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release
+        run: cargo build --release
+      - name: Siapkan binary
+        run: cp target/release/hozin-panel hozin-panel-linux-x86_64
+      - name: Rilis
+        uses: softprops/action-gh-release@v2
+        with:
+          files: hozin-panel-linux-x86_64
+          generate_release_notes: true
