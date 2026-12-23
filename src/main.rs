@@ -59,6 +59,9 @@ fn rand_token() -> String {
     hex(&buf)
 }
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const UPDATE_REPO: &str = "hozin-king/hozin-panel";
+
 // ---------- State ----------
 struct Site { name: String, folder: String, kind: String, port: u16, domain: String }
 struct App { name: String, command: String, cwd: String }
@@ -73,7 +76,11 @@ struct State {
     login_fails: Mutex<HashMap<String, (u32, Instant)>>, // ip -> (gagal, kunci sampai)
     telegram: Mutex<Telegram>,
     agent: Mutex<Agent>,
+    port: u16,
+    update: Mutex<UpdateInfo>,
 }
+#[derive(Clone, Default)]
+struct UpdateInfo { checked: u64, latest: String, notes: String, url: String, checksum_url: String, available: bool, state: String, error: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
 impl Default for Agent { fn default() -> Self { Agent { mode: "off".into(), token_hash: String::new() } } }
@@ -387,6 +394,11 @@ fn warnings(st: &Arc<State>) -> Vec<String> {
         if locked > 0 { w.push(format!("{} alamat IP sedang dikunci karena gagal login berulang", locked)); }
     }
     {
+        let u = st.update.lock().unwrap();
+        if u.available { w.push(format!("Update panel v{} tersedia (sekarang v{}). Buka menu Sistem untuk update.", u.latest, VERSION)); }
+        if u.state == "error" && !u.error.is_empty() { w.push(format!("Update terakhir gagal: {}", u.error)); }
+    }
+    {
         let tg = st.telegram.lock().unwrap();
         if tg.enabled && tg.last_result.starts_with("gagal") {
             w.push(format!("Backup Telegram terakhir {}", tg.last_result));
@@ -491,6 +503,153 @@ fn backup_scheduler(st: Arc<State>) {
     }
 }
 
+
+
+// ---------- Update panel ----------
+fn ver_tuple(v: &str) -> Vec<u64> {
+    v.trim().trim_start_matches('v').split(|c: char| !c.is_ascii_digit())
+        .filter(|x| !x.is_empty()).map(|x| x.parse().unwrap_or(0)).collect()
+}
+fn ver_newer(latest: &str, current: &str) -> bool {
+    let (a, b) = (ver_tuple(latest), ver_tuple(current));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y { return x > y; }
+    }
+    false
+}
+fn json_str_field<'a>(body: &'a str, key: &str) -> Option<String> {
+    let pat = format!("\"{}\":", key);
+    let rest = body.split(&pat).nth(1)?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new(); let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'), Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'), Some(x) => out.push(x), None => break,
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+fn curl_get(url: &str) -> Result<String, String> {
+    if !which("curl") { return Err("curl belum terpasang (apt install curl)".into()); }
+    let out = Command::new("curl").args(["-fsSL", "--max-time", "30", "-H", "Accept: application/vnd.github+json", "-H", &format!("User-Agent: hozin-panel/{}", VERSION), url])
+        .output().map_err(|e| e.to_string())?;
+    if !out.status.success() { return Err(format!("gagal menghubungi GitHub: {}", String::from_utf8_lossy(&out.stderr).trim())); }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+fn check_update(st: &Arc<State>) -> Result<UpdateInfo, String> {
+    let api = std::env::var("PANEL_UPDATE_API_URL").unwrap_or_else(|_| {
+        let repo = std::env::var("PANEL_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
+        format!("https://api.github.com/repos/{}/releases/latest", repo)
+    });
+    let body = curl_get(&api)?;
+    let tag = json_str_field(&body, "tag_name").ok_or("respons GitHub tidak ada tag_name")?;
+    let notes = json_str_field(&body, "body").unwrap_or_default();
+    // cari URL aset binary + checksum
+    let mut url = String::new(); let mut checksum_url = String::new();
+    for part in body.split("\"browser_download_url\":").skip(1) {
+        if let Some(u) = part.trim_start().strip_prefix('"').and_then(|r| r.split('"').next()) {
+            if u.ends_with("hozin-panel-linux-x86_64") { url = u.into(); }
+            if u.ends_with("hozin-panel-linux-x86_64.sha256") { checksum_url = u.into(); }
+        }
+    }
+    if url.is_empty() {
+        let repo = std::env::var("PANEL_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
+        url = format!("https://github.com/{}/releases/download/{}/hozin-panel-linux-x86_64", repo, tag);
+        checksum_url = format!("{}.sha256", url);
+    }
+    let latest = tag.trim_start_matches('v').to_string();
+    let info = UpdateInfo { checked: now(), available: ver_newer(&latest, VERSION),
+        latest, notes, url, checksum_url, state: "idle".into(), error: String::new() };
+    *st.update.lock().unwrap() = info.clone();
+    if info.available { elog(st, &format!("update tersedia: v{} (sekarang v{})", info.latest, VERSION)); }
+    Ok(info)
+}
+fn update_json(info: &UpdateInfo) -> String {
+    format!("{{\"ok\":true,\"version\":\"{}\",\"latest\":\"{}\",\"available\":{},\"notes\":\"{}\",\"checked\":{},\"state\":\"{}\",\"error\":\"{}\"}}",
+        VERSION, jesc(&info.latest), info.available, jesc(&info.notes), info.checked, jesc(&info.state), jesc(&info.error))
+}
+fn sh_quote(p: &Path) -> String { format!("'{}'", p.display().to_string().replace('\'', "'\\''")) }
+// Unduh + verifikasi checksum, lalu jadwalkan ganti binary + restart + rollback.
+// Mengembalikan pesan; proses panel lama akan berhenti, script yang mengambil alih.
+fn apply_update(st: &Arc<State>) -> Result<String, String> {
+    let info = {
+        let cur = st.update.lock().unwrap().clone();
+        if cur.latest.is_empty() { check_update(st)? } else { cur }
+    };
+    if !info.available { return Err(format!("Sudah versi terbaru (v{})", VERSION)); }
+    if info.checksum_url.is_empty() { return Err("Rilis tidak menyediakan checksum, update ditolak demi keamanan".into()); }
+    {
+        let mut u = st.update.lock().unwrap();
+        if u.state == "running" { return Err("Update sedang berjalan".into()); }
+        u.state = "running".into(); u.error = String::new();
+    }
+    let fail = |st: &Arc<State>, e: String| -> String {
+        let mut u = st.update.lock().unwrap(); u.state = "error".into(); u.error = e.clone();
+        elog(st, &format!("PERINGATAN update gagal: {}", e)); e
+    };
+    let dir = st.home.join("update");
+    let _ = fs::create_dir_all(&dir);
+    let newbin = dir.join("hozin-panel.new");
+    let dl = Command::new("curl").args(["-fsSL", "--max-time", "300", "-o"]).arg(&newbin).arg(&info.url).output()
+        .map_err(|e| fail(st, e.to_string()))?;
+    if !dl.status.success() { return Err(fail(st, format!("unduh binary gagal: {}", String::from_utf8_lossy(&dl.stderr).trim()))); }
+    let sumtxt = curl_get(&info.checksum_url).map_err(|e| fail(st, format!("unduh checksum gagal: {}", e)))?;
+    let expected = sumtxt.split_whitespace().next().unwrap_or("").to_lowercase();
+    let data = fs::read(&newbin).map_err(|e| fail(st, e.to_string()))?;
+    let actual = hex(&sha256(&data));
+    if expected.len() != 64 || actual != expected {
+        let _ = fs::remove_file(&newbin);
+        return Err(fail(st, "checksum SHA-256 tidak cocok, binary baru dibuang dan panel lama tetap jalan".into()));
+    }
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&newbin, fs::Permissions::from_mode(0o755)); }
+    let exe = std::env::current_exe().map_err(|e| fail(st, e.to_string()))?;
+    let script = dir.join("apply-update.sh");
+    let logf = st.home.join("panel.log");
+    let body = format!(r#"#!/bin/sh
+# Hozin Panel: ganti binary, restart, rollback otomatis bila gagal jalan.
+sleep 1
+EXE={exe}; NEW={new}; HOME_DIR={home}; PORT={port}; LOG={log}
+cp -f "$EXE" "$EXE.bak" 2>/dev/null
+pkill -x hozin-panel 2>/dev/null; sleep 1
+mv -f "$NEW" "$EXE"; chmod +x "$EXE"
+start_panel() {{ PANEL_HOME="$HOME_DIR" PANEL_PORT="$PORT" nohup "$EXE" >> "$LOG" 2>&1 & }}
+start_panel
+i=0; OK=0
+while [ $i -lt 15 ]; do
+  sleep 1
+  if curl -s -o /dev/null "http://127.0.0.1:$PORT/"; then OK=1; break; fi
+  i=$((i+1))
+done
+if [ "$OK" = 1 ]; then
+  echo "$(date '+%F %T') update berhasil, panel jalan lagi" >> "$LOG"
+else
+  echo "$(date '+%F %T') PERINGATAN binary baru gagal jalan, rollback ke versi lama" >> "$LOG"
+  pkill -x hozin-panel 2>/dev/null; sleep 1
+  mv -f "$EXE.bak" "$EXE"; chmod +x "$EXE"
+  start_panel
+fi
+"#,
+        exe = sh_quote(&exe), new = sh_quote(&newbin), home = sh_quote(&st.home),
+        port = st.port, log = sh_quote(&logf));
+    fs::write(&script, body).map_err(|e| fail(st, e.to_string()))?;
+    elog(st, &format!("update ke v{}: checksum cocok, mengganti binary dan restart panel", info.latest));
+    Command::new("sh").arg(&script).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().map_err(|e| fail(st, e.to_string()))?;
+    Ok(format!("Update ke v{} dimulai. Panel restart sebentar; muat ulang halaman ini setelah ±10 detik.", info.latest))
+}
+fn update_scheduler(st: Arc<State>) {
+    loop {
+        let _ = check_update(&st);
+        std::thread::sleep(Duration::from_secs(6 * 3600));
+    }
+}
 
 // ---------- API Agen (Stella) ----------
 fn agent_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("agent.conf") }
@@ -779,9 +938,9 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
             let up = fs::read_to_string("/proc/uptime").unwrap_or_default()
                 .split_whitespace().next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) as u64;
-            json(stream, 200, format!("{{\"ok\":true,\"cpu\":{:.1},\"mem_total\":{},\"mem_used\":{},\"disk_total\":{},\"disk_used\":{},\"host\":\"{}\",\"uptime\":{},\"cores\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"cpu\":{:.1},\"mem_total\":{},\"mem_used\":{},\"disk_total\":{},\"disk_used\":{},\"host\":\"{}\",\"uptime\":{},\"cores\":{},\"version\":\"{}\"}}",
                 cpu_pct(), mt, mt.saturating_sub(ma), dt, dt.saturating_sub(da), jesc(&host), up,
-                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)));
+                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1), VERSION));
         }
         // ---- File manager ----
         ("GET", "/api/files") => {
@@ -1096,6 +1255,22 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 Err(e) => err(stream, 400, &e),
             }
         }
+        ("GET", "/api/update") => {
+            let info = st.update.lock().unwrap().clone();
+            json(stream, 200, update_json(&info));
+        }
+        ("POST", "/api/update/check") => {
+            match check_update(st) {
+                Ok(info) => json(stream, 200, update_json(&info)),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("POST", "/api/update/apply") => {
+            match apply_update(st) {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
         ("GET", "/api/agent-settings") => {
             let a = st.agent.lock().unwrap().clone();
             json(stream, 200, format!("{{\"ok\":true,\"mode\":\"{}\",\"has_token\":{}}}", a.mode, !a.token_hash.is_empty()));
@@ -1197,22 +1372,33 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     respond(stream, 404, "text/html; charset=utf-8", b"<h1>404</h1>", "");
 }
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") { println!("hozin-panel v{}", VERSION); return; }
     let home = std::env::var("PANEL_HOME").map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/root/panel-data"));
     let _ = fs::create_dir_all(home.join("sites"));
     let _ = fs::create_dir_all(home.join("logs"));
     let port: u16 = std::env::var("PANEL_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(7681);
-    // password: env PANEL_PASSWORD -> simpan hash; kalau belum ada & tidak ada env, buat acak dan cetak
+    // password: PANEL_PASSWORD hanya dipakai saat pertama kali (belum ada password),
+    // atau bila PANEL_PASSWORD_FORCE=1. Install ulang tidak menimpa password lama.
     let passfile = home.join("password.hash");
+    let existing = fs::read_to_string(&passfile).unwrap_or_default().trim().to_string();
+    let force = std::env::var("PANEL_PASSWORD_FORCE").map(|v| v == "1").unwrap_or(false);
     let pass_hash = if let Ok(p) = std::env::var("PANEL_PASSWORD") {
-        if !p.is_empty() {
+        if !p.is_empty() && (!existing.contains(':') || force) {
             let h = make_pass_hash(&p);
             let _ = fs::write(&passfile, &h);
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&passfile, fs::Permissions::from_mode(0o600)); }
+            println!("Password panel memakai password pilihan kamu.");
             h
-        } else { fs::read_to_string(&passfile).unwrap_or_default().trim().to_string() }
-    } else {
-        fs::read_to_string(&passfile).unwrap_or_default().trim().to_string()
-    };
+        } else {
+            if !p.is_empty() && existing.contains(':') {
+                println!("Password lama dipertahankan (PANEL_PASSWORD diabaikan). Paksa ganti: PANEL_PASSWORD_FORCE=1");
+            }
+            existing
+        }
+    } else { existing };
     let pass_hash = if pass_hash.contains(':') { pass_hash } else {
         let p = &rand_token()[..12];
         println!("==================================================");
@@ -1248,11 +1434,30 @@ fn main() {
         login_fails: Mutex::new(HashMap::new()),
         telegram: Mutex::new(Telegram::default()),
         agent: Mutex::new(Agent::default()),
+        port,
+        update: Mutex::new(UpdateInfo::default()),
     });
     agent_load(&st);
     tg_load(&st);
     { let st3 = st.clone(); std::thread::spawn(move || backup_scheduler(st3)); }
-    elog(&st, &format!("panel mulai di port {}", port));
+    if args.iter().any(|a| a == "--check-update") {
+        match check_update(&st) {
+            Ok(info) => {
+                if info.available { println!("Update tersedia: v{} (sekarang v{})", info.latest, VERSION); }
+                else { println!("Sudah versi terbaru (v{})", VERSION); }
+            }
+            Err(e) => { eprintln!("Cek update gagal: {}", e); std::process::exit(1); }
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--update") {
+        match check_update(&st).and_then(|_| apply_update(&st)) {
+            Ok(m) => { println!("{}", m); std::thread::sleep(Duration::from_millis(300)); return; }
+            Err(e) => { eprintln!("Update gagal: {}", e); std::process::exit(1); }
+        }
+    }
+    { let st4 = st.clone(); std::thread::spawn(move || update_scheduler(st4)); }
+    elog(&st, &format!("panel v{} mulai di port {}", VERSION, port));
     let listener = TcpListener::bind(("0.0.0.0", port)).expect("gagal bind port panel");
     println!("Panel Server jalan di http://0.0.0.0:{} (data: {})", port, st.home.display());
     for stream in listener.incoming() {
