@@ -1,0 +1,6 @@
+/target
+panel-data/
+*.log
+password.hash
+telegram.conf
+backup-*.tar.gz
