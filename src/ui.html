@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Panel Server</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:#0f1420;color:#e6ebf5}
+header{display:flex;align-items:center;gap:12px;padding:12px 16px;background:#161e30;position:sticky;top:0;z-index:5}
+header b{font-size:18px}nav{display:flex;gap:6px;flex-wrap:wrap;padding:10px 16px;background:#121a2b}
+nav button{background:#1d2942;color:#cfe0ff;border:1px solid #2c3d63;padding:8px 14px;border-radius:8px;cursor:pointer}
+nav button.on{background:#2f6fed;color:#fff}
+main{padding:16px;max-width:1100px;margin:auto}
+.card{background:#161e30;border:1px solid #243354;border-radius:12px;padding:16px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px}
+.bar{height:10px;background:#243354;border-radius:6px;overflow:hidden}.bar i{display:block;height:100%;background:#2f6fed}
+button{background:#2f6fed;color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer}
+button.alt{background:#243354}button.danger{background:#b3352c}button:disabled{opacity:.5}
+input,select,textarea{background:#0f1420;color:#e6ebf5;border:1px solid #2c3d63;border-radius:8px;padding:9px;width:100%}
+table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #243354;text-align:left;font-size:14px}
+pre{background:#05080f;padding:12px;border-radius:8px;overflow:auto;max-height:420px;white-space:pre-wrap;word-break:break-all;font-size:13px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row>*{flex:0 1 auto}
+a{color:#7fb0ff;cursor:pointer}.muted{color:#8fa3c4;font-size:13px}.ok{color:#4ade80}.bad{color:#f87171}
+#login{max-width:360px;margin:12vh auto}
+</style></head><body>
+<div id="login" class="card" style="display:none">
+<h2>Panel Server</h2><p class="muted">Masuk dengan password panel.</p>
+<input id="pw" type="password" placeholder="Password" onkeydown="if(event.key=='Enter')login()">
+<p><button onclick="login()" style="width:100%">Masuk</button></p><p id="lerr" class="bad"></p>
+</div>
+<div id="app" style="display:none">
+<header><b>Panel Server</b><span id="host" class="muted"></span><span style="flex:1"></span>
+<button class="alt" onclick="logout()">Keluar</button></header>
+<nav id="nav"></nav><main id="main"></main>
+</div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt=n=>{if(!n)return'0 B';const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(1)+' '+u[i]};
+async function api(method,path,body,raw){
+  const o={method,headers:{}};
+  if(body!==undefined){if(raw){o.body=body}else{o.headers['Content-Type']='application/x-www-form-urlencoded';o.body=new URLSearchParams(body)}}
+  const r=await fetch(path,o);
+  if(r.status===401&&path!=='/api/login'){showLogin();throw new Error('belum login')}
+  return r;
+}
+async function apiJ(m,p,b){const r=await api(m,p,b);const j=await r.json();if(!j.ok)throw new Error(j.error||'gagal');return j}
+function showLogin(){$('login').style.display='block';$('app').style.display='none'}
+async function login(){
+  try{await apiJ('POST','/api/login',{password:$('pw').value});$('login').style.display='none';$('app').style.display='block';tab('beranda')}
+  catch(e){$('lerr').textContent=e.message}
+}
+async function logout(){await api('POST','/api/logout');showLogin()}
+const TABS=[['beranda','Beranda'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['agen','Agen Stella'],['log','Log']];
+let cur='';
+function tab(t){cur=t;$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}</button>`).join('');
+  ({beranda,file,terminal,pasang,situs,aplikasi,backup,agen,log}[t])()}}
+async function beranda(){
+  $('main').innerHTML='<div class="card">Memuat status…</div>';
+  const s=await apiJ('GET','/api/status');$('host').textContent=s.host;
+  const w=await apiJ('GET','/api/warnings').catch(()=>({items:[]}));
+  const warnHtml=w.items.length?`<div class="card" style="border-color:#b3352c"><b>⚠ Peringatan</b>${w.items.map(x=>`<p class="bad">${esc(x)}</p>`).join('')}</div>`:'';
+  const up=Math.floor(s.uptime/3600)+' jam '+Math.floor(s.uptime%3600/60)+' menit';
+  const card=(t,v,p)=>`<div class="card"><div class="muted">${t}</div><h2>${v}</h2><div class="bar"><i style="width:${Math.min(100,p)}%"></i></div></div>`;
+  $('main').innerHTML=warnHtml+`<div class="grid">
+    ${card('CPU ('+s.cores+' core)',s.cpu.toFixed(1)+'%',s.cpu)}
+    ${card('RAM',fmt(s.mem_used)+' / '+fmt(s.mem_total),s.mem_total?s.mem_used/s.mem_total*100:0)}
+    ${card('Disk',fmt(s.disk_used)+' / '+fmt(s.disk_total),s.disk_total?s.disk_used/s.disk_total*100:0)}
+    <div class="card"><div class="muted">Server nyala</div><h2>${up}</h2><button class="alt" onclick="tab('beranda')">Muat ulang</button></div>
+  </div><div class="card"><b>Cara pakai cepat</b><p class="muted">Pasang aplikasi dari menu Pasang Aplikasi. Buat situs di menu Situs Web (statis, PHP, atau proxy ke app lokal), lalu buka lewat alamat /s/nama-situs/ atau domain yang diarahkan ke server ini. Proses lama (bot, server game) jalankan dari menu Aplikasi supaya tetap jalan dan log-nya tercatat.</p></div>`;
+}
+// ---- File ----
+let cwd='/root';
+async function file(path){
+  if(path)cwd=path;
+  const j=await apiJ('GET','/api/files?path='+encodeURIComponent(cwd));
+  const parent=cwd.split('/').slice(0,-1).join('/')||'/';
+  $('main').innerHTML=`<div class="card"><div class="row">
+    <button class="alt" onclick="file('${esc(parent)}')">⬆ Naik</button>
+    <input id="fpath" value="${esc(cwd)}" style="flex:1" onkeydown="if(event.key=='Enter')file(this.value)">
+    <button onclick="file(document.getElementById('fpath').value)">Buka</button>
+    <button class="alt" onclick="mkdir_()">Folder baru</button>
+    <button class="alt" onclick="newfile()">File baru</button>
+    <label class="alt" style="background:#243354;padding:8px 14px;border-radius:8px;cursor:pointer">Unggah<input type="file" multiple hidden onchange="upload(this)"></label>
+  </div></div>
+  <div class="card"><table><tr><th>Nama</th><th>Ukuran</th><th></th></tr>
+  ${j.items.map(i=>`<tr><td>${i.dir?'📁':'📄'} <a onclick="${i.dir?`file('${esc(cwd+'/'+i.name)}')`:`edit('${esc(cwd+'/'+i.name)}')`}">${esc(i.name)}</a></td>
+    <td>${i.dir?'-':fmt(i.size)}</td>
+    <td class="row">${i.dir?'':`<button class="alt" onclick="location='/api/download?path=${encodeURIComponent(cwd+'/'+i.name)}'">Unduh</button>`}
+    <button class="alt" onclick="rename_('${esc(cwd+'/'+i.name)}','${esc(i.name)}')">Ganti nama</button>
+    <button class="danger" onclick="del_('${esc(cwd+'/'+i.name)}')">Hapus</button></td></tr>`).join('')||'<tr><td colspan="3" class="muted">Folder kosong</td></tr>'}
+  </table></div><div id="editor"></div>`;
+}
+async function mkdir_(){const n=prompt('Nama folder baru:');if(!n)return;await apiJ('POST','/api/mkdir',{path:cwd+'/'+n});file()}
+async function newfile(){const n=prompt('Nama file baru:');if(!n)return;await api('POST','/api/file?path='+encodeURIComponent(cwd+'/'+n),'',true);file();edit(cwd+'/'+n)}
+async function del_(p){if(!confirm('Hapus '+p+' ?'))return;await apiJ('POST','/api/delete',{path:p});file()}
+async function rename_(p,n){const t=prompt('Nama baru:',n);if(!t||t===n)return;await apiJ('POST','/api/rename',{from:p,to:cwd+'/'+t});file()}
+async function upload(inp){for(const f of inp.files){await api('POST','/api/upload?path='+encodeURIComponent(cwd)+'&name='+encodeURIComponent(f.name),f,true)}file()}
+async function edit(p){
+  const r=await api('GET','/api/file?path='+encodeURIComponent(p));
+  if(!r.ok){const j=await r.json();alert(j.error);return}
+  const txt=await r.text();
+  $('editor').innerHTML=`<div class="card"><b>${esc(p)}</b>
+  <textarea id="ed" rows="22" style="font-family:monospace;margin:10px 0">${esc(txt)}</textarea>
+  <div class="row"><button onclick="save('${esc(p)}')">Simpan</button><span id="savemsg" class="ok"></span></div></div>`;
+  $('editor').scrollIntoView();
+}
+async function save(p){await api('POST','/api/file?path='+encodeURIComponent(p),$('ed').value,true);$('savemsg').textContent='Tersimpan ✓'}
+// ---- Terminal ----
+let termHist=[];
+function terminal(){
+  $('main').innerHTML=`<div class="card"><b>Terminal</b> <span class="muted">perintah sekali jalan, maks 60 detik. Proses lama pakai menu Aplikasi.</span>
+  <pre id="tout">${esc(termHist.join('\n'))}</pre>
+  <div class="row"><span id="tcwd" class="muted"></span>
+  <input id="tcmd" placeholder="ketik perintah lalu Enter, contoh: ls -la" style="flex:1;font-family:monospace"
+   onkeydown="if(event.key=='Enter')runTerm()"><button onclick="runTerm()">Jalan</button></div></div>`;
+  $('tcmd').focus();
+}
+async function runTerm(){
+  const cmd=$('tcmd').value;if(!cmd)return;$('tcmd').value='';
+  termHist.push('$ '+cmd);$('tout').textContent=termHist.join('\n');
+  try{const j=await apiJ('POST','/api/term',{cmd});
+    if(j.out)termHist.push(j.out.replace(/\n$/,''));
+    $('tcwd').textContent=j.cwd;
+  }catch(e){termHist.push('error: '+e.message)}
+  $('tout').textContent=termHist.join('\n');$('tout').scrollTop=1e9;
+}
+// ---- Pasang ----
+async function pasang(){
+  const j=await apiJ('GET','/api/recipes');
+  $('main').innerHTML=warnHtml+`<div class="grid">${j.items.map(r=>`<div class="card"><b>${esc(r.name)}</b>
+    <p class="muted">${esc(r.note)}</p>
+    <p>${r.installed?'<span class="ok">● Terpasang</span>':r.state==='running'?'<span>⏳ Memasang…</span>':'<span class="muted">○ Belum terpasang</span>'}</p>
+    <div class="row"><button ${r.state==='running'?'disabled':''} onclick="install('${r.id}')">${r.installed?'Pasang ulang':'Pasang'}</button>
+    <button class="alt" onclick="installLog('${r.id}')">Log</button></div></div>`).join('')}</div><div id="ilog"></div>`;
+}
+async function install(id){await apiJ('POST','/api/install',{id});pasang();installLog(id)}
+let logTimer=null;
+async function installLog(id){
+  clearInterval(logTimer);
+  const show=async()=>{const j=await apiJ('GET','/api/install-log?id='+id);
+    $('ilog').innerHTML=`<div class="card"><b>Log pasang ${esc(id)}</b> <span class="muted">${esc(j.state)}</span><pre>${esc(j.log)}</pre></div>`;
+    if(j.state!=='running'){clearInterval(logTimer);if(cur==='pasang')pasang()}};
+  show();logTimer=setInterval(show,3000);
+}
+// ---- Situs ----
+async function situs(){
+  const j=await apiJ('GET','/api/sites');
+  $('main').innerHTML=`<div class="card"><b>Buat situs baru</b>
+  <div class="grid" style="margin-top:10px">
+    <input id="sname" placeholder="nama situs (contoh: blog)">
+    <select id="skind"><option value="static">Statis (HTML)</option><option value="php">PHP</option><option value="proxy">Proxy ke app lokal</option></select>
+    <input id="sfolder" placeholder="folder (kosong = otomatis)">
+    <input id="sport" placeholder="port app/PHP (kosong = otomatis)" type="number">
+    <input id="sdomain" placeholder="domain (opsional, contoh: blog.domainku.id)">
+  </div><p><button onclick="addSite()">Buat situs</button></p>
+  <p class="muted">Situs bisa dibuka lewat /s/nama-situs/ di alamat panel ini. Kalau domain diarahkan (DNS) ke server ini, situs juga terbuka langsung di domain itu.</p></div>
+  ${j.items.map(s=>`<div class="card"><b>${esc(s.name)}</b> <span class="muted">${esc(s.kind)} · port ${s.port} · ${esc(s.folder)}${s.domain?' · '+esc(s.domain):''}</span>
+    ${s.kind==='php'?(s.running?' <span class="ok">● jalan</span>':' <span class="muted">○ berhenti</span>'):''}
+    <div class="row" style="margin-top:8px">
+      <button onclick="window.open('/s/${esc(s.name)}/','_blank')">Buka situs</button>
+      <button class="alt" onclick="cwd='${esc(s.folder)}';tab('file')">File situs</button>
+      ${s.kind==='php'?`<button class="alt" onclick="siteAct('${esc(s.name)}','start')">Start PHP</button>
+      <button class="alt" onclick="siteAct('${esc(s.name)}','restart')">Restart</button>
+      <button class="alt" onclick="siteAct('${esc(s.name)}','stop')">Stop</button>
+      <button class="alt" onclick="siteLog('${esc(s.name)}')">Log</button>`:''}
+      <button class="danger" onclick="delSite('${esc(s.name)}')">Hapus situs</button>
+    </div></div>`).join('')||'<div class="card muted">Belum ada situs.</div>'}<div id="slog"></div>`;
+}
+async function addSite(){
+  await apiJ('POST','/api/sites',{name:$('sname').value,kind:$('skind').value,folder:$('sfolder').value,port:$('sport').value,domain:$('sdomain').value});
+  situs();
+}
+async function delSite(n){if(!confirm('Hapus situs '+n+'? File di folder tidak ikut terhapus.'))return;await apiJ('POST','/api/sites/delete',{name:n});situs()}
+async function siteAct(n,a){try{await apiJ('POST','/api/sites/action',{name:n,action:a})}catch(e){alert(e.message)}situs()}
+async function siteLog(n){const j=await apiJ('GET','/api/sites/log?name='+encodeURIComponent(n));
+  $('slog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b><pre>${esc(j.log)||'(kosong)'}</pre></div>`}
+// ---- Aplikasi ----
+async function aplikasi(){
+  const j=await apiJ('GET','/api/apps');
+  $('main').innerHTML=`<div class="card"><b>Tambah aplikasi / proses</b>
+  <div class="grid" style="margin-top:10px">
+    <input id="aname" placeholder="nama (contoh: bot-wa)">
+    <input id="acmd" placeholder="perintah (contoh: python3 bot.py)">
+    <input id="acwd" placeholder="folder kerja (kosong = /root)">
+  </div><p><button onclick="addApp()">Tambah</button></p>
+  <p class="muted">Proses jalan di latar belakang, log tercatat. Kalau panel/server restart, proses perlu distart lagi dari sini.</p></div>
+  ${j.items.map(a=>`<div class="card"><b>${esc(a.name)}</b> ${a.running?'<span class="ok">● jalan</span>':'<span class="muted">○ berhenti</span>'}
+    <p class="muted" style="font-family:monospace">${esc(a.command)}<br>di ${esc(a.cwd)}</p>
+    <div class="row">
+      <button onclick="appAct('${esc(a.name)}','start')">Start</button>
+      <button class="alt" onclick="appAct('${esc(a.name)}','restart')">Restart</button>
+      <button class="alt" onclick="appAct('${esc(a.name)}','stop')">Stop</button>
+      <button class="alt" onclick="appLog('${esc(a.name)}')">Log</button>
+      <button class="danger" onclick="delApp('${esc(a.name)}')">Hapus</button>
+    </div></div>`).join('')||'<div class="card muted">Belum ada aplikasi.</div>'}<div id="alog"></div>`;
+}
+async function addApp(){await apiJ('POST','/api/apps',{name:$('aname').value,command:$('acmd').value,cwd:$('acwd').value});aplikasi()}
+async function delApp(n){if(!confirm('Hapus aplikasi '+n+'?'))return;await apiJ('POST','/api/apps/delete',{name:n});aplikasi()}
+async function appAct(n,a){try{await apiJ('POST','/api/apps/action',{name:n,action:a})}catch(e){alert(e.message)}aplikasi()}
+async function appLog(n){const j=await apiJ('GET','/api/apps/log?name='+encodeURIComponent(n));
+  $('alog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b><pre>${esc(j.log)||'(kosong)'}</pre></div>`}
+
+// ---- Backup Telegram ----
+async function backup(){
+  const t=await apiJ('GET','/api/telegram');
+  $('main').innerHTML=`<div class="card"><b>Auto backup ke Telegram</b>
+  <p class="muted">Backup berisi folder situs + pengaturan situs/aplikasi (tanpa password & token). Buat bot lewat @BotFather di Telegram, lalu isi token dan chat id kamu (bisa dicek lewat @userinfobot).</p>
+  <div class="grid">
+    <input id="btoken" placeholder="Bot token ${t.token_masked?'('+esc(t.token_masked)+', kosongkan kalau tidak diganti)':''}">
+    <input id="bchat" placeholder="Chat ID" value="${esc(t.chat_id)}">
+    <input id="binterval" type="number" min="1" placeholder="Tiap berapa jam" value="${t.interval_hours}">
+    <label class="row"><input id="benabled" type="checkbox" style="width:auto" ${t.enabled?'checked':''}> Aktifkan auto backup</label>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <button onclick="saveBackup()">Simpan</button>
+    <button class="alt" onclick="testBackup()">Tes kirim</button>
+    <button class="alt" onclick="backupNow()">Backup sekarang</button>
+    <span id="bmsg"></span>
+  </div>
+  <p class="muted">Backup terakhir: ${t.last_backup?new Date(t.last_backup*1000).toLocaleString('id-ID'):'belum pernah'} · hasil: ${esc(t.last_result||'-')}</p></div>`;
+}
+async function saveBackup(){
+  await apiJ('POST','/api/telegram',{token:$('btoken').value,chat_id:$('bchat').value,interval_hours:$('binterval').value,enabled:$('benabled').checked?'1':'0'});
+  $('bmsg').textContent='Tersimpan ✓';
+}
+async function testBackup(){await saveBackup();try{const j=await apiJ('POST','/api/telegram/test');$('bmsg').textContent=j.msg}catch(e){$('bmsg').textContent=e.message}}
+async function backupNow(){await saveBackup();$('bmsg').textContent='Membuat & mengirim backup…';try{const j=await apiJ('POST','/api/telegram/backup');$('bmsg').textContent=j.msg}catch(e){$('bmsg').textContent=e.message}}
+// ---- Log ----
+async function log(){
+  const j=await apiJ('GET','/api/logs');
+  $('main').innerHTML=`<div class="card"><b>Log panel</b> <button class="alt" onclick="tab('log')">Muat ulang</button>
+  <pre>${esc(j.log)||'(kosong)'}</pre></div>`;
+}
+
+// ---- Agen Stella ----
+async function agen(){
+  const a=await apiJ('GET','/api/agent-settings');
+  $('main').innerHTML=`<div class="card"><b>Sambungkan ke Stella</b>
+  <p class="muted">Stella bisa mengatur server ini lewat API agen, hanya sesuai izin yang kamu berikan di sini. Default mati. Setiap aksi agen tercatat di menu Log.</p>
+  <p>Saklar izin:</p>
+  <div class="row">
+    <button class="${a.mode==='off'?'':'alt'}" onclick="agentMode('off')">Mati total</button>
+    <button class="${a.mode==='read'?'':'alt'}" onclick="agentMode('read')">Boleh baca saja</button>
+    <button class="${a.mode==='write'?'':'alt'}" onclick="agentMode('write')">Boleh ubah</button>
+  </div>
+  <p class="muted">Baca saja: status, log, daftar & isi file di folder panel. Boleh ubah: tambah tulis file, jalankan perintah dari daftar izin, start/stop aplikasi, backup sekarang.</p>
+  <hr style="border-color:#243354">
+  <p>Token agen: ${a.has_token?'<span class="ok">sudah dibuat</span>':'<span class="muted">belum dibuat</span>'}</p>
+  <div class="row">
+    <button onclick="agentToken()">${a.has_token?'Buat token baru (yang lama mati)':'Buat token'}</button>
+    ${a.has_token?'<button class="danger" onclick="agentRevoke()">Cabut token</button>':''}
+  </div>
+  <div id="atoken"></div>
+  <p class="muted">Token hanya ditampilkan sekali saat dibuat. Berikan token itu ke Stella lewat cara aman, jangan tempel di tempat publik.</p></div>`;
+}
+async function agentMode(m){await apiJ('POST','/api/agent-settings',{mode:m});agen()}
+async function agentToken(){
+  const j=await apiJ('POST','/api/agent-token');
+  $('atoken').innerHTML=`<p>Token agen (salin sekarang, tidak ditampilkan lagi):</p><pre>${esc(j.token)}</pre>`;
+}
+async function agentRevoke(){if(!confirm('Cabut token agen? Stella tidak bisa akses lagi.'))return;await apiJ('POST','/api/agent-token/revoke');agen()}
+// ---- mulai ----
+(async()=>{try{await apiJ('GET','/api/status');$('app').style.display='block';tab('beranda')}catch(e){showLogin()}})();
+</script></body></html>

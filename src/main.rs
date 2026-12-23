@@ -1,0 +1,1266 @@
+// Panel Server Ringan ala Pterodactyl — satu binary, tanpa dependensi eksternal.
+// Fitur: login, file manager, terminal, installer aplikasi, hosting statis/PHP/proxy,
+// manajer proses, status CPU/RAM/disk. UI bahasa Indonesia tertanam.
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// ---------- SHA-256 (untuk hash password) ----------
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    let mut h: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let mut msg = data.to_vec();
+    let bitlen = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 { w[i] = u32::from_be_bytes([chunk[i*4],chunk[i*4+1],chunk[i*4+2],chunk[i*4+3]]); }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let (mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut hh) = (h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh=g; g=f; f=e; e=d.wrapping_add(t1); d=c; c=b; b=a; a=t1.wrapping_add(t2);
+        }
+        h[0]=h[0].wrapping_add(a); h[1]=h[1].wrapping_add(b); h[2]=h[2].wrapping_add(c); h[3]=h[3].wrapping_add(d);
+        h[4]=h[4].wrapping_add(e); h[5]=h[5].wrapping_add(f); h[6]=h[6].wrapping_add(g); h[7]=h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 { out[i*4..i*4+4].copy_from_slice(&h[i].to_be_bytes()); }
+    out
+}
+fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{:02x}", x)).collect() }
+fn rand_token() -> String {
+    let mut buf = [0u8; 24];
+    if let Ok(mut f) = File::open("/dev/urandom") { let _ = f.read_exact(&mut buf); }
+    hex(&buf)
+}
+
+// ---------- State ----------
+struct Site { name: String, folder: String, kind: String, port: u16, domain: String }
+struct App { name: String, command: String, cwd: String }
+struct State {
+    home: PathBuf,
+    pass_hash: String, // salt:hash
+    sessions: Mutex<HashMap<String, (Instant, String)>>, // token -> (expiry, cwd terminal)
+    sites: Mutex<Vec<Site>>,
+    apps: Mutex<Vec<App>>,
+    procs: Mutex<HashMap<String, Child>>, // "app:<name>" / "php:<site>"
+    install_state: Mutex<HashMap<String, String>>, // recipe -> running/done/error
+    login_fails: Mutex<HashMap<String, (u32, Instant)>>, // ip -> (gagal, kunci sampai)
+    telegram: Mutex<Telegram>,
+    agent: Mutex<Agent>,
+}
+#[derive(Clone)]
+struct Agent { mode: String, token_hash: String } // mode: off|read|write
+impl Default for Agent { fn default() -> Self { Agent { mode: "off".into(), token_hash: String::new() } } }
+#[derive(Clone, Default)]
+struct Telegram { token: String, chat_id: String, interval_hours: u64, enabled: bool, last_backup: u64, last_result: String }
+impl State {
+    fn conf(&self, name: &str) -> PathBuf { self.home.join(name) }
+    fn save_sites(&self) {
+        let s = self.sites.lock().unwrap();
+        let txt: Vec<String> = s.iter().map(|x| format!("{}\t{}\t{}\t{}\t{}", x.name, x.folder, x.kind, x.port, x.domain)).collect();
+        let _ = fs::write(self.conf("sites.tsv"), txt.join("\n"));
+    }
+    fn save_apps(&self) {
+        let s = self.apps.lock().unwrap();
+        let txt: Vec<String> = s.iter().map(|x| format!("{}\t{}\t{}", x.name, x.command, x.cwd)).collect();
+        let _ = fs::write(self.conf("apps.tsv"), txt.join("\n"));
+    }
+}
+
+// ---------- Util ----------
+fn jesc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""), '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"), '\r' => o.push_str("\\r"), '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o
+}
+fn urldecode(s: &str) -> String {
+    let b = s.as_bytes(); let mut o = Vec::new(); let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => { o.push(b' '); i += 1; }
+            b'%' if i + 2 < b.len() => {
+                let h = std::str::from_utf8(&b[i+1..i+3]).unwrap_or("");
+                o.push(u8::from_str_radix(h, 16).unwrap_or(b'%')); i += 3;
+            }
+            c => { o.push(c); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&o).into_owned()
+}
+fn form(body: &[u8]) -> HashMap<String, String> {
+    let mut m = HashMap::new();
+    for pair in String::from_utf8_lossy(body).split('&') {
+        if let Some((k, v)) = pair.split_once('=') { m.insert(urldecode(k), urldecode(v)); }
+    }
+    m
+}
+fn query(qs: &str) -> HashMap<String, String> { form(qs.as_bytes()) }
+fn mime(p: &str) -> &'static str {
+    match p.rsplit('.').next().unwrap_or("").to_lowercase().as_str() {
+        "html"|"htm" => "text/html; charset=utf-8", "css" => "text/css",
+        "js" => "text/javascript", "json" => "application/json",
+        "png" => "image/png", "jpg"|"jpeg" => "image/jpeg", "gif" => "image/gif",
+        "svg" => "image/svg+xml", "ico" => "image/x-icon", "webp" => "image/webp",
+        "txt"|"md"|"log" => "text/plain; charset=utf-8", "pdf" => "application/pdf",
+        "zip" => "application/zip", "mp4" => "video/mp4", "mp3" => "audio/mpeg",
+        "woff2" => "font/woff2", "xml" => "application/xml",
+        _ => "application/octet-stream",
+    }
+}
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+
+// ---------- HTTP ----------
+struct Req { method: String, path: String, qs: String, headers: HashMap<String, String>, body: Vec<u8>, ip: String }
+fn read_req(stream: &mut TcpStream) -> Option<Req> {
+    stream.set_read_timeout(Some(Duration::from_secs(30))).ok()?;
+    let mut buf = Vec::new(); let mut tmp = [0u8; 8192];
+    let head_end;
+    loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") { head_end = p + 4; break; }
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 { return None; }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > 1_000_000 { return None; }
+    }
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.lines();
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let full = parts.next()?.to_string();
+    let (path, qs) = match full.split_once('?') {
+        Some((p, q)) => (urldecode(p), q.to_string()),
+        None => (urldecode(&full), String::new()),
+    };
+    let mut headers = HashMap::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') { headers.insert(k.trim().to_lowercase(), v.trim().to_string()); }
+    }
+    let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut body = buf[head_end..].to_vec();
+    while body.len() < len {
+        let n = stream.read(&mut tmp).ok()?;
+        if n == 0 { break; }
+        body.extend_from_slice(&tmp[..n]);
+        if body.len() > 200_000_000 { break; }
+    }
+    body.truncate(len);
+    let ip = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+    Some(Req { method, path, qs, headers, body, ip })
+}
+fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], extra: &str) {
+    let status = match code { 200=>"OK",201=>"Created",302=>"Found",400=>"Bad Request",401=>"Unauthorized",404=>"Not Found",500=>"Internal Server Error",502=>"Bad Gateway",_=>"OK" };
+    let head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: no-referrer\r\n{}\r\n", code, status, ctype, body.len(), extra);
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+}
+fn json(stream: &mut TcpStream, code: u16, body: String) { respond(stream, code, "application/json", body.as_bytes(), ""); }
+fn err(stream: &mut TcpStream, code: u16, msg: &str) { json(stream, code, format!("{{\"ok\":false,\"error\":\"{}\"}}", jesc(msg))); }
+
+// ---------- Resep pasang aplikasi ----------
+struct Recipe { id: &'static str, name: &'static str, check: &'static str, install: &'static str, note: &'static str }
+const RECIPES: &[Recipe] = &[
+    Recipe { id:"python", name:"Python 3 + pip", check:"python3", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-pip python3-venv", note:"Untuk bot & script Python" },
+    Recipe { id:"node", name:"Node.js 20", check:"node", install:"apt-get update && apt-get install -y curl ca-certificates && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs", note:"Untuk app JavaScript/TypeScript" },
+    Recipe { id:"php", name:"PHP + PHP-FPM", check:"php", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y php php-fpm php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip", note:"Untuk situs PHP (panel memakai php built-in server per situs)" },
+    Recipe { id:"nginx", name:"Nginx", check:"nginx", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y nginx", note:"Web server (tanpa systemd, jalankan manual: nginx)" },
+    Recipe { id:"ffmpeg", name:"FFmpeg", check:"ffmpeg", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y ffmpeg", note:"Untuk streaming/konversi video" },
+    Recipe { id:"git", name:"Git", check:"git", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y git", note:"Clone repo" },
+    Recipe { id:"mariadb", name:"MariaDB (MySQL)", check:"mariadb", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server && mkdir -p /run/mysqld && chown mysql:mysql /run/mysqld && (mysqld_safe --skip-grant-tables=0 >/var/log/mariadb.log 2>&1 &) && sleep 5 && echo 'MariaDB jalan di 127.0.0.1:3306'", note:"Database MySQL-compatible, jalan manual tanpa systemd" },
+    Recipe { id:"postgres", name:"PostgreSQL", check:"psql", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql && su postgres -c '/usr/lib/postgresql/*/bin/pg_ctl -D /etc/postgresql/*/main start' || service postgresql start || echo 'cek manual: pg_lsclusters'", note:"Database PostgreSQL" },
+    Recipe { id:"redis", name:"Redis", check:"redis-server", install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server && (redis-server --daemonize yes --protected-mode no --bind 127.0.0.1) && echo 'Redis jalan di 127.0.0.1:6379'", note:"Cache/database in-memory" },
+];
+fn which(cmd: &str) -> bool {
+    Command::new("sh").arg("-c").arg(format!("command -v {} >/dev/null 2>&1", cmd)).status().map(|s| s.success()).unwrap_or(false)
+}
+
+// ---------- Status ----------
+fn cpu_pct() -> f64 {
+    let read = || -> (u64, u64) {
+        let t = fs::read_to_string("/proc/stat").unwrap_or_default();
+        let l = t.lines().next().unwrap_or("");
+        let v: Vec<u64> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
+        if v.len() >= 4 { (v[3] + v.get(4).copied().unwrap_or(0), v.iter().sum()) } else { (0, 0) }
+    };
+    let (i1, t1) = read();
+    std::thread::sleep(Duration::from_millis(200));
+    let (i2, t2) = read();
+    if t2 > t1 { 100.0 * (1.0 - (i2 - i1) as f64 / (t2 - t1) as f64) } else { 0.0 }
+}
+fn mem_info() -> (u64, u64) {
+    let t = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let get = |k: &str| -> u64 {
+        t.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse().ok()).unwrap_or(0) * 1024
+    };
+    (get("MemTotal:"), get("MemAvailable:"))
+}
+fn disk_info(path: &Path) -> (u64, u64) {
+    let out = Command::new("df").arg("-k").arg(path).output();
+    if let Ok(o) = out {
+        let t = String::from_utf8_lossy(&o.stdout).into_owned();
+        if let Some(l) = t.lines().nth(1) {
+            let v: Vec<&str> = l.split_whitespace().collect();
+            if v.len() >= 4 {
+                let total: u64 = v[1].parse().unwrap_or(0);
+                let avail: u64 = v[3].parse().unwrap_or(0);
+                return (total * 1024, avail * 1024);
+            }
+        }
+    }
+    (0, 0)
+}
+
+// ---------- Proses ----------
+fn start_proc(st: &Arc<State>, key: &str, command: &str, cwd: &str) -> Result<(), String> {
+    {
+        let mut p = st.procs.lock().unwrap();
+        if let Some(c) = p.get_mut(key) {
+            if c.try_wait().map(|s| s.is_none()).unwrap_or(false) { return Err("Sudah jalan".into()); }
+        }
+        p.remove(key);
+    }
+    let logdir = st.home.join("logs");
+    let _ = fs::create_dir_all(&logdir);
+    let logname = key.replace(':', "-").replace('/', "_");
+    let log = OpenOptions::new().create(true).append(true).open(logdir.join(format!("{}.log", logname))).map_err(|e| e.to_string())?;
+    let log2 = log.try_clone().map_err(|e| e.to_string())?;
+    let _ = writeln!(&log, "\n=== mulai {} : {} ===", now(), command);
+    let child = Command::new("sh").arg("-c").arg(command)
+        .current_dir(if cwd.is_empty() { "/root" } else { cwd })
+        .stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(log2))
+        .spawn().map_err(|e| e.to_string())?;
+    st.procs.lock().unwrap().insert(key.to_string(), child);
+    Ok(())
+}
+fn stop_proc(st: &Arc<State>, key: &str) -> Result<(), String> {
+    let mut p = st.procs.lock().unwrap();
+    match p.get_mut(key) {
+        Some(c) => {
+            // bunuh grup proses anak shell juga
+            let pid = c.id();
+            let _ = Command::new("sh").arg("-c").arg(format!("pkill -TERM -P {} 2>/dev/null; kill -TERM {} 2>/dev/null", pid, pid)).status();
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = c.kill();
+            let _ = c.wait();
+            p.remove(key);
+            Ok(())
+        }
+        None => Err("Tidak jalan".into()),
+    }
+}
+fn proc_running(st: &Arc<State>, key: &str) -> bool {
+    let mut p = st.procs.lock().unwrap();
+    match p.get_mut(key) {
+        Some(c) => c.try_wait().map(|s| s.is_none()).unwrap_or(false),
+        None => false,
+    }
+}
+fn tail_log(st: &Arc<State>, key: &str, lines: usize) -> String {
+    let logname = key.replace(':', "-").replace('/', "_");
+    let t = fs::read_to_string(st.home.join("logs").join(format!("{}.log", logname))).unwrap_or_default();
+    let ls: Vec<&str> = t.lines().collect();
+    let start = ls.len().saturating_sub(lines);
+    ls[start..].join("\n")
+}
+
+// ---------- Hosting ----------
+fn serve_static(stream: &mut TcpStream, folder: &str, rel: &str) {
+    let base = match fs::canonicalize(folder) { Ok(b) => b, Err(_) => { err(stream, 404, "Folder situs tidak ada"); return; } };
+    let mut target = base.join(rel.trim_start_matches('/'));
+    if target.is_dir() {
+        if base.join(rel.trim_start_matches('/')).join("index.html").exists() { target = target.join("index.html"); }
+        else if target.join("index.php").exists() { target = target.join("index.php"); }
+    }
+    let canon = match fs::canonicalize(&target) { Ok(c) => c, Err(_) => { respond(stream, 404, "text/html; charset=utf-8", b"<h1>404 - Tidak ditemukan</h1>", ""); return; } };
+    if !canon.starts_with(&base) { err(stream, 400, "Path tidak valid"); return; }
+    match fs::read(&canon) {
+        Ok(data) => respond(stream, 200, mime(&canon.to_string_lossy()), &data, ""),
+        Err(_) => respond(stream, 404, "text/html; charset=utf-8", b"<h1>404</h1>", ""),
+    }
+}
+fn proxy(stream: &mut TcpStream, req: &Req, port: u16, rel_path: &str) {
+    let mut up = match TcpStream::connect(("127.0.0.1", port)) {
+        Ok(s) => s,
+        Err(e) => { respond(stream, 502, "text/html; charset=utf-8", format!("<h1>502</h1><p>App di port {} tidak merespons: {}</p>", port, e).as_bytes(), ""); return; }
+    };
+    up.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    let path = if req.qs.is_empty() { rel_path.to_string() } else { format!("{}?{}", rel_path, req.qs) };
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n", req.method, path, port);
+    for (k, v) in &req.headers {
+        if k != "host" && k != "connection" { head.push_str(&format!("{}: {}\r\n", k, v)); }
+    }
+    head.push_str("\r\n");
+    if up.write_all(head.as_bytes()).is_err() || up.write_all(&req.body).is_err() {
+        respond(stream, 502, "text/plain", b"502 proxy gagal", ""); return;
+    }
+    let mut buf = [0u8; 16384];
+    loop {
+        match up.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => { if stream.write_all(&buf[..n]).is_err() { break; } }
+            Err(_) => break,
+        }
+    }
+}
+fn ensure_php(st: &Arc<State>, site: &Site) -> Result<(), String> {
+    let key = format!("php:{}", site.name);
+    if proc_running(st, &key) { return Ok(()); }
+    if !which("php") { return Err("PHP belum terpasang. Pasang dulu dari menu Pasang Aplikasi.".into()); }
+    let cmd = format!("php -S 127.0.0.1:{} -t {}", site.port, shell_quote(&site.folder));
+    start_proc(st, &key, &cmd, &site.folder)?;
+    // tunggu siap
+    for _ in 0..30 {
+        if TcpStream::connect(("127.0.0.1", site.port)).is_ok() { return Ok(()); }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("PHP server tidak kunjung siap, cek log situs".into())
+}
+fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+fn serve_site(st: &Arc<State>, stream: &mut TcpStream, req: &Req, site: &Site, rel: &str) {
+    match site.kind.as_str() {
+        "php" => match ensure_php(st, site) {
+            Ok(()) => proxy(stream, req, site.port, if rel.is_empty() { "/" } else { rel }),
+            Err(e) => respond(stream, 502, "text/html; charset=utf-8", format!("<h1>PHP belum siap</h1><p>{}</p>", e).as_bytes(), ""),
+        },
+        "proxy" => proxy(stream, req, site.port, if rel.is_empty() { "/" } else { rel }),
+        _ => serve_static(stream, &site.folder, rel),
+    }
+}
+
+
+// ---------- Log kejadian & peringatan ----------
+fn elog(st: &Arc<State>, msg: &str) {
+    let line = format!("[{}] {}\n", now(), msg);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(st.home.join("panel.log")) {
+        let _ = f.write_all(line.as_bytes());
+    }
+    println!("{}", line.trim());
+}
+fn warnings(st: &Arc<State>) -> Vec<String> {
+    let mut w = Vec::new();
+    let (mt, ma) = mem_info();
+    if mt > 0 && (mt - ma) as f64 / mt as f64 > 0.90 { w.push("RAM terpakai di atas 90%".into()); }
+    let (dt, da) = disk_info(&st.home);
+    if dt > 0 && (dt - da) as f64 / dt as f64 > 0.85 { w.push("Disk terpakai di atas 85%".into()); }
+    {
+        let sites = st.sites.lock().unwrap();
+        if sites.iter().any(|s| s.kind == "php") && !which("php") {
+            w.push("Ada situs PHP tapi PHP belum terpasang".into());
+        }
+    }
+    {
+        let fails = st.login_fails.lock().unwrap();
+        let locked = fails.values().filter(|(n, until)| *n >= 5 && *until > Instant::now()).count();
+        if locked > 0 { w.push(format!("{} alamat IP sedang dikunci karena gagal login berulang", locked)); }
+    }
+    {
+        let tg = st.telegram.lock().unwrap();
+        if tg.enabled && tg.last_result.starts_with("gagal") {
+            w.push(format!("Backup Telegram terakhir {}", tg.last_result));
+        }
+    }
+    w
+}
+
+// ---------- Backup Telegram ----------
+fn tg_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("telegram.conf") }
+fn tg_load(st: &Arc<State>) {
+    let t = fs::read_to_string(tg_conf_path(st)).unwrap_or_default();
+    let mut tg = Telegram::default();
+    for line in t.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "token" => tg.token = v.into(),
+                "chat_id" => tg.chat_id = v.into(),
+                "interval_hours" => tg.interval_hours = v.parse().unwrap_or(24),
+                "enabled" => tg.enabled = v == "1",
+                "last_backup" => tg.last_backup = v.parse().unwrap_or(0),
+                "last_result" => tg.last_result = v.into(),
+                _ => {}
+            }
+        }
+    }
+    if tg.interval_hours == 0 { tg.interval_hours = 24; }
+    *st.telegram.lock().unwrap() = tg;
+}
+fn tg_save(st: &Arc<State>) {
+    let tg = st.telegram.lock().unwrap().clone();
+    let txt = format!("token={}\nchat_id={}\ninterval_hours={}\nenabled={}\nlast_backup={}\nlast_result={}\n",
+        tg.token, tg.chat_id, tg.interval_hours, if tg.enabled {1} else {0}, tg.last_backup, tg.last_result.replace('\n', " "));
+    let _ = fs::write(tg_conf_path(st), txt);
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(tg_conf_path(st), fs::Permissions::from_mode(0o600)); }
+}
+fn tg_api(tg: &Telegram, method: &str, args: &[String]) -> Result<String, String> {
+    if tg.token.is_empty() || tg.chat_id.is_empty() { return Err("Bot token / chat id belum diisi".into()); }
+    if !which("curl") { return Err("curl belum terpasang (apt install curl)".into()); }
+    let url = format!("https://api.telegram.org/bot{}/{}", tg.token, method);
+    let mut cmd = Command::new("curl");
+    cmd.arg("-s").arg("--max-time").arg("120").arg(&url);
+    for a in args { cmd.arg(a); }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    let body = String::from_utf8_lossy(&out.stdout).into_owned();
+    if body.contains("\"ok\":true") { Ok(body) }
+    else {
+        // ambil description kalau ada, jangan tampilkan token
+        let desc = body.split("\"description\":\"").nth(1)
+            .and_then(|r| r.split('"').next()).unwrap_or("Telegram menolak permintaan");
+        Err(format!("Telegram: {}", desc))
+    }
+}
+fn do_backup(st: &Arc<State>) -> Result<String, String> {
+    let tg = st.telegram.lock().unwrap().clone();
+    if tg.token.is_empty() || tg.chat_id.is_empty() { return Err("Bot token / chat id belum diisi".into()); }
+    let stamp = now();
+    let archive = st.home.join(format!("backup-{}.tar.gz", stamp));
+    // arsip: folder situs + config situs/app (tanpa password & token)
+    let mut tar = Command::new("tar");
+    tar.arg("-czf").arg(&archive).arg("-C").arg(&st.home);
+    for item in ["sites", "sites.tsv", "apps.tsv"] {
+        if st.home.join(item).exists() { tar.arg(item); }
+    }
+    let out = tar.output().map_err(|e| format!("tar gagal: {}", e))?;
+    if !out.status.success() { return Err(format!("tar gagal: {}", String::from_utf8_lossy(&out.stderr))); }
+    let size = fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+    let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
+    let caption = format!("Backup panel {} ({} KB)", host, size / 1024);
+    let args = vec![
+        "-F".into(), format!("chat_id={}", tg.chat_id),
+        "-F".into(), format!("caption={}", caption),
+        "-F".into(), format!("document=@{}", archive.display()),
+    ];
+    let r = tg_api(&tg, "sendDocument", &args);
+    let _ = fs::remove_file(&archive);
+    match r {
+        Ok(_) => {
+            { let mut t = st.telegram.lock().unwrap(); t.last_backup = stamp; t.last_result = "berhasil".into(); }
+            tg_save(st);
+            elog(st, &format!("backup Telegram berhasil ({} KB)", size / 1024));
+            Ok(format!("Backup terkirim ke Telegram ({} KB)", size / 1024))
+        }
+        Err(e) => {
+            { let mut t = st.telegram.lock().unwrap(); t.last_result = format!("gagal: {}", e); }
+            tg_save(st);
+            elog(st, &format!("PERINGATAN backup Telegram gagal: {}", e));
+            Err(e)
+        }
+    }
+}
+fn backup_scheduler(st: Arc<State>) {
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+        let due = {
+            let tg = st.telegram.lock().unwrap();
+            tg.enabled && !tg.token.is_empty()
+                && now() >= tg.last_backup + tg.interval_hours.max(1) * 3600
+        };
+        if due { let _ = do_backup(&st); }
+    }
+}
+
+
+// ---------- API Agen (Stella) ----------
+fn agent_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("agent.conf") }
+fn agent_load(st: &Arc<State>) {
+    let t = fs::read_to_string(agent_conf_path(st)).unwrap_or_default();
+    let mut a = Agent::default();
+    for line in t.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k { "mode" => a.mode = v.into(), "token_hash" => a.token_hash = v.into(), _ => {} }
+        }
+    }
+    if !["off", "read", "write"].contains(&a.mode.as_str()) { a.mode = "off".into(); }
+    *st.agent.lock().unwrap() = a;
+}
+fn agent_save(st: &Arc<State>) {
+    let a = st.agent.lock().unwrap().clone();
+    let _ = fs::write(agent_conf_path(st), format!("mode={}\ntoken_hash={}\n", a.mode, a.token_hash));
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(agent_conf_path(st), fs::Permissions::from_mode(0o600)); }
+}
+const AGENT_ALLOW: &[&str] = &["ls","cat","df","free","ps","uptime","whoami","hostname","tail","head","du","date","uname","id","pwd","echo","mkdir","touch","cp","mv","tar","curl","apt-get","pip3","npm","node","python3","php","git","nginx","redis-cli"];
+fn agent_auth(st: &Arc<State>, req: &Req) -> Result<String, (u16, String)> {
+    let a = st.agent.lock().unwrap().clone();
+    if a.mode == "off" { return Err((403, "API agen mati. Aktifkan dulu di panel menu Agen Stella.".into())); }
+    if a.token_hash.is_empty() { return Err((403, "Token agen belum dibuat di panel.".into())); }
+    let tok = req.headers.get("authorization")
+        .and_then(|v| v.strip_prefix("Bearer ").map(|s| s.trim().to_string()))
+        .or_else(|| req.headers.get("x-agent-token").cloned())
+        .unwrap_or_default();
+    let calc = hex(&sha256(tok.as_bytes()));
+    let ok = calc.len() == a.token_hash.len()
+        && calc.bytes().zip(a.token_hash.bytes()).fold(0u8, |x, (p, q)| x | (p ^ q)) == 0;
+    if !ok { return Err((401, "Token agen salah".into())); }
+    Ok(a.mode)
+}
+fn agent_path(st: &Arc<State>, p: &str) -> Result<PathBuf, String> {
+    // agen hanya boleh di dalam root panel (PANEL_HOME)
+    let base = fs::canonicalize(&st.home).map_err(|e| e.to_string())?;
+    let joined = if p.is_empty() || p == "/" { base.clone() }
+        else if p.starts_with('/') { PathBuf::from(p) }
+        else { base.join(p) };
+    // normalisasi manual untuk path yang belum ada
+    let mut norm = PathBuf::new();
+    for c in joined.components() {
+        use std::path::Component::*;
+        match c {
+            RootDir => norm.push("/"),
+            CurDir => {}
+            ParentDir => { norm.pop(); }
+            Normal(x) => norm.push(x),
+            Prefix(_) => {}
+        }
+    }
+    if !norm.starts_with(&base) { return Err("Agen hanya boleh mengakses folder panel".into()); }
+    if norm.ends_with("password.hash") || norm.ends_with("telegram.conf") || norm.ends_with("agent.conf") {
+        return Err("File rahasia panel tidak bisa diakses agen".into());
+    }
+    Ok(norm)
+}
+fn handle_agent(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
+    let mode = match agent_auth(st, req) {
+        Ok(m) => m,
+        Err((code, msg)) => {
+            elog(st, &format!("PERINGATAN API agen ditolak dari {}: {}", req.ip, msg));
+            err(stream, code, &msg);
+            return;
+        }
+    };
+    let write_ok = mode == "write";
+    let need_write = |stream: &mut TcpStream| -> bool {
+        if write_ok { true } else {
+            elog(st, "PERINGATAN agen mencoba aksi ubah saat izin baca saja");
+            err(stream, 403, "Izin agen hanya baca. Kas perlu mengubah saklar izin ke 'boleh ubah' di panel.");
+            false
+        }
+    };
+    let q = query(&req.qs);
+    let f = form(&req.body);
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/api/agent/status") => {
+            elog(st, "AGEN membaca status");
+            let (mt, ma) = mem_info();
+            let (dt, da) = disk_info(&st.home);
+            let w: Vec<String> = warnings(st).iter().map(|x| format!("\"{}\"", jesc(x))).collect();
+            let sites: Vec<String> = st.sites.lock().unwrap().iter()
+                .map(|s| format!("{{\"name\":\"{}\",\"kind\":\"{}\",\"port\":{},\"folder\":\"{}\"}}", jesc(&s.name), s.kind, s.port, jesc(&s.folder))).collect();
+            let apps: Vec<String> = st.apps.lock().unwrap().iter()
+                .map(|a| format!("{{\"name\":\"{}\",\"running\":{}}}", jesc(&a.name), proc_running(st, &format!("app:{}", a.name)))).collect();
+            json(stream, 200, format!("{{\"ok\":true,\"mode\":\"{}\",\"cpu\":{:.1},\"mem_total\":{},\"mem_used\":{},\"disk_total\":{},\"disk_used\":{},\"warnings\":[{}],\"sites\":[{}],\"apps\":[{}]}}",
+                mode, cpu_pct(), mt, mt.saturating_sub(ma), dt, dt.saturating_sub(da), w.join(","), sites.join(","), apps.join(",")));
+        }
+        ("GET", "/api/agent/logs") => {
+            elog(st, "AGEN membaca log");
+            let t = fs::read_to_string(st.home.join("panel.log")).unwrap_or_default();
+            let ls: Vec<&str> = t.lines().collect();
+            let start = ls.len().saturating_sub(200);
+            json(stream, 200, format!("{{\"ok\":true,\"log\":\"{}\"}}", jesc(&ls[start..].join("\n"))));
+        }
+        ("GET", "/api/agent/files") => {
+            let p = q.get("path").cloned().unwrap_or_default();
+            match agent_path(st, &p) {
+                Err(e) => err(stream, 403, &e),
+                Ok(dir) => match fs::read_dir(&dir) {
+                    Ok(rd) => {
+                        elog(st, &format!("AGEN daftar file {}", dir.display()));
+                        let items: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| format!(
+                            "{{\"name\":\"{}\",\"dir\":{},\"size\":{}}}", jesc(&e.file_name().to_string_lossy()),
+                            e.path().is_dir(), e.metadata().map(|m| m.len()).unwrap_or(0))).collect();
+                        json(stream, 200, format!("{{\"ok\":true,\"path\":\"{}\",\"items\":[{}]}}", jesc(&dir.to_string_lossy()), items.join(",")));
+                    }
+                    Err(e) => err(stream, 400, &e.to_string()),
+                },
+            }
+        }
+        ("GET", "/api/agent/file") => {
+            let p = q.get("path").cloned().unwrap_or_default();
+            match agent_path(st, &p) {
+                Err(e) => err(stream, 403, &e),
+                Ok(path) => match fs::read(&path) {
+                    Ok(data) => {
+                        elog(st, &format!("AGEN membaca file {}", path.display()));
+                        if data.len() > 2_000_000 { err(stream, 400, "File terlalu besar"); }
+                        else { respond(stream, 200, "text/plain; charset=utf-8", &data, ""); }
+                    }
+                    Err(e) => err(stream, 400, &e.to_string()),
+                },
+            }
+        }
+        ("POST", "/api/agent/file") => {
+            if !need_write(stream) { return; }
+            let p = q.get("path").cloned().unwrap_or_default();
+            match agent_path(st, &p) {
+                Err(e) => err(stream, 403, &e),
+                Ok(path) => {
+                    if let Some(parent) = path.parent() { let _ = fs::create_dir_all(parent); }
+                    match fs::write(&path, &req.body) {
+                        Ok(()) => { elog(st, &format!("AGEN menulis file {} ({} byte)", path.display(), req.body.len())); json(stream, 200, "{\"ok\":true}".into()); }
+                        Err(e) => err(stream, 400, &e.to_string()),
+                    }
+                }
+            }
+        }
+        ("POST", "/api/agent/exec") => {
+            if !need_write(stream) { return; }
+            let cmd = f.get("cmd").cloned().unwrap_or_default();
+            let trimmed = cmd.trim();
+            let first = trimmed.split_whitespace().next().unwrap_or("");
+            if trimmed.chars().any(|c| ";|&><`$\n\r".contains(c)) || trimmed.contains("$(") {
+                elog(st, &format!("PERINGATAN agen perintah ditolak (karakter shell): {}", trimmed));
+                err(stream, 403, "Perintah agen tidak boleh memakai karakter shell ; | & > < ` $");
+                return;
+            }
+            if !AGENT_ALLOW.contains(&first) {
+                elog(st, &format!("PERINGATAN agen perintah di luar daftar izin: {}", trimmed));
+                err(stream, 403, &format!("Perintah '{}' tidak ada di daftar izin agen. Izin: {}", first, AGENT_ALLOW.join(", ")));
+                return;
+            }
+            elog(st, &format!("AGEN menjalankan: {}", trimmed));
+            let out = run_timeout(trimmed, &st.home.to_string_lossy(), 60);
+            json(stream, 200, format!("{{\"ok\":true,\"out\":\"{}\"}}", jesc(&out)));
+        }
+        ("POST", "/api/agent/apps/action") => {
+            if !need_write(stream) { return; }
+            let name = f.get("name").cloned().unwrap_or_default();
+            let action = f.get("action").cloned().unwrap_or_default();
+            let app = st.apps.lock().unwrap().iter().find(|a| a.name == name).map(|a| (a.command.clone(), a.cwd.clone()));
+            match app {
+                None => err(stream, 404, "Aplikasi tidak ada"),
+                Some((cmd, cwd)) => {
+                    let key = format!("app:{}", name);
+                    let r = match action.as_str() {
+                        "start" => start_proc(st, &key, &cmd, &cwd),
+                        "stop" => stop_proc(st, &key),
+                        "restart" => { let _ = stop_proc(st, &key); start_proc(st, &key, &cmd, &cwd) }
+                        _ => Err("Aksi tidak dikenal".into()),
+                    };
+                    elog(st, &format!("AGEN {} aplikasi {}: {}", action, name, if r.is_ok() {"berhasil"} else {"gagal"}));
+                    match r { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e) }
+                }
+            }
+        }
+        ("POST", "/api/agent/backup") => {
+            if !need_write(stream) { return; }
+            elog(st, "AGEN meminta backup sekarang");
+            match do_backup(st) {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        _ => err(stream, 404, "Endpoint agen tidak dikenal"),
+    }
+}
+
+// ---------- Auth ----------
+fn hash_pass(salt: &str, pass: &str, iter: u32) -> String {
+    let mut h = sha256(format!("{}:{}", salt, pass).as_bytes());
+    for _ in 1..iter { h = sha256(&h); }
+    hex(&h)
+}
+fn make_pass_hash(pass: &str) -> String {
+    let salt = &rand_token()[..16];
+    format!("{}:100000:{}", salt, hash_pass(salt, pass, 100000))
+}
+fn check_pass(st: &State, pass: &str) -> bool {
+    let parts: Vec<&str> = st.pass_hash.split(':').collect();
+    let (salt, iter, hash) = match parts.len() {
+        3 => (parts[0], parts[1].parse().unwrap_or(1), parts[2]),
+        2 => (parts[0], 1, parts[1]),
+        _ => return false,
+    };
+    let calc = hash_pass(salt, pass, iter);
+    // perbandingan konstan sederhana
+    calc.len() == hash.len() && calc.bytes().zip(hash.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+}
+fn session_token(req: &Req) -> Option<String> {
+    let cookie = req.headers.get("cookie")?;
+    for part in cookie.split(';') {
+        let part = part.trim();
+        if let Some(v) = part.strip_prefix("panel_session=") { return Some(v.to_string()); }
+    }
+    None
+}
+fn authed(st: &Arc<State>, req: &Req) -> Option<String> {
+    let tok = session_token(req)?;
+    let mut s = st.sessions.lock().unwrap();
+    match s.get(&tok) {
+        Some((exp, _)) if *exp > Instant::now() => Some(tok),
+        _ => { s.remove(&tok); None }
+    }
+}
+
+fn is_secret(st: &Arc<State>, p: &str) -> bool {
+    let canon = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+    canon == st.home.join("password.hash") || canon == st.home.join("telegram.conf")
+        || p.ends_with("password.hash") || p.ends_with("telegram.conf")
+}
+// ---------- API ----------
+fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
+    let path = req.path.as_str();
+    if path == "/api/login" && req.method == "POST" {
+        // rate-limit: 5x gagal -> kunci IP 5 menit
+        {
+            let fails = st.login_fails.lock().unwrap();
+            if let Some((n, until)) = fails.get(&req.ip) {
+                if *n >= 5 && *until > Instant::now() {
+                    err(stream, 401, "Terlalu banyak gagal login. Coba lagi dalam beberapa menit.");
+                    return;
+                }
+            }
+        }
+        let f = form(&req.body);
+        let pass = f.get("password").cloned().unwrap_or_default();
+        if check_pass(st, &pass) {
+            st.login_fails.lock().unwrap().remove(&req.ip);
+            elog(st, &format!("login berhasil dari {}", req.ip));
+            let tok = rand_token();
+            st.sessions.lock().unwrap().insert(tok.clone(), (Instant::now() + Duration::from_secs(7 * 24 * 3600), "/root".into()));
+            let secure = if req.headers.get("x-forwarded-proto").map(|v| v.as_str()) == Some("https") { "; Secure" } else { "" };
+            respond(stream, 200, "application/json", b"{\"ok\":true}",
+                &format!("Set-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{}\r\n", tok, secure));
+        } else {
+            let n = {
+                let mut fails = st.login_fails.lock().unwrap();
+                let e = fails.entry(req.ip.clone()).or_insert((0, Instant::now()));
+                e.0 += 1;
+                if e.0 >= 5 { e.1 = Instant::now() + Duration::from_secs(300); }
+                e.0
+            };
+            elog(st, &format!("PERINGATAN login gagal dari {} (ke-{})", req.ip, n));
+            std::thread::sleep(Duration::from_millis(800 + (n as u64) * 200));
+            err(stream, 401, "Password salah");
+        }
+        return;
+    }
+    let tok = match authed(st, req) { Some(t) => t, None => { err(stream, 401, "Belum login"); return; } };
+    let q = query(&req.qs);
+    let f = form(&req.body);
+    match (req.method.as_str(), path) {
+        ("POST", "/api/logout") => {
+            st.sessions.lock().unwrap().remove(&tok);
+            respond(stream, 200, "application/json", b"{\"ok\":true}", "Set-Cookie: panel_session=; Path=/; Max-Age=0\r\n");
+        }
+        ("GET", "/api/status") => {
+            let (mt, ma) = mem_info();
+            let (dt, da) = disk_info(&st.home);
+            let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
+            let up = fs::read_to_string("/proc/uptime").unwrap_or_default()
+                .split_whitespace().next().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) as u64;
+            json(stream, 200, format!("{{\"ok\":true,\"cpu\":{:.1},\"mem_total\":{},\"mem_used\":{},\"disk_total\":{},\"disk_used\":{},\"host\":\"{}\",\"uptime\":{},\"cores\":{}}}",
+                cpu_pct(), mt, mt.saturating_sub(ma), dt, dt.saturating_sub(da), jesc(&host), up,
+                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)));
+        }
+        // ---- File manager ----
+        ("GET", "/api/files") => {
+            let dir = q.get("path").cloned().unwrap_or_else(|| "/root".into());
+            match fs::read_dir(&dir) {
+                Ok(rd) => {
+                    let mut items: Vec<String> = Vec::new();
+                    let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+                    entries.sort_by_key(|e| (!e.path().is_dir(), e.file_name().to_string_lossy().to_lowercase()));
+                    for e in entries {
+                        let md = e.metadata().ok();
+                        items.push(format!("{{\"name\":\"{}\",\"dir\":{},\"size\":{},\"mtime\":{}}}",
+                            jesc(&e.file_name().to_string_lossy()),
+                            e.path().is_dir(),
+                            md.as_ref().map(|m| m.len()).unwrap_or(0),
+                            md.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0)));
+                    }
+                    json(stream, 200, format!("{{\"ok\":true,\"path\":\"{}\",\"items\":[{}]}}", jesc(&dir), items.join(",")));
+                }
+                Err(e) => err(stream, 400, &format!("Tidak bisa buka folder: {}", e)),
+            }
+        }
+        ("GET", "/api/file") => {
+            let p = q.get("path").cloned().unwrap_or_default();
+            if is_secret(st, &p) { err(stream, 400, "File rahasia panel tidak bisa diakses dari file manager"); return; }
+
+            match fs::read(&p) {
+                Ok(data) => {
+                    if data.len() > 2_000_000 { err(stream, 400, "File terlalu besar untuk diedit (>2MB), unduh saja"); }
+                    else if data.contains(&0) { err(stream, 400, "File biner, tidak bisa diedit sebagai teks"); }
+                    else { respond(stream, 200, "text/plain; charset=utf-8", &data, ""); }
+                }
+                Err(e) => err(stream, 400, &e.to_string()),
+            }
+        }
+        ("POST", "/api/file") => { // simpan (body = isi file mentah)
+            let p = q.get("path").cloned().unwrap_or_default();
+            if p.is_empty() { err(stream, 400, "Path kosong"); return; }
+            if let Some(parent) = Path::new(&p).parent() { let _ = fs::create_dir_all(parent); }
+            match fs::write(&p, &req.body) {
+                Ok(()) => json(stream, 200, "{\"ok\":true}".into()),
+                Err(e) => err(stream, 400, &e.to_string()),
+            }
+        }
+        ("POST", "/api/upload") => { // body mentah, ?path=folder&name=nama
+            let dir = q.get("path").cloned().unwrap_or_else(|| "/root".into());
+            let name = q.get("name").cloned().unwrap_or_default();
+            let safe = Path::new(&name).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            if safe.is_empty() { err(stream, 400, "Nama file kosong"); return; }
+            let _ = fs::create_dir_all(&dir);
+            match fs::write(Path::new(&dir).join(&safe), &req.body) {
+                Ok(()) => json(stream, 200, format!("{{\"ok\":true,\"name\":\"{}\"}}", jesc(&safe))),
+                Err(e) => err(stream, 400, &e.to_string()),
+            }
+        }
+        ("GET", "/api/download") => {
+            let p = q.get("path").cloned().unwrap_or_default();
+            if is_secret(st, &p) { err(stream, 400, "File rahasia panel tidak bisa diakses dari file manager"); return; }
+
+            match fs::read(&p) {
+                Ok(data) => {
+                    let name = Path::new(&p).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+                    respond(stream, 200, "application/octet-stream", &data,
+                        &format!("Content-Disposition: attachment; filename=\"{}\"\r\n", name.replace('"', "")));
+                }
+                Err(e) => err(stream, 400, &e.to_string()),
+            }
+        }
+        ("POST", "/api/delete") => {
+            let p = f.get("path").cloned().unwrap_or_default();
+            if is_secret(st, &p) { err(stream, 400, "File rahasia panel tidak bisa diakses dari file manager"); return; }
+
+            let r = if Path::new(&p).is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+            match r { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e.to_string()) }
+        }
+        ("POST", "/api/mkdir") => {
+            let p = f.get("path").cloned().unwrap_or_default();
+            match fs::create_dir_all(&p) { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e.to_string()) }
+        }
+        ("POST", "/api/rename") => {
+            let from = f.get("from").cloned().unwrap_or_default();
+            let to = f.get("to").cloned().unwrap_or_default();
+            match fs::rename(&from, &to) { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e.to_string()) }
+        }
+        // ---- Terminal ----
+        ("POST", "/api/term") => {
+            let cmd = f.get("cmd").cloned().unwrap_or_default();
+            let mut cwd = st.sessions.lock().unwrap().get(&tok).map(|v| v.1.clone()).unwrap_or_else(|| "/root".into());
+            if let Some(rest) = cmd.trim().strip_prefix("cd ") {
+                let target = rest.trim().trim_matches('"').trim_matches('\'');
+                let p = if target.starts_with('/') { PathBuf::from(target) } else { Path::new(&cwd).join(target) };
+                match fs::canonicalize(&p) {
+                    Ok(c) if c.is_dir() => {
+                        cwd = c.to_string_lossy().into_owned();
+                        if let Some(v) = st.sessions.lock().unwrap().get_mut(&tok) { v.1 = cwd.clone(); }
+                        json(stream, 200, format!("{{\"ok\":true,\"cwd\":\"{}\",\"out\":\"\"}}", jesc(&cwd)));
+                    }
+                    _ => json(stream, 200, format!("{{\"ok\":true,\"cwd\":\"{}\",\"out\":\"cd: folder tidak ada: {}\"}}", jesc(&cwd), jesc(target))),
+                }
+                return;
+            }
+            let out = run_timeout(&cmd, &cwd, 60);
+            json(stream, 200, format!("{{\"ok\":true,\"cwd\":\"{}\",\"out\":\"{}\"}}", jesc(&cwd), jesc(&out)));
+        }
+        // ---- Installer ----
+        ("GET", "/api/recipes") => {
+            let states = st.install_state.lock().unwrap().clone();
+            let items: Vec<String> = RECIPES.iter().map(|r| format!(
+                "{{\"id\":\"{}\",\"name\":\"{}\",\"note\":\"{}\",\"installed\":{},\"state\":\"{}\"}}",
+                r.id, jesc(r.name), jesc(r.note), which(r.check), states.get(r.id).cloned().unwrap_or_default())).collect();
+            json(stream, 200, format!("{{\"ok\":true,\"items\":[{}]}}", items.join(",")));
+        }
+        ("POST", "/api/install") => {
+            let id = f.get("id").cloned().unwrap_or_default();
+            let recipe = match RECIPES.iter().find(|r| r.id == id) { Some(r) => r, None => { err(stream, 400, "Resep tidak dikenal"); return; } };
+            {
+                let mut s = st.install_state.lock().unwrap();
+                if s.get(&id).map(|v| v.as_str()) == Some("running") { err(stream, 400, "Sedang dipasang"); return; }
+                s.insert(id.clone(), "running".into());
+            }
+            let st2 = st.clone();
+            let (rid, cmd) = (id.clone(), recipe.install.to_string());
+            std::thread::spawn(move || {
+                let logdir = st2.home.join("logs");
+                let _ = fs::create_dir_all(&logdir);
+                let logpath = logdir.join(format!("install-{}.log", rid));
+                let _ = fs::write(&logpath, format!("=== pasang {} ===\n$ {}\n", rid, cmd));
+                let log = OpenOptions::new().append(true).open(&logpath).ok();
+                let status = log.and_then(|l| {
+                    let l2 = l.try_clone().ok()?;
+                    Command::new("sh").arg("-c").arg(&cmd)
+                        .env("DEBIAN_FRONTEND", "noninteractive")
+                        .stdin(Stdio::null()).stdout(Stdio::from(l)).stderr(Stdio::from(l2))
+                        .status().ok()
+                });
+                let ok = status.map(|s| s.success()).unwrap_or(false);
+                if let Ok(mut l) = OpenOptions::new().append(true).open(&logpath) {
+                    let _ = writeln!(l, "\n=== {} ===", if ok { "SELESAI" } else { "GAGAL" });
+                }
+                st2.install_state.lock().unwrap().insert(rid, if ok { "done".into() } else { "error".into() });
+            });
+            json(stream, 200, "{\"ok\":true}".into());
+        }
+        ("GET", "/api/install-log") => {
+            let id = q.get("id").cloned().unwrap_or_default();
+            let state = st.install_state.lock().unwrap().get(&id).cloned().unwrap_or_default();
+            let log = tail_log(st, &format!("install-{}", id), 200);
+            json(stream, 200, format!("{{\"ok\":true,\"state\":\"{}\",\"log\":\"{}\"}}", state, jesc(&log)));
+        }
+        // ---- Situs ----
+        ("GET", "/api/sites") => {
+            let sites = st.sites.lock().unwrap();
+            let items: Vec<String> = sites.iter().map(|s| format!(
+                "{{\"name\":\"{}\",\"folder\":\"{}\",\"kind\":\"{}\",\"port\":{},\"domain\":\"{}\",\"running\":{}}}",
+                jesc(&s.name), jesc(&s.folder), s.kind, s.port, jesc(&s.domain),
+                s.kind == "php" && proc_running(st, &format!("php:{}", s.name)))).collect();
+            json(stream, 200, format!("{{\"ok\":true,\"items\":[{}]}}", items.join(",")));
+        }
+        ("POST", "/api/sites") => {
+            let name = f.get("name").cloned().unwrap_or_default().trim().to_lowercase()
+                .chars().filter(|c| c.is_alphanumeric() || *c == '-').collect::<String>();
+            let kind = f.get("kind").cloned().unwrap_or_else(|| "static".into());
+            let domain = f.get("domain").cloned().unwrap_or_default().trim().to_lowercase();
+            if name.is_empty() { err(stream, 400, "Nama situs kosong"); return; }
+            let folder = f.get("folder").cloned().filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| st.home.join("sites").join(&name).to_string_lossy().into_owned());
+            let port: u16 = f.get("port").and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+                let used: Vec<u16> = st.sites.lock().unwrap().iter().map(|s| s.port).collect();
+                (8100..8200).find(|p| !used.contains(p)).unwrap_or(8199)
+            });
+            let _ = fs::create_dir_all(&folder);
+            // file contoh kalau folder kosong
+            let idx_html = Path::new(&folder).join("index.html");
+            let idx_php = Path::new(&folder).join("index.php");
+            if !idx_html.exists() && !idx_php.exists() {
+                if kind == "php" {
+                    let _ = fs::write(&idx_php, format!("<?php echo \"<h1>Situs {} jalan!</h1><p>PHP \".PHP_VERSION.\"</p>\"; ?>\n", name));
+                } else if kind == "static" {
+                    let _ = fs::write(&idx_html, format!("<h1>Situs {} jalan!</h1>\n", name));
+                }
+            }
+            {
+                let mut sites = st.sites.lock().unwrap();
+                sites.retain(|s| s.name != name);
+                sites.push(Site { name: name.clone(), folder, kind, port, domain });
+            }
+            st.save_sites();
+            json(stream, 200, format!("{{\"ok\":true,\"name\":\"{}\",\"port\":{}}}", jesc(&name), port));
+        }
+        ("POST", "/api/sites/delete") => {
+            let name = f.get("name").cloned().unwrap_or_default();
+            let _ = stop_proc(st, &format!("php:{}", name));
+            st.sites.lock().unwrap().retain(|s| s.name != name);
+            st.save_sites();
+            json(stream, 200, "{\"ok\":true}".into());
+        }
+        ("POST", "/api/sites/action") => {
+            let name = f.get("name").cloned().unwrap_or_default();
+            let action = f.get("action").cloned().unwrap_or_default();
+            let site = st.sites.lock().unwrap().iter().find(|s| s.name == name)
+                .map(|s| Site { name: s.name.clone(), folder: s.folder.clone(), kind: s.kind.clone(), port: s.port, domain: s.domain.clone() });
+            match site {
+                None => err(stream, 404, "Situs tidak ada"),
+                Some(s) => {
+                    let r = match action.as_str() {
+                        "start" => ensure_php(st, &s),
+                        "stop" => stop_proc(st, &format!("php:{}", name)),
+                        "restart" => { let _ = stop_proc(st, &format!("php:{}", name)); ensure_php(st, &s) }
+                        _ => Err("Aksi tidak dikenal".into()),
+                    };
+                    match r { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e) }
+                }
+            }
+        }
+        ("GET", "/api/sites/log") => {
+            let name = q.get("name").cloned().unwrap_or_default();
+            json(stream, 200, format!("{{\"ok\":true,\"log\":\"{}\"}}", jesc(&tail_log(st, &format!("php:{}", name), 200))));
+        }
+        // ---- Aplikasi / proses ----
+        ("GET", "/api/apps") => {
+            let apps = st.apps.lock().unwrap();
+            let items: Vec<String> = apps.iter().map(|a| format!(
+                "{{\"name\":\"{}\",\"command\":\"{}\",\"cwd\":\"{}\",\"running\":{}}}",
+                jesc(&a.name), jesc(&a.command), jesc(&a.cwd), proc_running(st, &format!("app:{}", a.name)))).collect();
+            json(stream, 200, format!("{{\"ok\":true,\"items\":[{}]}}", items.join(",")));
+        }
+        ("POST", "/api/apps") => {
+            let name = f.get("name").cloned().unwrap_or_default().trim().to_string();
+            let command = f.get("command").cloned().unwrap_or_default();
+            let cwd = f.get("cwd").cloned().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "/root".into());
+            if name.is_empty() || command.trim().is_empty() { err(stream, 400, "Nama & perintah wajib diisi"); return; }
+            {
+                let mut apps = st.apps.lock().unwrap();
+                apps.retain(|a| a.name != name);
+                apps.push(App { name, command, cwd });
+            }
+            st.save_apps();
+            json(stream, 200, "{\"ok\":true}".into());
+        }
+        ("POST", "/api/apps/delete") => {
+            let name = f.get("name").cloned().unwrap_or_default();
+            let _ = stop_proc(st, &format!("app:{}", name));
+            st.apps.lock().unwrap().retain(|a| a.name != name);
+            st.save_apps();
+            json(stream, 200, "{\"ok\":true}".into());
+        }
+        ("POST", "/api/apps/action") => {
+            let name = f.get("name").cloned().unwrap_or_default();
+            let action = f.get("action").cloned().unwrap_or_default();
+            let app = st.apps.lock().unwrap().iter().find(|a| a.name == name)
+                .map(|a| (a.command.clone(), a.cwd.clone()));
+            match app {
+                None => err(stream, 404, "Aplikasi tidak ada"),
+                Some((cmd, cwd)) => {
+                    let key = format!("app:{}", name);
+                    let r = match action.as_str() {
+                        "start" => start_proc(st, &key, &cmd, &cwd),
+                        "stop" => stop_proc(st, &key),
+                        "restart" => { let _ = stop_proc(st, &key); start_proc(st, &key, &cmd, &cwd) }
+                        _ => Err("Aksi tidak dikenal".into()),
+                    };
+                    match r { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e) }
+                }
+            }
+        }
+        ("GET", "/api/apps/log") => {
+            let name = q.get("name").cloned().unwrap_or_default();
+            json(stream, 200, format!("{{\"ok\":true,\"log\":\"{}\"}}", jesc(&tail_log(st, &format!("app:{}", name), 200))));
+        }
+        ("GET", "/api/logs") => {
+            let t = fs::read_to_string(st.home.join("panel.log")).unwrap_or_default();
+            let ls: Vec<&str> = t.lines().collect();
+            let start = ls.len().saturating_sub(200);
+            json(stream, 200, format!("{{\"ok\":true,\"log\":\"{}\"}}", jesc(&ls[start..].join("\n"))));
+        }
+        ("GET", "/api/warnings") => {
+            let w: Vec<String> = warnings(st).iter().map(|x| format!("\"{}\"", jesc(x))).collect();
+            json(stream, 200, format!("{{\"ok\":true,\"items\":[{}]}}", w.join(",")));
+        }
+        ("GET", "/api/telegram") => {
+            let tg = st.telegram.lock().unwrap().clone();
+            let masked = if tg.token.len() > 8 { format!("{}…{}", &tg.token[..4], &tg.token[tg.token.len()-4..]) } else if tg.token.is_empty() { String::new() } else { "…".into() };
+            json(stream, 200, format!("{{\"ok\":true,\"token_masked\":\"{}\",\"chat_id\":\"{}\",\"interval_hours\":{},\"enabled\":{},\"last_backup\":{},\"last_result\":\"{}\"}}",
+                jesc(&masked), jesc(&tg.chat_id), tg.interval_hours, tg.enabled, tg.last_backup, jesc(&tg.last_result)));
+        }
+        ("POST", "/api/telegram") => {
+            {
+                let mut tg = st.telegram.lock().unwrap();
+                let token = f.get("token").cloned().unwrap_or_default();
+                if !token.trim().is_empty() && !token.contains('…') { tg.token = token.trim().into(); }
+                tg.chat_id = f.get("chat_id").cloned().unwrap_or_default().trim().into();
+                tg.interval_hours = f.get("interval_hours").and_then(|v| v.parse().ok()).unwrap_or(24).max(1);
+                tg.enabled = f.get("enabled").map(|v| v == "1" || v == "true").unwrap_or(false);
+            }
+            tg_save(st);
+            elog(st, "pengaturan backup Telegram disimpan");
+            json(stream, 200, "{\"ok\":true}".into());
+        }
+        ("POST", "/api/telegram/test") => {
+            let tg = st.telegram.lock().unwrap().clone();
+            let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
+            let args = vec!["-d".into(), format!("chat_id={}", tg.chat_id),
+                "--data-urlencode".into(), format!("text=Tes dari Panel Server {}: sambungan Telegram jalan.", host)];
+            match tg_api(&tg, "sendMessage", &args) {
+                Ok(_) => { elog(st, "tes Telegram berhasil"); json(stream, 200, "{\"ok\":true,\"msg\":\"Pesan tes terkirim\"}".into()); }
+                Err(e) => { elog(st, &format!("PERINGATAN tes Telegram gagal: {}", e)); err(stream, 400, &e); }
+            }
+        }
+        ("POST", "/api/telegram/backup") => {
+            match do_backup(st) {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("GET", "/api/agent-settings") => {
+            let a = st.agent.lock().unwrap().clone();
+            json(stream, 200, format!("{{\"ok\":true,\"mode\":\"{}\",\"has_token\":{}}}", a.mode, !a.token_hash.is_empty()));
+        }
+        ("POST", "/api/agent-settings") => {
+            let mode = f.get("mode").cloned().unwrap_or_else(|| "off".into());
+            if !["off", "read", "write"].contains(&mode.as_str()) { err(stream, 400, "Mode tidak dikenal"); return; }
+            st.agent.lock().unwrap().mode = mode.clone();
+            agent_save(st);
+            elog(st, &format!("izin agen diubah ke: {}", mode));
+            json(stream, 200, "{\"ok\":true}".into());
+        }
+        ("POST", "/api/agent-token") => {
+            let token = format!("hzn_{}", rand_token());
+            st.agent.lock().unwrap().token_hash = hex(&sha256(token.as_bytes()));
+            agent_save(st);
+            elog(st, "token agen baru dibuat (token lama tidak berlaku)");
+            json(stream, 200, format!("{{\"ok\":true,\"token\":\"{}\"}}", token));
+        }
+        ("POST", "/api/agent-token/revoke") => {
+            st.agent.lock().unwrap().token_hash = String::new();
+            agent_save(st);
+            elog(st, "token agen dicabut");
+            json(stream, 200, "{\"ok\":true}".into());
+        }
+        _ => err(stream, 404, "Endpoint tidak dikenal"),
+    }
+}
+fn run_timeout(cmd: &str, cwd: &str, secs: u64) -> String {
+    let mut child = match Command::new("sh").arg("-c").arg(cmd)
+        .current_dir(cwd).stdin(Stdio::null())
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        Ok(c) => c, Err(e) => return format!("gagal jalan: {}", e),
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if start.elapsed() > Duration::from_secs(secs) {
+                    let pid = child.id();
+                    let _ = Command::new("sh").arg("-c").arg(format!("pkill -KILL -P {} 2>/dev/null; kill -KILL {}", pid, pid)).status();
+                    let _ = child.wait();
+                    return format!("[perintah dihentikan, lebih dari {} detik. Untuk proses lama pakai menu Aplikasi]", secs);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return format!("error: {}", e),
+        }
+    }
+    match child.wait_with_output() {
+        Ok(o) => {
+            let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+            let e = String::from_utf8_lossy(&o.stderr).into_owned();
+            if !e.is_empty() { if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); } s.push_str(&e); }
+            if s.len() > 200_000 { s.truncate(200_000); s.push_str("\n[output dipotong]"); }
+            s
+        }
+        Err(e) => format!("error: {}", e),
+    }
+}
+
+// ---------- Routing & main ----------
+const UI: &str = include_str!("ui.html");
+fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
+    // situs lewat domain (Host header)
+    let host = req.headers.get("host").cloned().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or("").to_lowercase();
+    if !host.is_empty() && !req.path.starts_with("/api/") && req.path != "/" || (!host.is_empty() && req.path == "/") {
+        let site = st.sites.lock().unwrap().iter().find(|s| !s.domain.is_empty() && s.domain == host)
+            .map(|s| Site { name: s.name.clone(), folder: s.folder.clone(), kind: s.kind.clone(), port: s.port, domain: s.domain.clone() });
+        if let Some(s) = site {
+            // path panel tetap bisa diakses lewat /panel
+            if req.path != "/panel" && !req.path.starts_with("/api/") && !req.path.starts_with("/s/") {
+                serve_site(st, stream, req, &s, &req.path);
+                return;
+            }
+        }
+    }
+    if req.path.starts_with("/api/agent/") { handle_agent(st, stream, req); return; }
+    if req.path.starts_with("/api/") { handle_api(st, stream, req); return; }
+    if let Some(rest) = req.path.strip_prefix("/s/") {
+        let (name, rel) = match rest.split_once('/') {
+            Some((n, r)) => (n.to_string(), format!("/{}", r)),
+            None => (rest.to_string(), "/".to_string()),
+        };
+        let site = st.sites.lock().unwrap().iter().find(|s| s.name == name)
+            .map(|s| Site { name: s.name.clone(), folder: s.folder.clone(), kind: s.kind.clone(), port: s.port, domain: s.domain.clone() });
+        match site {
+            Some(s) => serve_site(st, stream, req, &s, &rel),
+            None => respond(stream, 404, "text/html; charset=utf-8", b"<h1>Situs tidak ada</h1>", ""),
+        }
+        return;
+    }
+    if req.path == "/" || req.path == "/panel" {
+        respond(stream, 200, "text/html; charset=utf-8", UI.as_bytes(), "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:\r\n");
+        return;
+    }
+    respond(stream, 404, "text/html; charset=utf-8", b"<h1>404</h1>", "");
+}
+fn main() {
+    let home = std::env::var("PANEL_HOME").map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/root/panel-data"));
+    let _ = fs::create_dir_all(home.join("sites"));
+    let _ = fs::create_dir_all(home.join("logs"));
+    let port: u16 = std::env::var("PANEL_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(7681);
+    // password: env PANEL_PASSWORD -> simpan hash; kalau belum ada & tidak ada env, buat acak dan cetak
+    let passfile = home.join("password.hash");
+    let pass_hash = if let Ok(p) = std::env::var("PANEL_PASSWORD") {
+        if !p.is_empty() {
+            let h = make_pass_hash(&p);
+            let _ = fs::write(&passfile, &h);
+            h
+        } else { fs::read_to_string(&passfile).unwrap_or_default().trim().to_string() }
+    } else {
+        fs::read_to_string(&passfile).unwrap_or_default().trim().to_string()
+    };
+    let pass_hash = if pass_hash.contains(':') { pass_hash } else {
+        let p = &rand_token()[..12];
+        println!("==================================================");
+        println!("Password panel dibuat acak: {}", p);
+        println!("Simpan baik-baik. Ganti lewat PANEL_PASSWORD=... saat menjalankan.");
+        println!("==================================================");
+        let h = make_pass_hash(p);
+        let _ = fs::write(&passfile, &h);
+        h
+    };
+    let load_sites = |home: &Path| -> Vec<Site> {
+        fs::read_to_string(home.join("sites.tsv")).unwrap_or_default().lines()
+            .filter_map(|l| {
+                let v: Vec<&str> = l.split('\t').collect();
+                if v.len() >= 4 { Some(Site { name: v[0].into(), folder: v[1].into(), kind: v[2].into(),
+                    port: v[3].parse().unwrap_or(8100), domain: v.get(4).copied().unwrap_or("").into() }) } else { None }
+            }).collect()
+    };
+    let load_apps = |home: &Path| -> Vec<App> {
+        fs::read_to_string(home.join("apps.tsv")).unwrap_or_default().lines()
+            .filter_map(|l| {
+                let v: Vec<&str> = l.split('\t').collect();
+                if v.len() >= 3 { Some(App { name: v[0].into(), command: v[1].into(), cwd: v[2].into() }) } else { None }
+            }).collect()
+    };
+    let st = Arc::new(State {
+        sites: Mutex::new(load_sites(&home)),
+        apps: Mutex::new(load_apps(&home)),
+        home, pass_hash,
+        sessions: Mutex::new(HashMap::new()),
+        procs: Mutex::new(HashMap::new()),
+        install_state: Mutex::new(HashMap::new()),
+        login_fails: Mutex::new(HashMap::new()),
+        telegram: Mutex::new(Telegram::default()),
+        agent: Mutex::new(Agent::default()),
+    });
+    agent_load(&st);
+    tg_load(&st);
+    { let st3 = st.clone(); std::thread::spawn(move || backup_scheduler(st3)); }
+    elog(&st, &format!("panel mulai di port {}", port));
+    let listener = TcpListener::bind(("0.0.0.0", port)).expect("gagal bind port panel");
+    println!("Panel Server jalan di http://0.0.0.0:{} (data: {})", port, st.home.display());
+    for stream in listener.incoming() {
+        if let Ok(mut s) = stream {
+            let st2 = st.clone();
+            std::thread::spawn(move || {
+                if let Some(req) = read_req(&mut s) { handle(&st2, &mut s, &req); }
+            });
+        }
+    }
+}
