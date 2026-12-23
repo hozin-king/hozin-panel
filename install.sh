@@ -1,45 +1,100 @@
 #!/bin/sh
-# Hozin Panel — install satu perintah untuk sandbox Ubuntu (root, tanpa systemd/Docker).
-# Pakai: curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/install.sh | sh
-# Opsi: PANEL_PASSWORD=rahasia PANEL_PORT=7681 sh install.sh
+# Hozin Panel — install / update satu perintah untuk sandbox Ubuntu (root, tanpa systemd/Docker).
+#
+# Install biasa (password dibuat acak, ditampilkan sekali):
+#   curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/install.sh | sh
+#
+# Install dengan password pilihan sendiri:
+#   curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/install.sh | PANEL_PASSWORD='passwordku' sh
+#
+# Catatan password:
+# - PANEL_PASSWORD hanya dipakai saat pertama kali install (belum ada password).
+# - Install ulang / update TIDAK menimpa password lama, walau PANEL_PASSWORD diisi.
+# - Paksa ganti password: tambahkan PANEL_PASSWORD_FORCE=1
+#     curl -fsSL .../install.sh | PANEL_PASSWORD='passwordbaru' PANEL_PASSWORD_FORCE=1 sh
+#
+# Opsi lain: PANEL_PORT=7681  PANEL_DIR=/root/hozin-panel
 set -e
 REPO="${PANEL_REPO:-hozin-king/hozin-panel}"
 PORT="${PANEL_PORT:-7681}"
 DIR="${PANEL_DIR:-/root/hozin-panel}"
 mkdir -p "$DIR/panel-data"
-echo "== Hozin Panel: unduh binary =="
+echo "== Hozin Panel: unduh binary terbaru =="
 if [ -n "$PANEL_BINARY_URL" ]; then
   URL="$PANEL_BINARY_URL"
 else
   URL="https://github.com/$REPO/releases/latest/download/hozin-panel-linux-x86_64"
 fi
-curl -fsSL -o "$DIR/hozin-panel" "$URL"
-chmod +x "$DIR/hozin-panel"
+curl -fsSL -o "$DIR/hozin-panel.new" "$URL"
+# verifikasi checksum SHA-256 dari aset rilis (kalau tersedia)
+if curl -fsSL -o "$DIR/hozin-panel.sha256" "$URL.sha256" 2>/dev/null; then
+  EXPECTED="$(awk '{print $1}' "$DIR/hozin-panel.sha256")"
+  ACTUAL="$(sha256sum "$DIR/hozin-panel.new" | awk '{print $1}')"
+  if [ "$EXPECTED" != "$ACTUAL" ]; then
+    echo "Checksum tidak cocok! Binary dibuang, panel lama tidak diubah."
+    rm -f "$DIR/hozin-panel.new" "$DIR/hozin-panel.sha256"
+    exit 1
+  fi
+  echo "Checksum SHA-256 cocok."
+else
+  echo "Peringatan: aset checksum tidak ditemukan, lanjut tanpa verifikasi."
+fi
+chmod +x "$DIR/hozin-panel.new"
 # curl & tar dipakai backup Telegram; pasang kalau belum ada
 command -v curl >/dev/null 2>&1 || { apt-get update && apt-get install -y curl; }
 command -v tar  >/dev/null 2>&1 || { apt-get update && apt-get install -y tar; }
+# backup binary lama untuk rollback
+[ -f "$DIR/hozin-panel" ] && cp -f "$DIR/hozin-panel" "$DIR/hozin-panel.bak"
 # hentikan ttyd lama & panel lama supaya port bebas (tunnel yang sudah ada tetap menunjuk port ini)
 pkill -x ttyd 2>/dev/null || true
 pkill -x hozin-panel 2>/dev/null || true
 sleep 1
-if [ -z "$PANEL_PASSWORD" ] && [ ! -f "$DIR/panel-data/password.hash" ]; then
+mv -f "$DIR/hozin-panel.new" "$DIR/hozin-panel"
+# --- password ---
+if [ -f "$DIR/panel-data/password.hash" ] && [ "$PANEL_PASSWORD_FORCE" != "1" ]; then
+  echo "Password lama dipertahankan (install ulang tidak menimpanya)."
+  PANEL_PASSWORD=""
+elif [ -n "$PANEL_PASSWORD" ]; then
+  echo "Memakai password pilihan kamu."
+else
   PANEL_PASSWORD="$(head -c 9 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   echo "=================================================="
   echo "Password panel kamu: $PANEL_PASSWORD"
   echo "Simpan baik-baik, hanya ditampilkan sekali ini."
+  echo "Mau password sendiri? Ulangi dengan:"
+  echo "  curl -fsSL https://raw.githubusercontent.com/$REPO/main/install.sh | PANEL_PASSWORD='passwordku' PANEL_PASSWORD_FORCE=1 sh"
   echo "=================================================="
 fi
+start_panel() {
+  cd "$DIR"
+  PANEL_HOME="$DIR/panel-data" PANEL_PORT="$PORT" \
+  PANEL_PASSWORD="$PANEL_PASSWORD" PANEL_PASSWORD_FORCE="$PANEL_PASSWORD_FORCE" \
+    nohup ./hozin-panel >> "$DIR/panel.log" 2>&1 &
+}
 echo "== Jalankan panel di port $PORT =="
-cd "$DIR"
-PANEL_HOME="$DIR/panel-data" PANEL_PORT="$PORT" PANEL_PASSWORD="$PANEL_PASSWORD" \
-  nohup ./hozin-panel > "$DIR/panel.log" 2>&1 &
-sleep 2
-if curl -s -o /dev/null "http://127.0.0.1:$PORT/"; then
+start_panel
+i=0; OK=0
+while [ $i -lt 15 ]; do
+  sleep 1
+  if curl -s -o /dev/null "http://127.0.0.1:$PORT/"; then OK=1; break; fi
+  i=$((i+1))
+done
+if [ "$OK" = 1 ]; then
   echo "Panel jalan di port $PORT."
   echo "Buka lewat alamat tunnel kamu yang sudah ada (port $PORT), lalu login."
   echo "Log: $DIR/panel.log"
 else
-  echo "Panel belum merespons, cek log: $DIR/panel.log"
+  echo "Panel baru gagal jalan, rollback ke binary lama..."
+  pkill -x hozin-panel 2>/dev/null || true
+  sleep 1
+  if [ -f "$DIR/hozin-panel.bak" ]; then
+    mv -f "$DIR/hozin-panel.bak" "$DIR/hozin-panel"
+    chmod +x "$DIR/hozin-panel"
+    PANEL_PASSWORD="" start_panel
+    sleep 2
+    curl -s -o /dev/null "http://127.0.0.1:$PORT/" && echo "Rollback berhasil, panel versi lama jalan lagi."
+  fi
+  echo "Cek log: $DIR/panel.log"
   tail -20 "$DIR/panel.log" || true
   exit 1
 fi

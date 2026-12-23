@@ -30,6 +30,10 @@ UI bahasa Indonesia.
   tiap N jam, arsip folder situs + config dikirim ke Telegram.
   Ada tombol tes kirim dan backup sekarang.
 - Header keamanan (CSP, nosniff, frame, referrer), path traversal ditolak.
+- **Update otomatis** — panel mengecek rilis terbaru di GitHub tiap 6 jam,
+  menampilkan pemberitahuan di Beranda + menu **Sistem**, dan tombol
+  **Update sekarang**: unduh binary baru, verifikasi checksum SHA-256,
+  backup binary lama, restart sendiri, rollback otomatis bila gagal jalan.
 - **API agen untuk Stella** — token khusus (disimpan hash, tampil sekali,
   bisa dicabut) + saklar izin di panel: mati total / baca saja / boleh ubah.
   Endpoint terbatas: status, log, file di folder panel, perintah dari daftar
@@ -44,16 +48,46 @@ Di server/sandbox kamu (sebagai root):
 curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/install.sh | sh
 ```
 
-Script mengunduh binary dari GitHub Releases, membuat password awal
-(ditampilkan sekali), menghentikan ttyd lama, dan menjalankan panel di
-port **7681** — jadi tunnel yang sudah menunjuk port itu langsung bisa
-dipakai membuka panel.
+Script mengunduh binary dari GitHub Releases (checksum SHA-256 diverifikasi),
+membuat password awal (ditampilkan sekali), menghentikan ttyd lama, dan
+menjalankan panel di port **7681** — jadi tunnel yang sudah menunjuk port
+itu langsung bisa dipakai membuka panel.
 
-Opsi:
+### Password pilihan sendiri
 
 ```sh
-PANEL_PASSWORD=passwordku PANEL_PORT=7681 sh install.sh
+curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/install.sh | PANEL_PASSWORD='passwordku' sh
 ```
+
+- `PANEL_PASSWORD` hanya dipakai saat **pertama kali** install.
+- Install ulang / update **tidak menimpa** password lama, walau
+  `PANEL_PASSWORD` diisi lagi.
+- Paksa ganti password:
+
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/install.sh | PANEL_PASSWORD='passwordbaru' PANEL_PASSWORD_FORCE=1 sh
+  ```
+
+Opsi lain: `PANEL_PORT=7681`, `PANEL_DIR=/root/hozin-panel`.
+
+## Update (patch / bug / keamanan)
+
+Tiga cara, semuanya memverifikasi checksum SHA-256, membackup binary lama,
+dan rollback otomatis bila binary baru gagal jalan. Password, situs, dan
+pengaturan tidak berubah.
+
+1. **Dari panel** — pemberitahuan muncul di Beranda; buka menu **Sistem** →
+   **Cek update** → **Update sekarang**. Panel restart sendiri sebentar.
+2. **Manual satu baris** dari terminal/SSH:
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/update.sh | sh
+   ```
+
+3. **Install ulang** dengan perintah install di atas (password lama tetap).
+
+Cek versi: `./hozin-panel --version` · cek update saja:
+`PANEL_HOME=/root/hozin-panel/panel-data ./hozin-panel --check-update`
 
 ## Jalankan manual
 
@@ -62,7 +96,8 @@ PANEL_HOME=/root/panel-data PANEL_PORT=7681 PANEL_PASSWORD=rahasia ./hozin-panel
 ```
 
 Tanpa `PANEL_PASSWORD` dan belum ada password tersimpan, panel membuat
-password acak dan mencetaknya sekali di log.
+password acak dan mencetaknya sekali di log. Bila password sudah tersimpan,
+`PANEL_PASSWORD` diabaikan kecuali `PANEL_PASSWORD_FORCE=1`.
 
 ## Build dari source
 
