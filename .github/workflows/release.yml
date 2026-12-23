@@ -13,10 +13,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release
         run: cargo build --release
-      - name: Siapkan binary
-        run: cp target/release/hozin-panel hozin-panel-linux-x86_64
+      - name: Siapkan binary + checksum SHA-256
+        run: |
+          cp target/release/hozin-panel hozin-panel-linux-x86_64
+          sha256sum hozin-panel-linux-x86_64 > hozin-panel-linux-x86_64.sha256
+          cat hozin-panel-linux-x86_64.sha256
       - name: Rilis
         uses: softprops/action-gh-release@v2
         with:
-          files: hozin-panel-linux-x86_64
+          files: |
+            hozin-panel-linux-x86_64
+            hozin-panel-linux-x86_64.sha256
           generate_release_notes: true
