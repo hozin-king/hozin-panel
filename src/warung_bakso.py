@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 15  # 15fps: CPU ditekan, gerakan tetap cukup mulus
 OUT_W, OUT_H = 480, 854  # anti-buffering: keluaran kecil, render diskalakan tajam
-STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "15"))
+STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
 def extract_video_id(value):
     """Terima URL watch/youtu.be/live/shorts atau ID polos -> video ID.
@@ -333,7 +333,13 @@ def yt_chat():
                 time.sleep(30); continue
             print(f"Live terdeteksi otomatis dari @{HANDLE}: video {vid}", flush=True)
         try:
-            chat = pytchat.create(video_id=vid)
+            # yt_chat jalan di thread non-utama: pytchat secara default
+            # memasang signal.signal(SIGINT) yang hanya boleh di main
+            # thread -> "signal only works in main thread". Matikan.
+            try:
+                chat = pytchat.create(video_id=vid, interruptable=False)
+            except TypeError:  # pytchat lama tanpa parameter interruptable
+                chat = pytchat.create(video_id=vid)
             print(f"Pembaca live chat jalan untuk video {vid}; nama baru akan disambut.", flush=True)
             while chat.is_alive():
                 for c in chat.get().sync_items():
@@ -1220,7 +1226,8 @@ def cleanup_orphans():
 class AdaptiveBitrate:
     """Bitrate adaptif anti-buffering: speed ffmpeg <0,9x = pengiriman
     tertinggal dari realtime -> turun satu tingkat. Stabil >=0,98x selama
-    6 statistik berturut (60 dtk) -> naik satu tingkat, maksimal 1000k.
+    30 statistik berturut (statistik tiap 2 dtk = 60 dtk) -> naik satu
+    tingkat, maksimal 1000k.
     Perubahan diterapkan dengan restart sesi ffmpeg."""
     LEVELS = [350, 500, 650, 800, 1000]
     def __init__(self, start_kbps=800):
@@ -1245,7 +1252,7 @@ class AdaptiveBitrate:
             return None
         if speed >= 0.98:
             self.stable += 1
-            if (self.idx < len(self.LEVELS) - 1 and self.stable >= 6
+            if (self.idx < len(self.LEVELS) - 1 and self.stable >= 30
                     and now - self.last_change >= 60):
                 self.idx += 1; self.stable = 0; self.last_change = now
                 self.pending_reason = (f"bitrate adaptif naik ke {self.kbps}k "
@@ -1287,7 +1294,12 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=800):
             "-bufsize", f"{max(175, bitrate_kbps // 2)}k", "-threads", "1",
             "-g", str(FPS), "-keyint_min", str(FPS), "-sc_threshold", "0",
             "-x264-params", f"nal-hrd=cbr:force-cfr=1:keyint={FPS}:min-keyint={FPS}",
-            "-stats", "-stats_period", "10",
+            # Statistik lewat -progress pipe:1 (key=value, newline, flush
+            # berkala). Statistik stderr lama (-stats) memakai \r tanpa
+            # newline, jadi iterasi baris Python tidak pernah membacanya
+            # sampai ffmpeg mati -> watchdog mengira stall dan me-restart
+            # tiap 15 detik padahal frame maju speed 1,01x.
+            "-nostats", "-progress", "pipe:1", "-stats_period", "2",
             _fps_mode_opt(), "cfr", "-r", str(FPS),
             # Keluaran audio standar YouTube: AAC 44,1 kHz stereo.
             # Sebelumnya mono 22050 Hz; sebagian pemutar/ingest membisukannya.
@@ -1353,16 +1365,29 @@ class FramePacer:
 
 
 class FfmpegWatchdog:
-    """Deteksi ffmpeg mati/stall dari statistik frame yang maju."""
+    """Deteksi ffmpeg mati/stall dari progress frame yang maju.
+
+    Restart HANYA bila benar-benar tidak ada frame baru > timeout
+    (default 20 dtk) DAN speed terakhir rendah (<0,9x) atau tidak ada
+    blok progress sama sekali selama itu. Speed sehat (>=0,9x) berarti
+    pengiriman realtime; frame yang sesaat tidak terbaca bukan alasan
+    restart. Pengaman terakhir: >60 dtk tanpa frame baru tetap restart
+    walau speed terakhir terlihat sehat (data basi)."""
+    HARD_TIMEOUT = 60
     def __init__(self, timeout=STALL_TIMEOUT):
         self.timeout = timeout
         self.started = time.monotonic()
-        self.last_progress = self.started
+        self.last_progress = self.started   # terakhir frame bertambah
+        self.last_stats_at = self.started   # terakhir blok progress tiba
         self.last_frame = -1
+        self.last_speed = None
         self.stats = {}
     def note_stats(self, stats, now=None):
         now = time.monotonic() if now is None else now
         self.stats = stats
+        self.last_stats_at = now
+        if stats.get("speed") is not None:
+            self.last_speed = stats["speed"]
         frame = stats.get("frame", -1)
         if frame > self.last_frame:
             self.last_frame = frame
@@ -1373,8 +1398,15 @@ class FfmpegWatchdog:
         now = time.monotonic() if now is None else now
         if not proc_alive:
             return "ffmpeg mati"
-        if now - self.last_progress > self.timeout:
-            return f"ffmpeg stall {now - self.last_progress:.0f} detik tanpa frame maju"
+        idle = now - self.last_progress
+        if idle <= self.timeout:
+            return ""
+        speed_low = self.last_speed is None or self.last_speed < 0.9
+        stats_silent = now - self.last_stats_at > self.timeout
+        if speed_low or stats_silent or idle > self.HARD_TIMEOUT:
+            spd = f"{self.last_speed:.2f}x" if self.last_speed is not None else "?"
+            return (f"ffmpeg stall {idle:.0f} detik tanpa frame maju "
+                    f"(speed terakhir {spd})")
         return ""
 
 _STAT_RE = re.compile(r"frame=\s*(\d+).*?fps=\s*([0-9.]+).*?bitrate=\s*([0-9.]+)kbits/s.*?speed=\s*([0-9.]+)x")
@@ -1383,6 +1415,25 @@ def parse_ffmpeg_stats(line):
     if not m: return None
     return {"frame": int(m.group(1)), "fps": float(m.group(2)),
             "bitrate_kbps": float(m.group(3)), "speed": float(m.group(4))}
+
+def parse_progress_block(block):
+    """Blok -progress ffmpeg (dict key=value) -> statistik watchdog.
+    Nilai bisa 'N/A' di awal sesi; yang tidak terbaca jadi None/0."""
+    def _num(key, cast=float):
+        v = str(block.get(key, "")).strip()
+        for suf in ("kbits/s", "x"):
+            if v.endswith(suf):
+                v = v[:-len(suf)]
+        try:
+            return cast(v)
+        except (TypeError, ValueError):
+            return None
+    frame = _num("frame", int)
+    if frame is None:
+        return None
+    return {"frame": frame, "fps": _num("fps") or 0.0,
+            "bitrate_kbps": _num("bitrate") or 0.0,
+            "speed": _num("speed")}
 
 DEMO_SCRIPT = [(0.6, "order", "Budi", "bakso urat satu bang!"), (2.0, "order", "Sari", "es teh dong"),
                (3.4, "like", "Andi", "like"), (4.6, "order", "Rina", "mie ayam ya"),
@@ -1400,34 +1451,77 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     if live:
         print(f"anti-buffering: sesi ffmpeg bitrate {kbps}k restart={restart_count}", flush=True)
     proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps), stdin=subprocess.PIPE,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                             pass_fds=(audio.rfd,))
     watchdog = FfmpegWatchdog()
     pacer = FramePacer(proc.stdin) if live else None
+    _last_stats_print = [0.0]
+    def _on_stats(stats):
+        watchdog.note_stats(stats)
+        # Abaikan statistik awal sesi (startup) untuk adaptif.
+        if (live and adaptive and stats["speed"] is not None
+                and time.monotonic() - watchdog.started > 15):
+            if adaptive.on_stats(stats["speed"]):
+                print(f"anti-buffering: {adaptive.pending_reason}", flush=True)
+        # Progress tiba tiap 2 dtk untuk watchdog; log diringkas 10 dtk.
+        now = time.monotonic()
+        if now - _last_stats_print[0] >= 10:
+            _last_stats_print[0] = now
+            spd = f"{stats['speed']:.2f}" if stats["speed"] is not None else "?"
+            print(f"anti-buffering: frame={stats['frame']} fps={stats['fps']:.0f} "
+                  f"bitrate={stats['bitrate_kbps']:.0f}kbps speed={spd}x "
+                  f"pacer_sent={pacer.sent if pacer else '-'} "
+                  f"duplikat={pacer.duplicated if pacer else '-'} restart={restart_count}",
+                  flush=True)
+    def _ffmpeg_progress():
+        # -progress pipe:1 -> blok key=value diakhiri progress=continue/end,
+        # newline asli dan ter-flush berkala (beda dengan -stats stderr \r).
+        block = {}
+        try:
+            for raw in proc.stdout:
+                line = raw.decode("utf-8", "ignore").strip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                block[k.strip()] = v.strip()
+                if k.strip() == "progress":
+                    stats = parse_progress_block(block)
+                    block = {}
+                    if stats:
+                        _on_stats(stats)
+        except (OSError, ValueError):
+            pass
     def _ffmpeg_log():
-        # stderr ffmpeg ke log panel, stream key disensor. Statistik diringkas
-        # tiap -stats_period 10 detik: frame/fps/bitrate/speed + pacer.
-        for raw in proc.stderr:
-            line = raw.decode("utf-8", "ignore").rstrip()
-            if KEY:
-                line = line.replace(KEY, "***")
-            stats = parse_ffmpeg_stats(line)
-            if stats:
-                watchdog.note_stats(stats)
-                # Abaikan statistik awal sesi (startup) untuk adaptif,
-                # kecuali speed sangat rendah.
-                if live and adaptive and (time.monotonic() - watchdog.started > 15
-                                          or stats["speed"] < 0.5):
-                    if adaptive.on_stats(stats["speed"]):
-                        print(f"anti-buffering: {adaptive.pending_reason}", flush=True)
-                print(f"anti-buffering: frame={stats['frame']} fps={stats['fps']:.0f} "
-                      f"bitrate={stats['bitrate_kbps']:.0f}kbps speed={stats['speed']:.2f}x "
-                      f"pacer_sent={pacer.sent if pacer else '-'} "
-                      f"duplikat={pacer.duplicated if pacer else '-'} restart={restart_count}",
-                      flush=True)
-            elif line and ("error" in line.lower() or "failed" in line.lower()
-                           or "invalid" in line.lower() or "connection" in line.lower()):
-                print("ffmpeg:", line, flush=True)
+        # stderr ffmpeg ke log panel, stream key disensor. Dibaca per chunk
+        # dan dipecah di \r maupun \n: baris statistik lama memakai \r
+        # tanpa newline dan menggantung di iterasi baris biasa.
+        buf = b""
+        try:
+            while True:
+                chunk = proc.stderr.read(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while True:
+                    idx = min([i for i in (buf.find(b"\n"), buf.find(b"\r")) if i >= 0],
+                              default=-1)
+                    if idx < 0:
+                        break
+                    raw, buf = buf[:idx], buf[idx + 1:]
+                    line = raw.decode("utf-8", "ignore").strip()
+                    if not line:
+                        continue
+                    if KEY:
+                        line = line.replace(KEY, "***")
+                    stats = parse_ffmpeg_stats(line)
+                    if stats:
+                        _on_stats(stats)
+                    elif ("error" in line.lower() or "failed" in line.lower()
+                          or "invalid" in line.lower() or "connection" in line.lower()):
+                        print("ffmpeg:", line, flush=True)
+        except (OSError, ValueError):
+            pass
+    threading.Thread(target=_ffmpeg_progress, daemon=True).start()
     threading.Thread(target=_ffmpeg_log, daemon=True).start()
     if pacer:
         threading.Thread(target=pacer.run, daemon=True).start()

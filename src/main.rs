@@ -92,7 +92,7 @@ struct State {
     bakso: Mutex<Bakso>,
 }
 #[derive(Clone, Default)]
-struct UpdateInfo { checked: u64, latest: String, notes: String, url: String, checksum_url: String, available: bool, state: String, error: String, progress: u32, stage: String }
+struct UpdateInfo { checked: u64, latest: String, notes: String, url: String, checksum_url: String, available: bool, state: String, error: String, progress: u32, stage: String, etag: String }
 #[derive(Clone)]
 struct Wp { site: String, db: String, user: String, pass: String,
             db_mode: String, db_host: String, db_port: u16,
@@ -2089,6 +2089,40 @@ fn curl_get(url: &str) -> Result<String, String> {
     if !out.status.success() { return Err(format!("gagal menghubungi GitHub: {}", String::from_utf8_lossy(&out.stderr).trim())); }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
+/// GET bersyarat ETag: Ok((None, etag)) bila 304 Not Modified.
+fn curl_get_etag(url: &str, etag: &str) -> Result<(Option<String>, String), String> {
+    if !which("curl") { return Err("curl belum terpasang (apt install curl)".into()); }
+    let mut args: Vec<String> = ["-sS", "--max-time", "30", "-D", "-",
+        "-H", "Accept: application/vnd.github+json",
+        "-H", &format!("User-Agent: hozin-panel/{}", VERSION)]
+        .iter().map(|s| s.to_string()).collect();
+    if !etag.is_empty() {
+        args.push("-H".into());
+        args.push(format!("If-None-Match: {}", etag));
+    }
+    args.push(url.to_string());
+    let out = Command::new("curl").args(&args).output().map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (head, body) = match text.split_once("\r\n\r\n") {
+        Some((h, b)) => (h.to_string(), b.to_string()),
+        None => (String::new(), text.clone()),
+    };
+    let status: u32 = head.lines().next().unwrap_or("")
+        .split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let new_etag = head.lines()
+        .find(|l| l.to_lowercase().starts_with("etag:"))
+        .map(|l| l[5..].trim().to_string())
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| etag.to_string());
+    if status == 304 {
+        return Ok((None, new_etag));
+    }
+    if status != 200 {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("gagal menghubungi GitHub (HTTP {}): {}", status, msg));
+    }
+    Ok((Some(body), new_etag))
+}
 fn check_update(st: &Arc<State>) -> Result<UpdateInfo, String> {
     {
         let cur = st.update.lock().unwrap().clone();
@@ -2098,7 +2132,20 @@ fn check_update(st: &Arc<State>) -> Result<UpdateInfo, String> {
         let repo = std::env::var("PANEL_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
         format!("https://api.github.com/repos/{}/releases/latest", repo)
     });
-    let body = curl_get(&api)?;
+    // Cek tiap 1 menit: pakai ETag (If-None-Match). Respons 304 tidak
+    // memakan kuota API GitHub (60/jam tanpa token) dan berarti belum
+    // ada rilis baru; info terakhir tetap dipakai.
+    let prev = st.update.lock().unwrap().clone();
+    let (body_opt, etag) = curl_get_etag(&api, &prev.etag)?;
+    let body = match body_opt {
+        Some(b) => b,
+        None => {
+            let mut info = prev.clone();
+            info.checked = now();
+            *st.update.lock().unwrap() = info.clone();
+            return Ok(info);
+        }
+    };
     let tag = json_str_field(&body, "tag_name").ok_or("respons GitHub tidak ada tag_name")?;
     let notes = json_str_field(&body, "body").unwrap_or_default();
     // cari URL aset binary + checksum
@@ -2116,7 +2163,7 @@ fn check_update(st: &Arc<State>) -> Result<UpdateInfo, String> {
     }
     let latest = tag.trim_start_matches('v').to_string();
     let info = UpdateInfo { checked: now(), available: ver_newer(&latest, VERSION),
-        latest, notes, url, checksum_url, state: "idle".into(), error: String::new(), progress: 0, stage: String::new() };
+        latest, notes, url, checksum_url, state: "idle".into(), error: String::new(), progress: 0, stage: String::new(), etag };
     *st.update.lock().unwrap() = info.clone();
     if info.available { elog(st, &format!("update tersedia: v{} (sekarang v{})", info.latest, VERSION)); }
     Ok(info)
@@ -2298,13 +2345,15 @@ fn maybe_auto_update(st: &Arc<State>) {
         Err(e) => elog(st, &format!("cek update gagal: {}", e)),
     }
 }
-/// Cek update otomatis: langsung saat panel start, lalu tiap 10 menit.
+/// Cek update otomatis: langsung saat panel start, lalu tiap 1 menit
+/// (ETag/304 supaya tidak kena batas API GitHub), versi baru langsung
+/// dipasang real-time bila auto-update aktif.
 /// Auto-update default AKTIF (menu Sistem): versi baru langsung diunduh,
 /// diverifikasi SHA-256, dipasang, panel restart, aplikasi auto-start
 /// (termasuk Warung Bakso dengan game terbaru) jalan lagi sendiri.
 fn update_scheduler(st: Arc<State>) {
     let interval: u64 = std::env::var("PANEL_UPDATE_INTERVAL_SECS").ok()
-        .and_then(|v| v.parse().ok()).filter(|v| *v >= 1).unwrap_or(10 * 60);
+        .and_then(|v| v.parse().ok()).filter(|v| *v >= 1).unwrap_or(60);
     loop {
         maybe_auto_update(&st);
         std::thread::sleep(Duration::from_secs(interval));
