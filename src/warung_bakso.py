@@ -1920,10 +1920,17 @@ class Scene:
                 return self._layer_cache[near].copy()
             self._layer_fill_at = now + 0.5
         if True:  # layer langsung 720p: SSAA 1440p bikin lonjakan 125ms = patah
+            # KRITIS kecepatan animasi: frame cache diisi bertahap
+            # (2/detik) tapi diputar 30/detik. Bila dirender dengan t
+            # absolut, animasi di layer (salju, adukan, uap, lampu)
+            # berjalan belasan kali lebih cepat dari waktu nyata.
+            # Render dengan waktu fase siklus lt = idx/30 detik supaya
+            # putaran cache = kecepatan waktu nyata persis.
+            lt = idx * 2.0 / FPS
             img = self.background().copy()
             d = make_draw(img)
             for x, y in TWINKLES:
-                a = int(120 + 110 * math.sin(t * 3 + x))
+                a = int(120 + 110 * math.sin(lt * 3 + x))
                 d.line([(x - 7, y), (x + 7, y)], fill=(255, 250, 220, a), width=2)
                 d.line([(x, y - 7), (x, y + 7)], fill=(255, 250, 220, a), width=2)
             for pts, bulbs in STRING_LIGHTS:
@@ -1933,10 +1940,10 @@ class Scene:
                     d.line([(x, y), (x, y + 12)], fill=(30, 30, 44), width=3)
                     d.ellipse([x - 9, y + 10, x + 9, y + 30], fill=col)
                     d.ellipse([x - 4, y + 14, x + 2, y + 21], fill=(255, 255, 255, 170))
-            self.stall(img, d, t, neutral=True)
-            self.upgrades_draw(img, d, t)
-            self.seasonal_draw(img, d, t)
-            self.tables(img, d, t, open_only=True)
+            self.stall(img, d, lt, neutral=True)
+            self.upgrades_draw(img, d, lt)
+            self.seasonal_draw(img, d, t, anim_t=lt)
+            self.tables(img, d, lt, open_only=True)
         if t >= self._layer_disabled_until:
             size = _img_bytes(img)
             if self._layer_bytes + size <= LAYER_BUDGET:
@@ -3183,27 +3190,31 @@ class Scene:
             d.pieslice([x-42*s,hy-62*s,x+42*s,hy+8*s],180,360,fill=(214,40,40))
             d.rectangle([x-42*s,hy-30*s,x+42*s,hy-18*s],fill=(255,200,80))
             d.ellipse([x-10*s,hy-66*s,x+10*s,hy-46*s],fill=(255,210,90))
-    def seasonal_draw(self, img, d, t, ev=None, alpha=1.0):
+    def seasonal_draw(self, img, d, t, ev=None, alpha=1.0, anim_t=None):
         """Dekorasi + efek event musiman (bounded, ringan). Saat
         pergantian tanggal, event lama memudar keluar dan yang baru
         memudar masuk selama 10 detik."""
         if ev is None and alpha == 1.0 and self.event_prev is not None:
             k = clamp01((t - self._event_fade_at) / 10)
-            self.seasonal_draw(img, d, t, ev=self.event_prev, alpha=1 - k)
+            self.seasonal_draw(img, d, t, ev=self.event_prev, alpha=1 - k,
+                               anim_t=anim_t)
             if self.event:
-                self.seasonal_draw(img, d, t, ev=self.event, alpha=k)
+                self.seasonal_draw(img, d, t, ev=self.event, alpha=k,
+                                   anim_t=anim_t)
             return
         if ev is None:
             ev = self.event
         if not ev or alpha <= 0: return
         if alpha < 1.0:
             overlay = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
-            self.seasonal_draw(overlay, make_draw(overlay), t, ev=ev, alpha=1.0)
+            self.seasonal_draw(overlay, make_draw(overlay), t, ev=ev, alpha=1.0,
+                               anim_t=anim_t)
             a = overlay.split()[3].point(lambda v: int(v * alpha))
             overlay.putalpha(a)
             img.paste(overlay, (0, 0), overlay)
             return
         k=ev["key"]; glow,_,_=sprites()
+        at = t if anim_t is None else anim_t  # waktu animasi (fase siklus)
         # pita judul event di bawah papan nama
         tw=text_w(d,ev["title"],F_SMALL)
         d.rounded_rectangle([360-tw/2-26,104,360+tw/2+26,144],20,fill=(14,16,34,215),outline=ev["color"],width=3)
@@ -3241,14 +3252,8 @@ class Scene:
                           fill=(242, 247, 255, 175))
                 d.ellipse([gx - gw // 3, gy - 20, gx + gw // 3, gy + 4],
                           fill=(252, 253, 255, 200))
-            for i in range(110):  # salju turun lebat, ukuran/kecepatan beda
-                sp = 46 + (i % 5) * 13
-                x = (i * 67 + int(t * (10 + i % 4 * 6))
-                     + 18 * math.sin(t * 1.7 + i)) % W
-                y = (i * 89 + int(t * sp)) % 1020
-                r = 2 + (i % 4)
-                d.ellipse([x - r, y - r, x + r, y + r],
-                          fill=(255, 255, 255, 150 + (i % 4) * 30))
+            # Salju jatuh TIDAK di layer cache (lihat snowfall): di
+            # cache siklus kecepatannya terlipat & meloncat tiap putaran.
         elif k=="tahunbaru":
             now=_now_wib()
             if now.month==12 and now.day==31:
@@ -3264,12 +3269,12 @@ class Scene:
             d.text((360,360),txt,font=F_MED,fill=(255,230,160),anchor="mm")
             for mx in (54,W-54):  # mercon di tanah
                 for i in range(7):
-                    ph=(t*2.2+i/7)%1; a=-2.6+i*.42
+                    ph=(at*2.2+i/7)%1; a=-2.6+i*.42
                     x=mx+math.cos(a)*ph*64; y=936+math.sin(a)*ph*86
                     d.ellipse([x-5,y-5,x+5,y+5],fill=SHIRTS[i%len(SHIRTS)]+(int(235*(1-ph)),))
                 d.rectangle([mx-10,920,mx+10,952],fill=(214,64,52))
             for i in range(5):  # kembang api bergilir
-                ph=(t*.45+i/5)%1; cx=90+i*135; cy=170+((i*67)%150)
+                ph=(at*.45+i/5)%1; cx=90+i*135; cy=170+((i*67)%150)
                 if ph<.75:
                     r=18+ph*74; a=int(235*(1-ph))
                     for j in range(10):
@@ -3277,7 +3282,7 @@ class Scene:
                         d.line([(cx+math.cos(ang)*r*.55,cy+math.sin(ang)*r*.55),(cx+math.cos(ang)*r,cy+math.sin(ang)*r)],fill=col,width=4)
         elif k in ("ramadan","idulfitri"):
             for i,x in enumerate((92,196,524,628)):  # lentera gantung
-                sway=8*math.sin(t*1.6+i*1.4); y=520+18*math.sin(t*2+i)
+                sway=8*math.sin(at*1.6+i*1.4); y=520+18*math.sin(at*2+i)
                 d.line([(x,486),(x+sway,y-34)],fill=(40,36,40),width=3)
                 paste_center(img,glow,x+sway,y,0.75,.75)
                 d.rounded_rectangle([x+sway-24,y-34,x+sway+24,y+34],12,fill=(46,160,140) if k=="ramadan" else (46,180,110),outline=(255,210,90),width=3)
@@ -3295,14 +3300,14 @@ class Scene:
                     d.polygon([(x,y),(x+34,y),(x+17,y+34)],fill=(214,64,52) if (i+row)%2==0 else (250,250,250))
             for x in (48,W-48):  # bendera tiang
                 d.line([(x,560),(x,920)],fill=(180,180,190),width=6)
-                wave=8*math.sin(t*5+x)
+                wave=8*math.sin(at*5+x)
                 d.polygon([(x,560),(x+(64 if x<W//2 else -64),572+wave),(x,596)],fill=(214,64,52))
                 d.polygon([(x,596),(x+(64 if x<W//2 else -64),608+wave),(x,632)],fill=(250,250,250))
         elif k=="halloween":
             d.ellipse([560,84,648,172],fill=(250,220,160))
             for i in range(6):  # kelelawar
-                x=(i*131+int(t*36))%(W+80)-40; y=150+((i*53)%170)+10*math.sin(t*6+i)
-                flap=10*abs(math.sin(t*9+i))
+                x=(i*131+int(at*36))%(W+80)-40; y=150+((i*53)%170)+10*math.sin(at*6+i)
+                flap=10*abs(math.sin(at*9+i))
                 d.polygon([(x-26,y-flap),(x,y+6),(x+26,y-flap),(x+10,y+14),(x,y+8),(x-10,y+14)],fill=(30,26,44))
             for x in (56,W-56):  # labu
                 d.ellipse([x-44,856,x+44,936],fill=(245,140,40))
@@ -3311,16 +3316,31 @@ class Scene:
                 d.arc([x-26,888,x+26,928],15,165,fill=(50,30,20),width=6)
         elif k=="imlek":
             for i,x in enumerate((84,180,540,636)):  # lampion
-                sway=8*math.sin(t*1.8+i); y=540+14*math.sin(t*2.2+i)
+                sway=8*math.sin(at*1.8+i); y=540+14*math.sin(at*2.2+i)
                 d.line([(x,486),(x+sway,y-42)],fill=(120,40,40),width=3)
                 paste_center(img,glow,x+sway,y,0.8,.7)
                 d.ellipse([x+sway-34,y-42,x+sway+34,y+42],fill=(214,40,40),outline=(255,200,80),width=3)
                 d.rectangle([x+sway-16,y-50,x+sway+16,y-40],fill=(255,200,80))
                 d.line([(x+sway,y+42),(x+sway,y+78)],fill=(255,200,80),width=5)
             for i in range(12):  # koin emas jatuh pelan
-                x=(i*61+30)%W; y=(i*113+int(t*34))%620+120
+                x=(i*61+30)%W; y=(i*113+int(at*34))%620+120
                 d.ellipse([x-11,y-11,x+11,y+11],fill=(255,210,90),outline=(210,150,40),width=3)
                 d.rectangle([x-4,y-4,x+4,y+4],outline=(210,150,40),width=2)
+
+    def snowfall(self, d, t):
+        """Salju latar turun berbasis waktu nyata (px/detik), digambar
+        tiap frame di atas layer: kecepatan wajar, tidak terlipat
+        cache siklus, tidak meloncat. 110 keping kecil murah."""
+        if not (self.event and self.event["key"] == "natal"):
+            return
+        for i in range(110):
+            sp = 26 + (i % 5) * 7          # 26-54 px/detik
+            x = (i * 67 + t * (4 + i % 4 * 3)
+                 + 16 * math.sin(t * 0.9 + i)) % W
+            y = (i * 89 + t * sp) % 1020
+            r = 2 + (i % 4)
+            d.ellipse([x - r, y - r, x + r, y + r],
+                      fill=(255, 255, 255, 150 + (i % 4) * 30))
 
     def snow_foreground(self, d, t):
         """Salju latar depan (di depan pelanggan) + gundukan di meja/
@@ -3334,9 +3354,9 @@ class Scene:
             d.ellipse([gx - gw // 2, gy - 18, gx + gw // 2, gy + 18],
                       fill=(246, 250, 255, 210))
         for i in range(48):
-            sp = 70 + (i % 4) * 18
-            x = (i * 97 + int(t * 16) + 24 * math.sin(t * 2.1 + i * 1.3)) % W
-            y = (i * 131 + int(t * sp)) % H
+            sp = 40 + (i % 4) * 10         # 40-70 px/detik, wajar
+            x = (i * 97 + t * 8 + 22 * math.sin(t * 1.1 + i * 1.3)) % W
+            y = (i * 131 + t * sp) % H
             r = 3 + (i % 3) * 2
             d.ellipse([x - r, y - r, x + r, y + r],
                       fill=(255, 255, 255, 170 + (i % 3) * 35))
@@ -3483,6 +3503,7 @@ class Scene:
         # gerobak/penjual/panci/uap): tinggal salin + overlay aktif.
         img = self._layer_frame(t)
         d = make_draw(img)
+        self.snowfall(d, t)
         self._active_overlay(img, d, t)
         self.helper_draw(d, t)
         # pelanggan (yang di belakang dulu menurut posisi lantainya)
