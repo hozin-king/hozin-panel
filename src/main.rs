@@ -679,6 +679,8 @@ fn start_proc_env(st: &Arc<State>, key: &str, command: &str, cwd: &str, envs: &[
     cmd.arg("-c").arg(command)
         .current_dir(if cwd.is_empty() { "/root" } else { cwd })
         .env("PATH", full_path());
+    #[cfg(unix)]
+    { use std::os::unix::process::CommandExt; cmd.process_group(0); }
     for (k, v) in envs { cmd.env(k, v); }
     let child = cmd
         .stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(log2))
@@ -686,14 +688,69 @@ fn start_proc_env(st: &Arc<State>, key: &str, command: &str, cwd: &str, envs: &[
     st.procs.lock().unwrap().insert(key.to_string(), child);
     Ok(())
 }
+
+fn kill_group(pid: u32, sig: &str) {
+    // kill -SIG -<pgid> mengenai seluruh grup; pkill -P cadangan anak langsung.
+    let _ = Command::new("sh").arg("-c").arg(format!(
+        "kill -{sig} -{pid} 2>/dev/null; pkill -{sig} -P {pid} 2>/dev/null; kill -{sig} {pid} 2>/dev/null"))
+        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+/// Pindai /proc: pid proses warung-bakso lama (python main.py di folder
+/// bakso) dan ffmpeg yatim ke RTMP YouTube. Cmdline ffmpeg mengandung
+/// stream key: hanya dicocokkan, tidak pernah dicatat ke log.
+fn bakso_old_pids(st: &Arc<State>) -> Vec<u32> {
+    let dir = bakso_dir(st).to_string_lossy().into_owned();
+    let self_pid = std::process::id();
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(pid) = name.parse::<u32>() else { continue };
+            if pid == self_pid { continue; }
+            let cmd = fs::read(e.path().join("cmdline")).unwrap_or_default();
+            if cmd.is_empty() { continue; }
+            let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+            let is_bakso_py = cmd.contains("main.py") && (cmd.contains(&dir) || cmd.contains("apps/warung-bakso"));
+            let is_orphan_ffmpeg = cmd.contains("ffmpeg") && cmd.contains("a.rtmp.youtube.com") && {
+                // yatim: ppid 1 atau induknya bukan python warung-bakso hidup
+                let stat = fs::read_to_string(e.path().join("stat")).unwrap_or_default();
+                let ppid: u32 = stat.rsplit(") ").next().unwrap_or("")
+                    .split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                ppid <= 1 || !Path::new(&format!("/proc/{}", ppid)).exists()
+            };
+            if is_bakso_py || is_orphan_ffmpeg { out.push(pid); }
+        }
+    }
+    out
+}
+/// Bersihkan semua instance lama warung-bakso (tracked + yatim) sampai mati.
+fn bakso_cleanup_old(st: &Arc<State>) {
+    let _ = stop_proc(st, &format!("app:{}", BAKSO_APP));
+    for _ in 0..3 {
+        let pids = bakso_old_pids(st);
+        if pids.is_empty() { return; }
+        elog(st, &format!("membersihkan {} proses warung-bakso lama (pid {:?})", pids.len(), pids));
+        for pid in &pids { kill_group(*pid, "TERM"); }
+        std::thread::sleep(Duration::from_millis(800));
+        for pid in bakso_old_pids(st) { kill_group(pid, "KILL"); }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
+fn bakso_stop(st: &Arc<State>) -> Result<(), String> {
+    bakso_cleanup_old(st);
+    Ok(())
+}
 fn stop_proc(st: &Arc<State>, key: &str) -> Result<(), String> {
     let mut p = st.procs.lock().unwrap();
     match p.get_mut(key) {
         Some(c) => {
-            // bunuh grup proses anak shell juga
+            // Bunuh SELURUH process group (shell + python + ffmpeg anaknya).
+            // Dulu hanya anak langsung: ffmpeg yatim tetap jalan berebut
+            // stream key/port dengan instance baru.
             let pid = c.id();
-            let _ = Command::new("sh").arg("-c").arg(format!("pkill -TERM -P {} 2>/dev/null; kill -TERM {} 2>/dev/null", pid, pid)).status();
-            std::thread::sleep(Duration::from_millis(300));
+            kill_group(pid, "TERM");
+            std::thread::sleep(Duration::from_millis(800));
+            kill_group(pid, "KILL");
             let _ = c.kill();
             let _ = c.wait();
             p.remove(key);
@@ -889,6 +946,7 @@ fn bakso_load(st: &Arc<State>) {
                       "installed" => b.installed = v == "1", _ => {} }
         }
     }
+    b.video_id = bakso_parse_video_id(&b.video_id); // ID lama invalid dibuang
     if b.installed && !bakso_dir(st).join("main.py").exists() { b.installed = false; }
     *st.bakso.lock().unwrap() = b;
 }
@@ -931,20 +989,29 @@ fn bakso_write_main(st: &Arc<State>) -> Result<(), String> {
 }
 fn bakso_parse_video_id(v: &str) -> String {
     // Terima URL watch/youtu.be/live/shorts/embed atau ID polos.
+    // Video ID YouTube tepat 11 karakter; selain itu invalid -> kosong
+    // (diabaikan, deteksi otomatis handle), bukan error/traceback.
     let v = v.trim();
+    let valid = |id: &str| id.len() == 11 && id.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
     for mark in ["v=", "youtu.be/", "/live/", "/shorts/", "/embed/"] {
         if let Some(pos) = v.find(mark) {
-            let id: String = v[pos + mark.len()..].chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
-            if id.len() >= 6 { return id; }
+            let rest = &v[pos + mark.len()..];
+            let id: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
+            if valid(&id) { return id; }
+            return String::new();
         }
     }
-    if v.len() >= 6 && v.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
-        return v.to_string();
-    }
-    String::new()
+    if valid(v) { v.to_string() } else { String::new() }
 }
 fn bakso_start(st: &Arc<State>) -> Result<(), String> {
+    // Satu instance saja: kunci start bersamaan, tolak bila sudah jalan,
+    // bersihkan instance lama yatim (berebut port 8765/stream key) dulu.
+    static START_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = START_LOCK.lock().unwrap();
+    if proc_running(st, &format!("app:{}", BAKSO_APP)) {
+        return Err("Warung Bakso sudah jalan (satu instance saja). Tekan Restart untuk memulai ulang.".into());
+    }
+    bakso_cleanup_old(st);
     let b = st.bakso.lock().unwrap().clone();
     if b.key.is_empty() { return Err("Stream key YouTube belum diisi".into()); }
     if !b.installed { return Err("Warung Bakso belum terpasang, tekan Pasang & Start".into()); }
@@ -953,7 +1020,8 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     // supaya update panel benar-benar mengganti game lama tanpa Pasang ulang.
     bakso_write_main(st)?;
     let handle = if b.handle.is_empty() { "hozinwate".to_string() } else { b.handle };
-    let envs = vec![("YT_STREAM_KEY".to_string(), b.key), ("YT_VIDEO_ID".to_string(), b.video_id),
+    let envs = vec![("YT_STREAM_KEY".to_string(), b.key),
+                    ("YT_VIDEO_ID".to_string(), bakso_parse_video_id(&b.video_id)),
                     ("YT_HANDLE".to_string(), handle)];
     start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
                    &bakso_dir(st).to_string_lossy(), &envs)
@@ -986,7 +1054,7 @@ fn bakso_install(st: Arc<State>) {
         { st.bakso.lock().unwrap().installed = true; }
         bakso_save(&st);
         bakso_log(&st, "[bakso 95%] Menjalankan live...");
-        let _ = stop_proc(&st, &format!("app:{}", BAKSO_APP));
+        bakso_cleanup_old(&st);
         bakso_start(&st)?;
         bakso_log(&st, "=== BERHASIL: Warung Bakso Live jalan (auto-start aktif) ===");
         Ok(())
@@ -2243,8 +2311,9 @@ fn handle_agent(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                     let r = match action.as_str() {
                         "start" if name == BAKSO_APP => bakso_start(st),
                         "start" => start_proc(st, &key, &cmd, &cwd),
+                        "stop" if name == BAKSO_APP => bakso_stop(st),
                         "stop" => stop_proc(st, &key),
-                        "restart" if name == BAKSO_APP => { let _ = stop_proc(st, &key); bakso_start(st) }
+                        "restart" if name == BAKSO_APP => { let _ = bakso_stop(st); bakso_start(st) }
                         "restart" => { let _ = stop_proc(st, &key); start_proc(st, &key, &cmd, &cwd) }
                         _ => Err("Aksi tidak dikenal".into()),
                     };
@@ -2784,9 +2853,9 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 let handle = f.get("handle").cloned().unwrap_or_default().trim()
                     .trim_start_matches('@').to_string();
                 if key.contains(char::is_whitespace) { err(stream, 400, "Stream key tidak boleh mengandung spasi"); return; }
-                if !vid_raw.is_empty() && vid.is_empty() {
-                    err(stream, 400, "URL/ID live tidak dikenali. Tempel URL youtube.com/watch, youtu.be, youtube.com/live, atau ID polos; kosongkan untuk deteksi otomatis handle."); return;
-                }
+                // URL/ID invalid (bukan 11 karakter) diabaikan -> deteksi
+                // otomatis handle, bukan error yang menghalangi live.
+                let _ = &vid_raw;
                 if !handle.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_') {
                     err(stream, 400, "Handle channel hanya boleh huruf, angka, titik, - dan _"); return;
                 }
@@ -2897,11 +2966,10 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         }
         ("POST", "/api/bakso/action") => {
             let action = f.get("action").cloned().unwrap_or_default();
-            let key = format!("app:{}", BAKSO_APP);
-            let r = match action.as_str() {
+                        let r = match action.as_str() {
                 "start" => bakso_start(st),
-                "stop" => stop_proc(st, &key),
-                "restart" => { let _ = stop_proc(st, &key); bakso_start(st) }
+                "stop" => bakso_stop(st),
+                "restart" => { let _ = bakso_stop(st); bakso_start(st) }
                 _ => Err("Aksi tidak dikenal".into()),
             };
             match r { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e) }
@@ -3166,8 +3234,9 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                     let r = match action.as_str() {
                         "start" if name == BAKSO_APP => bakso_start(st),
                         "start" => start_proc(st, &key, &cmd, &cwd),
+                        "stop" if name == BAKSO_APP => bakso_stop(st),
                         "stop" => stop_proc(st, &key),
-                        "restart" if name == BAKSO_APP => { let _ = stop_proc(st, &key); bakso_start(st) }
+                        "restart" if name == BAKSO_APP => { let _ = bakso_stop(st); bakso_start(st) }
                         "restart" => { let _ = stop_proc(st, &key); start_proc(st, &key, &cmd, &cwd) }
                         _ => Err("Aksi tidak dikenal".into()),
                     };

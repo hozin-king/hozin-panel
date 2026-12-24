@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Warung Bakso Live — live interaktif YouTube Shorts.
 
-Render 720x1280 24fps, latar statis di-pre-render dan sprite/teks di-cache (ringan CPU).
+Mode anti-buffering agresif: render logis 720x1280 diskalakan tajam ke 480x854 20fps,
+800k CBR keyframe 1 detik, tune zerolatency, watchdog restart ffmpeg bila mati/stall.
 - Ada YT_STREAM_KEY  -> live RTMP ke YouTube.
 - Tanpa key          -> mode demo, menghasilkan pratinjau.mp4 (15 detik).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -10,16 +11,25 @@ import array, io, json, math, os, queue, random, re, shutil, struct, subprocess,
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-W, H, FPS = 720, 1280, 24
-OUT_W, OUT_H = 720, 1280  # keluaran ke ffmpeg/YouTube
+W, H, FPS = 720, 1280, 20
+OUT_W, OUT_H = 480, 854  # anti-buffering: keluaran kecil, render diskalakan tajam
+STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "15"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
 def extract_video_id(value):
-    """Terima URL watch/youtu.be/live/shorts atau ID polos -> video ID."""
+    """Terima URL watch/youtu.be/live/shorts atau ID polos -> video ID.
+
+    Video ID YouTube tepat 11 karakter. Nilai lain (mis. 16 karakter dari
+    salinan yang salah) dianggap invalid -> "" supaya deteksi otomatis
+    handle yang jalan, bukan pytchat error/traceback."""
     v = (value or "").strip()
-    m = re.search(r"(?:[?&]v=|youtu\.be/|/live/|/shorts/|/embed/)([A-Za-z0-9_-]{6,64})", v)
+    m = re.search(r"(?:[?&]v=|youtu\.be/|/live/|/shorts/|/embed/)([A-Za-z0-9_-]{11})(?![A-Za-z0-9_-])", v)
     if m: return m.group(1)
-    return v if re.fullmatch(r"[A-Za-z0-9_-]{6,64}", v) else ""
-VIDEO_ID = extract_video_id(os.environ.get("YT_VIDEO_ID", ""))
+    return v if re.fullmatch(r"[A-Za-z0-9_-]{11}", v) else ""
+_RAW_VIDEO_ID = os.environ.get("YT_VIDEO_ID", "").strip()
+VIDEO_ID = extract_video_id(_RAW_VIDEO_ID)
+if _RAW_VIDEO_ID and not VIDEO_ID:
+    print("URL/ID live tidak valid (video ID harus 11 karakter); diabaikan, "
+          "deteksi otomatis dari handle channel.", flush=True)
 HANDLE = os.environ.get("YT_HANDLE", "hozinwate").strip().lstrip("@") or "hozinwate"
 AUDIO = os.environ.get("BACKSOUND", "backsound.mp3")
 DEMO_SECONDS = int(os.environ.get("DEMO_SECONDS", "15"))
@@ -118,7 +128,7 @@ class AudioMixer:
                 for i, v in enumerate(mix):
                     pcm[i] = int(max(-1, min(1, v)) * 26000)
                 os.write(self.wfd, pcm.tobytes())
-        except (BrokenPipeError, OSError):
+        except (BrokenPipeError, OSError, ValueError):
             pass
 audio = None
 
@@ -244,9 +254,9 @@ def parse_live_page(final_url, html):
     """Ambil video ID live dari URL akhir redirect / canonical / og:url."""
     vid = extract_video_id(final_url)
     if vid: return vid
-    for pat in (r'rel="canonical" href="https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{6,64})"',
-                r'property="og:url" content="https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{6,64})"',
-                r'"canonicalBaseUrl":"/watch\?v=([A-Za-z0-9_-]{6,64})"'):
+    for pat in (r'rel="canonical" href="https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{11})"',
+                r'property="og:url" content="https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{11})"',
+                r'"canonicalBaseUrl":"/watch\?v=([A-Za-z0-9_-]{11})"'):
         m = re.search(pat, html or "")
         if m: return m.group(1)
     return ""
@@ -1004,27 +1014,33 @@ def _fps_mode_opt():
 
 def ffmpeg_cmd(live, audio_fd):
     # Pacing realtime dilakukan penulis frame di Python (lihat main):
-    # frame terakhir dikirim tepat 24x/detik wallclock, diduplikasi bila
+    # frame terakhir dikirim tepat 20x/detik wallclock, diduplikasi bila
     # render lambat. Rawvideo "-r 20" memberi timestamp frame/20, yang
     # hanya sama dengan waktu nyata bila pengiriman benar-benar 24fps;
     # render yang tertinggal membuat video terkompres waktu (buffering
     # lalu ngebut). -use_wallclock_as_timestamps TIDAK dipakai: teruji
     # menghasilkan timestamp FLV raksasa (durasi 37.583 dtk) dan celah
     # audio senyap raksasa.
-    cmd = ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+    cmd = [os.environ.get("FFMPEG_BIN", "ffmpeg"), "-y", "-nostdin",
+           "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{OUT_W}x{OUT_H}", "-r", str(FPS), "-i", "-"]
     has_mp3 = os.path.exists(AUDIO)
     if has_mp3:  # backsound.mp3 tetap dipakai, efek dicampur di atasnya
         cmd += ["-re", "-stream_loop", "-1", "-i", AUDIO] if live else ["-stream_loop", "-1", "-i", AUDIO]
     cmd += ["-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
-    cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-            "-b:v", "1800k", "-maxrate", "1800k", "-bufsize", "1800k", "-threads", "2",
-            "-g", str(FPS * 2), "-keyint_min", str(FPS * 2), "-sc_threshold", "0",
-            "-x264-params", "nal-hrd=cbr:force-cfr=1",
+    # Anti-buffering agresif: bitrate rendah CBR, VBV hanya 0,5 detik,
+    # keyframe tiap 1 detik, zerolatency (tanpa B-frame/lookahead).
+    cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-pix_fmt", "yuv420p", "-profile:v", "main",
+            "-b:v", "800k", "-minrate", "800k", "-maxrate", "800k",
+            "-bufsize", "400k", "-threads", "2",
+            "-g", str(FPS), "-keyint_min", str(FPS), "-sc_threshold", "0",
+            "-x264-params", "nal-hrd=cbr:force-cfr=1:keyint=20:min-keyint=20",
+            "-stats", "-stats_period", "10",
             _fps_mode_opt(), "cfr", "-r", str(FPS),
             # Keluaran audio standar YouTube: AAC 44,1 kHz stereo.
             # Sebelumnya mono 22050 Hz; sebagian pemutar/ingest membisukannya.
-            "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2"]
+            "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2"]
     if not live:
         cmd += ["-shortest"]
     if has_mp3:
@@ -1081,8 +1097,41 @@ class FramePacer:
                 last_sent = frame
                 self.stream.write(frame)
                 self.sent += 1
-        except (BrokenPipeError, OSError):
+        except (BrokenPipeError, OSError, ValueError):
             pass
+
+
+class FfmpegWatchdog:
+    """Deteksi ffmpeg mati/stall dari statistik frame yang maju."""
+    def __init__(self, timeout=STALL_TIMEOUT):
+        self.timeout = timeout
+        self.started = time.monotonic()
+        self.last_progress = self.started
+        self.last_frame = -1
+        self.stats = {}
+    def note_stats(self, stats, now=None):
+        now = time.monotonic() if now is None else now
+        self.stats = stats
+        frame = stats.get("frame", -1)
+        if frame > self.last_frame:
+            self.last_frame = frame
+            self.last_progress = now
+            return True
+        return False
+    def stall_reason(self, proc_alive, now=None):
+        now = time.monotonic() if now is None else now
+        if not proc_alive:
+            return "ffmpeg mati"
+        if now - self.last_progress > self.timeout:
+            return f"ffmpeg stall {now - self.last_progress:.0f} detik tanpa frame maju"
+        return ""
+
+_STAT_RE = re.compile(r"frame=\s*(\d+).*?fps=\s*([0-9.]+).*?bitrate=\s*([0-9.]+)kbits/s.*?speed=\s*([0-9.]+)x")
+def parse_ffmpeg_stats(line):
+    m = _STAT_RE.search(line)
+    if not m: return None
+    return {"frame": int(m.group(1)), "fps": float(m.group(2)),
+            "bitrate_kbps": float(m.group(3)), "speed": float(m.group(4))}
 
 DEMO_SCRIPT = [(0.6, "order", "Budi", "bakso urat satu bang!"), (2.0, "order", "Sari", "es teh dong"),
                (3.4, "like", "Andi", "like"), (4.6, "order", "Rina", "mie ayam ya"),
@@ -1090,35 +1139,40 @@ DEMO_SCRIPT = [(0.6, "order", "Budi", "bakso urat satu bang!"), (2.0, "order", "
                (9.0, "subscribe", "Dodi", "subscribe"), (10.4, "superchat", "Maya", "superchat"),
                (11.8, "share", "Eko", "share"), (13.0, "order", "Sari", "bakso telur")]
 
-def main():
-    if Image is None:
-        print("Pillow belum terpasang: pip install Pillow", file=sys.stderr); return 1
-    live = bool(KEY)
-    print("Mode LIVE YouTube" if live else f"Mode DEMO -> pratinjau.mp4 ({DEMO_SECONDS} dtk)",
-          flush=True)
-    if live:
-        for fn in (file_watcher, http_server, yt_chat):
-            threading.Thread(target=fn, daemon=True).start()
+
+def _run_session(live, scene, start, fired, restart_count):
+    """Satu sesi ffmpeg. Live: kembali dengan alasan restart bila mati/stall."""
     global audio
     audio = AudioMixer(music=not os.path.exists(AUDIO))
     threading.Thread(target=audio.run, daemon=True).start()
     proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd), stdin=subprocess.PIPE,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0,
                             pass_fds=(audio.rfd,))
+    watchdog = FfmpegWatchdog()
+    pacer = FramePacer(proc.stdin) if live else None
     def _ffmpeg_log():
-        # stderr ffmpeg ke log panel, stream key disensor. Dulu dibuang ke
-        # DEVNULL sehingga ffmpeg mati pun terlihat "Selesai" tanpa suara.
+        # stderr ffmpeg ke log panel, stream key disensor. Statistik diringkas
+        # tiap -stats_period 10 detik: frame/fps/bitrate/speed + pacer.
         for raw in proc.stderr:
             line = raw.decode("utf-8", "ignore").rstrip()
             if KEY:
                 line = line.replace(KEY, "***")
-            if line:
+            stats = parse_ffmpeg_stats(line)
+            if stats:
+                watchdog.note_stats(stats)
+                print(f"anti-buffering: frame={stats['frame']} fps={stats['fps']:.0f} "
+                      f"bitrate={stats['bitrate_kbps']:.0f}kbps speed={stats['speed']:.2f}x "
+                      f"pacer_sent={pacer.sent if pacer else '-'} "
+                      f"duplikat={pacer.duplicated if pacer else '-'} restart={restart_count}",
+                      flush=True)
+            elif line and ("error" in line.lower() or "failed" in line.lower()
+                           or "invalid" in line.lower() or "connection" in line.lower()):
                 print("ffmpeg:", line, flush=True)
     threading.Thread(target=_ffmpeg_log, daemon=True).start()
-    pacer = FramePacer(proc.stdin) if live else None
     if pacer:
         threading.Thread(target=pacer.run, daemon=True).start()
-    scene, start, frame, fired = Scene(), time.time(), 0, set()
+    frame = 0
+    reason = ""
     try:
         while True:
             t = time.time() - start
@@ -1128,40 +1182,65 @@ def main():
                 for i, (at, kind, name, msg) in enumerate(DEMO_SCRIPT):
                     if t >= at and i not in fired:
                         fired.add(i); push(kind, name, msg)
-            if proc.poll() is not None:
-                print(f"ffmpeg berhenti (kode {proc.returncode}), lihat log di atas.",
-                      flush=True)
+            if live:
+                reason = watchdog.stall_reason(proc.poll() is None)
+                if reason:
+                    print(f"Watchdog: {reason}; restart ffmpeg otomatis.", flush=True)
+                    break
+            elif proc.poll() is not None:
+                print(f"ffmpeg berhenti (kode {proc.returncode}), lihat log di atas.", flush=True)
                 break
             while not events.empty():
                 scene.handle(events.get(), t)
             frame_bytes = scene.draw(t).tobytes()
             frame += 1
             if pacer:
-                # Live: pacer mengirim tepat 24fps wallclock (duplikasi
-                # frame terakhir bila render lambat). Loop render bebas
-                # secepat CPU mampu; t adegan selalu waktu nyata.
                 pacer.update(frame_bytes)
+                # Render dibatasi ~FPS agar CPU tidak terbakar mengejar frame
+                # yang toh diduplikasi pacer; pacing kirim tetap wallclock.
+                time.sleep(1.0 / FPS)
             else:
-                # Demo: kirim langsung dengan pacing realtime yang sama,
-                # supaya durasi demo dan sinkron A/V terbukti apa adanya.
                 proc.stdin.write(frame_bytes)
                 delay = start + frame / FPS - time.time()
                 if delay > 0:
                     time.sleep(delay)
     except (BrokenPipeError, KeyboardInterrupt):
-        pass
+        reason = "pipa ffmpeg putus" if live else ""
     finally:
         if pacer: pacer.stop = True
         try: proc.stdin.close()
         except Exception: pass
+        if live and reason:
+            proc.terminate()
         try:
-            proc.wait(timeout=10)
+            proc.wait(timeout=5 if live else 10)
         except subprocess.TimeoutExpired:
-            proc.terminate()  # audio pipe tak berujung: ffmpeg tak akan selesai sendiri
+            proc.terminate()
             try: proc.wait(timeout=5)
             except subprocess.TimeoutExpired: proc.kill()
-    print("Selesai.", "Live berhenti." if live else "pratinjau.mp4 jadi.", flush=True)
-    return 0
+    return reason
+
+def main():
+    if Image is None:
+        print("Pillow belum terpasang: pip install Pillow", file=sys.stderr); return 1
+    live = bool(KEY)
+    print("Mode LIVE YouTube anti-buffering 480x854 20fps 800k" if live
+          else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
+    if live:
+        for fn in (file_watcher, http_server, yt_chat):
+            threading.Thread(target=fn, daemon=True).start()
+    scene, start, fired = Scene(), time.time(), set()
+    if not live:
+        _run_session(False, scene, start, fired, 0)
+        print("Selesai. pratinjau.mp4 jadi.", flush=True)
+        return 0
+    restarts = 0
+    while True:
+        reason = _run_session(True, scene, start, fired, restarts)
+        restarts += 1
+        print(f"Watchdog: ffmpeg direstart ke-{restarts} ({reason or 'berhenti'}), "
+              "live lanjut tanpa Stop manual.", flush=True)
+        time.sleep(2)
 
 if __name__ == "__main__":
     sys.exit(main())
