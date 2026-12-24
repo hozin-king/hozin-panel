@@ -92,6 +92,8 @@ struct State {
     otp_pending: Mutex<HashMap<String, OtpPending>>,
     bakso: Mutex<Bakso>,
     preview_viewers: Mutex<usize>, // penonton pratinjau MJPEG aktif (panel+publik)
+    web_viewers: Mutex<HashMap<String, Instant>>, // penonton HLS publik aktif (id -> terakhir minta playlist)
+    web_downloads: Mutex<usize>, // unduhan segmen HLS bersamaan
     stats_cache: Mutex<Option<(Instant, SysStats)>>,
     supervisor_off: Mutex<HashSet<String>>, // dihentikan manual: supervisor umum tidak menghidupkan lagi (Warung Bakso brutal tetap paksa)
     net: Mutex<NetState>,
@@ -229,7 +231,7 @@ fn read_req(stream: &mut TcpStream) -> Option<Req> {
     Some(Req { method, path, qs, headers, body, ip })
 }
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], extra: &str) {
-    let status = match code { 200=>"OK",201=>"Created",302=>"Found",303=>"See Other",400=>"Bad Request",401=>"Unauthorized",404=>"Not Found",500=>"Internal Server Error",502=>"Bad Gateway",503=>"Service Unavailable",_=>"OK" };
+    let status = match code { 200=>"OK",201=>"Created",206=>"Partial Content",302=>"Found",303=>"See Other",400=>"Bad Request",401=>"Unauthorized",404=>"Not Found",416=>"Range Not Satisfiable",500=>"Internal Server Error",502=>"Bad Gateway",503=>"Service Unavailable",_=>"OK" };
     let head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: no-referrer\r\n{}\r\n", code, status, ctype, body.len(), extra);
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
@@ -1776,6 +1778,169 @@ fn public_handle(v: &str) -> String {
         .filter(|c| c.is_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
         .take(40).collect()
 }
+// ---------- Live web publik HLS (video + suara) ----------
+// Game menulis HLS fMP4 720x1280 30fps + AAC 64k ke
+// apps/warung-bakso/web-live (segmen 2 detik, rolling). Panel hanya
+// menyajikan playlist/init/segmen dengan nama persis; tidak ada
+// stream key, kontrol, atau API di jalur publik ini. Penonton HLS
+// dibatasi 4 bersamaan dan unduhan segmen dipacing supaya live web
+// tidak merebut uplink RTMP YouTube/TikTok sampai buffering.
+const WEB_LIVE_MAX_VIEWERS: usize = 4;
+const WEB_LIVE_MAX_DOWNLOADS: usize = 8;
+fn web_live_viewer_id(req: &Req) -> String {
+    for part in req.qs.split('&') {
+        if let Some(v) = part.strip_prefix("v=") {
+            let id: String = v.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                .take(64).collect();
+            if id.len() >= 8 { return id; }
+        }
+    }
+    // Pemutar native tanpa id: IP + user-agent. Di belakang proxy
+    // Altare IP bisa sama, user-agent membedakan sebagian penonton.
+    let ua = req.headers.get("user-agent").cloned().unwrap_or_default();
+    hex(&sha256(format!("{}|{}", req.ip, ua).as_bytes()))[..24].to_string()
+}
+fn web_live_admit(st: &Arc<State>, req: &Req) -> bool {
+    let id = web_live_viewer_id(req);
+    let now = Instant::now();
+    let mut viewers = st.web_viewers.lock().unwrap();
+    viewers.retain(|_, seen| now.duration_since(*seen) < Duration::from_secs(20));
+    if viewers.contains_key(&id) {
+        viewers.insert(id, now);
+        return true;
+    }
+    if viewers.len() >= WEB_LIVE_MAX_VIEWERS { return false; }
+    viewers.insert(id, now);
+    true
+}
+fn web_live_file_name(path: &str) -> Option<String> {
+    let name = path.strip_prefix("/live/hls/")?;
+    if name == "stream.m3u8" || name == "init.mp4" {
+        return Some(name.to_string());
+    }
+    let digits = name.strip_prefix("seg_")?.strip_suffix(".m4s")?;
+    if digits.len() == 5 && digits.chars().all(|c| c.is_ascii_digit()) {
+        Some(name.to_string())
+    } else { None }
+}
+struct WebDownloadGuard(Arc<State>);
+impl Drop for WebDownloadGuard {
+    fn drop(&mut self) {
+        let mut n = self.0.web_downloads.lock().unwrap();
+        *n = n.saturating_sub(1);
+    }
+}
+fn handle_web_live_file(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
+    let Some(name) = web_live_file_name(&req.path) else {
+        respond(stream, 404, "text/plain; charset=utf-8", b"Tidak ditemukan",
+            "Cache-Control: no-store\r\n");
+        return;
+    };
+    let is_playlist = name == "stream.m3u8";
+    if is_playlist && !web_live_admit(st, req) {
+        respond(stream, 503, "text/plain; charset=utf-8",
+            "Live web sedang penuh (maks 4 penonton), coba lagi sebentar lagi.".as_bytes(),
+            "Cache-Control: no-store\r\nRetry-After: 10\r\n");
+        return;
+    }
+    {
+        let mut n = st.web_downloads.lock().unwrap();
+        if *n >= WEB_LIVE_MAX_DOWNLOADS {
+            respond(stream, 503, "text/plain; charset=utf-8",
+                "Live web sedang penuh, coba lagi sebentar lagi.".as_bytes(),
+                "Cache-Control: no-store\r\nRetry-After: 5\r\n");
+            return;
+        }
+        *n += 1;
+    }
+    let _guard = WebDownloadGuard(st.clone());
+    let path = bakso_dir(st).join("web-live").join(&name);
+    let fresh = fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .map(|t| t.elapsed().map(|d| d < Duration::from_secs(25)).unwrap_or(false))
+        .unwrap_or(false);
+    if !fresh {
+        respond(stream, 503, "text/plain; charset=utf-8",
+            "Live web belum siap, Warung Bakso sedang mulai/restart.".as_bytes(),
+            "Cache-Control: no-store\r\nRetry-After: 5\r\n");
+        return;
+    }
+    let Ok(data) = fs::read(&path) else {
+        respond(stream, 503, "text/plain; charset=utf-8",
+            "Live web belum siap.".as_bytes(),
+            "Cache-Control: no-store\r\nRetry-After: 5\r\n");
+        return;
+    };
+    if is_playlist {
+        let txt = String::from_utf8_lossy(&data);
+        if !txt.starts_with("#EXTM3U") || !txt.contains("seg_") {
+            respond(stream, 503, "text/plain; charset=utf-8",
+                "Live web belum siap.".as_bytes(),
+                "Cache-Control: no-store\r\nRetry-After: 5\r\n");
+            return;
+        }
+    }
+    let ctype = if is_playlist { "application/vnd.apple.mpegurl" }
+        else if name == "init.mp4" { "video/mp4" }
+        else { "video/iso.segment" };
+    // Range sederhana untuk pemutar native; MSE mengambil utuh.
+    let (mut code, mut start, mut end) = (200u16, 0usize, data.len());
+    let mut range_head = String::new();
+    if let Some(range) = req.headers.get("range") {
+        if let Some(spec) = range.strip_prefix("bytes=") {
+            if let Some((a, b)) = spec.split_once('-') {
+                let from = if a.is_empty() { None } else { a.parse::<usize>().ok() };
+                let to = if b.is_empty() { None } else { b.parse::<usize>().ok() };
+                match (from, to) {
+                    (Some(a), b) if a < data.len() => {
+                        start = a;
+                        end = b.map(|v| (v + 1).min(data.len())).unwrap_or(data.len());
+                        if end > start {
+                            code = 206;
+                            range_head = format!("Content-Range: bytes {}-{}/{}\r\n",
+                                start, end - 1, data.len());
+                        }
+                    }
+                    (None, Some(n)) if n > 0 && !data.is_empty() => {
+                        start = data.len().saturating_sub(n);
+                        code = 206;
+                        range_head = format!("Content-Range: bytes {}-{}/{}\r\n",
+                            start, end - 1, data.len());
+                    }
+                    _ => {
+                        respond(stream, 416, "text/plain; charset=utf-8", b"Range tidak valid",
+                            &format!("Content-Range: bytes */{}\r\nCache-Control: no-store\r\n", data.len()));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let body = &data[start..end];
+    let head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\n{}\r\n",
+        code, if code == 206 { "Partial Content" } else { "OK" }, ctype, body.len(), range_head);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_nodelay(true);
+    if stream.write_all(head.as_bytes()).is_err() { return; }
+    // Pacing segmen sekitar 300 KB/detik (2,4 Mbps): segmen 2 detik
+    // tetap sampai sebelum dibutuhkan pemutar, tetapi ledakan unduhan
+    // tidak merebut uplink RTMP utama.
+    let pace = !is_playlist && name != "init.mp4" && body.len() > 65536;
+    let started = Instant::now();
+    let mut sent = 0usize;
+    for chunk in body.chunks(16384) {
+        if stream.write_all(chunk).is_err() || stream.flush().is_err() { return; }
+        sent += chunk.len();
+        if pace && sent > 65536 {
+            let target = Duration::from_secs_f64((sent - 65536) as f64 / 300_000.0);
+            let elapsed = started.elapsed();
+            if target > elapsed {
+                std::thread::sleep(target - elapsed);
+            }
+        }
+    }
+}
 fn handle_public_live(st: &Arc<State>, stream: &mut TcpStream) {
     let b = st.bakso.lock().unwrap().clone();
     let handle = public_handle(if b.handle.is_empty() { "hozinwate" } else { &b.handle });
@@ -1787,31 +1952,164 @@ fn handle_public_live(st: &Arc<State>, stream: &mut TcpStream) {
     if !tt.is_empty() {
         links.push_str(&format!("<a href=\"https://www.tiktok.com/@{}/live\" target=\"_blank\" rel=\"noopener\">TikTok</a>", tt));
     }
-    let html = format!(r#"<!doctype html><html lang="id"><head><meta charset="utf-8">
+    let html = r#"<!doctype html><html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Warung Bakso Live</title>
 <style>
-*{{box-sizing:border-box}}body{{margin:0;background:#0b1020;color:#f5f0e6;font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;min-height:100vh;padding:14px}}
-h1{{font-size:22px;margin:4px 0 2px}}.live{{color:#ff5a5a;font-weight:700;letter-spacing:1px}}
-p{{color:#b9c0d8;margin:4px 0 12px;text-align:center;font-size:14px}}
-.frame{{width:min(92vw,405px);aspect-ratio:9/16;background:#141a30;border:2px solid #2c3a66;border-radius:18px;overflow:hidden;display:grid;place-items:center}}
-.frame img{{width:100%;height:100%;object-fit:cover;display:block}}
-.links{{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;justify-content:center}}
-.links a{{background:#1d2a52;color:#fff;text-decoration:none;padding:10px 18px;border-radius:999px;font-weight:600}}
-small{{color:#7f89ab;margin-top:12px;text-align:center}}
+*{box-sizing:border-box}body{margin:0;background:#0b1020;color:#f5f0e6;font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;min-height:100vh;padding:14px}
+h1{font-size:22px;margin:4px 0 2px}.live{color:#ff5a5a;font-weight:700;letter-spacing:1px}
+p{color:#b9c0d8;margin:4px 0 12px;text-align:center;font-size:14px}
+.frame{position:relative;width:min(94vw,430px);aspect-ratio:9/16;background:#141a30;border:2px solid #2c3a66;border-radius:18px;overflow:hidden}
+.frame video,.frame img{width:100%;height:100%;object-fit:cover;display:block;background:#000}
+#sound{position:absolute;left:50%;bottom:18px;transform:translateX(-50%);border:0;border-radius:999px;background:#ffb020;color:#201400;font-weight:800;font-size:16px;padding:12px 20px;box-shadow:0 4px 18px #0009;cursor:pointer}
+.links{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;justify-content:center}
+.links a{background:#1d2a52;color:#fff;text-decoration:none;padding:10px 18px;border-radius:999px;font-weight:600}
+small{color:#9aa6c7;margin-top:12px;text-align:center}
 </style></head><body>
 <div class="live">● LIVE</div><h1>Warung Bakso Live</h1>
-<p>Komentar di live jadi pelanggan warung. Pratinjau langsung tanpa suara.</p>
-<div class="frame"><img id="v" src="/live/stream.mjpg" alt="Warung Bakso Live"></div>
-<div class="links">{links}</div>
-<small id="st">Menghubungkan pratinjau…</small>
+<p>Komentar di live jadi pelanggan warung. Video 720p dengan suara.</p>
+<div class="frame">
+<video id="v" autoplay muted playsinline controls poster="/live/frame.jpg"></video>
+<img id="fallback" alt="Warung Bakso Live" style="display:none">
+<button id="sound" type="button">Nyalakan suara</button>
+</div>
+<div class="links">__LINKS__</div>
+<small id="st">Menghubungkan video langsung…</small>
 <script>
-const img=document.getElementById('v'),st=document.getElementById('st');
-img.onload=()=>st.textContent='Pratinjau langsung aktif.';
-img.onerror=()=>{{st.textContent='Pratinjau belum siap / penuh, mencoba lagi…';setTimeout(()=>{{img.src='/live/stream.mjpg?t='+Date.now()}},4000)}};
-</script></body></html>"#);
+const video=document.getElementById('v'),fallback=document.getElementById('fallback'),
+sound=document.getElementById('sound'),st=document.getElementById('st');
+let viewerId=sessionStorage.getItem('bakso-viewer');
+if(!viewerId){viewerId=(crypto.randomUUID?crypto.randomUUID():'v'+Date.now()+'-'+Math.random().toString(16).slice(2));sessionStorage.setItem('bakso-viewer',viewerId)}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+let generation=0,failures=0,fallbackOn=false;
+function status(t){st.textContent=t}
+function updateSound(){sound.textContent=video.muted||video.volume===0?'Nyalakan suara':'Suara aktif';sound.style.display=fallbackOn?'none':'block'}
+sound.onclick=async()=>{video.muted=false;video.volume=1;try{await video.play()}catch(e){}updateSound()};
+video.addEventListener('volumechange',updateSound);
+async function tryPlay(){video.muted=true;try{await video.play()}catch(e){sound.textContent='Putar video'}updateSound()}
+function showFallback(msg){
+  if(fallbackOn)return;fallbackOn=true;generation++;
+  video.style.display='none';sound.style.display='none';fallback.style.display='block';
+  fallback.src='/live/stream.mjpg?t='+Date.now();
+  fallback.onerror=()=>setTimeout(()=>{if(fallbackOn)fallback.src='/live/stream.mjpg?t='+Date.now()},4000);
+  status(msg||'Pemutar video tidak didukung; mode gambar ringan tanpa suara.');
+}
+function parsePlaylist(text){
+  let seq=0,map='init.mp4',dur=2;const segments=[];
+  for(const raw of text.split(/\r?\n/)){
+    const line=raw.trim();
+    if(line.startsWith('#EXT-X-MEDIA-SEQUENCE:'))seq=parseInt(line.split(':')[1],10)||0;
+    else if(line.startsWith('#EXT-X-MAP:')){const m=line.match(/URI="([^"]+)"/);if(m)map=m[1]}
+    else if(line.startsWith('#EXTINF:'))dur=parseFloat(line.slice(8))||2;
+    else if(line&&!line.startsWith('#')){segments.push({seq:seq++,uri:line.split('/').pop(),dur})}
+  }
+  return {map,segments};
+}
+async function fetchBytes(url){
+  const r=await fetch(url,{cache:'no-store'});
+  if(!r.ok)throw new Error('HTTP '+r.status);
+  return await r.arrayBuffer();
+}
+function appendBuffer(sb,data){
+  return new Promise((resolve,reject)=>{
+    const done=()=>{sb.removeEventListener('updateend',done);sb.removeEventListener('error',bad);resolve()};
+    const bad=e=>{sb.removeEventListener('updateend',done);sb.removeEventListener('error',bad);reject(e)};
+    sb.addEventListener('updateend',done);sb.addEventListener('error',bad);
+    try{sb.appendBuffer(data)}catch(e){bad(e)}
+  });
+}
+function trimBuffer(sb){
+  try{
+    if(sb.updating||!video.buffered.length)return;
+    const start=video.buffered.start(0),end=video.buffered.end(video.buffered.length-1);
+    if(end-start>45&&video.currentTime-start>25)sb.remove(start,video.currentTime-20);
+  }catch(e){}
+}
+async function startMSE(){
+  const MS=window.ManagedMediaSource||window.MediaSource;
+  const codecs=['video/mp4; codecs="avc1.42c01f,mp4a.40.2"',
+                'video/mp4; codecs="avc1.4d4028,mp4a.40.2"',
+                'video/mp4; codecs="avc1.640028,mp4a.40.2"',
+                'video/mp4; codecs="avc1.42E01E,mp4a.40.2"'];
+  const codec=codecs.find(c=>MS.isTypeSupported&&MS.isTypeSupported(c));
+  if(!codec)throw new Error('codec tidak didukung');
+  const gen=++generation;
+  const ms=new MS();
+  if(window.ManagedMediaSource)video.disableRemotePlayback=true;
+  const oldUrl=video.src;
+  video.src=URL.createObjectURL(ms);
+  if(oldUrl&&oldUrl.startsWith('blob:'))setTimeout(()=>URL.revokeObjectURL(oldUrl),1000);
+  await new Promise((resolve,reject)=>{
+    const t=setTimeout(()=>reject(new Error('MediaSource timeout')),8000);
+    ms.addEventListener('sourceopen',()=>{clearTimeout(t);resolve()},{once:true});
+  });
+  const sb=ms.addSourceBuffer(codec);
+  sb.mode='segments';
+  let nextSeq=null;
+  while(gen===generation&&!fallbackOn){
+    try{
+      const resp=await fetch('/live/hls/stream.m3u8?v='+encodeURIComponent(viewerId)+'&t='+Date.now(),{cache:'no-store'});
+      if(!resp.ok)throw new Error('HTTP '+resp.status);
+      const text=await resp.text();
+      const pl=parsePlaylist(text);
+      if(!pl.segments.length)throw new Error('playlist kosong');
+      const first=pl.segments[0].seq,last=pl.segments[pl.segments.length-1].seq;
+      if(nextSeq===null){
+        const init=await fetchBytes('/live/hls/'+pl.map+'?v='+encodeURIComponent(viewerId)+'&t='+Date.now());
+        await appendBuffer(sb,init);
+        nextSeq=Math.max(first,last-2); // mulai dekat live edge, buffer 3 segmen
+      }
+      if(last<nextSeq-1||first>nextSeq){
+        status('Sesi live berganti, menyambung ulang video…');
+        return startMSE();
+      }
+      let appended=false;
+      while(nextSeq<=last&&gen===generation){
+        const seg=pl.segments.find(x=>x.seq===nextSeq);
+        if(!seg)break;
+        const data=await fetchBytes('/live/hls/'+seg.uri+'?v='+encodeURIComponent(viewerId));
+        try{await appendBuffer(sb,data)}
+        catch(e){trimBuffer(sb);await sleep(300);await appendBuffer(sb,data)}
+        nextSeq++;appended=true;failures=0;
+        status('Video langsung aktif. Ketuk Nyalakan suara untuk mendengar.');
+        if(video.paused)tryPlay();
+      }
+      trimBuffer(sb);
+      try{
+        if(video.buffered.length){
+          const end=video.buffered.end(video.buffered.length-1);
+          if(end-video.currentTime>14)video.currentTime=Math.max(video.buffered.start(0),end-6);
+          else if(video.currentTime<video.buffered.start(0))video.currentTime=video.buffered.start(0)+0.1;
+        }
+      }catch(e){}
+      await sleep(appended?700:1000);
+    }catch(e){
+      if(gen!==generation||fallbackOn)return;
+      failures++;
+      status(failures<4?'Menghubungkan video langsung…':'Video belum siap / penuh, mencoba lagi…');
+      if(failures>=10){showFallback();return}
+      await sleep(1500);
+    }
+  }
+}
+async function start(){
+  updateSound();
+  const MS=window.ManagedMediaSource||window.MediaSource;
+  if(MS){
+    try{await startMSE();return}catch(e){failures++}
+  }
+  if(video.canPlayType('application/vnd.apple.mpegurl')){
+    video.src='/live/hls/stream.m3u8?v='+encodeURIComponent(viewerId);
+    video.addEventListener('loadedmetadata',()=>{status('Video langsung aktif. Ketuk Nyalakan suara untuk mendengar.');tryPlay()},{once:true});
+    video.addEventListener('error',()=>showFallback(),{once:true});
+    tryPlay();return;
+  }
+  showFallback();
+}
+start();
+</script></body></html>"#.replace("__LINKS__", &links);
     respond(stream, 200, "text/html; charset=utf-8", html.as_bytes(),
-        "Cache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\r\n");
+        "Cache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; media-src 'self' blob:; connect-src 'self'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\r\n");
 }
 fn saweria_pending_path(st: &Arc<State>) -> PathBuf { st.home.join("saweria-pending.jsonl") }
 fn saweria_deliver(st: &Arc<State>, event_json: &str) {
@@ -4796,11 +5094,14 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         return;
     }
     if req.path == "/webhook/saweria" { handle_saweria_webhook(st, stream, req); return; }
-    // Halaman tontonan publik tanpa login: hanya gambar stream,
-    // tanpa kontrol/API. /live/stream.mjpg dibatasi penontonnya.
+    // Halaman tontonan publik tanpa login: video HLS + suara,
+    // tanpa kontrol/API. Penonton dan unduhan segmen dibatasi.
     if req.method == "GET" && (req.path == "/live" || req.path == "/live/"
             || req.path == "/tonton" || req.path == "/tonton/") {
         handle_public_live(st, stream); return;
+    }
+    if req.method == "GET" && req.path.starts_with("/live/hls/") {
+        handle_web_live_file(st, stream, req); return;
     }
     if req.method == "GET" && req.path == "/live/stream.mjpg" {
         handle_bakso_preview(st, stream, 333); return; // publik ~3fps: uplink RTMP didahulukan
@@ -5029,6 +5330,8 @@ fn main() {
         otp_pending: Mutex::new(HashMap::new()),
         bakso: Mutex::new(Bakso::default()),
         preview_viewers: Mutex::new(0),
+        web_viewers: Mutex::new(HashMap::new()),
+        web_downloads: Mutex::new(0),
         stats_cache: Mutex::new(None),
         supervisor_off: Mutex::new(HashSet::new()),
     });

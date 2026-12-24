@@ -15,6 +15,8 @@ pemakaian naik) supaya render per frame tinggal menyalin + menempel.
   keduanya ada, SATU render + SATU encode dikirim ke YouTube+TikTok
   sekaligus lewat tee muxer ffmpeg (bukan render/encode dua kali).
 - Tanpa key          -> mode demo, menghasilkan pratinjau.mp4 (15 detik).
+- Live web publik /live: HLS fMP4 720x1280 30fps + AAC dari render
+  yang sama (bukan MJPEG kecil), disajikan panel tanpa login.
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -26,7 +28,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 60  # 60fps mulus; CPU dijaga cache RAM + pacing deadline
-SESSION_VERSION = 4  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
+SESSION_VERSION = 5  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -2543,7 +2545,9 @@ class Scene:
         self.crowd_ema = 0.0
         self.upgrade_tier = 0    # 0..4 dari level + keramaian
         self.helper_active = False
-        self.helper_task = None  # tugas pembantu: antar pesanan / belanja pasar
+        self.helper_task = None  # tugas pembantu: antar pesanan / belanja pasar / bereskan meja
+        self.dirty_dishes = []   # piring/mangkuk/gelas kotor yang ditinggal pelanggan di meja
+        self._dirty_banner_at = -999
         self.stock = dict(STOCK_CAP)  # stok bahan bakso/mie/minuman
         self.property_stage = 0       # indeks PROPERTY_STAGES
         self.property_transition = None  # renovasi bertahap {from,to,start,dur}
@@ -2658,6 +2662,18 @@ class Scene:
                     c["moving"] = False
                     c["pos"] = (SEATS[seat][0], SEATS[seat][1])
                     c["scale"] = SEATS[seat][2]
+        self.dirty_dishes = []
+        for dd in (st.get("dirty_dishes") or [])[:12]:
+            try:
+                table = int(dd.get("table", -1)); seat = int(dd.get("seat", -1))
+                items = [str(x) for x in (dd.get("items") or [])
+                         if x in ("bowl", "plate", "glass")][:12]
+            except Exception:
+                continue
+            if 0 <= table < len(TABLES) and items:
+                self.dirty_dishes.append({
+                    "table": table, "seat": seat if 0 <= seat < len(SEATS) else table * 2,
+                    "items": items, "left_at": 0, "seed": random.uniform(0, 6.28)})
         if self.served or self.money or self.customers:
             print(f"state game dilanjutkan dari database: level {self.level}, "
                   f"terlayani {self.served}, uang Rp{self.money}, "
@@ -2679,6 +2695,10 @@ class Scene:
                 {"to": self.property_transition["to"],
                  "frac": self._renov_frac(t)}
                 if getattr(self, "property_transition", None) else None),
+            "dirty_dishes": [{
+                "table": dd.get("table"), "seat": dd.get("seat"),
+                "items": list(dd.get("items") or [])[:12],
+            } for dd in getattr(self, "dirty_dishes", [])[:12]],
             "customers": [{
                 "name": c["name"], "menu": list(c["menu"]) if c.get("menu") else None,
                 "orders": [[list(m), q] for m, q in c.get("orders", [])],
@@ -2899,6 +2919,10 @@ class Scene:
                 if i not in taken and st[4] < self.open_tables]
         if not free:
             return None
+        dirty_tables = {dd.get("table") for dd in getattr(self, "dirty_dishes", [])}
+        clean = [i for i in free if SEATS[i][4] not in dirty_tables]
+        if clean:
+            free = clean  # pelanggan baru tidak didudukkan di meja kotor
         if len(free) > 1 and self.last_seat in free:
             free.remove(self.last_seat)
         seated = [SEATS[c["seat"]] for c in self.customers
@@ -3057,6 +3081,92 @@ class Scene:
         if frac > 0.02:
             d.rounded_rectangle([170, 338, 170 + max(12, 380 * frac), 348], 5,
                                 fill=(255, 205, 90))
+    def _dish_kind(self, menu):
+        """Wadah kotor yang ditinggal menu ini: mangkuk, piring, gelas."""
+        label = (menu[0] if menu else "").lower()
+        kind = menu[2] if menu and len(menu) > 2 else "bakso"
+        if kind in ("esteh", "esjeruk", "escampur") or any(
+                w in label for w in ("kopi", "teh", "susu", "jus", "soda",
+                                     "boba", "matcha", "air mineral")):
+            return "glass"
+        if kind in ("tusuk", "bakar", "kerupuk") or any(
+                w in label for w in ("sate", "gorengan", "martabak",
+                                     "donat", "roti", "kue", "kerupuk")):
+            return "plate"
+        return "bowl"
+    def _leave_dirty_dishes(self, c, t):
+        """Pelanggan selesai dan pergi: pesanannya menjadi piring/
+        mangkuk/gelas kotor di meja, menunggu dibereskan pembantu."""
+        if c.get("dirty_left") or c.get("seat") is None:
+            return
+        if not c.get("delivered", True):
+            return
+        seat = c["seat"]
+        if not isinstance(seat, int) or not (0 <= seat < len(SEATS)):
+            return
+        orders = c.get("orders") or [(c.get("menu"), 1)]
+        items = []
+        for menu, qty in orders:
+            try:
+                qty = max(1, min(6, int(qty)))
+            except (TypeError, ValueError):
+                qty = 1
+            items.extend([self._dish_kind(menu)] * qty)
+        if not items:
+            items = ["bowl"]
+        if not hasattr(self, "dirty_dishes"):
+            self.dirty_dishes = []
+        table = SEATS[seat][4]
+        for dd in self.dirty_dishes:
+            if dd.get("table") == table and dd.get("seat") == seat:
+                dd["items"] = (list(dd.get("items") or []) + items)[:12]
+                dd["left_at"] = t
+                c["dirty_left"] = True
+                return
+        self.dirty_dishes.append({
+            "table": table, "seat": seat, "items": items[:12],
+            "left_at": t, "seed": random.uniform(0, 6.28)})
+        self.dirty_dishes = self.dirty_dishes[-12:]
+        c["dirty_left"] = True
+    def _maybe_clear_dirty(self, t):
+        """Pembantu membereskan meja kotor saat tidak sedang membuat
+        pesanan, mengantar, atau belanja. Antrean sangat panjang
+        didahulukan sebentar, tetapi meja kotor lama tetap dibereskan."""
+        if getattr(self, "helper_task", None):
+            return
+        dirty = getattr(self, "dirty_dishes", [])
+        if not dirty:
+            return
+        if not (self.helper_active or self.level >= 2
+                or t - min(dd.get("left_at", t) for dd in dirty) > 20):
+            return
+        if any(c["server"] == "helper" and c["state"] in ("ordering", "serving")
+               for c in self.queue):
+            return
+        occupied_tables = {SEATS[c["seat"]][4] for c in self.customers
+                           if c.get("seat") is not None
+                           and c["state"] in ("to_seat", "seated")}
+        ready = [dd for dd in dirty if dd.get("table") not in occupied_tables]
+        if not ready:
+            return
+        ready.sort(key=lambda dd: dd.get("left_at", 0))
+        oldest_age = t - ready[0].get("left_at", t)
+        if len(self.queue) >= 4 and oldest_age < 15:
+            return  # ramai: buat pesanan dulu, bereskan sesudah antrean reda
+        dd = ready[0]
+        tx, ty, ts = TABLES[dd["table"]]
+        side = -1 if dd.get("seat", 0) % 2 == 0 else 1
+        target = (tx + side * 52 * ts, ty + 66 * ts)
+        dist = math.hypot(target[0] - 462, target[1] - 756)
+        self.helper_task = {
+            "kind": "clear", "phase": "clear_to_table", "start": t,
+            "from": (462, 756), "to": target,
+            "dur": max(1.2, dist / 105), "dirty": dd,
+            "items": list(dd.get("items") or [])}
+        self.helper_active = True
+        if t - getattr(self, "_dirty_banner_at", -999) > 30:
+            self._dirty_banner_at = t
+            self.set_banner("order", "Pembantu membereskan piring kotor di meja", t)
     def _maybe_market(self, t):
         """Stok menipis -> pembantu belanja ke pasar. Tidak berangkat
         bila sedang mengantar/membuat pesanan; stok kritis tetap
@@ -3176,9 +3286,15 @@ class Scene:
         self.upgrade_tier = tier
         self.open_tables = (3 + (1 if self.level >= 2 or n >= 4 else 0)
                             + (1 if self.level >= 4 or n >= 6 else 0))
+        dirty = getattr(self, "dirty_dishes", [])
+        if dirty:
+            self.open_tables = max(
+                self.open_tables,
+                min(len(TABLES), max(dd.get("table", 0) for dd in dirty) + 1))
         self.helper_active = (self.level >= 3 or len(self.queue) >= 3
                               or n >= 6
-                              or bool(getattr(self, "helper_task", None)))
+                              or bool(getattr(self, "helper_task", None))
+                              or (self.level >= 2 and bool(dirty)))
 
     def _npc_maybe(self, t):
         """Sepi tetap hidup: penonton lama tidak komentar -> pelanggan
@@ -3265,6 +3381,24 @@ class Scene:
             print(f"pembantu pulang belanja: stok {self.stock}", flush=True)
             self._save_state(t, force=True)
             return
+        if phase == "clear_to_table":
+            task.update({"phase": "clear_collect", "start": t,
+                         "from": task["to"], "to": task["to"], "dur": 1.5})
+            return
+        if phase == "clear_collect":
+            dd = task.get("dirty")
+            if dd in getattr(self, "dirty_dishes", []):
+                self.dirty_dishes.remove(dd)
+            task.update({"phase": "clear_return", "start": t,
+                         "from": task["to"], "to": (462, 756),
+                         "dur": max(1.1, math.hypot(task["to"][0] - 462,
+                                                    task["to"][1] - 756) / 110)})
+            return
+        if phase == "clear_return":
+            self.helper_task = None
+            print("pembantu selesai membereskan meja kotor", flush=True)
+            self._save_state(t, force=True)
+            return
         c = task["customer"]
         if phase == "to_table" and c not in self.customers:
             task.update({"phase": "return", "start": t,
@@ -3295,6 +3429,7 @@ class Scene:
         self._refresh_event(t)
         self._upgrade_state(t)
         self._maybe_market(t)
+        self._maybe_clear_dirty(t)
         self._npc_maybe(t)
         for c in list(self.customers):
             self._pos_at(c, t)
@@ -3344,6 +3479,7 @@ class Scene:
                     c["state"] = "to_seat"
                     self._move_to(c, t, (sx, sy, ss), next_state="seated")
             elif st == "seated" and c.get("delivered", True) and t - c["state_at"] >= c["eat_dur"]:
+                self._leave_dirty_dishes(c, t)
                 side = random.choice((-1, 1))   # pergi ke sisi acak
                 c["state"] = "leaving"; c["state_at"] = t
                 self._move_to(c, t, (-90 if side < 0 else W + 90,
@@ -3365,6 +3501,8 @@ class Scene:
                     return
                 if c in self.queue:
                     self.queue.remove(c)
+                if c["state"] in ("seated", "to_seat"):
+                    self._leave_dirty_dishes(c, t)
                 c["sad"] = True
                 c["state"] = "leaving"; c["state_at"] = t
                 side = random.choice((-1, 1))
@@ -4351,6 +4489,86 @@ class Scene:
                            (x - 15, y), (x - 4, y - 4)],
                           fill=(255, 220, 90, 235))
 
+    def _dirty_item_draw(self, d, kind, x, y, s, seed=0):
+        """Satu wadah kotor: sisa kuah/saus/remah, bukan makanan utuh."""
+        if kind == "glass":
+            d.polygon([(x - 15 * s, y - 34 * s), (x + 15 * s, y - 34 * s),
+                       (x + 11 * s, y + 8 * s), (x - 11 * s, y + 8 * s)],
+                      fill=(235, 245, 248, 205), outline=(170, 190, 200))
+            d.polygon([(x - 12 * s, y - 8 * s), (x + 12 * s, y - 8 * s),
+                       (x + 11 * s, y + 7 * s), (x - 11 * s, y + 7 * s)],
+                      fill=(190, 120, 55, 220))
+            d.line([(x + 5 * s, y - 34 * s), (x + 22 * s, y - 58 * s)],
+                   fill=(240, 90, 120), width=max(2, int(4 * s)))
+            d.ellipse([x - 13 * s, y - 38 * s, x + 13 * s, y - 30 * s],
+                      fill=(250, 252, 252, 220))
+        elif kind == "plate":
+            d.ellipse([x - 30 * s, y - 10 * s, x + 30 * s, y + 12 * s],
+                      fill=(248, 248, 252), outline=(205, 120, 95),
+                      width=max(2, int(3 * s)))
+            d.ellipse([x - 20 * s, y - 6 * s, x + 20 * s, y + 8 * s],
+                      fill=(238, 232, 222))
+            d.arc([x - 18 * s, y - 8 * s, x + 16 * s, y + 8 * s],
+                  20, 300, fill=(190, 90, 55), width=max(2, int(4 * s)))
+            d.line([(x - 18 * s, y + 4 * s), (x + 24 * s, y - 22 * s)],
+                   fill=(196, 150, 92), width=max(2, int(4 * s)))
+            for ox, oy in ((-12, 2), (4, -2), (14, 4)):
+                d.ellipse([x + (ox - 4) * s, y + (oy - 3) * s,
+                           x + (ox + 4) * s, y + (oy + 3) * s],
+                          fill=(170, 120, 75))
+        else:  # mangkuk kotor
+            d.pieslice([x - 30 * s, y - 20 * s, x + 30 * s, y + 24 * s],
+                       0, 180, fill=(72, 150, 170))
+            d.ellipse([x - 30 * s, y - 25 * s, x + 30 * s, y - 9 * s],
+                      fill=(250, 252, 252))
+            d.ellipse([x - 23 * s, y - 22 * s, x + 23 * s, y - 12 * s],
+                      fill=(196, 132, 78))
+            d.ellipse([x - 10 * s, y - 20 * s, x + 8 * s, y - 14 * s],
+                      fill=(226, 180, 110))
+            d.line([(x + 10 * s, y - 18 * s), (x + 34 * s, y - 42 * s)],
+                   fill=(150, 105, 62), width=max(2, int(4 * s)))
+            for ox, oy in ((-18, -8), (16, -6)):
+                d.ellipse([x + (ox - 4) * s, y + (oy - 3) * s,
+                           x + (ox + 4) * s, y + (oy + 3) * s],
+                          fill=(150, 100, 60))
+    def dirty_dishes_draw(self, d, t):
+        """Set kotor di meja sesudah pelanggan pergi. Saat pembantu
+        mengambilnya, jumlah di meja berkurang satu per satu."""
+        task = getattr(self, "helper_task", None)
+        for dd in sorted(getattr(self, "dirty_dishes", []),
+                         key=lambda z: TABLES[z.get("table", 0)][1]):
+            table = dd.get("table", 0)
+            if not (0 <= table < len(TABLES)):
+                continue
+            tx, ty, ts = TABLES[table]
+            side = -1 if dd.get("seat", 0) % 2 == 0 else 1
+            cx = tx + side * 24 * ts
+            cy = ty - 14 * ts
+            items = list(dd.get("items") or [])
+            if task and task.get("dirty") is dd and task.get("phase") == "clear_collect":
+                frac = clamp01((t - task["start"]) / max(0.01, task["dur"]))
+                items = items[int(frac * len(items)):]
+            offsets = [(-24, 0), (20, -3), (-2, 8), (34, 7), (-38, 8), (8, -12)]
+            for i, kind in enumerate(items[:6]):
+                ox, oy = offsets[i]
+                self._dirty_item_draw(
+                    d, kind, cx + ox * ts, cy + oy * ts,
+                    .86 * ts, dd.get("seed", 0) + i)
+            if len(items) > 6:
+                d.text((cx + 42 * ts, cy - 18 * ts), f"+{len(items) - 6}",
+                       font=F_MENU, fill=(255, 235, 200), anchor="mm")
+    def _dirty_tray_draw(self, d, x, y, items, count=None):
+        """Nampan pembantu berisi tumpukan wadah kotor."""
+        items = list(items or [])
+        if count is not None:
+            items = items[:count]
+        d.ellipse([x - 52, y + 8, x + 52, y + 28], fill=(105, 78, 58))
+        d.ellipse([x - 56, y, x + 56, y + 22], fill=(150, 108, 72),
+                  outline=(105, 74, 48), width=3)
+        offsets = [(-30, -4), (0, -10), (30, -4), (-16, -22), (16, -22), (0, -34)]
+        for i, kind in enumerate(items[:6]):
+            ox, oy = offsets[i]
+            self._dirty_item_draw(d, kind, x + ox, y + oy, .58, i)
     def helper_draw(self, d, t):
         """Karyawan pembantu di belakang gerobak sisi kanan: muncul
         saat ramai/level cukup, ikut melayani antrean kedua."""
@@ -4422,7 +4640,16 @@ class Scene:
                               fill=(72, 180, 92))
                 d.ellipse([x + dx + 12, y + 44 + bob, x + dx + 34, y + 64 + bob],
                           fill=(196, 110, 92))
-        if task and task["phase"] == "to_table":
+        if task and task["phase"] in ("clear_collect", "clear_return"):
+            items = task.get("items") or []
+            if task["phase"] == "clear_collect":
+                frac = clamp01((t - task["start"]) / max(0.01, task["dur"]))
+                count = int(frac * len(items)) + (1 if frac > 0 else 0)
+            else:
+                count = len(items)
+            tray_x = x - 62 if x > 520 else x + 62
+            self._dirty_tray_draw(d, tray_x, y + 78 + bob, items, count)
+        elif task and task["phase"] == "to_table":
             self.menu_item(d, x + 62, y + 78 + bob, .62, task["menu"])
         elif busy:  # yang sedang dibuat pembantu: bakso / minuman
             self.menu_item(d, x - 74, y + 92 + stir * .4, .62,
@@ -4456,6 +4683,12 @@ class Scene:
             label = "Pulang belanja"
         elif task and task["phase"] == "to_table":
             label = f"Antar {task['menu'][0]}"
+        elif task and task["phase"] == "clear_to_table":
+            label = "Bereskan meja"
+        elif task and task["phase"] == "clear_collect":
+            label = "Ambil piring kotor"
+        elif task and task["phase"] == "clear_return":
+            label = "Bawa piring kotor"
         elif making is not None:
             label = f"Buat {making['menu'][0]}"
         if label:
@@ -5152,6 +5385,7 @@ class Scene:
         self._renovation_overlay(img, d, t)
         self.snowfall(d, t)
         self._active_overlay(img, d, t)
+        self.dirty_dishes_draw(d, t)
         if not getattr(self, "helper_task", None):
             self.helper_draw(d, t)
         # pelanggan (yang di belakang dulu menurut posisi lantainya)
@@ -5411,30 +5645,71 @@ def restart_delay(consecutive, recent_restarts):
     mati lebih dari 5 detik termasuk waktu start ffmpeg."""
     return min(2.0, 0.5 * (1 << min(consecutive, 2)))
 
+WEB_LIVE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            "web-live")
+def web_live_kbps(bitrate_kbps):
+    """Bitrate video halaman publik: tajam 720p30, tetapi selalu di
+    bawah RTMP utama dan ikut turun saat adaptif anti-buffering
+    menurunkan sesi. Maks 1500k + audio 64k per penonton web."""
+    return max(400, min(1500, int(round(bitrate_kbps * 0.6 / 100.0)) * 100))
+
+def _prepare_web_live():
+    """Siapkan folder HLS publik. Gagal menyiapkan folder hanya
+    mematikan live web, tidak boleh menggagalkan RTMP utama."""
+    if os.environ.get("BAKSO_WEB_LIVE", "1") == "0":
+        return False
+    try:
+        os.makedirs(WEB_LIVE_DIR, exist_ok=True)
+        # Playlist/segmen sesi lama dibuang supaya penonton tidak
+        # menerima potongan basi sesudah ffmpeg restart.
+        for name in os.listdir(WEB_LIVE_DIR):
+            if name == "stream.m3u8" or name == "init.mp4" or (
+                    name.startswith("seg_") and name.endswith(".m4s")):
+                try: os.remove(os.path.join(WEB_LIVE_DIR, name))
+                except OSError: pass
+        probe = os.path.join(WEB_LIVE_DIR, ".tulis")
+        with open(probe, "wb") as f:
+            f.write(b"ok")
+        os.remove(probe)
+        return True
+    except OSError as e:
+        print(f"live web publik nonaktif (folder HLS tidak bisa ditulis: {e}); "
+              "RTMP utama tetap jalan.", flush=True)
+        return False
+
 def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2500):
     # Pacing realtime dilakukan penulis frame di Python (lihat main):
-    # frame terakhir dikirim tepat 20x/detik wallclock, diduplikasi bila
-    # render lambat. Rawvideo "-r 20" memberi timestamp frame/20, yang
-    # hanya sama dengan waktu nyata bila pengiriman benar-benar 24fps;
-    # render yang tertinggal membuat video terkompres waktu (buffering
-    # lalu ngebut). -use_wallclock_as_timestamps TIDAK dipakai: teruji
-    # menghasilkan timestamp FLV raksasa (durasi 37.583 dtk) dan celah
-    # audio senyap raksasa.
+    # frame terakhir dikirim tepat FPS kali/detik wallclock, diduplikasi
+    # bila render lambat. Timestamp rawvideo karena itu cocok dengan
+    # waktu nyata dan audio PCM yang juga dipacing realtime.
     cmd = [os.environ.get("FFMPEG_BIN", "ffmpeg"), "-y", "-nostdin",
            "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{OUT_W}x{OUT_H}", "-r", str(FPS), "-i", "-"]
-    # Musik (lagu file/sintesis/event) + efek + TTS sudah dicampur mixer
-    # Python dengan ducking; ffmpeg cukup satu input PCM.
+    # Musik + efek + TTS sudah dicampur mixer Python dengan ducking;
+    # ffmpeg cukup satu input PCM, dipakai RTMP dan live web.
     cmd += ["-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
-    # Stabil di atas delay ultra-rendah: preset superfast threads=1
-    # (terukur encode ~42% satu core termasuk decode sumber; threads=2
-    # tidak lebih cepat, veryfast 55%, ultrafast 31% tapi buram).
-    # VBR terkendali TANPA minrate/filler CBR: adegan diam tidak
-    # memaksa uplink penuh terus; VBV 1 detik menyerap ledakan
-    # keyframe; keyframe 2 detik (rekomendasi YouTube) menghalangi
-    # ledakan IDR tiap detik. Buffer RTMP 1000ms (bukan 100ms):
-    # jitter jaringan tidak langsung mengeringkan ingest.
-    cmd += ["-c:v", "libx264", "-preset", "superfast", "-tune", "zerolatency",
+    web = live and _prepare_web_live()
+    if web:
+        # Satu render dipecah: RTMP tetap 720x1280 60fps, web publik
+        # 720x1280 30fps. Bukan MJPEG 240px 3fps lagi (burik/patah/
+        # tanpa suara). Encode web ultrafast terukur menambah sekitar
+        # 15% satu core pada sumber contoh; bitrate-nya dibatasi dan
+        # penonton publik dibatasi panel supaya RTMP tidak buffering.
+        cmd += ["-filter_complex",
+                "[0:v]split=2[mainv][webv];[webv]fps=30[web30]"]
+        main_video = "[mainv]"
+    else:
+        main_video = "0:v"
+    # Statistik lewat -progress pipe:1 (key=value, newline, flush
+    # berkala). Statistik stderr lama (-stats) memakai \r tanpa
+    # newline, jadi iterasi baris Python tidak pernah membacanya
+    # sampai ffmpeg mati -> watchdog mengira stall.
+    cmd += ["-nostats", "-progress", "pipe:1", "-stats_period", "1"]
+    # Keluaran utama RTMP: superfast threads=1, VBR terkendali tanpa
+    # filler CBR, VBV 1 detik, keyframe 2 detik, buffer RTMP 1000ms.
+    # Stabil di atas delay ultra-rendah supaya tidak buffering.
+    cmd += ["-map", main_video, "-map", "1:a",
+            "-c:v", "libx264", "-preset", "superfast", "-tune", "zerolatency",
             "-pix_fmt", "yuv420p", "-profile:v", "main",
             "-b:v", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
@@ -5442,48 +5717,62 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2500):
             "-g", str(2 * FPS), "-keyint_min", str(2 * FPS),
             "-sc_threshold", "0",
             "-x264-params", f"force-cfr=1:keyint={2 * FPS}:min-keyint={2 * FPS}",
-            # Statistik lewat -progress pipe:1 (key=value, newline, flush
-            # berkala). Statistik stderr lama (-stats) memakai \r tanpa
-            # newline, jadi iterasi baris Python tidak pernah membacanya
-            # sampai ffmpeg mati -> watchdog mengira stall dan me-restart
-            # tiap 15 detik padahal frame maju speed 1,01x.
-            "-nostats", "-progress", "pipe:1", "-stats_period", "1",
             _fps_mode_opt(), "cfr", "-r", str(FPS),
-            # Keluaran audio standar YouTube: AAC 44,1 kHz stereo.
-            # Sebelumnya mono 22050 Hz; sebagian pemutar/ingest membisukannya.
-            "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2"]
+            "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2",
+            "-af", "aresample=async=1:first_pts=0"]
     if not live:
-        cmd += ["-shortest"]
-    cmd += ["-af", "aresample=async=1:first_pts=0", "-map", "0:v", "-map", "1:a"]
-    if live:
-        dests = live_destinations()
-        if len(dests) <= 1:
-            cmd += ["-rtmp_buffer", "1000", "-tcp_nodelay", "1",
-                    "-f", "flv", dests[0][1]]
-        else:
-            # YouTube+TikTok: SATU encode, tee muxer menyalin paket
-            # yang sama ke dua RTMP (CPU hampir sama dengan satu
-            # tujuan; bandwidth upload yang dobel). TikTok
-            # onfail=ignore + fifo drop: server TikTok menolak/
-            # macet tidak mematikan/membekukan YouTube, dan fifo
-            # mencoba sambung lagi sendiri. YouTube onfail=abort:
-            # tujuan utama gagal -> watchdog restart sesi.
-            def _esc(u):
-                return (u.replace("\\", "\\\\").replace(":", "\\:")
-                         .replace("|", "\\|").replace("[", "\\[")
-                         .replace("]", "\\]"))
-            slaves = "|".join(
-                f"[f=flv:rtmp_buffer=1000:tcp_nodelay=1:"
-                f"onfail={'abort' if name == 'YouTube' else 'ignore'}]"
-                f"{_esc(url)}" for name, url in dests)
-            cmd += ["-use_fifo", "1",
-                    "-fifo_options",
-                    "queue_size=90:drop_pkts_on_overflow=1:"
-                    "attempt_recovery=1:recovery_wait_time=2:"
-                    "restart_with_keyframe=1",
-                    "-f", "tee", slaves]
+        cmd += ["-shortest", "pratinjau.mp4"]
+        return cmd
+    dests = live_destinations()
+    if len(dests) <= 1:
+        cmd += ["-rtmp_buffer", "1000", "-tcp_nodelay", "1",
+                "-f", "flv", dests[0][1]]
     else:
-        cmd += ["pratinjau.mp4"]
+        # YouTube+TikTok: SATU encode utama, tee muxer menyalin paket
+        # yang sama ke dua RTMP. TikTok onfail=ignore + fifo drop:
+        # server TikTok menolak/macet tidak mematikan YouTube.
+        def _esc(u):
+            return (u.replace("\\", "\\\\").replace(":", "\\:")
+                     .replace("|", "\\|").replace("[", "\\[")
+                     .replace("]", "\\]"))
+        slaves = "|".join(
+            f"[f=flv:rtmp_buffer=1000:tcp_nodelay=1:"
+            f"onfail={'abort' if name == 'YouTube' else 'ignore'}]"
+            f"{_esc(url)}" for name, url in dests)
+        cmd += ["-use_fifo", "1",
+                "-fifo_options",
+                "queue_size=90:drop_pkts_on_overflow=1:"
+                "attempt_recovery=1:recovery_wait_time=2:"
+                "restart_with_keyframe=1",
+                "-f", "tee", slaves]
+    if web:
+        wk = web_live_kbps(bitrate_kbps)
+        print(f"live web publik: HLS 720x1280 30fps {wk}k + AAC 64k "
+              "di /live (suara aktif setelah penonton mengetuk tombol).",
+              flush=True)
+        # HLS fMP4 segmen 2 detik, playlist 8 segmen, segmen lama
+        # dihapus otomatis (rolling sekitar 3 MB). Panel hanya
+        # menyajikan playlist/init/segmen ini ke publik; tidak ada
+        # stream key atau kontrol di folder ini.
+        cmd += ["-map", "[web30]", "-map", "1:a",
+                "-c:v", "libx264", "-preset", "ultrafast",
+                "-tune", "zerolatency", "-pix_fmt", "yuv420p",
+                "-profile:v", "main", "-level:v", "4.0",
+                "-b:v", f"{wk}k", "-maxrate", f"{wk}k",
+                "-bufsize", f"{wk}k", "-threads", "1",
+                "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+                "-x264-params", "force-cfr=1:keyint=60:min-keyint=60",
+                _fps_mode_opt(), "cfr", "-r", "30",
+                "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
+                "-af", "aresample=async=1:first_pts=0",
+                "-f", "hls", "-hls_time", "2", "-hls_list_size", "8",
+                "-hls_delete_threshold", "2",
+                "-hls_flags", "delete_segments+independent_segments",
+                "-hls_segment_type", "fmp4",
+                "-hls_fmp4_init_filename", "init.mp4",
+                "-hls_segment_filename",
+                os.path.join(WEB_LIVE_DIR, "seg_%05d.m4s"),
+                os.path.join(WEB_LIVE_DIR, "stream.m3u8")]
     return cmd
 
 class FramePacer:
