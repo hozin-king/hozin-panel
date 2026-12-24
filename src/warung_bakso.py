@@ -1625,9 +1625,9 @@ SNOW_LAYER = tuple(
 # (kecepatan px/detik, fase y, fase x, ayunan px, frekuensi ayunan,
 #  fase ayunan, skala keping, faktor alpha, cermin x)
 SNOW_COPIES = (
-    (28, 0, 0, 13, 0.70, 0.0, 0.75, 0.72, False),    # latar jauh, lambat
-    (42, 431, 197, 19, 0.95, 2.1, 1.00, 0.88, True),  # latar tengah
-    (60, 173, 389, 25, 1.20, 4.2, 1.35, 1.00, False),  # depan, cepat besar
+    (20, 0, 0, 13, 0.50, 0.0, 0.75, 0.72, False),    # latar jauh, lambat
+    (30, 431, 197, 19, 0.70, 2.1, 1.00, 0.88, True),  # latar tengah
+    (44, 173, 389, 25, 0.90, 4.2, 1.35, 1.00, False),  # depan, cepat besar
 )
 
 class ViewerStore:
@@ -1942,9 +1942,9 @@ class Scene:
         self._state_save_at = 0
         self._restore_state()
         self.rain = [(random.randint(0, W), random.uniform(0, H), random.randint(10, 21),
-                      random.uniform(330, 560)) for _ in range(16)]
+                      random.uniform(230, 380)) for _ in range(16)]
         self.coins = [(random.randint(40, W - 40), random.uniform(0, H),
-                       random.randint(11, 19), random.uniform(300, 520))
+                       random.randint(11, 19), random.uniform(210, 360))
                       for _ in range(18)]
         self.hearts = [(random.randint(70, 610), random.uniform(0, 1),
                         random.uniform(11, 20)) for _ in range(5)]
@@ -2101,7 +2101,7 @@ class Scene:
             img = self.background().copy()
             d = make_draw(img)
             for x, y in TWINKLES:
-                a = int(120 + 110 * math.sin(lt * 3 + x))
+                a = int(120 + 110 * math.sin(lt * 1.8 + x))
                 d.line([(x - 7, y), (x + 7, y)], fill=(255, 250, 220, a), width=2)
                 d.line([(x, y - 7), (x, y + 7)], fill=(255, 250, 220, a), width=2)
             for pts, bulbs in STRING_LIGHTS:
@@ -2130,18 +2130,18 @@ class Scene:
             d.rectangle([0, 330, W, H], fill=(5, 8, 26, 96))
         if t < self.lamp_until and t >= self.dim_until:
             for i, x in enumerate((128, 288, 448, 600)):
-                sway = 10 * math.sin(t * 1.7 + i * 1.3)
+                sway = 10 * math.sin(t * 1.1 + i * 1.3)
                 paste_center(img, glow, x + sway, 596, 1.0, .9)
                 d.ellipse([x + sway - 13, 588, x + sway + 13, 614],
                           fill=(255, 226, 150))
         if self.event and self.event["key"] == "natal":
             # napas dingin penjual (layer penjual di-cache, uapnya overlay)
-            self._cold_breath(img, 356, 632 + 3 * math.sin(t * 2.2),
+            self._cold_breath(img, 356, 632 + 3 * math.sin(t * 1.5),
                               1.0, t, 0.7)
         if t < self.steam_until:
             px, py = 428, 706
             for i in range(4):
-                ph = (t * 0.42 + i / 4) % 1
+                ph = (t * 0.28 + i / 4) % 1
                 x = px + 58 * math.sin(i * 2.4) + 26 * math.sin(ph * 8 + i)
                 paste_center(img, puff, x, py - 46 - ph * 215,
                              .6 + ph * 1.0, .55 * (1 - ph))
@@ -2236,7 +2236,7 @@ class Scene:
         tx, ty, ts = target
         dist = math.hypot(tx - c["pos"][0], ty - c["pos"][1])
         if dur is None:
-            dur = max(0.45, min(2.4, dist / random.uniform(150, 210)))
+            dur = max(0.9, min(5.5, dist / random.uniform(82, 108)))  # jalan wajar ~90px/dtk, bukan lari
         if waypoint is None:
             mx, my = (c["pos"][0] + tx) / 2, (c["pos"][1] + ty) / 2
             waypoint = (mx + random.uniform(-70, 70),
@@ -2677,7 +2677,7 @@ class Scene:
     def sign(self, img, d, t):
         # bohlam keliling papan berkedip bergantian
         for i, (x, y) in enumerate(SIGN_BULBS):
-            on = (int(t * 2.4) + i) % 2 == 0
+            on = (int(t * 1.6) + i) % 2 == 0
             d.ellipse([x - 7, y - 7, x + 7, y + 7],
                       fill=(255, 224, 140) if on else (170, 110, 70))
         # Pil skor + leaderboard di-cache jadi sprite: hanya dirender
@@ -2786,7 +2786,7 @@ class Scene:
         lamp_on = (t < self.lamp_until) and not neutral
         # lampu gantung
         for i, x in enumerate((128, 288, 448, 600)):
-            sway = 10 * math.sin(t * 1.7 + i * 1.3)
+            sway = 10 * math.sin(t * 1.1 + i * 1.3)
             d.line([(x, 492), (x + sway, 572)], fill=(40, 36, 40), width=3)
             if lamp_on:
                 paste_center(img, glow, x + sway, 596, 1.0, .9)
@@ -2806,7 +2806,7 @@ class Scene:
         d.ellipse([px - 98, py - 30, px + 98, py - 12], fill=(242, 172, 84))
         for i in range(8):
             bx = px - 72 + (i * 41) % 145
-            by = py - 16 + (i * 13) % 16 + 3 * math.sin(t * 3 + i * 1.7)
+            by = py - 16 + (i * 13) % 16 + 3 * math.sin(t * 2 + i * 1.7)
             d.ellipse([bx - 16, by - 13, bx + 16, by + 13], fill=(154, 108, 72))
             d.ellipse([bx - 7, by - 10, bx + 3, by - 3], fill=(198, 154, 110))
         for i in range(6):  # daun bawang
@@ -2816,7 +2816,7 @@ class Scene:
         # uap animasi
         steam = 0.45 if neutral else (1.0 if t < self.steam_until else 0.45)
         for i in range(4):
-            ph = (t * 0.42 + i / 4) % 1
+            ph = (t * 0.28 + i / 4) % 1
             x = px + 58 * math.sin(i * 2.4) + 26 * math.sin(ph * 8 + i)
             y = py - 46 - ph * 215
             paste_center(img, puff, x, y, .6 + ph * 1.0, steam * (1 - ph))
@@ -2827,7 +2827,7 @@ class Scene:
 
     def seller(self, d, t):
         x, y = 340, 654
-        bob = 3 * math.sin(t * 2.2)
+        bob = 3 * math.sin(t * 1.5)
         natal = bool(self.event and self.event["key"] == "natal")
         # badan + celemek; Natal = jaket puffer tebal di balik celemek
         if natal:
@@ -2844,7 +2844,7 @@ class Scene:
         d.polygon([(x - 30, y + 34 + bob), (x + 30, y + 34 + bob), (x + 38, y + 96),
                    (x - 38, y + 96)], fill=(250, 246, 236))
         # lengan mengaduk ke panci
-        stir = 14 * math.sin(t * 3.4)
+        stir = 14 * math.sin(t * 2.2)
         sleeve = (214, 64, 52) if natal else (245, 205, 170)
         lw = 25 if natal else 17
         d.line([(x + 36, y + 34 + bob), (x + 86, y + 52 + stir * .4)], fill=sleeve, width=lw)
@@ -3071,7 +3071,7 @@ class Scene:
                 d.ellipse([x - 13, 915, x + 13, 941], fill=(255, 205, 90))
         if tier >= 4:  # bintang hias di atap
             for i, x in enumerate(range(120, 640, 104)):
-                y = 366 + 10 * math.sin(t * 2 + i)
+                y = 366 + 10 * math.sin(t * 1.4 + i)
                 d.polygon([(x, y - 15), (x + 4, y - 4), (x + 15, y),
                            (x + 4, y + 4), (x, y + 15), (x - 4, y + 4),
                            (x - 15, y), (x - 4, y - 4)],
@@ -3083,7 +3083,7 @@ class Scene:
         if not self.helper_active:
             return
         x, y = 522, 660
-        bob = 3 * math.sin(t * 2.6 + 1.2)
+        bob = 3 * math.sin(t * 1.7 + 1.2)
         busy = any(c["server"] == "helper"
                    and c["state"] in ("ordering", "serving")
                    for c in self.queue)
@@ -3102,7 +3102,7 @@ class Scene:
                                 fill=(245, 176, 65))
         d.polygon([(x - 26, y + 30 + bob), (x + 26, y + 30 + bob),
                    (x + 32, y + 92), (x - 32, y + 92)], fill=(64, 150, 170))
-        stir = 12 * math.sin(t * (4.2 if busy else 1.6))
+        stir = 12 * math.sin(t * (2.7 if busy else 1.2))
         sleeve = (245, 176, 65) if natal else (245, 205, 170)
         lw = 23 if natal else 15
         d.line([(x - 32, y + 30 + bob), (x - 66, y + 58 + stir * .4)],
@@ -3128,7 +3128,7 @@ class Scene:
                                 fill=(214, 64, 52))
             d.rounded_rectangle([x - 40, y + 18 + bob, x - 16, y + 58 + bob], 8,
                                 fill=(214, 64, 52))
-            ph = (t * 0.42 + 2.1) % 1
+            ph = (t * 0.30 + 2.1) % 1
             if ph <= 0.55:
                 k = ph / 0.55
                 r = 8 + 20 * k
@@ -3159,7 +3159,7 @@ class Scene:
     def _cold_breath(self, img, x, y, s, t, phase):
         """Uap napas dingin: hembusan berkala dari mulut, membesar dan
         memudar sambil melayang menyamping (event Natal)."""
-        ph = (t * 0.42 + phase) % 1
+        ph = (t * 0.30 + phase) % 1
         if ph > 0.55:
             return
         k = ph / 0.55
@@ -3182,14 +3182,14 @@ class Scene:
         walking = c["moving"]
         carrying = c["state"] in ("wait_seat", "to_seat", "seated")
         if walking:
-            pose_q = int(((t * 11 + c["phase"]) % 6.2832) / 6.2832 * 8) % 8
+            pose_q = int(((t * 5.6 + c["phase"]) % 6.2832) / 6.2832 * 8) % 8
             ang = pose_q / 8 * 6.2832
-            step = math.sin(ang); bob = abs(math.sin(ang)) * 7; lift = 0
+            step = math.sin(ang); bob = abs(math.sin(ang)) * 5; lift = 0
         else:
-            pose_q = int(((t * 2.4 + c["phase"]) % 6.2832) / 6.2832 * 8) % 8
+            pose_q = int(((t * 1.5 + c["phase"]) % 6.2832) / 6.2832 * 8) % 8
             ang = pose_q / 8 * 6.2832
             step = 0; bob = 2.5 * math.sin(ang)
-            lift = 6 * s * max(0, math.sin(ang * 2.6 / 2.4)) if seated else 0
+            lift = 6 * s * max(0, math.sin(ang * 1.7 / 1.5)) if seated else 0
         menu = c.get("menu")
         # Event Natal: semua pelanggan berjaket tebal, termasuk yang
         # sudah ada sebelum hot-reload (kostum tersimpan bisa kosong).
@@ -3216,7 +3216,7 @@ class Scene:
         if carrying:
             _, _, puff = sprites()
             top = ground - 74 * s - bob - 96 * s
-            ph = (t * .7 + c["phase"]) % 1
+            ph = (t * .45 + c["phase"]) % 1
             paste_center(img, puff, x + 6 * s + 10 * math.sin(ph * 7),
                          top + 52 * s - ph * 46 * s, .32 + ph * .3,
                          (1 - ph) * .7)
@@ -3464,12 +3464,12 @@ class Scene:
             d.text((360,360),txt,font=F_MED,fill=(255,230,160),anchor="mm")
             for mx in (54,W-54):  # mercon di tanah
                 for i in range(7):
-                    ph=(at*2.2+i/7)%1; a=-2.6+i*.42
+                    ph=(at*1.5+i/7)%1; a=-2.6+i*.42
                     x=mx+math.cos(a)*ph*64; y=936+math.sin(a)*ph*86
                     d.ellipse([x-5,y-5,x+5,y+5],fill=SHIRTS[i%len(SHIRTS)]+(int(235*(1-ph)),))
                 d.rectangle([mx-10,920,mx+10,952],fill=(214,64,52))
             for i in range(5):  # kembang api bergilir
-                ph=(at*.45+i/5)%1; cx=90+i*135; cy=170+((i*67)%150)
+                ph=(at*.32+i/5)%1; cx=90+i*135; cy=170+((i*67)%150)
                 if ph<.75:
                     r=18+ph*74; a=int(235*(1-ph))
                     for j in range(10):
@@ -3477,7 +3477,7 @@ class Scene:
                         d.line([(cx+math.cos(ang)*r*.55,cy+math.sin(ang)*r*.55),(cx+math.cos(ang)*r,cy+math.sin(ang)*r)],fill=col,width=4)
         elif k in ("ramadan","idulfitri"):
             for i,x in enumerate((92,196,524,628)):  # lentera gantung
-                sway=8*math.sin(at*1.6+i*1.4); y=520+18*math.sin(at*2+i)
+                sway=8*math.sin(at*1.1+i*1.4); y=520+18*math.sin(at*1.4+i)
                 d.line([(x,486),(x+sway,y-34)],fill=(40,36,40),width=3)
                 paste_center(img,glow,x+sway,y,0.75,.75)
                 d.rounded_rectangle([x+sway-24,y-34,x+sway+24,y+34],12,fill=(46,160,140) if k=="ramadan" else (46,180,110),outline=(255,210,90),width=3)
@@ -3495,14 +3495,14 @@ class Scene:
                     d.polygon([(x,y),(x+34,y),(x+17,y+34)],fill=(214,64,52) if (i+row)%2==0 else (250,250,250))
             for x in (48,W-48):  # bendera tiang
                 d.line([(x,560),(x,920)],fill=(180,180,190),width=6)
-                wave=8*math.sin(at*5+x)
+                wave=8*math.sin(at*3.2+x)
                 d.polygon([(x,560),(x+(64 if x<W//2 else -64),572+wave),(x,596)],fill=(214,64,52))
                 d.polygon([(x,596),(x+(64 if x<W//2 else -64),608+wave),(x,632)],fill=(250,250,250))
         elif k=="halloween":
             d.ellipse([560,84,648,172],fill=(250,220,160))
             for i in range(6):  # kelelawar
-                x=(i*131+int(at*36))%(W+80)-40; y=150+((i*53)%170)+10*math.sin(at*6+i)
-                flap=10*abs(math.sin(at*9+i))
+                x=(i*131+int(at*24))%(W+80)-40; y=150+((i*53)%170)+10*math.sin(at*4+i)
+                flap=10*abs(math.sin(at*6+i))
                 d.polygon([(x-26,y-flap),(x,y+6),(x+26,y-flap),(x+10,y+14),(x,y+8),(x-10,y+14)],fill=(30,26,44))
             for x in (56,W-56):  # labu
                 d.ellipse([x-44,856,x+44,936],fill=(245,140,40))
@@ -3511,14 +3511,14 @@ class Scene:
                 d.arc([x-26,888,x+26,928],15,165,fill=(50,30,20),width=6)
         elif k=="imlek":
             for i,x in enumerate((84,180,540,636)):  # lampion
-                sway=8*math.sin(at*1.8+i); y=540+14*math.sin(at*2.2+i)
+                sway=8*math.sin(at*1.2+i); y=540+14*math.sin(at*1.5+i)
                 d.line([(x,486),(x+sway,y-42)],fill=(120,40,40),width=3)
                 paste_center(img,glow,x+sway,y,0.8,.7)
                 d.ellipse([x+sway-34,y-42,x+sway+34,y+42],fill=(214,40,40),outline=(255,200,80),width=3)
                 d.rectangle([x+sway-16,y-50,x+sway+16,y-40],fill=(255,200,80))
                 d.line([(x+sway,y+42),(x+sway,y+78)],fill=(255,200,80),width=5)
             for i in range(12):  # koin emas jatuh pelan
-                x=(i*61+30)%W; y=(i*113+int(at*34))%620+120
+                x=(i*61+30)%W; y=(i*113+int(at*24))%620+120
                 d.ellipse([x-11,y-11,x+11,y+11],fill=(255,210,90),outline=(210,150,40),width=3)
                 d.rectangle([x-4,y-4,x+4,y+4],outline=(210,150,40),width=2)
 
@@ -3625,25 +3625,25 @@ class Scene:
         glow, pink, _ = sprites()
         if t < self.hearts_until:  # hati beterbangan saat LIKE
             for (x, off, r) in self.hearts:
-                ph = (t * .45 + off) % 1
+                ph = (t * .30 + off) % 1
                 hx = x + 26 * math.sin(ph * 9 + off * 20)
                 hy = 900 - ph * 620
                 paste_center(img, pink, hx, hy, .45, .5 * math.sin(math.pi * ph))
-                s = r * (0.7 + .3 * math.sin(t * 6 + off * 30))
+                s = r * (0.7 + .3 * math.sin(t * 4 + off * 30))
                 paste_center(img, heart_sprite(), hx, hy, s / 26,
                              math.sin(math.pi * ph))
         if t < self.lamp_until:  # confetti saat SUBSCRIBE
             for (x, off, col, rot) in self.confetti:
-                ph = (t * .32 + off) % 1
+                ph = (t * .22 + off) % 1
                 cx = x + 34 * math.sin(ph * 10 + rot)
                 cy = 210 + ph * 780
-                wob = abs(math.cos(t * 7 + rot)) * 9 + 2
+                wob = abs(math.cos(t * 4.5 + rot)) * 9 + 2
                 d.rectangle([cx - wob, cy - 5, cx + wob, cy + 5], fill=col + (235,))
         if t < self.share_until:  # kertas/roket beterbangan saat SHARE
             for (x, off, col, rot) in self.papers:
-                ph = (t * .5 + off) % 1
+                ph = (t * .34 + off) % 1
                 cx = x + 60 * math.sin(ph * 7 + rot); cy = 980 - ph * 700
-                wob = abs(math.cos(t * 9 + rot)) * 16 + 4
+                wob = abs(math.cos(t * 5.5 + rot)) * 16 + 4
                 d.polygon([(cx - wob, cy), (cx, cy - 22), (cx + wob, cy), (cx, cy + 14)],
                           fill=col + (240,))
                 d.line([(cx, cy + 14), (cx - 8 * math.sin(rot), cy + 40)],
@@ -3655,7 +3655,7 @@ class Scene:
         if t < self.money_until:  # hujan uang donasi Saweria
             for (x, y0, r, spd) in self.coins:
                 y = (y0 + t * spd) % (H + 90) - 45
-                wob = abs(math.cos(t * 6 + x)) * r + 3
+                wob = abs(math.cos(t * 4 + x)) * r + 3
                 d.ellipse([x - wob, y - r, x + wob, y + r],
                           fill=(255, 210, 90, 240), outline=(210, 150, 40), width=3)
                 if wob > r * .55:
@@ -3665,7 +3665,7 @@ class Scene:
     def banner_draw(self, img, d, t):
         if t >= self.banner_until or not self.banner:
             return
-        slide = ease((t - self.banner_at) / .35)
+        slide = ease((t - self.banner_at) / .5)
         dy = lerp(H + 40, 1180, slide) - 1180
         key = ("banner", self.banner_kind, self.banner)
         spr = _SPRITE_CACHE.get(key)
@@ -3710,7 +3710,7 @@ class Scene:
         self.saweria_qr_draw(img, d, t)
         if t < self.levelup_until:  # bintang level up
             for i in range(14):
-                x = 80 + (i * 43) % 560; y = 320 + (i * 67 + int(t * 60)) % 260
+                x = 80 + (i * 43) % 560; y = 320 + (i * 67 + int(t * 36)) % 260
                 d.polygon([(x, y - 14), (x + 4, y - 4), (x + 14, y), (x + 4, y + 4),
                            (x, y + 14), (x - 4, y + 4), (x - 14, y), (x - 4, y - 4)],
                           fill=(255, 220, 90, 235))
