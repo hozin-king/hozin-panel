@@ -306,6 +306,42 @@ Tanpa `PANEL_PASSWORD` dan belum ada password tersimpan, panel membuat
 password acak dan mencetaknya sekali di log. Bila password sudah tersimpan,
 `PANEL_PASSWORD` diabaikan kecuali `PANEL_PASSWORD_FORCE=1`.
 
+## Warung Bakso Live: sapaan & donasi Saweria
+
+- Tiap penonton masuk/komentar pertama disambut bunyi **klunting** bel
+  warung + suara TTS **"Selamat datang {nama}"**, nama channel dipotong
+  maksimal **2 kata pertama**. Antrean suara terbatas (maks 3 menunggu,
+  kelebihan banjir digabung jadi satu sapaan "Selamat datang semuanya"),
+  hasil TTS di-cache per nama.
+- **Donasi Saweria**: pasang URL webhook
+  `https://domain-panel-kamu/webhook/saweria` di Saweria >
+  Integrations > Webhook, lalu isi **token Saweria** di kartu Warung
+  Bakso panel dengan stream key Saweria dari halaman Integrations yang
+  sama. Panel memverifikasi tanda tangan `Saweria-Callback-Signature`
+  (HMAC-SHA256 stream key atas
+  `version+id+amount_raw+donator_name+donator_email`); token tersimpan
+  di `bakso.conf` mode 600 dan tidak pernah ditampilkan lagi.
+- Donasi terverifikasi memicu hujan bakso + hujan uang, banner
+  nama + nominal + pesan, klunting/TTS terima kasih, pelanggan donatur
+  datang antre, dan tercatat di database pelanggan SQLite
+  (`donations` + total per pelanggan, anti dobel bila webhook di-retry).
+  Bila game sedang restart, donasi diantre di disk dan dikirim ulang
+  otomatis. Tombol **Tes Donasi** mengirim donasi contoh Rp25.000.
+- **Harga bakso** bisa dinaikkan/diturunkan dari panel (tombol
+  **Harga -1rb/+1rb**, tersimpan di `bakso.conf`); papan nama, papan menu,
+  dan uang pesanan mengikuti harga baru secara live.
+- **Full auto sesudah update**: panel auto-update menulis game baru dan
+  game yang sedang live **hot-reload** di proses yang sama — ffmpeg/RTMP
+  tidak putus, state (pelanggan, uang, level) dilanjutkan, tanpa restart
+  manual. Bila hot-reload tidak terkonfirmasi 30 detik, panel me-restart
+  game sekali sebagai cadangan.
+- Chat live: pesan menu seperti **BAKSO NATAL** dikenali dalam berbagai
+  format (huruf besar, emoji, tanda baca) dan banner pesanan langsung
+  tampil. Pembaca chat mengikuti live aktif dari handle channel bila
+  video ID tersimpan sudah basi.
+- TTS sapaan wajib suara Indonesia: espeak-ng voice `id` atau model
+  Piper Indonesia; model bahasa lain tidak dipakai (klunting saja).
+
 ## Build dari source
 
 ```sh
