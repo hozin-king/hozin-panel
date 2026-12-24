@@ -201,8 +201,23 @@ UI bahasa Indonesia.
   Override pengujian/relay sendiri: `PANEL_SMTP_HOST`, `PANEL_SMTP_PORT`,
   `PANEL_SMTP_FROM`.
 - Header keamanan (CSP, nosniff, frame, referrer), path traversal ditolak.
-- **Auto-update (default AKTIF, bisa dimatikan di menu Sistem)** — panel
-  mengecek rilis terbaru di GitHub saat start dan tiap 1 menit lewat redirect halaman rilis (tidak memakan kuota API 60/jam tanpa token yang dulu membuat HTTP 403; API hanya dipanggil sekali saat versi baru terdeteksi, gagal cek ditunda 5 menit); bila ada
+- **Auto-update (default AKTIF, bisa dimatikan di menu Sistem)** — komunikasi
+  dua arah panel ↔ GitHub tanpa kena limit: (1) **webhook rilis** — GitHub
+  memberi tahu panel seketika saat rilis terbit lewat
+  `POST /webhook/github-release` bertanda tangan HMAC-SHA256
+  (`X-Hub-Signature-256`, secret dibuat di menu Sistem, tampil sekali,
+  tersimpan `github-webhook.conf` mode 600 dan tersembunyi dari file
+  manager), panel membalas tanda terima, pengiriman dobel ditolak, dan
+  tag dari payload tidak dipercaya mentah: panel memverifikasi ulang tag
+  terbaru ke GitHub sebelum update; (2) **polling fallback** lewat redirect
+  halaman rilis (tidak memakan kuota API 60/jam tanpa token yang dulu
+  membuat HTTP 403; API hanya dipanggil sekali saat versi baru terdeteksi,
+  gagal cek ditunda 5 menit) — tiap 60 detik, dan melambat ke 15 menit
+  bila webhook terbukti hidup (pernah diterima < 7 hari). Pasang webhook
+  sekali di GitHub repo → Settings → Webhooks → Payload URL
+  `https://domain-panel-kamu/webhook/github-release`, Content type
+  `application/json`, Secret dari menu Sistem, event **Releases** saja.
+  Tanpa webhook pun auto-update tetap jalan penuh lewat fallback. Bila ada
   versi baru langsung diunduh, diverifikasi checksum SHA-256 + versi
   binary, dipasang, dan panel restart sendiri. Aplikasi yang sedang jalan
   dan yang ditandai auto-start (termasuk Warung Bakso, game-nya ditulis
@@ -301,7 +316,7 @@ binary baru gagal jalan. Password, situs, dan pengaturan tidak berubah.
 Aplikasi auto-start dan yang sedang jalan (termasuk Warung Bakso dengan game
 terbaru) dijalankan lagi otomatis setelah panel baru naik.
 
-1. **Auto-update (default aktif)** — cek saat start + tiap 1 menit, versi
+1. **Auto-update (default aktif)** — webhook rilis GitHub memberi tahu panel seketika (pasang sekali di menu Sistem, lihat di atas) + polling fallback tanpa kuota API, versi
    baru langsung terpasang sendiri real-time. Tampilan panel yang sedang
    terbuka berubah di tempat tanpa refresh halaman (UI polling versi,
    tab aktif dirender ulang dengan data segar, isian form dipertahankan).
