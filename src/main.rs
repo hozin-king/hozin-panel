@@ -1957,7 +1957,8 @@ fn handle_public_live(st: &Arc<State>, stream: &mut TcpStream) {
 h1{font-size:22px;margin:4px 0 2px}.live{color:#ff5a5a;font-weight:700;letter-spacing:1px}
 p{color:#b9c0d8;margin:4px 0 12px;text-align:center;font-size:14px}
 .frame{position:relative;width:min(94vw,430px);aspect-ratio:9/16;background:#141a30;border:2px solid #2c3a66;border-radius:18px;overflow:hidden}
-.frame video,.frame img{width:100%;height:100%;object-fit:cover;display:block;background:#000}
+.frame video,.frame img{width:100%;height:100%;object-fit:cover;display:block;background:#141a30}
+#poster{position:absolute;inset:0;z-index:2}
 #sound{position:absolute;left:50%;bottom:64px;transform:translateX(-50%);border:0;border-radius:999px;background:#ffb020;color:#201400;font-weight:800;font-size:16px;padding:12px 20px;box-shadow:0 4px 18px #0009;cursor:pointer;white-space:nowrap}
 #fs{position:absolute;right:10px;top:10px;border:0;border-radius:999px;background:#000a;color:#fff;font-weight:700;font-size:14px;padding:8px 14px;cursor:pointer}
 .frame:fullscreen{width:100%;height:100%;aspect-ratio:auto;border:0;border-radius:0}
@@ -1970,6 +1971,7 @@ small{color:#9aa6c7;margin-top:12px;text-align:center}
 <p>Komentar di live jadi pelanggan warung. Video dengan suara.</p>
 <div class="frame" id="frame">
 <video id="v" autoplay muted playsinline controls></video>
+<img id="poster" alt="Warung Bakso Live">
 <img id="fallback" alt="Warung Bakso Live" style="display:none">
 <button id="fs" type="button">Layar penuh</button>
 <button id="sound" type="button">Nyalakan suara</button>
@@ -1977,7 +1979,7 @@ small{color:#9aa6c7;margin-top:12px;text-align:center}
 <div class="links">__LINKS__</div>
 <small id="st">Menghubungkan video langsung…</small>
 <script>
-const video=document.getElementById('v'),fallback=document.getElementById('fallback'),
+const video=document.getElementById('v'),fallback=document.getElementById('fallback'),poster=document.getElementById('poster'),
 sound=document.getElementById('sound'),st=document.getElementById('st'),
 frame=document.getElementById('frame'),fsBtn=document.getElementById('fs');
 let userSound=false;
@@ -1987,6 +1989,27 @@ if(!viewerId){viewerId=(crypto.randomUUID?crypto.randomUUID():'v'+Date.now()+'-'
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 let generation=0,failures=0,fallbackOn=false;
 function status(t){st.textContent=t}
+// Anti black screen: gambar frame terakhir menutupi video selama
+// menyambung/restart sesi. Gambar baru hanya dipasang sesudah
+// berhasil dimuat, jadi kegagalan tidak mengganti gambar bagus
+// dengan layar hitam/broken image.
+let posterTimer=null,lastVideoTime=-1,lastVideoAt=Date.now();
+function refreshPoster(){
+  const im=new Image();
+  im.onload=()=>{poster.src=im.src};
+  im.src='/live/frame.jpg?t='+Date.now();
+}
+function showPoster(){poster.style.display='block';refreshPoster();
+  if(!posterTimer)posterTimer=setInterval(refreshPoster,1000)}
+function hidePoster(){poster.style.display='none';
+  if(posterTimer){clearInterval(posterTimer);posterTimer=null}}
+setInterval(()=>{
+  if(fallbackOn){hidePoster();return}
+  if(video.currentTime!==lastVideoTime){lastVideoTime=video.currentTime;lastVideoAt=Date.now()}
+  if(video.readyState>=3&&!video.paused&&Date.now()-lastVideoAt<3000)hidePoster();
+  else showPoster();
+},700);
+showPoster();
 function updateSound(){sound.textContent=video.muted||video.volume===0?'Nyalakan suara':'Suara aktif';sound.style.display=fallbackOn?'none':'block'}
 sound.onclick=async()=>{userSound=true;video.muted=false;video.volume=1;try{await video.play()}catch(e){}updateSound()};
 video.addEventListener('volumechange',updateSound);
@@ -2000,7 +2023,7 @@ function seekToBuffer(){
   }catch(e){}
 }
 function showFallback(msg){
-  if(fallbackOn)return;fallbackOn=true;generation++;
+  if(fallbackOn)return;fallbackOn=true;generation++;hidePoster();
   video.style.display='none';sound.style.display='none';fallback.style.display='block';
   fallback.src='/live/stream.mjpg?t='+Date.now();
   fallback.onerror=()=>setTimeout(()=>{if(fallbackOn)fallback.src='/live/stream.mjpg?t='+Date.now()},4000);
@@ -2446,15 +2469,29 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             } else if let Some(since) = hot_pending {
                 let ack = fs::read_to_string(bakso_dir(&st).join(".bakso-code-ack"))
                     .unwrap_or_default();
-                if ack.trim() == hex(&sha256(BAKSO_MAIN_PY.as_bytes())) {
+                let want = hex(&sha256(BAKSO_MAIN_PY.as_bytes()));
+                if ack.trim() == want {
                     hot_pending = None;
                     elog(&st, "hot-reload Warung Bakso berhasil: game baru tampil di live, state dilanjutkan");
+                } else if ack.trim() == format!("gagal:{}", want) {
+                    // Audit black screen v1.0.57: update gagal muat bukan
+                    // alasan membunuh live. Kode lama yang sehat tetap
+                    // jalan; restart hanya membuat celah hitam.
+                    hot_pending = None;
+                    elog(&st, "hot-reload Warung Bakso gagal muat; kode lama tetap live, tidak direstart");
                 } else if since.elapsed() > Duration::from_secs(10) {
                     hot_pending = None;
-                    elog(&st, "hot-reload tidak terkonfirmasi 10 detik; restart Warung Bakso otomatis sebagai cadangan");
-                    let _ = stop_proc(&st, &key);
-                    was_running = false; started = None; next = Instant::now();
-                    continue;
+                    if bakso_preview_frame().is_some() {
+                        // Game terbukti hidup dan frame segar (<5 dtk di
+                        // sisi game): jangan restart live hanya karena
+                        // ack hilang/terlambat.
+                        elog(&st, "ack hot-reload tidak datang tetapi frame Warung Bakso segar; live tidak direstart");
+                    } else {
+                        elog(&st, "hot-reload tidak terkonfirmasi dan pratinjau basi; restart Warung Bakso otomatis sebagai cadangan");
+                        let _ = stop_proc(&st, &key);
+                        was_running = false; started = None; next = Instant::now();
+                        continue;
+                    }
                 }
             }
             if !was_running { was_running = true; started = Some(Instant::now()); }

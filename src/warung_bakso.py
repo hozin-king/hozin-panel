@@ -32,6 +32,16 @@ konversi warna ffmpeg sekali sebelum split RTMP/web (encode gabungan
 HUD/TTS (alokasi sprite dinaikkan, varian sprite dikuantisasi kasar
 supaya tidak resize berulang). Preset ultrafast ditolak: SSIM main
 turun 0,992->0,984 dan web 0,968->0,933 (burik).
+Audit black screen v1.0.57: playlist HLS sandbox kembali ke seg_00000
+sesudah update = sesi ffmpeg/game restart, celahnya terlihat hitam di
+penonton. Sekarang exception event/render tidak mematikan proses,
+frame hitam diganti frame bagus terakhir/frame darurat berwarna,
+pacer disemai frame sebelum ffmpeg mulai, penurunan bitrate adaptif
+tidak restart untuk speed rendah sesaat, hot-reload gagal tidak
+membunuh live (panel tidak restart selama pratinjau segar), dan
+halaman web menampilkan gambar terakhir di atas video selama
+menyambung ulang. SESSION_VERSION tetap 7 supaya update dari
+v1.0.56 hot-reload tanpa restart game/live.
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -2190,18 +2200,21 @@ PROPERTY_STAGES = [
 # terakhir disimpan di memori, JPEG kecil dibuat hanya saat diminta
 # (dan di-cache 80ms untuk dibagi penonton), jadi tidak membebani
 # live bila tidak ada yang menonton pratinjau.
-_PREVIEW = {"frame": None, "jpeg": b"", "jpeg_at": 0.0,
+_PREVIEW = {"frame": None, "frame_at": 0.0, "jpeg": b"", "jpeg_at": 0.0,
             "lock": threading.Lock()}
 def _set_preview_frame(img):
     with _PREVIEW["lock"]:
         _PREVIEW["frame"] = img
+        _PREVIEW["frame_at"] = time.monotonic()
 def _preview_jpeg():
     now = time.monotonic()
     with _PREVIEW["lock"]:
         if _PREVIEW["jpeg"] and now - _PREVIEW["jpeg_at"] < 0.25:
             return _PREVIEW["jpeg"]
         frame = _PREVIEW["frame"]
-        if frame is None:
+        # Frame basi >5 detik bukan bukti game hidup: panel memakai
+        # pratinjau segar untuk memutuskan tidak me-restart live.
+        if frame is None or now - _PREVIEW["frame_at"] > 5:
             return b""
         try:
             buf = io.BytesIO()
@@ -5598,6 +5611,75 @@ class Scene:
         return img.convert("RGB")
 
 
+# ---------- anti black screen ----------
+# Satu exception render/event tidak boleh mematikan proses: proses
+# mati = ffmpeg putus = penonton melihat hitam/buffering selama
+# supervisor menghidupkan lagi. Frame bagus terakhir dipakai ulang,
+# cache yang mungkin rusak dibuang, error dicatat terbatas.
+_LAST_GOOD_FRAME = None
+_LAST_GOOD_BYTES = None
+_RENDER_ERROR_AT = 0.0
+_EVENT_ERROR_AT = 0.0
+def _emergency_frame():
+    img = Image.new("RGB", (OUT_W, OUT_H), (24, 32, 72))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([60, 470, OUT_W - 60, 810], 36,
+                        fill=(255, 176, 65), outline=(255, 240, 200), width=6)
+    d.text((OUT_W // 2, 590), "WARUNG BAKSO", font=F_TITLE,
+           fill=(70, 36, 16), anchor="mm")
+    d.text((OUT_W // 2, 670), "Live tetap jalan,", font=F_MED,
+           fill=(70, 36, 16), anchor="mm")
+    d.text((OUT_W // 2, 720), "gambar sedang dipulihkan…", font=F_MED,
+           fill=(70, 36, 16), anchor="mm")
+    return img
+def _frame_is_black(img):
+    try:
+        small = img.resize((36, 64)).convert("RGB")
+        vals = list(small.getdata())
+        mean = sum(sum(px) for px in vals) / (len(vals) * 3)
+        return mean < 8
+    except Exception:
+        return True
+def _safe_draw(scene, t):
+    global _LAST_GOOD_FRAME, _LAST_GOOD_BYTES, _RENDER_ERROR_AT
+    try:
+        img = scene.draw(t)
+        if img.size != (OUT_W, OUT_H):
+            img = img.convert("RGB").resize((OUT_W, OUT_H))
+        elif img.mode != "RGB":
+            img = img.convert("RGB")
+        if _frame_is_black(img):
+            raise RuntimeError("frame render hitam")
+        _LAST_GOOD_FRAME = img
+        _LAST_GOOD_BYTES = img.tobytes()
+        return img
+    except Exception as e:
+        now = time.monotonic()
+        if now - _RENDER_ERROR_AT > 10:
+            _RENDER_ERROR_AT = now
+            print(f"anti-black: render gagal ({type(e).__name__}: {e}); "
+                  "frame bagus terakhir tetap dikirim, live tidak mati.",
+                  flush=True)
+        try:
+            scene._static_img = None; scene.bg = None
+        except Exception:
+            pass
+        if _LAST_GOOD_FRAME is not None:
+            return _LAST_GOOD_FRAME
+        img = _emergency_frame()
+        _LAST_GOOD_FRAME = img; _LAST_GOOD_BYTES = img.tobytes()
+        return img
+def _safe_handle(scene, ev, t):
+    global _EVENT_ERROR_AT
+    try:
+        scene.handle(ev, t)
+    except Exception as e:
+        now = time.monotonic()
+        if now - _EVENT_ERROR_AT > 10:
+            _EVENT_ERROR_AT = now
+            print(f"anti-black: event chat gagal ({type(e).__name__}: {e}); "
+                  "event dilewati, live tetap jalan.", flush=True)
+
 # ---------- hot-reload kode game (full auto sesudah update panel) ----------
 # Panel auto-update menulis main.py baru atomik. Game yang sedang live
 # mendeteksinya, memuat kode baru di proses yang sama, memindahkan state
@@ -5660,10 +5742,14 @@ def _try_hot_reload(scene, t):
         new._event_prewarmed = None
         frame = new.draw(t)          # render uji sebelum tukar
         assert frame.size == (OUT_W, OUT_H), frame.size
+        assert not _frame_is_black(frame), "frame uji hot-reload hitam"
     except Exception as e:
         _CODE_FAILED = h
-        print(f"hot-reload game gagal ({e}); kode lama lanjut, panel akan "
-              "restart game sebagai cadangan.", flush=True)
+        # Ack gagal eksplisit: panel tahu kode lama sengaja dipertahankan
+        # dan TIDAK me-restart game/live hanya karena update gagal muat.
+        _write_code_ack(f"gagal:{h}")
+        print(f"hot-reload game gagal ({e}); kode lama lanjut, "
+              "live tidak direstart.", flush=True)
         return scene
     _CODE_HASH = h; _CODE_FAILED = ""
     _write_code_ack(h)
@@ -5782,33 +5868,38 @@ class AdaptiveBitrate:
     paket; dan tiap penurunan me-restart ffmpeg = celah ingest =
     buffering di penonton. Sekarang: mulai & maksimal 2500k (total
     ~2,6Mbps dengan audio, ada headroom), TIDAK pernah naik, turun
-    hanya bila speed <0,9x tiga statistik berturut (3 dtk) atau
-    <0,65x langsung dua tingkat, jeda 20 dtk antar penurunan supaya
-    restart tidak beruntun."""
+    hanya bila speed benar-benar tidak berkelanjutan: <0,8x sepuluh
+    statistik berturut (10 dtk) atau <0,6x tiga berturut. Audit
+    v1.0.57: restart ffmpeg untuk speed rendah sesaat justru membuat
+    celah hitam di penonton, jadi ambangnya diperketat; jeda 30 dtk
+    antar penurunan supaya restart tidak beruntun."""
     LEVELS = [500, 800, 1200, 1800, 2500]
     def __init__(self, start_kbps=2500):
         self.idx = self.LEVELS.index(start_kbps)
         self.low_streak = 0
+        self.severe_streak = 0
         self.last_change = -1e18
         self.pending_reason = ""
     @property
     def kbps(self):
         return self.LEVELS[self.idx]
     def force_min(self):
-        self.idx = 0; self.low_streak = 0
+        self.idx = 0; self.low_streak = 0; self.severe_streak = 0
     def on_stats(self, speed, now=None):
         now = time.monotonic() if now is None else now
         if speed >= 0.9:
-            self.low_streak = 0
+            self.low_streak = 0; self.severe_streak = 0
             return None
-        self.low_streak += 1
-        steps = 2 if speed < 0.65 else 1
-        if (self.idx > 0 and now - self.last_change >= 20
-                and (speed < 0.65 or self.low_streak >= 3)):
+        self.low_streak = self.low_streak + 1 if speed < 0.8 else 0
+        self.severe_streak = self.severe_streak + 1 if speed < 0.6 else 0
+        steps = 2 if self.severe_streak >= 3 else 1
+        if (self.idx > 0 and now - self.last_change >= 30
+                and (self.severe_streak >= 3 or self.low_streak >= 10)):
             self.idx = max(0, self.idx - steps)
             self.last_change = now; self.low_streak = 0
+            self.severe_streak = 0
             self.pending_reason = (f"bitrate adaptif turun ke {self.kbps}k "
-                                   f"(speed ffmpeg {speed:.2f}x < 0,90x)")
+                                   f"(speed ffmpeg {speed:.2f}x berkelanjutan)")
             return self.kbps
         return None
 
@@ -6092,6 +6183,15 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     watchdog = FfmpegWatchdog()
     epoch = time.monotonic()
     pacer = FramePacer(proc.stdin, epoch) if live else None
+    if pacer:
+        # Semai frame pertama SEBELUM tick pertama: sesi baru tidak
+        # pernah mengirim kekosongan/hitam sambil render pertama jalan.
+        seed = _LAST_GOOD_BYTES
+        if not seed:
+            seed_img = _safe_draw(scene, time.time() - start)
+            _set_preview_frame(seed_img)
+            seed = seed_img.tobytes()
+        pacer.update(seed)
     _last_stats_print = [0.0]
     def _on_stats(stats):
         watchdog.note_stats(stats)
@@ -6196,17 +6296,21 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             # Maks 30 event/frame: banjir chat tidak membuat frame molor.
             for _ in range(30):
                 try:
-                    scene.handle(events.get_nowait(), t)
+                    _safe_handle(scene, events.get_nowait(), t)
                 except queue.Empty:
                     break
             if (live and time.monotonic() - last_agg_flush >= 0.5) or \
                     (not live and t - last_agg_flush >= 0.5):
                 last_agg_flush = time.monotonic() if live else 0 if live else t
                 for agg_kind, agg in drain_aggregates().items():
-                    scene.handle_aggregate(agg_kind, agg, t)
+                    try:
+                        scene.handle_aggregate(agg_kind, agg, t)
+                    except Exception as e:
+                        print(f"anti-black: agregat gagal ({e}); live lanjut.",
+                              flush=True)
             if live and frame % FPS == 0:
                 scene = _try_hot_reload(scene, t)
-            _frame_img = scene.draw(t)
+            _frame_img = _safe_draw(scene, t)
             _set_preview_frame(_frame_img)
             frame_bytes = _frame_img.tobytes()
             frame += 1
