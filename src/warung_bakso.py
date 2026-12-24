@@ -13,9 +13,12 @@ varian, teks, audio/TTS di-cache di RAM dengan budget dari kuota cgroup
 pemakaian naik) supaya render per frame tinggal menyalin + menempel.
 - Ada YT_STREAM_KEY  -> live RTMP ke YouTube.
 - Tanpa key          -> mode demo, menghasilkan pratinjau.mp4 (15 detik).
+Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
+HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
 """
 import array, fcntl, io, json, math, os, queue, random, re, shutil, signal, sqlite3, struct, subprocess, sys, threading, time, wave
+from datetime import date, datetime, timedelta, timezone
 import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -42,6 +45,97 @@ if _RAW_VIDEO_ID and not VIDEO_ID:
 HANDLE = os.environ.get("YT_HANDLE", "hozinwate").strip().lstrip("@") or "hozinwate"
 AUDIO = os.environ.get("BACKSOUND", "backsound.mp3")
 DEMO_SECONDS = int(os.environ.get("DEMO_SECONDS", "15"))
+
+# ---------- event musiman otomatis (WIB Asia/Jakarta) ----------
+# Tanggal selalu dihitung dalam WIB (UTC+7), bukan zona server sandbox
+# yang biasanya UTC. BAKSO_EVENT_DATE=YYYY-MM-DD[THH:MM] atau
+# BAKSO_EVENT=natal|tahunbaru|ramadan|idulfitri|hutri|halloween|imlek
+# hanya untuk simulasi/tes tampilan.
+WIB = timezone(timedelta(hours=7), "WIB")
+_IMLEK = {2024:(2,10),2025:(1,29),2026:(2,17),2027:(2,6),2028:(1,26),
+          2029:(2,13),2030:(2,3),2031:(1,23),2032:(2,11),2033:(1,31),
+          2034:(2,19),2035:(2,8)}
+SEASONAL_EVENTS = {
+ "natal": {"title":"EVENT NATAL", "subtitle":"Selamat Natal! Ketik BAKSO NATAL",
+           "banner":"Selamat Natal! Menu spesial Bakso Natal",
+           "menu":("Bakso Natal",18000,"natal"), "color":(72,199,116),
+           "shirts":[(214,64,52),(46,160,90),(250,240,224)]},
+ "tahunbaru": {"title":"TAHUN BARU", "subtitle":"Selamat Tahun Baru! BAKSO TAHUN BARU",
+           "banner":"Selamat Tahun Baru! Kembang api di warung",
+           "menu":("Bakso Tahun Baru",20000,"tahunbaru"), "color":(255,210,70),
+           "shirts":[(255,210,70),(168,102,230),(64,201,201)]},
+ "ramadan": {"title":"RAMADAN", "subtitle":"Selamat berpuasa! Ketik TAKJIL",
+           "banner":"Ramadan tiba! Menu takjil dan kolak tersedia",
+           "menu":("Kolak Takjil",8000,"takjil"), "color":(72,199,180),
+           "shirts":[(46,160,140),(250,240,224),(64,150,170)]},
+ "idulfitri": {"title":"IDULFITRI", "subtitle":"Maaf lahir batin! Ketik KETUPAT",
+           "banner":"Selamat Idulfitri! Bakso Ketupat spesial",
+           "menu":("Bakso Ketupat",20000,"ketupat"), "color":(120,220,140),
+           "shirts":[(46,180,110),(250,240,224),(255,210,70)]},
+ "hutri": {"title":"HUT RI", "subtitle":"Dirgahayu RI! BAKSO MERAH PUTIH",
+           "banner":"Dirgahayu Republik Indonesia! Merdeka!",
+           "menu":("Bakso Merah Putih",17000,"merahputih"), "color":(240,70,60),
+           "shirts":[(214,64,52),(250,250,250)]},
+ "halloween": {"title":"HALLOWEEN", "subtitle":"Halloween! Ketik BAKSO LABU",
+           "banner":"Halloween! Bakso Labu menyeramkan tapi enak",
+           "menu":("Bakso Labu",16000,"labu"), "color":(245,140,40),
+           "shirts":[(90,50,140),(245,140,40),(40,40,50)]},
+ "imlek": {"title":"IMLEK", "subtitle":"Gong Xi Fa Cai! Ketik BAKSO HOKI",
+           "banner":"Selamat Imlek! Bakso Hoki dan angpao",
+           "menu":("Bakso Hoki",19000,"hoki"), "color":(240,60,50),
+           "shirts":[(214,40,40),(255,190,60),(250,220,160)]},
+}
+def _islamic_date(y, m, d):
+    """Kalender Islam tabular -> tanggal Gregorian. Penetapan resmi
+    Indonesia bisa bergeser sehari; jendela event dibuat longgar."""
+    jd = d + math.ceil(29.5 * (m - 1)) + (y - 1) * 354 + ((3 + 11 * y) // 30) + 1948439
+    return date.fromordinal(jd - 1721425)
+def _ramadan_eid(year):
+    out=[]
+    for hy in range(1440, 1480):
+        r=_islamic_date(hy,9,1); e=_islamic_date(hy,10,1)
+        if r.year==year or e.year==year: out.append((r,e))
+    return out
+def _now_wib():
+    sim=os.environ.get("BAKSO_EVENT_DATE","").strip()
+    if sim:
+        try:
+            d=datetime.fromisoformat(sim)
+            return d.replace(tzinfo=WIB) if d.tzinfo is None else d.astimezone(WIB)
+        except ValueError:
+            pass
+    return datetime.now(WIB)
+def seasonal_event(now=None):
+    """Event aktif menurut tanggal WIB, atau None. now boleh datetime
+    aware/naive (naive dianggap WIB) untuk tes simulasi."""
+    forced=os.environ.get("BAKSO_EVENT","").strip().lower()
+    if forced in SEASONAL_EVENTS:
+        return dict(SEASONAL_EVENTS[forced], key=forced)
+    sim=os.environ.get("BAKSO_EVENT_DATE","").strip()
+    if now is None and sim:
+        try: now=datetime.fromisoformat(sim)
+        except ValueError: now=None
+    if now is None: now=datetime.now(WIB)
+    elif now.tzinfo is not None: now=now.astimezone(WIB)
+    d=now.date(); md=(d.month,d.day)
+    def ev(k): return dict(SEASONAL_EVENTS[k], key=k)
+    # Prioritas tumpang tindih: hari raya spesifik dulu.
+    for r,e in _ramadan_eid(d.year):
+        if e-timedelta(days=1) <= d <= e+timedelta(days=3): return ev("idulfitri")
+    im0=_IMLEK.get(d.year)
+    if im0 and d==date(d.year,im0[0],im0[1]): return ev("imlek")  # hari H Imlek menang dari malam Ramadan
+    for r,e in _ramadan_eid(d.year):
+        if r-timedelta(days=1) <= d < e-timedelta(days=1): return ev("ramadan")
+    if md==(12,31) or md in ((1,1),(1,2)): return ev("tahunbaru")
+    if (12,20) <= md <= (12,26): return ev("natal")
+    if (12,27) <= md <= (12,30): return ev("tahunbaru")
+    im=_IMLEK.get(d.year)
+    if im:
+        imd=date(d.year,im[0],im[1])
+        if imd-timedelta(days=2) <= d <= imd+timedelta(days=3): return ev("imlek")
+    if (8,10) <= md <= (8,18): return ev("hutri")
+    if (10,29) <= md <= (10,31): return ev("halloween")
+    return None
 
 # ---------- budget cache RAM (tukar RAM untuk CPU, anti-OOM) ----------
 # Kuota sandbox 4 GB, RAM longgar, CPU sempit: cache boleh besar asal
@@ -204,6 +298,40 @@ def _music_loop():
         if f: add(_note(f, step * 1.15, .20), i * step)
     return buf
 
+def _midi_freq(m): return 440.0 * 2 ** ((m - 69) / 12)
+def _bell(freq, dur, vol=.22):
+    n=int(SR*dur); out=array.array("f",bytes(4*n))
+    for i in range(n):
+        t=i/SR; env=math.exp(-3.2*t/dur)
+        out[i]=vol*env*(math.sin(2*math.pi*freq*t)+.45*math.sin(4*math.pi*freq*t)+.18*math.sin(6*math.pi*freq*t))
+    return out
+def _seasonal_music_loop(key):
+    """Melodi Natal (Jingle Bells, domain publik) / Tahun Baru (Auld
+    Lang Syne, domain publik), disintesis sendiri jadi bunyi lonceng +
+    bass; tidak memakai rekaman/sampel berhak cipta."""
+    if key=="natal":
+        seq=[(64,1),(64,1),(64,2),(64,1),(64,1),(64,2),(64,1),(67,1),(60,1.5),(62,.5),(64,4),
+             (65,1),(65,1),(65,1.5),(65,.5),(65,1),(64,1),(64,1),(64,1),(64,1),(62,1),(62,1),(64,1),(62,2),(67,2),
+             (64,1),(64,1),(64,2),(64,1),(64,1),(64,2),(64,1),(67,1),(60,1.5),(62,.5),(64,4),
+             (65,1),(65,1),(65,1.5),(65,.5),(65,1),(64,1),(64,1),(64,1),(67,1),(67,1),(65,1),(62,1),(60,4)]
+        beat=60/132
+    else:
+        seq=[(60,1),(65,1.5),(65,.5),(65,1),(69,1),(67,1.5),(65,.5),(67,1),(69,1),(65,1.5),(65,.5),
+             (69,1),(72,1.5),(74,.5),(72,2),(69,1),(67,1),(65,1),(67,1),(69,1),(62,1.5),(62,.5),
+             (60,2),(60,1),(65,2),(65,2)]
+        beat=60/96
+    total_beats=sum(d for _,d in seq); total=int(SR*beat*total_beats)
+    buf=array.array("f",bytes(4*total))
+    def add(samples,at):
+        st=int(at*SR)
+        for i,v in enumerate(samples):
+            if st+i<total: buf[st+i]+=v
+    at=0
+    for m,d in seq:
+        add(_bell(_midi_freq(m),beat*d*1.4),at)
+        add(_note(_midi_freq(m-24),beat*d*.95,.16,"sine"),at)
+        at+=beat*d
+    return buf
 def _sfx(kind):
     seqs = {"comment": [(880, .12), (1174.66, .18)],
             "welcome": [(659.25, .12), (783.99, .12), (1046.5, .22)],
@@ -220,25 +348,45 @@ def _sfx(kind):
 # ffmpeg tidak menghitung ulang sintesis (dulu _music_loop jalan tiap
 # sesi), dan mixer tanpa efek tinggal menyalin potongan PCM dari RAM
 # tanpa loop Python per sampel.
-_MUSIC_PCM = None
+_MUSIC_PCM = {}
 _SFX_PCM = {}
 def _to_pcm(samples, gain=1.0):
     return array.array("h", [int(max(-1, min(1, v * gain)) * 26000)
                              for v in samples]).tobytes()
+def _music_key():
+    ev = seasonal_event()
+    return ev["key"] if ev and ev["key"] in ("natal", "tahunbaru") else "biasa"
+def _music_pcm_for(key):
+    if key not in _MUSIC_PCM:
+        loop = _seasonal_music_loop(key) if key != "biasa" else _music_loop()
+        _MUSIC_PCM[key] = _to_pcm(loop, .8)
+        if key != "biasa":
+            print(f"backsound event {key}: melodi sintesis sendiri", flush=True)
+    return _MUSIC_PCM[key]
 def _music_pcm():
-    global _MUSIC_PCM
-    if _MUSIC_PCM is None:
-        _MUSIC_PCM = _to_pcm(_music_loop(), .8)
-    return _MUSIC_PCM
+    return _music_pcm_for(_music_key())
 
 class AudioMixer:
     """Menulis PCM s16le mono ke pipe ffmpeg: musik loop + efek event."""
     def __init__(self, music=True):
+        self.music_key = _music_key()
         self.music = _music_pcm() if music else None
+        self.music_old = None; self.music_old_pos = 0
+        self.fade_left = 0; self.fade_total = 1
         self.pos = 0; self.voices = []; self.lock = threading.Lock()
         self.rfd, self.wfd = os.pipe()
         for kind in ("comment", "welcome", "like", "subscribe", "share", "superchat"):
             if kind not in _SFX_PCM: _SFX_PCM[kind] = _to_pcm(_sfx(kind))
+    def set_music(self, key):
+        """Ganti backsound bertahap (crossfade 8 detik) tanpa restart."""
+        if not self.music or key == self.music_key:
+            return
+        new = _music_pcm_for(key)
+        with self.lock:
+            self.music_old, self.music_old_pos = self.music, self.pos
+            self.music, self.pos, self.music_key = new, 0, key
+            self.fade_total = self.fade_left = SR * 8
+        print(f"backsound berganti bertahap ke {key} (crossfade 8 detik)", flush=True)
     def trigger(self, kind):
         self.play_pcm(_SFX_PCM.get(kind) or _SFX_PCM["comment"])
     def play(self, samples):
@@ -262,7 +410,7 @@ class AudioMixer:
                     deadline = time.monotonic()  # tertinggal jauh: jangan burst
                 with self.lock:
                     voices = self.voices
-                if self.music and not voices:
+                if self.music and not voices and not self.fade_left:
                     # Jalur cepat: salin PCM musik dari cache RAM.
                     end = self.pos + nbytes
                     if end <= len(self.music):
@@ -273,13 +421,26 @@ class AudioMixer:
                     os.write(self.wfd, data)
                     continue
                 mix = array.array("h", bytes(nbytes))
+                def _samples(pcm, pos):
+                    end = pos + nbytes
+                    raw = pcm[pos:end] if end <= len(pcm) else pcm[pos:] + pcm[:end - len(pcm)]
+                    vals = array.array("h"); vals.frombytes(raw[:len(raw) // 2 * 2])
+                    return vals
                 if self.music:
-                    for i in range(chunk):
-                        mix[i] = int.from_bytes(
-                            self.music[(self.pos + i * 2) % len(self.music):
-                                       (self.pos + i * 2) % len(self.music) + 2],
-                            "little", signed=True)
+                    vals = _samples(self.music, self.pos)
                     self.pos = (self.pos + nbytes) % len(self.music)
+                    if self.fade_left and self.music_old:
+                        old = _samples(self.music_old, self.music_old_pos)
+                        self.music_old_pos = (self.music_old_pos + nbytes) % len(self.music_old)
+                        for i in range(min(chunk, len(vals), len(old))):
+                            k = 1 - max(0, self.fade_left - i) / self.fade_total
+                            mix[i] = int(old[i] * (1 - k) + vals[i] * k)
+                        self.fade_left = max(0, self.fade_left - chunk)
+                        if not self.fade_left:
+                            self.music_old = None
+                    else:
+                        for i in range(min(chunk, len(vals))):
+                            mix[i] = vals[i]
                 with self.lock:
                     alive = []
                     for pcm, at in self.voices:
@@ -348,7 +509,14 @@ def speak_welcome(name, greeting="new"):
 
 # ---------- menu pesanan lewat chat ----------
 # (kata kunci, label, harga rupiah, jenis gambar)
-MENU = [("urat", "Bakso Urat", 15000, "urat"), ("mercon", "Bakso Mercon", 18000, "mercon"),
+MENU = [("bakso natal", "Bakso Natal", 18000, "natal"),
+        ("bakso tahun baru", "Bakso Tahun Baru", 20000, "tahunbaru"),
+        ("ketupat", "Bakso Ketupat", 20000, "ketupat"),
+        ("takjil", "Kolak Takjil", 8000, "takjil"), ("kolak", "Kolak Takjil", 8000, "takjil"),
+        ("merah putih", "Bakso Merah Putih", 17000, "merahputih"),
+        ("bakso labu", "Bakso Labu", 16000, "labu"), ("labu", "Bakso Labu", 16000, "labu"),
+        ("bakso hoki", "Bakso Hoki", 19000, "hoki"), ("hoki", "Bakso Hoki", 19000, "hoki"),
+        ("urat", "Bakso Urat", 15000, "urat"), ("mercon", "Bakso Mercon", 18000, "mercon"),
         ("beranak", "Bakso Beranak", 20000, "beranak"), ("telur", "Bakso Telur", 14000, "telur"),
         ("mie ayam", "Mie Ayam", 12000, "mie"), ("mie", "Mie", 8000, "mie"),
         ("es teh", "Es Teh", 5000, "esteh"), ("esteh", "Es Teh", 5000, "esteh"),
@@ -437,7 +605,7 @@ def detect_live_id(handle):
     url = f"https://www.youtube.com/@{handle}/live"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
                                                "Accept-Language": "id-ID,id;q=0.9"})
-    with urllib.request.urlopen(req, timeout=20) as r:
+    with urllib.request.urlopen(req, timeout=5) as r:
         html = r.read(2_000_000).decode("utf-8", "ignore")
         return parse_live_page(r.geturl(), html)
 
@@ -453,11 +621,11 @@ def yt_chat():
             try:
                 vid = detect_live_id(HANDLE)
             except Exception as e:
-                print(f"Deteksi live @{HANDLE} gagal ({e}); coba lagi 30 detik.", flush=True)
+                print(f"Deteksi live @{HANDLE} gagal ({e}); coba lagi 5 detik.", flush=True)
             if not vid:
-                print(f"Belum ada live terdeteksi di @{HANDLE}; coba lagi 30 detik. "
+                print(f"Belum ada live terdeteksi di @{HANDLE}; coba lagi 5 detik. "
                       "Penonton akan disapa begitu live chat terbaca.", flush=True)
-                time.sleep(30); continue
+                time.sleep(5); continue
             print(f"Live terdeteksi otomatis dari @{HANDLE}: video {vid}", flush=True)
         try:
             # yt_chat jalan di thread non-utama: pytchat secara default
@@ -482,11 +650,8 @@ def yt_chat():
                         classify(author.name, c.message, identity)
             print("Live chat berakhir; deteksi ulang live berikutnya.", flush=True)
         except Exception as e:
-            print(f"Pembaca live chat terputus ({e}); coba lagi 15 detik.", flush=True)
-        if VIDEO_ID:
-            time.sleep(15)
-        else:
-            time.sleep(10)
+            print(f"Pembaca live chat terputus ({e}); coba lagi 2 detik.", flush=True)
+        time.sleep(2)  # reconnect cepat: chat tidak boleh mati lama
 
 # ---------- render ----------
 try:
@@ -737,6 +902,8 @@ class ViewerStore:
             CREATE TABLE IF NOT EXISTS viewer_menus(
               viewer_key TEXT, label TEXT, count INTEGER DEFAULT 0,
               PRIMARY KEY(viewer_key, label));
+            CREATE TABLE IF NOT EXISTS game_state(
+              key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER);
             CREATE TABLE IF NOT EXISTS orders(
               id INTEGER PRIMARY KEY AUTOINCREMENT, viewer_key TEXT,
               label TEXT, price INTEGER, created_at INTEGER);
@@ -938,6 +1105,23 @@ class ViewerStore:
                   f">{self.retention_days} hari dibersihkan "
                   "(pelanggan setia dipertahankan)", flush=True)
 
+    def save_game_state(self, state):
+        try:
+            self.db.execute(
+                "INSERT INTO game_state(key,value,updated_at) VALUES('scene',?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value,"
+                "updated_at=excluded.updated_at",
+                (json.dumps(state), int(time.time())))
+            self.db.commit()
+        except Exception:
+            pass
+    def load_game_state(self):
+        try:
+            row = self.db.execute(
+                "SELECT value FROM game_state WHERE key='scene'").fetchone()
+            return json.loads(row[0]) if row else None
+        except Exception:
+            return None
     def close(self):
         self.db.close()
 
@@ -964,6 +1148,8 @@ class Scene:
         self.money = 0; self.level = 1; self.levelup_until = 0
         self.viewers = ViewerStore()
         self._lb_dirty = True
+        self._state_save_at = 0
+        self._restore_state()
         self.rain = [(random.randint(0, W), random.uniform(0, H), random.randint(10, 21),
                       random.uniform(330, 560)) for _ in range(10)]
         self.hearts = [(random.randint(70, 610), random.uniform(0, 1),
@@ -973,6 +1159,15 @@ class Scene:
         self.papers = [(random.randint(60, 620), random.uniform(0, 1),
                         random.choice(SHIRTS), random.uniform(0, 6.28)) for _ in range(10)]
         self.bg = None
+        self.event = seasonal_event()
+        self._event_check_at = 0
+        self._event_announced = False
+        self._event_banner_at = 35
+        self.event_prev = None; self._event_fade_at = -99
+        self._event_bg_swapped = True; self._event_prewarmed = None
+        if self.event:
+            print(f"event musiman WIB: {self.event['title']} "
+                  f"({datetime.now(WIB):%Y-%m-%d %H:%M} WIB)", flush=True)
         self.seed = random.randint(0, 999)
         # Siklus frame layer animasi (latar+bintang+lampu tali+gerobak+
         # penjual+panci+uap) di-cache di RAM: frame berikutnya dalam
@@ -990,6 +1185,54 @@ class Scene:
               f"teks {TEXT_BUDGET // 1048576}MB, TTS {TTS_BUDGET // 1048576}MB) "
               "target total <=70% kuota", flush=True)
 
+    def _restore_state(self):
+        """Lanjutkan state game dari database: level, uang, terlayani,
+        like/sub/share, dan pelanggan yang sedang antre/duduk."""
+        st = self.viewers.load_game_state()
+        if not st:
+            return
+        self.served = int(st.get("served", 0)); self.money = int(st.get("money", 0))
+        self.level = max(1, int(st.get("level", 1)))
+        self.likes = int(st.get("likes", 0)); self.subs = int(st.get("subs", 0))
+        self.shares = int(st.get("shares", 0))
+        for cd in sorted(st.get("customers", []), key=lambda c: c.get("state") != "seated")[:MAX_CUSTOMERS]:
+            menu = tuple(cd.get("menu") or ("Bakso Biasa", 10000, "bakso"))
+            if self._spawn(cd.get("name", "Penonton"), 0, menu,
+                           npc=bool(cd.get("npc")),
+                           viewer_key=cd.get("viewer_key"),
+                           regular=bool(cd.get("regular"))):
+                c = self.customers[-1]
+                if cd.get("costume"): c["costume"] = cd["costume"]
+                seat = cd.get("seat")
+                if cd.get("state") == "seated" and isinstance(seat, int) \
+                        and 0 <= seat < len(SEATS) \
+                        and all(o.get("seat") != seat for o in self.customers[:-1]):
+                    if c in self.queue: self.queue.remove(c)
+                    c["seat"] = seat; c["state"] = "seated"; c["state_at"] = 0
+                    c["moving"] = False
+                    c["pos"] = (SEATS[seat][0], SEATS[seat][1])
+                    c["scale"] = SEATS[seat][2]
+        if self.served or self.money or self.customers:
+            print(f"state game dilanjutkan dari database: level {self.level}, "
+                  f"terlayani {self.served}, uang Rp{self.money}, "
+                  f"{len(self.customers)} pelanggan", flush=True)
+    def _save_state(self, t, force=False):
+        """Simpan state tiap 1 detik ke database supaya restart/crash
+        tidak mengulang game dari nol."""
+        if not force and t < self._state_save_at:
+            return
+        self._state_save_at = t + 1
+        self.viewers.save_game_state({
+            "served": self.served, "money": self.money, "level": self.level,
+            "likes": self.likes, "subs": self.subs, "shares": self.shares,
+            "customers": [{
+                "name": c["name"], "menu": list(c["menu"]) if c.get("menu") else None,
+                "state": "seated" if c["state"] in ("seated", "to_seat") else "queue",
+                "seat": c.get("seat"), "npc": c.get("npc"),
+                "viewer_key": c.get("viewer_key"), "regular": c.get("regular"),
+                "costume": c.get("costume"),
+            } for c in self.customers if c["state"] != "leaving"],
+        })
     def cache_mb(self):
         return (self._layer_bytes + _SPRITE_CACHE.bytes + _TEXT_SPRITE.bytes
                 + _TTS_CACHE.bytes) // 1048576
@@ -1126,12 +1369,15 @@ class Scene:
         if len(self.queue) >= MAX_QUEUE: return False
         if any(c["name"] == name for c in self.customers): return False
         if menu is None:
-            menu = ("Bakso Biasa", 10000, "bakso")
+            menu = (self.event["menu"] if getattr(self,"event",None) and random.random() < .3
+                    else ("Bakso Biasa", 10000, "bakso"))
         side = random.choice((-1, 1))          # masuk dari kiri/kanan acak
         spot = QUEUE_SPOTS[min(len(self.queue), len(QUEUE_SPOTS) - 1)]
         c = {"name": name, "seat": None, "born": t, "npc": npc,
              "viewer_key": viewer_key, "regular": regular,
-             "shirt": random.choice(SHIRTS), "skin": random.choice(SKINS),
+             "shirt": random.choice(self.event["shirts"]) if getattr(self,"event",None) and random.random() < .75 else random.choice(SHIRTS),
+             "costume": self.event["key"] if getattr(self,"event",None) and random.random() < .8 else None,
+             "skin": random.choice(SKINS),
              "hair": random.choice(HAIRS), "style": random.randrange(4),
              "menu": menu, "phase": random.uniform(0, 6.28),
              "state": "to_queue", "state_at": t, "server": None,
@@ -1271,7 +1517,7 @@ class Scene:
         if (t - self.last_real_at > 18 and not self.queue
                 and len(self.customers) <= 1
                 and not any(c["npc"] for c in self.customers)):
-            menu = random.choice([("Bakso Biasa", 10000, "bakso"),
+            menu = self.event["menu"] if self.event and random.random() < .45 else random.choice([("Bakso Biasa", 10000, "bakso"),
                                   ("Bakso Urat", 15000, "urat"),
                                   ("Mie Ayam", 12000, "mie"),
                                   ("Es Teh", 5000, "esteh")])
@@ -1280,7 +1526,50 @@ class Scene:
                 return
         self.next_npc_at = t + 8
 
+    def _refresh_event(self, t):
+        """Cek pergantian event tiap detik supaya tepat tengah malam
+        WIB; dekorasi crossfade 10 detik, backsound crossfade 8 detik,
+        live tidak restart."""
+        if t < self._event_check_at:
+            return
+        self._event_check_at = t + 1
+        # Panaskan musik event besok sebelum tengah malam (tanpa lonjakan CPU).
+        now = _now_wib()
+        if now.hour == 23 and now.minute == 59:
+            nxt = seasonal_event(now + timedelta(days=1))
+            nkey = nxt["key"] if nxt and nxt["key"] in ("natal", "tahunbaru") else "biasa"
+            if self._event_prewarmed != nkey:
+                self._event_prewarmed = nkey
+                threading.Thread(target=_music_pcm_for, args=(nkey,), daemon=True).start()
+        ev = seasonal_event()
+        old = self.event["key"] if self.event else None
+        new = ev["key"] if ev else None
+        if new != old:
+            self.event_prev = self.event
+            self.event = ev
+            self._event_fade_at = t; self._event_bg_swapped = False
+            self._event_announced = False
+            if audio:
+                audio.set_music(new if new in ("natal", "tahunbaru") else "biasa")
+            print(f"event musiman WIB berganti bertahap: "
+                  f"{old or 'biasa'} -> {new or 'biasa'}", flush=True)
+        if self.event_prev is not None or not self._event_bg_swapped:
+            k = (t - self._event_fade_at) / 10
+            if k >= .5 and not self._event_bg_swapped:
+                self._event_bg_swapped = True
+                self.bg = None
+                self._layer_cache.clear(); self._layer_bytes = 0
+            if k >= 1:
+                self.event_prev = None
+        if self.event and not self._event_announced:
+            self._event_announced = True
+            self.set_banner("event", self.event["banner"], t)
+        elif self.event and t >= self._event_banner_at and t >= self.banner_until:
+            self._event_banner_at = t + 50
+            self.set_banner("event", self.event["banner"], t)
     def _update_customers(self, t):
+        self._save_state(t)
+        self._refresh_event(t)
         self._upgrade_state(t)
         self._npc_maybe(t)
         for c in list(self.customers):
@@ -1469,7 +1758,7 @@ class Scene:
         d.rounded_rectangle([88, 160, W - 108, 270], 20, outline=(255, 150, 90, 160), width=2)
         d.text((W // 2 - 10, 204), "WARUNG BAKSO", font=F_TITLE, fill=(255, 222, 130),
                anchor="mm", stroke_width=3, stroke_fill=(90, 30, 8))
-        d.text((W // 2 - 10, 250), "Komentar = pelanggan datang!", font=F_SUB,
+        d.text((W // 2 - 10, 250), self.event["subtitle"] if self.event else "Komentar = pelanggan datang!", font=F_SUB,
                fill=(255, 238, 214), anchor="mm")
 
     def sign(self, img, d, t):
@@ -1639,6 +1928,7 @@ class Scene:
         d.rectangle([x - 34, y - 62 + bob, x + 34, y - 44 + bob], fill=(240, 240, 238))
         self.face(d, x, y - 26 + bob, 1, happy=True)
         d.arc([x - 20, y - 6 + bob, x + 20, y + 18 + bob], 10, 170, fill=(90, 60, 40), width=5)
+        if self.event: self.costume_draw(d, self.event["key"], x, y - 34 + bob, .9)
 
     def face(self, d, x, y, s, happy=True):
         for ex in (-13, 13):
@@ -1691,6 +1981,17 @@ class Scene:
             for (ox, oy) in [(-18, -22), (8, -30), (24, -14)]:
                 d.ellipse([x + (ox - 20) * s, y + (oy - 14) * s, x + (ox + 20) * s, y + (oy + 14) * s],
                           fill=(250, 226, 180), outline=(220, 180, 120), width=2)
+        elif kind == "takjil":  # mangkok kolak manis
+            d.pieslice([x - 44*s, y - 24*s, x + 44*s, y + 32*s], 0, 180, fill=(72,199,180))
+            d.ellipse([x - 44*s, y - 34*s, x + 44*s, y - 12*s], fill=(250,226,180))
+            for ox,oy,col in ((-20,-28,(245,150,60)),(4,-34,(120,200,110)),(24,-24,(250,190,80))):
+                d.ellipse([x+(ox-13)*s,y+(oy-10)*s,x+(ox+13)*s,y+(oy+10)*s],fill=col)
+            d.line([(x+14*s,y-34*s),(x+52*s,y-76*s)],fill=(150,105,62),width=max(2,int(5*s)))
+        elif kind == "ketupat":
+            self.bowl(d, x, y, s)
+            d.polygon([(x,y-92*s),(x+30*s,y-58*s),(x,y-24*s),(x-30*s,y-58*s)],fill=(92,180,92),outline=(46,120,60))
+            d.line([(x-30*s,y-58*s),(x+30*s,y-58*s)],fill=(46,120,60),width=max(2,int(4*s)))
+            d.line([(x,y-92*s),(x,y-24*s)],fill=(46,120,60),width=max(2,int(4*s)))
         elif kind == "mie":
             self.bowl(d, x, y, s)
             for i in range(4):  # mie menjuntai
@@ -1709,6 +2010,28 @@ class Scene:
                 r = 24 if kind == "beranak" else 19
                 d.ellipse([x - r * s, y + (-40 - r) * s, x + r * s, y + (-40 + r) * s], fill=(140, 94, 60))
                 d.ellipse([x - r * .4 * s, y - 58 * s, x + r * .3 * s, y - 42 * s], fill=(190, 142, 98))
+        if kind == "natal":
+            d.polygon([(x,y-104*s),(x+34*s,y-58*s),(x-34*s,y-58*s)],fill=(46,160,90))
+            d.polygon([(x,y-84*s),(x+42*s,y-34*s),(x-42*s,y-34*s)],fill=(38,140,78))
+            d.ellipse([x-8*s,y-112*s,x+8*s,y-96*s],fill=(255,220,90))
+            for ox in (-18,0,18): d.ellipse([x+(ox-6)*s,y-52*s,x+(ox+6)*s,y-40*s],fill=(240,70,60))
+        elif kind == "tahunbaru":
+            for i,col in enumerate(SHIRTS[:5]):
+                a=i*1.256; d.line([(x,y-72*s),(x+44*s*math.cos(a),y-72*s+44*s*math.sin(a))],fill=col,width=max(2,int(4*s)))
+                d.ellipse([x+44*s*math.cos(a)-6*s,y-72*s+44*s*math.sin(a)-6*s,x+44*s*math.cos(a)+6*s,y-72*s+44*s*math.sin(a)+6*s],fill=col)
+        elif kind == "merahputih":
+            d.rectangle([x-38*s,y-92*s,x+38*s,y-68*s],fill=(214,64,52))
+            d.rectangle([x-38*s,y-68*s,x+38*s,y-44*s],fill=(250,250,250))
+            d.line([(x-38*s,y-96*s),(x-38*s,y-30*s)],fill=(120,80,55),width=max(2,int(4*s)))
+        elif kind == "labu":
+            d.ellipse([x-42*s,y-84*s,x+42*s,y-20*s],fill=(245,140,40))
+            d.rectangle([x-7*s,y-98*s,x+7*s,y-80*s],fill=(70,140,70))
+            for ex in (-16,16): d.polygon([(x+(ex-10)*s,y-62*s),(x+(ex+10)*s,y-62*s),(x+ex*s,y-44*s)],fill=(50,30,20))
+            d.arc([x-24*s,y-58*s,x+24*s,y-24*s],15,165,fill=(50,30,20),width=max(2,int(5*s)))
+        elif kind == "hoki":
+            d.rounded_rectangle([x-26*s,y-96*s,x+26*s,y-36*s],6,fill=(214,40,40),outline=(255,200,80),width=max(2,int(3*s)))
+            d.ellipse([x-15*s,y-84*s,x+15*s,y-54*s],fill=(255,210,90))
+            d.text((x,y-69*s),"Rp",font=F_MENU,fill=(160,30,30),anchor="mm")
         if menu:  # label pesanan kecil
             label = menu[0]
             tw = text_w(d, label, F_MENU)
@@ -1836,6 +2159,7 @@ class Scene:
         d.rectangle([x - 34, y - 34 + bob, x + 34, y - 24 + bob],
                     fill=(178, 44, 36))
         self.face(d, x, y - 22 + bob, .92, happy=True)
+        if self.event: self.costume_draw(d, self.event["key"], x, y - 30 + bob, .82)
 
     def _text_label(self, img, d, text, color, x, y):
         key = ("label", text, color)
@@ -1872,7 +2196,7 @@ class Scene:
             lift = 6 * s * max(0, math.sin(ang * 2.6 / 2.4)) if seated else 0
         menu = c.get("menu")
         key = ("cust", round(s, 2), c["shirt"], c["skin"], c["hair"],
-               c["style"], walking, seated, carrying, bool(c.get("sad")), pose_q,
+               c["style"], c.get("costume"), walking, seated, carrying, bool(c.get("sad")), pose_q,
                menu[2] if menu else "", menu[0] if menu else "")
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
@@ -1970,9 +2294,153 @@ class Scene:
             d.ellipse([x + 30 * s, hy - 34 * s, x + 54 * s, hy + 26 * s], fill=c["hair"])
             d.ellipse([x + 32 * s, hy - 38 * s, x + 46 * s, hy - 24 * s], fill=(245, 114, 182))
         self.face(d, x, hy + 6 * s, s, happy=not c.get("sad"))
+        self.costume_draw(d, c.get("costume"), x, hy, s)
         # mangkok dibawa setelah dilayani: jalan ke kursi + saat duduk
         if carrying:
             self.menu_item(d, x + 6 * s, top + 88 * s, .82 * s, c.get("menu"))
+
+    def costume_draw(self, d, costume, x, hy, s):
+        """Aksesori kostum pelanggan sesuai event musiman."""
+        if not costume: return
+        if costume == "natal":  # topi Santa
+            d.polygon([(x-40*s,hy-30*s),(x+34*s,hy-34*s),(x+58*s,hy-78*s),(x+8*s,hy-66*s)],fill=(214,64,52))
+            d.rounded_rectangle([x-42*s,hy-40*s,x+42*s,hy-22*s],8,fill=(250,250,250))
+            d.ellipse([x+46*s,hy-90*s,x+72*s,hy-64*s],fill=(250,250,250))
+        elif costume == "tahunbaru":  # topi pesta
+            d.polygon([(x-34*s,hy-28*s),(x+34*s,hy-28*s),(x,hy-96*s)],fill=(168,102,230))
+            for ox,oy in ((-14,-48),(10,-62),(0,-36)):
+                d.ellipse([x+(ox-6)*s,hy+(oy-6)*s,x+(ox+6)*s,hy+(oy+6)*s],fill=(255,220,90))
+            d.ellipse([x-10*s,hy-108*s,x+10*s,hy-88*s],fill=(255,210,70))
+        elif costume in ("ramadan","idulfitri"):  # peci
+            d.rounded_rectangle([x-38*s,hy-58*s,x+38*s,hy-24*s],10,fill=(40,44,52) if costume=="ramadan" else (46,120,80))
+            d.rectangle([x-38*s,hy-32*s,x+38*s,hy-24*s],fill=(255,210,90))
+        elif costume == "hutri":  # ikat kepala merah putih + bendera kecil
+            d.rectangle([x-42*s,hy-38*s,x+42*s,hy-24*s],fill=(214,64,52))
+            d.rectangle([x-42*s,hy-24*s,x+42*s,hy-12*s],fill=(250,250,250))
+        elif costume == "halloween":  # topi penyihir
+            d.polygon([(x-30*s,hy-30*s),(x+30*s,hy-30*s),(x+12*s,hy-104*s)],fill=(52,40,80))
+            d.ellipse([x-54*s,hy-40*s,x+54*s,hy-20*s],fill=(52,40,80))
+            d.rectangle([x-30*s,hy-42*s,x+30*s,hy-30*s],fill=(245,140,40))
+        elif costume == "imlek":  # topi merah emas
+            d.pieslice([x-42*s,hy-62*s,x+42*s,hy+8*s],180,360,fill=(214,40,40))
+            d.rectangle([x-42*s,hy-30*s,x+42*s,hy-18*s],fill=(255,200,80))
+            d.ellipse([x-10*s,hy-66*s,x+10*s,hy-46*s],fill=(255,210,90))
+    def seasonal_draw(self, img, d, t, ev=None, alpha=1.0):
+        """Dekorasi + efek event musiman (bounded, ringan). Saat
+        pergantian tanggal, event lama memudar keluar dan yang baru
+        memudar masuk selama 10 detik."""
+        if ev is None and alpha == 1.0 and self.event_prev is not None:
+            k = clamp01((t - self._event_fade_at) / 10)
+            self.seasonal_draw(img, d, t, ev=self.event_prev, alpha=1 - k)
+            if self.event:
+                self.seasonal_draw(img, d, t, ev=self.event, alpha=k)
+            return
+        if ev is None:
+            ev = self.event
+        if not ev or alpha <= 0: return
+        if alpha < 1.0:
+            overlay = Image.new("RGBA", (OUT_W, OUT_H), (0, 0, 0, 0))
+            self.seasonal_draw(overlay, make_draw(overlay), t, ev=ev, alpha=1.0)
+            a = overlay.split()[3].point(lambda v: int(v * alpha))
+            overlay.putalpha(a)
+            img.paste(overlay, (0, 0), overlay)
+            return
+        k=ev["key"]; glow,_,_=sprites()
+        # pita judul event di bawah papan nama
+        tw=text_w(d,ev["title"],F_SMALL)
+        d.rounded_rectangle([360-tw/2-26,104,360+tw/2+26,144],20,fill=(14,16,34,215),outline=ev["color"],width=3)
+        d.text((360,124),ev["title"],font=F_SMALL,fill=(255,244,214),anchor="mm")
+        if k=="natal":
+            for tx in (44,W-44):  # pohon natal dua sisi
+                d.rectangle([tx-10,884,tx+10,936],fill=(120,80,55))
+                for i,(ww,yy) in enumerate(((86,884),(68,812),(48,742))):
+                    d.polygon([(tx,yy-92),(tx+ww//2,yy),(tx-ww//2,yy)],fill=(38,140,78) if i%2 else (46,160,90))
+                d.ellipse([tx-10,628,tx+10,648],fill=(255,220,90))
+                for i in range(8):
+                    ox=((i*37)%61)-30; oy=700+i*24
+                    d.ellipse([tx+ox-6,oy-6,tx+ox+6,oy+6],fill=SHIRTS[i%len(SHIRTS)])
+            for i,x in enumerate(range(70,660,42)):  # garland lampu di atap
+                y=404+16*math.sin(math.pi*x/W)
+                d.ellipse([x-8,y-8,x+8,y+8],fill=SHIRTS[i%len(SHIRTS)])
+                d.ellipse([x-3,y-4,x+2,y+2],fill=(255,255,255,190))
+            d.ellipse([322,452,398,528],outline=(46,160,90),width=14)  # karangan daun
+            for i in range(8):
+                a=i*.785; d.ellipse([360+34*math.cos(a)-7,490+34*math.sin(a)-7,360+34*math.cos(a)+7,490+34*math.sin(a)+7],fill=(240,70,60))
+            for i in range(26):  # salju
+                x=(i*83+int(t*18*(1+i%3)))%W; y=(i*97+int(t*(42+i%5*9)))%760
+                d.ellipse([x-3,y-3,x+3,y+3],fill=(255,255,255,190))
+        elif k=="tahunbaru":
+            now=_now_wib()
+            if now.month==12 and now.day==31:
+                sisa=datetime(now.year+1,1,1,tzinfo=WIB)-now
+                hh,rem=divmod(int(sisa.total_seconds()),3600); mm,ss=divmod(rem,60)
+                txt=f"Hitung mundur {hh:02d}:{mm:02d}:{ss:02d} WIB"
+            elif now.month==1 and now.day<=2:
+                txt=f"SELAMAT TAHUN BARU {now.year}!"
+            else:
+                txt=f"Menuju Tahun Baru {now.year+1}"
+            tw=text_w(d,txt,F_MED)
+            d.rounded_rectangle([360-tw/2-24,336,360+tw/2+24,384],20,fill=(14,16,34,220),outline=(255,210,70),width=3)
+            d.text((360,360),txt,font=F_MED,fill=(255,230,160),anchor="mm")
+            for mx in (54,W-54):  # mercon di tanah
+                for i in range(7):
+                    ph=(t*2.2+i/7)%1; a=-2.6+i*.42
+                    x=mx+math.cos(a)*ph*64; y=936+math.sin(a)*ph*86
+                    d.ellipse([x-5,y-5,x+5,y+5],fill=SHIRTS[i%len(SHIRTS)]+(int(235*(1-ph)),))
+                d.rectangle([mx-10,920,mx+10,952],fill=(214,64,52))
+            for i in range(5):  # kembang api bergilir
+                ph=(t*.45+i/5)%1; cx=90+i*135; cy=170+((i*67)%150)
+                if ph<.75:
+                    r=18+ph*74; a=int(235*(1-ph))
+                    for j in range(10):
+                        ang=j*.628+i; col=SHIRTS[(i+j)%len(SHIRTS)]+(a,)
+                        d.line([(cx+math.cos(ang)*r*.55,cy+math.sin(ang)*r*.55),(cx+math.cos(ang)*r,cy+math.sin(ang)*r)],fill=col,width=4)
+        elif k in ("ramadan","idulfitri"):
+            for i,x in enumerate((92,196,524,628)):  # lentera gantung
+                sway=8*math.sin(t*1.6+i*1.4); y=520+18*math.sin(t*2+i)
+                d.line([(x,486),(x+sway,y-34)],fill=(40,36,40),width=3)
+                paste_center(img,glow,x+sway,y,0.75,.75)
+                d.rounded_rectangle([x+sway-24,y-34,x+sway+24,y+34],12,fill=(46,160,140) if k=="ramadan" else (46,180,110),outline=(255,210,90),width=3)
+                d.ellipse([x+sway-10,y-16,x+sway+10,y+16],fill=(255,232,150))
+            # bulan sabit besar + ketupat gantung
+            d.ellipse([586,86,654,154],fill=(255,236,170)); d.ellipse([606,78,668,146],fill=(18,22,54))
+            for x in (52,W-52):
+                d.line([(x,486),(x,548)],fill=(70,140,70),width=4)
+                d.polygon([(x,548),(x+28,584),(x,620),(x-28,584)],fill=(92,180,92),outline=(46,120,60))
+                d.line([(x-28,584),(x+28,584)],fill=(46,120,60),width=3)
+        elif k=="hutri":
+            for row,y0 in enumerate((438,466)):  # bunting merah putih
+                for i,x in enumerate(range(70,660,46)):
+                    y=y0+14*math.sin(math.pi*x/W)
+                    d.polygon([(x,y),(x+34,y),(x+17,y+34)],fill=(214,64,52) if (i+row)%2==0 else (250,250,250))
+            for x in (48,W-48):  # bendera tiang
+                d.line([(x,560),(x,920)],fill=(180,180,190),width=6)
+                wave=8*math.sin(t*5+x)
+                d.polygon([(x,560),(x+(64 if x<W//2 else -64),572+wave),(x,596)],fill=(214,64,52))
+                d.polygon([(x,596),(x+(64 if x<W//2 else -64),608+wave),(x,632)],fill=(250,250,250))
+        elif k=="halloween":
+            d.ellipse([560,84,648,172],fill=(250,220,160))
+            for i in range(6):  # kelelawar
+                x=(i*131+int(t*36))%(W+80)-40; y=150+((i*53)%170)+10*math.sin(t*6+i)
+                flap=10*abs(math.sin(t*9+i))
+                d.polygon([(x-26,y-flap),(x,y+6),(x+26,y-flap),(x+10,y+14),(x,y+8),(x-10,y+14)],fill=(30,26,44))
+            for x in (56,W-56):  # labu
+                d.ellipse([x-44,856,x+44,936],fill=(245,140,40))
+                d.rectangle([x-7,838,x+7,860],fill=(70,140,70))
+                for ex in (-16,16): d.polygon([(x+ex-10,884),(x+ex+10,884),(x+ex,902)],fill=(50,30,20))
+                d.arc([x-26,888,x+26,928],15,165,fill=(50,30,20),width=6)
+        elif k=="imlek":
+            for i,x in enumerate((84,180,540,636)):  # lampion
+                sway=8*math.sin(t*1.8+i); y=540+14*math.sin(t*2.2+i)
+                d.line([(x,486),(x+sway,y-42)],fill=(120,40,40),width=3)
+                paste_center(img,glow,x+sway,y,0.8,.7)
+                d.ellipse([x+sway-34,y-42,x+sway+34,y+42],fill=(214,40,40),outline=(255,200,80),width=3)
+                d.rectangle([x+sway-16,y-50,x+sway+16,y-40],fill=(255,200,80))
+                d.line([(x+sway,y+42),(x+sway,y+78)],fill=(255,200,80),width=5)
+            for i in range(12):  # koin emas jatuh pelan
+                x=(i*61+30)%W; y=(i*113+int(t*34))%620+120
+                d.ellipse([x-11,y-11,x+11,y+11],fill=(255,210,90),outline=(210,150,40),width=3)
+                d.rectangle([x-4,y-4,x+4,y+4],outline=(210,150,40),width=2)
 
     def effects(self, img, d, t):
         glow, pink, _ = sprites()
@@ -2016,7 +2484,7 @@ class Scene:
         if spr is None:
             colors = {"comment": (66, 135, 245), "like": (245, 84, 128),
                       "subscribe": (245, 176, 65), "superchat": (168, 102, 230),
-                      "share": (64, 201, 201), "welcome": (72, 199, 116), "order": (255, 150, 60), "level": (255, 210, 70)}
+                      "share": (64, 201, 201), "welcome": (72, 199, 116), "order": (255, 150, 60), "level": (255, 210, 70), "event": (255, 190, 60)}
             col = colors.get(self.banner_kind, (66, 135, 245))
             spr = Image.new("RGBA", (int(610 * S), int(84 * S)), (0, 0, 0, 0))
             bd = make_draw(spr, ox=40, oy=1138)
@@ -2044,6 +2512,7 @@ class Scene:
         d = make_draw(img)
         self._active_overlay(img, d, t)
         self.upgrades_draw(img, d, t)
+        self.seasonal_draw(img, d, t)
         self.helper_draw(d, t)
         self.tables(img, d, t)
         # pelanggan (yang di belakang dulu menurut posisi lantainya)
@@ -2061,14 +2530,15 @@ class Scene:
         self.banner_draw(img, d, t)
         # petunjuk bawah bila banner tidak tampil: sprite statis di-cache
         if t >= self.banner_until:
-            spr = _SPRITE_CACHE.get("hint")
+            hint_key = ("hint", self.event["key"] if self.event else "")
+            spr = _SPRITE_CACHE.get(hint_key)
             if spr is None:
                 spr = Image.new("RGBA", (int(540 * S), int(56 * S)), (0, 0, 0, 0))
                 hd = make_draw(spr, ox=90, oy=1188)
                 hd.rounded_rectangle([90, 1188, 630, 1244], 24, fill=(14, 16, 34, 190))
-                hd.text((360, 1216), "Ketik BAKSO \u2022 LIKE \u2022 SHARE", font=F_SMALL,
+                hd.text((360, 1216), self.event["subtitle"] if self.event else "Ketik BAKSO \u2022 LIKE \u2022 SHARE", font=F_SMALL,
                         fill=(255, 238, 200), anchor="mm")
-                _SPRITE_CACHE.put("hint", spr, _img_bytes(spr))
+                _SPRITE_CACHE.put(hint_key, spr, _img_bytes(spr))
             img.paste(spr, (int(90 * S), int(1188 * S)), spr)
         return img.convert("RGB")
 
@@ -2223,9 +2693,9 @@ class AdaptiveBitrate:
         return None
 
 def restart_delay(consecutive, recent_restarts):
-    """Backoff watchdog mode brutal: 1,2,4,8, maks 10 dtk. Live harus
-    cepat tersambung lagi; jeda panjang hanya membuat penonton menunggu."""
-    return min(10, 1 << min(consecutive, 4))
+    """Jeda restart ffmpeg maks 2 dtk (0,5/1/2): live tidak boleh
+    mati lebih dari 5 detik termasuk waktu start ffmpeg."""
+    return min(2.0, 0.5 * (1 << min(consecutive, 2)))
 
 def ffmpeg_cmd(live, audio_fd, bitrate_kbps=3500):
     # Pacing realtime dilakukan penulis frame di Python (lihat main):
@@ -2542,7 +3012,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
         if live and reason:
             proc.terminate()
         try:
-            proc.wait(timeout=5 if live else 10)
+            proc.wait(timeout=2 if live else 10)
         except subprocess.TimeoutExpired:
             proc.terminate()
             try: proc.wait(timeout=5)

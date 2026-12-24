@@ -1,7 +1,7 @@
 // Panel Server Ringan ala Pterodactyl — satu binary, tanpa dependensi eksternal.
 // Fitur: login, file manager, terminal, installer aplikasi, hosting statis/PHP/proxy,
 // manajer proses, status CPU/RAM/disk. UI bahasa Indonesia tertanam.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -92,6 +92,7 @@ struct State {
     otp_pending: Mutex<HashMap<String, OtpPending>>,
     bakso: Mutex<Bakso>,
     stats_cache: Mutex<Option<(Instant, SysStats)>>,
+    supervisor_off: Mutex<HashSet<String>>, // dihentikan manual: supervisor umum tidak menghidupkan lagi (Warung Bakso brutal tetap paksa)
     net: Mutex<NetState>,
 }
 #[derive(Clone, Default)]
@@ -787,11 +788,11 @@ const HOOK_END: &str = "# <<< hozin-panel autostart <<<";
 fn hook_block(exe: &Path, home: &Path) -> String {
     let log = exe.parent().map(|d| d.join("panel.log")).unwrap_or_else(|| home.join("panel.log"));
     // Watchdog TIDAK boleh menghidupkan panel selama update berjalan:
-    // dulu watchdog (cek tiap 5 dtk) menghidupkan binary LAMA dalam jeda
+    // dulu watchdog (cek tiap 500ms) menghidupkan binary LAMA dalam jeda
     // pkill->mv script update, health-check lolos oleh proses lama, dan
     // versi tidak naik (update harus 2x). Lock update-in-progress menahan
     // watchdog; flock membuat watchdog tunggal (tidak menumpuk tiap install).
-    format!("{begin}\n# Ditulis Hozin Panel: watchdog menjaga panel tetap hidup (Altare: ./.sandbox/start.sh).\n# Port & kuota dibaca panel dari panel.conf. Blok ini diperbarui otomatis, jangan edit manual.\nif [ -x {exe} ]; then\n  ( exec 9>{home}/watchdog.lock; if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi\n    while :; do\n      if [ -f {home}/update-in-progress ]; then\n        _now=$(date +%s); _mt=$(stat -c %Y {home}/update-in-progress 2>/dev/null || echo 0)\n        if [ $((_now-_mt)) -lt 180 ]; then sleep 2; continue; fi\n      fi\n      if ! pgrep -x hozin-panel >/dev/null 2>&1; then\n        PANEL_HOME={home} nohup {exe} >> {log} 2>&1 9>&- &\n      fi\n      sleep 5\n    done ) >/dev/null 2>&1 &\nfi\n{end}\n",
+    format!("{begin}\n# Ditulis Hozin Panel: watchdog menjaga panel tetap hidup (Altare: ./.sandbox/start.sh).\n# Port & kuota dibaca panel dari panel.conf. Blok ini diperbarui otomatis, jangan edit manual.\nif [ -x {exe} ]; then\n  ( exec 9>{home}/watchdog.lock; if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi\n    while :; do\n      if [ -f {home}/update-in-progress ]; then\n        _now=$(date +%s); _mt=$(stat -c %Y {home}/update-in-progress 2>/dev/null || echo 0)\n        if [ $((_now-_mt)) -lt 180 ]; then sleep 0.5; continue; fi\n      fi\n      if ! pgrep -x hozin-panel >/dev/null 2>&1; then\n        ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {log} 2>&1 8>&- 9>&- & sleep 1 )\n      fi\n      sleep 0.5\n    done ) >/dev/null 2>&1 &\nfi\n{end}\n",
         begin = HOOK_BEGIN, end = HOOK_END,
         exe = shell_quote(&exe.to_string_lossy()),
         home = shell_quote(&home.to_string_lossy()),
@@ -941,6 +942,7 @@ fn start_proc(st: &Arc<State>, key: &str, command: &str, cwd: &str) -> Result<()
     start_proc_env(st, key, command, cwd, &[])
 }
 fn start_proc_env(st: &Arc<State>, key: &str, command: &str, cwd: &str, envs: &[(String, String)]) -> Result<(), String> {
+    st.supervisor_off.lock().unwrap().remove(key);
     if proc_running(st, key) { return Err("Sudah jalan".into()); }
     {
         let mut p = st.procs.lock().unwrap();
@@ -1022,6 +1024,7 @@ fn bakso_stop(st: &Arc<State>) -> Result<(), String> {
     Ok(())
 }
 fn stop_proc(st: &Arc<State>, key: &str) -> Result<(), String> {
+    st.supervisor_off.lock().unwrap().insert(key.to_string());
     if let Some(pid) = st.adopted.lock().unwrap().remove(key) {
         kill_group(pid, "TERM");
         std::thread::sleep(Duration::from_millis(800));
@@ -1403,11 +1406,86 @@ fn bakso_install(st: Arc<State>) {
 }
 
 
+/// Watchdog eksternal panel: proses shell terpisah (flock tunggal) yang
+/// mengecek tiap 500ms dan menghidupkan panel lagi bila mati, termasuk
+/// watchdog lama dari hook yang masih tidur 5 detik. Menahan diri selama
+/// update berjalan (lock update-in-progress) supaya tidak menghidupkan
+/// binary lama.
+fn ensure_panel_watchdog(st: &Arc<State>) {
+    let exe = match std::env::current_exe() { Ok(e) => e, Err(_) => return };
+    let script = format!(
+        "exec 9>{home}/watchdog-fast.lock; if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi; \
+         while :; do \
+           if [ -f {home}/update-in-progress ]; then _now=$(date +%s); _mt=$(stat -c %Y {home}/update-in-progress 2>/dev/null || echo 0); \
+             if [ $((_now-_mt)) -lt 180 ]; then sleep 0.5; continue; fi; fi; \
+           if ! pgrep -x hozin-panel >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & sleep 1 ); fi; \
+           sleep 0.5; done",
+        home = shell_quote(&st.home.to_string_lossy()),
+        exe = shell_quote(&exe.to_string_lossy()));
+    let _ = Command::new("sh").arg("-c").arg(format!("nohup sh -c {} >/dev/null 2>&1 &", shell_quote(&script)))
+        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+/// Supervisor umum 500ms: WordPress (PHP + MariaDB lokal) dan aplikasi
+/// auto-start tidak boleh mati lebih dari 5 detik. Yang dihentikan manual
+/// lewat panel tidak dihidupkan lagi (kecuali Warung Bakso mode brutal).
+fn autostart_supervisor(st: Arc<State>) {
+    let mut next_try: HashMap<String, Instant> = HashMap::new();
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let off = st.supervisor_off.lock().unwrap().clone();
+        // WordPress
+        let wp = st.wp.lock().unwrap().clone();
+        if !wp.site.is_empty() {
+            if let Some(site) = st.sites.lock().unwrap().iter().find(|x| x.name == wp.site).cloned() {
+                let php_key = format!("php:{}", wp.site);
+                if !off.contains(&php_key) && !proc_running(&st, &php_key)
+                    && next_try.get(&php_key).map(|t| Instant::now() >= *t).unwrap_or(true) {
+                    next_try.insert(php_key.clone(), Instant::now() + Duration::from_secs(4));
+                    let st9 = st.clone(); let site9 = site.clone(); let name9 = wp.site.clone();
+                    std::thread::spawn(move || {
+                        match ensure_wp_db(&st9, &site9).and_then(|_| ensure_php(&st9, &site9)) {
+                            Ok(()) => elog(&st9, &format!("supervisor: WordPress '{}' dihidupkan lagi", name9)),
+                            Err(e) => elog(&st9, &format!("PERINGATAN supervisor WordPress gagal: {}", e)),
+                        }
+                    });
+                } else if !wp.external() && !off.contains("mariadb") && !mariadb_running()
+                    && next_try.get("mariadb").map(|t| Instant::now() >= *t).unwrap_or(true) {
+                    next_try.insert("mariadb".into(), Instant::now() + Duration::from_secs(4));
+                    let st9 = st.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = ensure_mariadb(&st9) {
+                            elog(&st9, &format!("PERINGATAN supervisor MariaDB gagal: {}", e));
+                        } else {
+                            elog(&st9, "supervisor: MariaDB dihidupkan lagi");
+                        }
+                    });
+                }
+            }
+        }
+        // Aplikasi auto-start (Warung Bakso ditangani supervisor brutal)
+        let apps: Vec<App> = st.apps.lock().unwrap().iter()
+            .filter(|a| a.autostart && a.name != BAKSO_APP)
+            .map(|a| App { name: a.name.clone(), command: a.command.clone(), cwd: a.cwd.clone(), autostart: true })
+            .collect();
+        for a in apps {
+            let key = format!("app:{}", a.name);
+            if off.contains(&key) || proc_running(&st, &key) { continue; }
+            if next_try.get(&key).map(|t| Instant::now() < *t).unwrap_or(false) { continue; }
+            next_try.insert(key.clone(), Instant::now() + Duration::from_secs(2));
+            match start_proc(&st, &key, &a.command, &a.cwd) {
+                Ok(()) => elog(&st, &format!("supervisor: aplikasi auto-start '{}' dihidupkan lagi", a.name)),
+                Err(e) if e.contains("Sudah jalan") => {}
+                Err(e) => elog(&st, &format!("PERINGATAN supervisor aplikasi '{}' gagal: {}", a.name, e)),
+            }
+        }
+    }
+}
+
 /// MODE BRUTAL Warung Bakso: selama stream key tersimpan, aplikasi
-/// TIDAK BOLEH menetap berhenti. Supervisor ini mengecek tiap detik dan
+/// TIDAK BOLEH menetap berhenti. Supervisor ini mengecek tiap 500ms dan
 /// menghidupkan lagi apa pun sebab berhentinya (crash, dibunuh, Stop
 /// manual, habis update/restart panel/sandbox, entri aplikasi terhapus,
-/// auto-start dimatikan) dengan backoff singkat 1-10 detik. Satu-satunya
+/// auto-start dimatikan) dengan jeda maks 2 detik (tidak boleh mati >5 detik). Satu-satunya
 /// cara menghentikannya permanen: kosongkan stream key / hapus bakso.conf.
 fn bakso_brutal_supervisor(st: Arc<State>) {
     let key = format!("app:{}", BAKSO_APP);
@@ -1416,9 +1494,9 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut started: Option<Instant> = None;
     let mut was_running = false;
     let mut main_synced = false;
-    let backoff = |f: u32| Duration::from_secs((1u64 << f.min(4)).min(10));
+    let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(500));
         let b = st.bakso.lock().unwrap().clone();
         if b.key.is_empty() { was_running = false; started = None; continue; }
         // Paksa entri aplikasi ada dan auto-start selalu aktif.
@@ -1459,8 +1537,8 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             let lived = started.map(|s| s.elapsed()).unwrap_or(Duration::ZERO);
             started = None;
             if lived < Duration::from_secs(60) { fails += 1; } else { fails = 0; }
-            next = Instant::now() + backoff(fails);
-            elog(&st, &format!("mode brutal: Warung Bakso berhenti, dihidupkan lagi dalam {} detik", backoff(fails).as_secs()));
+            next = Instant::now();
+            elog(&st, "mode brutal: Warung Bakso berhenti, dihidupkan lagi sekarang");
         }
         if Instant::now() < next { continue; }
         if st.install_state.lock().unwrap().get("bakso").map(|v| v.as_str()) == Some("running") { continue; }
@@ -1469,7 +1547,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             elog(&st, "mode brutal: dependensi Warung Bakso belum lengkap, memasang otomatis lalu start");
             let st2 = st.clone();
             std::thread::spawn(move || bakso_install(st2));
-            next = Instant::now() + Duration::from_secs(10);
+            next = Instant::now() + Duration::from_secs(2);
             continue;
         }
         if !b.installed {
@@ -1488,7 +1566,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             Err(e) => {
                 fails += 1;
                 next = Instant::now() + backoff(fails);
-                elog(&st, &format!("mode brutal: start Warung Bakso gagal ({}), coba lagi dalam {} detik", e, backoff(fails).as_secs()));
+                elog(&st, &format!("mode brutal: start Warung Bakso gagal ({}), coba lagi dalam {} ms", e, backoff(fails).as_millis()));
             }
         }
     }
@@ -4140,6 +4218,7 @@ fn main() {
         otp_pending: Mutex::new(HashMap::new()),
         bakso: Mutex::new(Bakso::default()),
         stats_cache: Mutex::new(None),
+        supervisor_off: Mutex::new(HashSet::new()),
     });
     agent_load(&st);
     tg_load(&st);
@@ -4186,7 +4265,9 @@ fn main() {
     elog(&st, &format!("panel v{} mulai di port {}", VERSION, port));
     adopt_procs(&st);
     { let st5 = st.clone(); std::thread::spawn(move || autostart_all(st5)); }
+    ensure_panel_watchdog(&st);
     { let st6 = st.clone(); std::thread::spawn(move || bakso_brutal_supervisor(st6)); }
+    { let st8 = st.clone(); std::thread::spawn(move || autostart_supervisor(st8)); }
     { let st7 = st.clone(); std::thread::spawn(move || stats_sampler(st7)); }
     println!("Panel Server jalan di http://0.0.0.0:{} (data: {})", port, st.home.display());
     for stream in listener.incoming() {
