@@ -100,7 +100,7 @@ UI bahasa Indonesia.
   (dari `/proc/uptime`; di container/sandbox angka ini umur host node dan
   diberi label jujur "host node", restart sandbox tidak meresetnya) dan
   **Uptime panel** terpisah, semuanya diperbarui otomatis
-  tiap 2 detik tanpa refresh (ada skeleton loading + indikator
+  tiap 2 detik tanpa refresh (skeleton loading maksimal 100ms, setelah itu data terakhir/kerangka konten asli yang tampil + indikator
   langsung/terputus), log kejadian panel ikut ter-update sendiri,
   peringatan RAM/disk penuh, gagal login berulang, backup gagal.
   Statistik membaca **kuota container** dari cgroup (`memory.max`,
