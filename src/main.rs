@@ -1710,8 +1710,9 @@ fn bakso_install(st: Arc<State>) {
         let mut pip_missing: Vec<&str> = Vec::new();
         if !py_import_ok("PIL") { pip_missing.push("Pillow"); }
         if !py_import_ok("pytchat") { pip_missing.push("pytchat"); }
+        if !py_import_ok("edge_tts") { pip_missing.push("edge-tts"); }
         if pip_missing.is_empty() {
-            bakso_log(&st, "[bakso 55%] Pillow + pytchat sudah terpasang, pip dilewati.");
+            bakso_log(&st, "[bakso 55%] Pillow + pytchat + edge-tts sudah terpasang, pip dilewati.");
         } else {
             bakso_log(&st, &format!("[bakso 55%] Memasang yang kurang saja: {}...", pip_missing.join(" ")));
             bakso_run(&st, &format!("pip install {}", pip_missing.join(" ")),

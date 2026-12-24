@@ -537,7 +537,52 @@ class AudioMixer:
             pass
 audio = None
 
-# ---------- TTS lokal sapaan nama (opsional, tanpa internet) ----------
+# ---------- TTS sapaan/donasi: narator Indonesia natural ----------
+# Urutan: edge-tts (suara neural id-ID-ArdiNeural, paling natural,
+# paket pip kecil, perlu internet yang memang sudah ada untuk live)
+# -> Piper model Indonesia bila terpasang (offline, model ~63MB)
+# -> espeak-ng voice id (robot, fallback terakhir) -> klunting saja.
+# BAKSO_TTS=edge|piper|espeak|off memaksa satu mesin.
+_TTS_MODE = os.environ.get("BAKSO_TTS", "auto").lower()
+_TTS_VOICE = os.environ.get("BAKSO_TTS_VOICE", "id-ID-ArdiNeural")
+if not _TTS_VOICE.startswith("id-ID-"):
+    _TTS_VOICE = "id-ID-ArdiNeural"  # wajib suara Indonesia
+_EDGE_OK = None
+def _edge_available():
+    global _EDGE_OK
+    if _EDGE_OK is None:
+        try:
+            import edge_tts  # noqa: F401
+            _EDGE_OK = True
+        except Exception:
+            _EDGE_OK = False
+    return _EDGE_OK
+def _ensure_edge_tts():
+    """Pasang edge-tts di latar bila belum ada (pengguna lama yang
+    hanya auto-update panel tidak perlu Pasang ulang). Tidak
+    memblokir live; selama belum terpasang fallback yang bicara."""
+    global _EDGE_OK
+    if _TTS_MODE in ("piper", "espeak", "off") or _edge_available():
+        return
+    def pasang():
+        global _EDGE_OK
+        for cmd in ([sys.executable, "-m", "pip", "install", "-q",
+                     "--break-system-packages", "edge-tts"],
+                    [sys.executable, "-m", "pip", "install", "-q",
+                     "edge-tts"]):
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=180)
+                if r.returncode == 0:
+                    _EDGE_OK = None
+                    if _edge_available():
+                        print("TTS narator natural (edge-tts) terpasang.",
+                              flush=True)
+                        return
+            except Exception:
+                pass
+        print("edge-tts gagal dipasang; TTS fallback dipakai.",
+              flush=True)
+    threading.Thread(target=pasang, daemon=True).start()
 _TTS_BIN = shutil.which("espeak-ng") or shutil.which("espeak")
 _PIPER = shutil.which("piper")
 _PIPER_MODEL = os.environ.get("PIPER_MODEL", "")
@@ -568,7 +613,34 @@ def _espeak_indonesian():
     return _ESPEAK_ID
 _TTS_CACHE = ByteLRU(TTS_BUDGET)
 def tts_available():
-    return bool(_piper_indonesian() or _espeak_indonesian())
+    if _TTS_MODE == "off":
+        return False
+    return bool(_edge_available() or _piper_indonesian()
+                or _espeak_indonesian())
+def _edge_tts_samples(text):
+    """Suara neural Indonesia via edge-tts -> PCM. Timeout 10 detik;
+    gagal (internet/endpoint) -> None, fallback yang bicara."""
+    import asyncio
+    import edge_tts
+    async def ambil():
+        data = b""
+        async for chunk in edge_tts.Communicate(
+                text, _TTS_VOICE).stream():
+            if chunk.get("type") == "audio":
+                data += chunk["data"]
+        return data
+    mp3 = asyncio.run(asyncio.wait_for(ambil(), timeout=10))
+    if len(mp3) < 1000:
+        return None
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "s16le",
+         "-ar", str(SR), "-ac", "1", "pipe:1"],
+        input=mp3, capture_output=True, timeout=15).stdout
+    if len(raw) < SR:  # kurang dari 0,5 detik = bukan suara utuh
+        return None
+    pcm = array.array("h"); pcm.frombytes(raw[:len(raw) // 2 * 2])
+    return array.array("f", [max(-1, min(1, v / 32768 * 1.1))
+                             for v in pcm])
 def _resample(samples, src_sr):
     if src_sr == SR: return samples
     n = int(len(samples) * SR / src_sr); out = array.array("f", bytes(4 * n))
@@ -594,27 +666,46 @@ def _tts_text_samples(text):
     hit = _TTS_CACHE.get(text)
     if hit is not None: return hit
     samples = None
-    try:
-        if _piper_indonesian():
-            raw = subprocess.run([_PIPER, "--model", _PIPER_MODEL, "--output-raw"],
-                                 input=text.encode(), capture_output=True, timeout=20).stdout
-            pcm = array.array("h"); pcm.frombytes(raw[:len(raw) // 2 * 2])
-            samples = _resample(array.array("f", [v / 32768 for v in pcm]), 22050)
-        elif _espeak_indonesian():
-            raw = subprocess.run([_TTS_BIN, "-v", "id", "-s", "155", "-p", "45",
-                                  "--stdout", text],
-                                 capture_output=True, timeout=20).stdout
-            with wave.open(io.BytesIO(raw)) as wf:
-                frames, ch, sw, rate = wf.readframes(wf.getnframes()), wf.getnchannels(), wf.getsampwidth(), wf.getframerate()
-            if sw == 2:
-                pcm = array.array("h"); pcm.frombytes(frames[:len(frames) // 2 * 2])
-                mono = [pcm[i] / 32768 for i in range(0, len(pcm), max(1, ch))]
-                samples = _resample(array.array("f", [max(-1, min(1, v * 1.15)) for v in mono]), rate)
-    except Exception as e:
-        print(f"TTS gagal ({e}); pakai bunyi klunting saja.", flush=True)
+    mesin = []
+    if _TTS_MODE in ("auto", "edge") and _edge_available():
+        mesin.append(("edge-tts", _edge_tts_samples))
+    if _TTS_MODE in ("auto", "piper") and _piper_indonesian():
+        mesin.append(("piper", _piper_samples))
+    if _TTS_MODE in ("auto", "espeak") and _espeak_indonesian():
+        mesin.append(("espeak", _espeak_samples))
+    for nama, fn in mesin:
+        try:
+            samples = fn(text)
+        except Exception as e:
+            print(f"TTS {nama} gagal ({e}); coba fallback berikutnya.",
+                  flush=True)
+            samples = None
+        if samples is not None and len(samples) > SR // 4:
+            break
+        samples = None
     if samples is not None:
         _TTS_CACHE.put(text, samples, len(samples) * 4)
     return samples
+def _piper_samples(text):
+    raw = subprocess.run([_PIPER, "--model", _PIPER_MODEL, "--output-raw"],
+                         input=text.encode(), capture_output=True,
+                         timeout=20).stdout
+    pcm = array.array("h"); pcm.frombytes(raw[:len(raw) // 2 * 2])
+    return _resample(array.array("f", [v / 32768 for v in pcm]), 22050)
+def _espeak_samples(text):
+    raw = subprocess.run([_TTS_BIN, "-v", "id", "-s", "155", "-p", "45",
+                          "--stdout", text],
+                         capture_output=True, timeout=20).stdout
+    with wave.open(io.BytesIO(raw)) as wf:
+        frames, ch, sw, rate = (wf.readframes(wf.getnframes()),
+                                wf.getnchannels(), wf.getsampwidth(),
+                                wf.getframerate())
+    if sw != 2:
+        return None
+    pcm = array.array("h"); pcm.frombytes(frames[:len(frames) // 2 * 2])
+    mono = [pcm[i] / 32768 for i in range(0, len(pcm), max(1, ch))]
+    return _resample(array.array(
+        "f", [max(-1, min(1, v * 1.15)) for v in mono]), rate)
 def _tts_samples(name, greeting="new"):
     return _tts_text_samples(welcome_text(name))
 # Antrean suara sapaan/donasi: SATU worker, maks 3 menunggu. Banjir
@@ -683,9 +774,41 @@ def speak_text(text):
             return False
 def speak_welcome(name, greeting="new"):
     return speak_text(welcome_text(name))
+def terbilang(n):
+    """Angka -> kata Indonesia supaya TTS membaca nominal dengan jelas,
+    bukan digit yang bisa ambigu ("25000" -> "dua puluh lima ribu")."""
+    n = max(0, int(n))
+    satuan = ["nol", "satu", "dua", "tiga", "empat", "lima", "enam",
+              "tujuh", "delapan", "sembilan", "sepuluh", "sebelas"]
+    if n < 12:
+        return satuan[n]
+    if n < 20:
+        return terbilang(n - 10) + " belas"
+    if n < 100:
+        return (terbilang(n // 10) + " puluh"
+                + (" " + terbilang(n % 10) if n % 10 else ""))
+    if n < 200:
+        return "seratus" + (" " + terbilang(n - 100) if n % 100 else "")
+    if n < 1000:
+        return (terbilang(n // 100) + " ratus"
+                + (" " + terbilang(n % 100) if n % 100 else ""))
+    if n < 2000:
+        return "seribu" + (" " + terbilang(n - 1000) if n % 1000 else "")
+    for nilai, kata in ((1_000_000_000, "miliar"), (1_000_000, "juta"),
+                        (1000, "ribu")):
+        if n >= nilai:
+            return (terbilang(n // nilai) + " " + kata
+                    + (" " + terbilang(n % nilai) if n % nilai else ""))
+    return str(n)
+def donation_text(name, amount):
+    """Kalimat pemberitahuan donasi yang jelas dan natural: siapa,
+    berapa (terbilang), lalu terima kasih. Nama maks 2 kata."""
+    siapa = short_name(name)
+    return (f"Donasi masuk dari {siapa}. "
+            f"Jumlahnya {terbilang(amount)} rupiah. "
+            f"Terima kasih banyak, {siapa}!")
 def speak_donation(name, amount):
-    return speak_text(f"Terima kasih {short_name(name)}, donasi "
-                      f"{int(amount)} rupiah")
+    return speak_text(donation_text(name, amount))
 
 # ---------- menu pesanan lewat chat ----------
 # (kata kunci, label, harga rupiah, jenis gambar)
@@ -3438,6 +3561,7 @@ def main():
     if Image is None:
         print("Pillow belum terpasang: pip install Pillow", file=sys.stderr); return 1
     live = bool(KEY)
+    _ensure_edge_tts()
     print("Mode LIVE YouTube 720x1280 20fps bitrate adaptif 500-4500k (mulai 3500k, stabil+tajam)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
