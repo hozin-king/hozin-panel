@@ -26,7 +26,7 @@ UI bahasa Indonesia.
   dst. — proses panel dari start.sh sering ber-PATH sempit) dan diperbarui
   real-time tanpa refresh; setelah pasang, binary diverifikasi benar-benar
   ketemu, kalau tidak statusnya gagal, bukan "belum terpasang" diam-diam.
-- **Warung Bakso Live (YouTube Shorts + TikTok)** — 720x1280 60fps, bitrate adaptif 500-2500k mulai 2500k (stabil anti-buffering, tidak pernah naik di atas 2500k, turun bila speed ffmpeg <0,9x); dari menu Pasang Aplikasi: isi
+- **Warung Bakso Live (YouTube Shorts + TikTok)** — 720x1280 30fps (audit CPU v1.0.55: 60fps membuat CPU sandbox 98,1% dari kuota 1,25 core -> buffering; 30fps unik + konversi warna ffmpeg sekali sebelum split RTMP/web + cache RAM besar untuk sprite/teks/HUD/TTS menurunkan CPU jauh tanpa burik, SSIM main 0,992), bitrate adaptif 500-2500k mulai 2500k (stabil anti-buffering, tidak pernah naik di atas 2500k, turun bila speed ffmpeg <0,9x); dari menu Pasang Aplikasi: isi
   stream key YouTube (tersimpan mode 600 di `bakso.conf`, tidak ditampilkan
   lagi, tidak masuk log/file manager/API agen) + video ID opsional untuk
   live chat, tekan **Pasang & Start**. Panel memasang Python/FFmpeg/
