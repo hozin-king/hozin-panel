@@ -194,10 +194,21 @@ UI bahasa Indonesia.
   `WP_SECRETS_KEY`.
 - **Manajer proses** — start/stop/restart aplikasi (bot, server game, dll)
   lengkap dengan log, plus tanda **auto-start** per aplikasi.
-- **Auto-start setelah restart sandbox/server** — install (dan panel saat
-  start) memasang hook di `.sandbox/start.sh` (startup Altare) secara
-  idempotent: blok panel diperbarui otomatis, perintah lain di berkas itu
-  dipertahankan, berkas lama dicadangkan ke `start.sh.bak`. Port & kuota
+- **Auto-start setelah restart sandbox/server (diperbaiki v1.0.70)** —
+  dulu blok hook ditempel di ekor `.sandbox/start.sh`; isi bawaan sandbox
+  yang berakhir `exec`/menunggu (sshd) membuat blok itu tidak pernah
+  tercapai, jadi panel tidak jalan sesudah sandbox Start/restart.
+  Sekarang blok hook dipasang **paling atas** (tepat sesudah shebang),
+  ditulis ke semua kandidat `.sandbox` (`$HOME`, `/root`,
+  `/home/container` — startup Altare `./.sandbox/start.sh` itu relatif),
+  watchdog shell mandiri `panel-data/autostart.sh` dijalankan dengan
+  `setsid` (sesi sendiri, tidak ikut mati saat start.sh selesai),
+  menulis log ke `panel-data/autostart.log`, ditulis ulang oleh hook
+  setiap boot (self-healing), ada pemicu cadangan di `.bashrc`/`.profile`,
+  dan panel memperbaiki hook berkala tiap 60 detik bila start.sh
+  direset. Install (dan panel saat start) memasang hook secara
+  idempotent: perintah lain di berkas itu dipertahankan, berkas lama
+  dicadangkan ke `start.sh.bak`. Port & kuota
   disk disimpan di `panel-data/panel.conf` (mode 600), jadi hook/update/
   restart tidak perlu env ulang. Saat panel menyala, ia otomatis
   menjalankan WordPress (MariaDB lokal bila mode lokal + PHP situsnya)

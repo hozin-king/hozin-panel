@@ -99,43 +99,79 @@ start_panel() {
   PANEL_PASSWORD="$PANEL_PASSWORD" PANEL_PASSWORD_FORCE="$PANEL_PASSWORD_FORCE" \
     nohup ./hozin-panel >> "$DIR/panel.log" 2>&1 &
 }
-# --- hook auto-start .sandbox/start.sh (idempotent, perintah lain utuh) ---
-install_hook() {
-  SANDBOX_DIR="${PANEL_SANDBOX_DIR:-${HOME:-/root}/.sandbox}"
-  mkdir -p "$SANDBOX_DIR"
+# --- hook auto-start .sandbox/start.sh ---
+# Blok hook WAJIB di paling atas start.sh (sesudah shebang): isi bawaan
+# sandbox bisa exec/wait (sshd) sehingga blok di ekor tidak pernah
+# tercapai — penyebab panel tidak auto-start sesudah sandbox Start.
+# Startup Altare "./.sandbox/start.sh" relatif: tulis ke semua kandidat
+# home (/root, /home/container, $HOME). Watchdog jalan via setsid
+# (sesi sendiri) supaya tidak ikut mati saat start.sh selesai.
+write_autostart_script() {
+  cat > "$DIR/panel-data/autostart.sh" <<EOF
+#!/bin/sh
+# Hozin Panel auto-start watchdog — ditulis otomatis, jangan edit manual.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\$PATH"
+HP_HOME='$DIR/panel-data'
+HP_EXE='$DIR/hozin-panel'
+HP_LOG='$DIR/panel.log'
+mkdir -p "\$HP_HOME" 2>/dev/null
+exec 9>"\$HP_HOME/watchdog.lock"
+if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi
+echo "[autostart] \$(date '+%F %T' 2>/dev/null) watchdog jalan (pid \$\$)" >> "\$HP_HOME/autostart.log" 2>/dev/null
+hp_alive() {
+  pgrep -x hozin-panel >/dev/null 2>&1 && return 0
+  _port=\$(sed -n 's/^port=//p' "\$HP_HOME/panel.conf" 2>/dev/null | head -1)
+  [ -n "\$_port" ] && command -v curl >/dev/null 2>&1 && curl -fsS -m 2 "http://127.0.0.1:\$_port/api/version" >/dev/null 2>&1
+}
+while :; do
+  if [ -f "\$HP_HOME/update-in-progress" ]; then
+    _now=\$(date +%s); _mt=\$(stat -c %Y "\$HP_HOME/update-in-progress" 2>/dev/null || echo 0)
+    if [ \$((_now-_mt)) -lt 180 ]; then sleep 1; continue; fi
+  fi
+  if [ -x "\$HP_EXE" ] && ! hp_alive; then
+    echo "[autostart] \$(date '+%F %T' 2>/dev/null) panel mati, dihidupkan" >> "\$HP_HOME/autostart.log" 2>/dev/null
+    ( exec 8>"\$HP_HOME/panel-start.lock"; flock -n 8 || exit 0; hp_alive || PANEL_HOME="\$HP_HOME" nohup "\$HP_EXE" >> "\$HP_LOG" 2>&1 8>&- 9>&- & sleep 1 )
+  fi
+  sleep 2
+done
+EOF
+  chmod +x "$DIR/panel-data/autostart.sh"
+}
+install_hook_one() {
+  SANDBOX_DIR="$1"
+  mkdir -p "$SANDBOX_DIR" 2>/dev/null || return 0
   HOOK_FILE="$SANDBOX_DIR/start.sh"
   HOOK_TMP="$(mktemp)"
+  KEPT_TMP="$(mktemp)"
   if [ -f "$HOOK_FILE" ]; then
     awk '/^# >>> hozin-panel autostart >>>$/{skip=1} !skip{print} /^# <<< hozin-panel autostart <<<$/{skip=0}' \
-      "$HOOK_FILE" > "$HOOK_TMP"
+      "$HOOK_FILE" > "$KEPT_TMP"
   fi
-  # buang baris kosong di ekor, pastikan shebang
-  awk 'NF{last=NR} {line[NR]=$0} END{for(i=1;i<=last;i++)print line[i]}' "$HOOK_TMP" > "$HOOK_TMP.2"
-  mv "$HOOK_TMP.2" "$HOOK_TMP"
-  if [ ! -s "$HOOK_TMP" ]; then
-    printf '#!/bin/sh\n# Startup sandbox. Perintahmu sendiri boleh ditambah di berkas ini;\n# blok hozin-panel di bawah diperbarui otomatis oleh panel.\n' > "$HOOK_TMP"
-  elif ! head -1 "$HOOK_TMP" | grep -q '^#!'; then
-    { printf '#!/bin/sh\n'; cat "$HOOK_TMP"; } > "$HOOK_TMP.2" && mv "$HOOK_TMP.2" "$HOOK_TMP"
+  # shebang dulu, lalu blok hook, baru isi lama (tanpa shebang lamanya)
+  if head -1 "$KEPT_TMP" 2>/dev/null | grep -q '^#!'; then
+    head -1 "$KEPT_TMP" > "$HOOK_TMP"
+    tail -n +2 "$KEPT_TMP" > "$KEPT_TMP.2" && mv "$KEPT_TMP.2" "$KEPT_TMP"
+  else
+    printf '#!/bin/sh\n' > "$HOOK_TMP"
   fi
   cat >> "$HOOK_TMP" <<EOF
 # >>> hozin-panel autostart >>>
-# Ditulis Hozin Panel: watchdog menjaga panel tetap hidup (Altare: ./.sandbox/start.sh).
-# Port & kuota dibaca panel dari panel.conf. Blok ini diperbarui otomatis, jangan edit manual.
+# Ditulis Hozin Panel: auto-start panel sesudah sandbox Start/restart.
+# Blok ini SENGAJA di paling atas: isi start.sh lain bisa exec/wait
+# sehingga blok di ekor tidak pernah jalan. Jangan edit manual.
 if [ -x '$DIR/hozin-panel' ]; then
-  ( exec 9>'$DIR/panel-data/watchdog.lock'; if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi
-    while :; do
-      if [ -f '$DIR/panel-data/update-in-progress' ]; then
-        _now=$(date +%s); _mt=$(stat -c %Y '$DIR/panel-data/update-in-progress' 2>/dev/null || echo 0)
-        if [ $((_now-_mt)) -lt 180 ]; then sleep 2; continue; fi
-      fi
-      if ! pgrep -x hozin-panel >/dev/null 2>&1; then
-        PANEL_HOME='$DIR/panel-data' nohup '$DIR/hozin-panel' >> '$DIR/panel.log' 2>&1 9>&- &
-      fi
-      sleep 5
-    done ) >/dev/null 2>&1 &
+  mkdir -p '$DIR/panel-data' 2>/dev/null
+  echo "[autostart] \$(date '+%F %T' 2>/dev/null) start.sh jalan, watchdog dimulai" >> '$DIR/panel-data/autostart.log' 2>/dev/null
+  if command -v setsid >/dev/null 2>&1; then
+    setsid sh '$DIR/panel-data/autostart.sh' >/dev/null 2>&1 </dev/null &
+  else
+    nohup sh '$DIR/panel-data/autostart.sh' >/dev/null 2>&1 </dev/null &
+  fi
 fi
 # <<< hozin-panel autostart <<<
 EOF
+  cat "$KEPT_TMP" >> "$HOOK_TMP"
+  rm -f "$KEPT_TMP"
   if [ -f "$HOOK_FILE" ] && cmp -s "$HOOK_TMP" "$HOOK_FILE"; then
     rm -f "$HOOK_TMP"
     echo "Hook auto-start sudah terpasang ($HOOK_FILE)."
@@ -146,9 +182,19 @@ EOF
     echo "Hook auto-start terpasang di $HOOK_FILE (panel jalan sendiri saat sandbox restart)."
   fi
 }
+install_hook() {
+  write_autostart_script
+  if [ -n "$PANEL_SANDBOX_DIR" ]; then
+    install_hook_one "$PANEL_SANDBOX_DIR"
+  else
+    install_hook_one "${HOME:-/root}/.sandbox"
+    [ -d /root ] && install_hook_one /root/.sandbox
+    [ -d /home/container ] && install_hook_one /home/container/.sandbox
+  fi
+}
 install_hook
 # jalankan watchdog sekarang juga (bukan hanya saat restart)
-sh "${PANEL_SANDBOX_DIR:-${HOME:-/root}/.sandbox}/start.sh" >/dev/null 2>&1 &
+setsid sh "$DIR/panel-data/autostart.sh" >/dev/null 2>&1 </dev/null &
 echo "== Jalankan panel di port $PORT =="
 start_panel
 i=0; OK=0; BODY=""
