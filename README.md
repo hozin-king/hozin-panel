@@ -26,7 +26,7 @@ UI bahasa Indonesia.
   dst. — proses panel dari start.sh sering ber-PATH sempit) dan diperbarui
   real-time tanpa refresh; setelah pasang, binary diverifikasi benar-benar
   ketemu, kalau tidak statusnya gagal, bukan "belum terpasang" diam-diam.
-- **Warung Bakso Live (YouTube Shorts)** — 720x1280 60fps, bitrate adaptif 500-4500k mulai 3500k (titik tengah stabil+tajam, turun cepat bila speed ffmpeg <0,9x supaya tidak buffering); dari menu Pasang Aplikasi: isi
+- **Warung Bakso Live (YouTube Shorts + TikTok)** — 720x1280 60fps, bitrate adaptif 500-4500k mulai 3500k (titik tengah stabil+tajam, turun cepat bila speed ffmpeg <0,9x supaya tidak buffering); dari menu Pasang Aplikasi: isi
   stream key YouTube (tersimpan mode 600 di `bakso.conf`, tidak ditampilkan
   lagi, tidak masuk log/file manager/API agen) + video ID opsional untuk
   live chat, tekan **Pasang & Start**. Panel memasang Python/FFmpeg/
@@ -49,6 +49,17 @@ UI bahasa Indonesia.
   pernah me-restart ffmpeg; bitrate lebih tinggi hanya dicatat untuk sesi
   berikutnya. Komentar penonton jadi pelanggan,
   LIKE = kuah ngebul, SUBSCRIBE = lampu nyala, Super Chat = hujan bakso.
+  **TikTok juga:** isi server RTMP + stream key TikTok (dari TikTok LIVE
+  Studio / Cast to PC, key bisa berganti tiap sesi) + username TikTok di
+  kartu yang sama, tekan **Simpan TikTok**. Satu render + satu encode
+  dikirim ke YouTube+TikTok sekaligus lewat tee muxer ffmpeg (CPU hampir
+  sama, bandwidth upload dobel; TikTok putus tidak mematikan YouTube).
+  Chat/gift/like/follow/share TikTok dibaca ringan (TikTokLive, tanpa
+  login) dan masuk game yang sama: chat jadi pelanggan/pesanan, gift
+  jadi hujan bakso + banner + TTS terima kasih, follow menyalakan lampu.
+  Key TikTok tersimpan mode 600 di `bakso.conf`, tidak ditampilkan lagi,
+  tidak masuk log. Salju Natal memakai satu layer gabungan yang disalin
+  jadi 3 salinan bergerak turun berbeda kecepatan/fase/ayunan.
   **RAM ditukar untuk CPU:** siklus frame latar animasi, sprite pelanggan
   semua varian, teks, audio/TTS di-cache di RAM dengan budget dari kuota
   cgroup (target total pemakaian <=70% kuota 4 GB, cadangan aman, eviksi
