@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Warung Bakso Live — live interaktif YouTube Shorts.
 
-Render vertikal 720x1280 di server (Pillow), frame dipipe ke ffmpeg.
+Render internal 720x1280, diturunkan ke 540x960 20fps sebelum ffmpeg (ringan CPU).
 - Ada YT_STREAM_KEY  -> live RTMP ke YouTube.
 - Tanpa key          -> mode demo, menghasilkan pratinjau.mp4 (15 detik).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -9,7 +9,8 @@ Stream key hanya dari env, tidak pernah ditulis ke log.
 import array, json, math, os, queue, random, struct, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-W, H, FPS = 720, 1280, 24
+W, H, FPS = 720, 1280, 20
+OUT_W, OUT_H = 540, 960  # keluaran ke ffmpeg/YouTube
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
 VIDEO_ID = os.environ.get("YT_VIDEO_ID", "").strip()
 AUDIO = os.environ.get("BACKSOUND", "backsound.mp3")
@@ -21,7 +22,7 @@ def push(kind, name="", text=""):
     events.put({"kind": kind, "name": name[:24], "text": text[:80]})
 
 # ---------- audio: musik sintesis sendiri + efek (tanpa copyright) ----------
-SR = 44100
+SR = 22050
 def _note(freq, dur, vol, kind="tri"):
     n = int(SR * dur); out = array.array("f", bytes(4 * n))
     for i in range(n):
@@ -66,6 +67,7 @@ def _sfx(kind):
         out.extend(_note(f, d, .34, "sine"))
     return out
 
+_SFX_CACHE = {}
 class AudioMixer:
     """Menulis PCM s16le stereo ke pipe ffmpeg: musik loop + efek event."""
     def __init__(self, music=True):
@@ -73,12 +75,23 @@ class AudioMixer:
         self.pos = 0; self.voices = []; self.lock = threading.Lock()
         self.rfd, self.wfd = os.pipe()
     def trigger(self, kind):
+        if kind not in _SFX_CACHE: _SFX_CACHE[kind] = _sfx(kind)
         with self.lock:
-            self.voices.append([_sfx(kind), 0])
+            if len(self.voices) < 4: self.voices.append([_SFX_CACHE[kind], 0])
     def run(self):
-        chunk = 2048
+        # Tulis PCM tepat realtime wallclock. Tanpa pacing, audio lari mendahului
+        # video (timestamp sampel >> waktu nyata), muxer menumpuk lalu membuang/
+        # menggeser audio -> di YouTube terdengar hilang dan A/V tidak sinkron.
+        chunk = 1024
+        deadline = time.monotonic()
         try:
             while True:
+                deadline += chunk / SR
+                delay = deadline - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                elif delay < -0.25:
+                    deadline = time.monotonic()  # tertinggal jauh: jangan burst
                 mix = array.array("f", bytes(4 * chunk))
                 if self.music:
                     for i in range(chunk):
@@ -91,10 +104,9 @@ class AudioMixer:
                             if at + i < len(samples): mix[i] += samples[at + i]
                         if at + chunk < len(samples): alive.append([samples, at + chunk])
                     self.voices = alive
-                pcm = array.array("h", bytes(4 * chunk))
+                pcm = array.array("h", bytes(2 * chunk))
                 for i, v in enumerate(mix):
-                    s = int(max(-1, min(1, v)) * 26000)
-                    pcm[2 * i] = s; pcm[2 * i + 1] = s
+                    pcm[i] = int(max(-1, min(1, v)) * 26000)
                 os.write(self.wfd, pcm.tobytes())
         except (BrokenPipeError, OSError):
             pass
@@ -172,6 +184,33 @@ try:
 except ImportError:
     Image = None
 
+
+S = OUT_W / W  # 0.75 skala render internal
+_FONT_CACHE = {}
+def _scaled_font(f):
+    if f not in _FONT_CACHE:
+        _FONT_CACHE[f] = font(max(8, int(f.size * S))) if hasattr(f, "size") else f
+    return _FONT_CACHE[f]
+class ScaledDraw:
+    """ImageDraw yang mengecilkan semua koordinat/font ke kanvas OUT_W x OUT_H."""
+    def __init__(self, img): self.d = ImageDraw.Draw(img, "RGBA")
+    def _c(self, v):
+        if isinstance(v, (list, tuple)):
+            if v and isinstance(v[0], (list, tuple)): return [tuple(self._c(p)) for p in v]
+            return [round(x * S) for x in v]
+        return v
+    def __getattr__(self, name):
+        fn = getattr(self.d, name)
+        def wrap(*args, **kw):
+            args = tuple(self._c(a) if i == 0 else (max(1, round(a * S)) if name == "rounded_rectangle" and i == 1 else a) for i, a in enumerate(args))
+            if "width" in kw: kw["width"] = max(1, int(kw["width"] * S))
+            if "font" in kw: kw["font"] = _scaled_font(kw["font"])
+            if "stroke_width" in kw: kw["stroke_width"] = max(1, int(kw["stroke_width"] * S))
+            if "radius" in kw: kw["radius"] = kw["radius"] * S
+            r = fn(*args, **kw)
+            return r / S if name == "textlength" else r
+        return wrap
+
 SHIRTS = [(232, 90, 70), (66, 135, 245), (72, 199, 116), (245, 176, 65),
           (168, 102, 230), (245, 114, 182), (64, 201, 201), (250, 128, 64)]
 SKINS = [(255, 219, 185), (245, 205, 170), (232, 183, 140), (198, 145, 105)]
@@ -210,7 +249,7 @@ def sprites():
 _SPRITE_CACHE = {}
 def paste_center(img, spr, x, y, scale=1.0, alpha=1.0):
     # varian sprite di-cache (skala/alpha dikuantisasi) agar ringan 30 fps
-    key = (id(spr), round(scale * 8), round(alpha * 8))
+    key = (id(spr), round(scale * S * 8), round(alpha * 8))
     var = _SPRITE_CACHE.get(key)
     if var is None:
         var = spr
@@ -220,9 +259,9 @@ def paste_center(img, spr, x, y, scale=1.0, alpha=1.0):
         if key[2] < 8:
             var = var.copy()
             var.putalpha(var.getchannel("A").point(lambda a: int(a * key[2] / 8)))
-        if len(_SPRITE_CACHE) > 400: _SPRITE_CACHE.clear()
+        if len(_SPRITE_CACHE) > 120: _SPRITE_CACHE.clear()
         _SPRITE_CACHE[key] = var
-    img.alpha_composite(var, (int(x - var.width / 2), int(y - var.height / 2)))
+    img.alpha_composite(var, (int(x * S - var.width / 2), int(y * S - var.height / 2)))
 
 # kursi pelanggan: (x, y_lantai, skala, hadap)  hadap 1=kanan -1=kiri
 SEATS = [(110, 1028, 1.0, 1), (268, 1054, 1.07, -1), (426, 1028, 1.0, -1),
@@ -236,24 +275,24 @@ class Scene:
         self.banner = ""; self.banner_kind = ""; self.banner_at = -9; self.banner_until = 0
         self.served = 0; self.likes = 0; self.subs = 0
         self.rain = [(random.randint(0, W), random.uniform(0, H), random.randint(10, 21),
-                      random.uniform(330, 560)) for _ in range(42)]
+                      random.uniform(330, 560)) for _ in range(18)]
         self.hearts = [(random.randint(70, 610), random.uniform(0, 1),
-                        random.uniform(11, 20)) for _ in range(18)]
+                        random.uniform(11, 20)) for _ in range(8)]
         self.confetti = [(random.randint(0, W), random.uniform(0, 1),
-                          random.choice(SHIRTS), random.uniform(0, 6.28)) for _ in range(70)]
+                          random.choice(SHIRTS), random.uniform(0, 6.28)) for _ in range(28)]
         self.papers = [(random.randint(60, 620), random.uniform(0, 1),
-                        random.choice(SHIRTS), random.uniform(0, 6.28)) for _ in range(46)]
+                        random.choice(SHIRTS), random.uniform(0, 6.28)) for _ in range(18)]
         self.bg = None
         self.seed = random.randint(0, 999)
 
     # ---------- latar statis ----------
     def background(self):
         if self.bg: return self.bg
-        img = Image.new("RGBA", (W, H))
-        d = ImageDraw.Draw(img, "RGBA")
+        img = Image.new("RGBA", (OUT_W, OUT_H))
+        d = ScaledDraw(img)
         # langit gradasi malam
-        for y in range(0, 820):
-            d.line([(0, y), (W, y)], fill=mix((13, 18, 48), (86, 58, 96), min(1, y / 620)))
+        for y in range(0, 820, 4):
+            d.rectangle([0, y, W, y + 4], fill=mix((13, 18, 48), (86, 58, 96), min(1, y / 620)))
         rng = random.Random(7)
         for _ in range(110):  # bintang
             x, y, r = rng.randint(0, W), rng.randint(0, 330), rng.choice([1, 1, 2, 2, 3])
@@ -341,7 +380,7 @@ class Scene:
 
     def sign(self, img, d, t):
         # bohlam keliling papan berkedip bergantian
-        pts = [(x, 148) for x in range(104, W - 120, 42)] + [(x, 282) for x in range(104, W - 120, 42)]
+        pts = [(x, 148) for x in range(104, W - 120, 64)] + [(x, 282) for x in range(104, W - 120, 64)]
         for i, (x, y) in enumerate(pts):
             on = (int(t * 2.4) + i) % 2 == 0
             d.ellipse([x - 7, y - 7, x + 7, y + 7],
@@ -444,8 +483,8 @@ class Scene:
             d.ellipse([gx - 5, gy - 3, gx + 5, gy + 3], fill=(92, 190, 92))
         # uap animasi
         steam = 1.0 if t < self.steam_until else 0.45
-        for i in range(11):
-            ph = (t * 0.42 + i / 11) % 1
+        for i in range(6):
+            ph = (t * 0.42 + i / 6) % 1
             x = px + 58 * math.sin(i * 2.4) + 26 * math.sin(ph * 8 + i)
             y = py - 46 - ph * 215
             paste_center(img, puff, x, y, .75 + ph * 1.6, steam * (1 - ph))
@@ -668,10 +707,10 @@ class Scene:
 
     def draw(self, t):
         img = self.background().copy()
-        d = ImageDraw.Draw(img, "RGBA")
+        d = ScaledDraw(img)
         # bintang berkelip
         rng = random.Random(23)
-        for _ in range(26):
+        for _ in range(12):
             x, y = rng.randint(0, W), rng.randint(0, 300)
             a = int(120 + 110 * math.sin(t * 3 + x))
             d.line([(x - 7, y), (x + 7, y)], fill=(255, 250, 220, a), width=2)
@@ -706,29 +745,101 @@ class Scene:
         return img.convert("RGB")
 
 # ---------- ffmpeg ----------
+_FPS_MODE = None
+def _fps_mode_opt():
+    # ffmpeg >= 7 membuang -vsync (diganti -fps_mode); ffmpeg lama sebaliknya.
+    global _FPS_MODE
+    if _FPS_MODE is None:
+        try:
+            out = subprocess.run(["ffmpeg", "-version"], capture_output=True,
+                                 text=True, timeout=10).stdout
+            major = int(out.split("version")[1].strip().split(".")[0].split("-")[0])
+        except Exception:
+            major = 0
+        _FPS_MODE = "-fps_mode" if major >= 7 else "-vsync"
+    return _FPS_MODE
+
 def ffmpeg_cmd(live, audio_fd):
+    # Pacing realtime dilakukan penulis frame di Python (lihat main):
+    # frame terakhir dikirim tepat 20x/detik wallclock, diduplikasi bila
+    # render lambat. Rawvideo "-r 20" memberi timestamp frame/20, yang
+    # hanya sama dengan waktu nyata bila pengiriman benar-benar 20fps;
+    # render yang tertinggal membuat video terkompres waktu (buffering
+    # lalu ngebut). -use_wallclock_as_timestamps TIDAK dipakai: teruji
+    # menghasilkan timestamp FLV raksasa (durasi 37.583 dtk) dan celah
+    # audio senyap raksasa.
     cmd = ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-"]
+           "-s", f"{OUT_W}x{OUT_H}", "-r", str(FPS), "-i", "-"]
     has_mp3 = os.path.exists(AUDIO)
     if has_mp3:  # backsound.mp3 tetap dipakai, efek dicampur di atasnya
-        cmd += ["-stream_loop", "-1", "-i", AUDIO]
-    cmd += ["-f", "s16le", "-ar", str(SR), "-ac", "2", "-i", f"/dev/fd/{audio_fd}"]
+        cmd += ["-re", "-stream_loop", "-1", "-i", AUDIO] if live else ["-stream_loop", "-1", "-i", AUDIO]
+    cmd += ["-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
     cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-            "-b:v", "1500k", "-maxrate", "1500k", "-bufsize", "1500k",
+            "-b:v", "1000k", "-maxrate", "1000k", "-bufsize", "1000k", "-threads", "1",
             "-g", str(FPS * 2), "-keyint_min", str(FPS * 2), "-sc_threshold", "0",
-            "-x264-params", "nal-hrd=cbr:force-cfr=1", "-c:a", "aac", "-b:a", "96k", "-ar", "44100",
-            "-shortest"]
+            "-x264-params", "nal-hrd=cbr:force-cfr=1",
+            _fps_mode_opt(), "cfr", "-r", str(FPS),
+            # Keluaran audio standar YouTube: AAC 44,1 kHz stereo.
+            # Sebelumnya mono 22050 Hz; sebagian pemutar/ingest membisukannya.
+            "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2"]
+    if not live:
+        cmd += ["-shortest"]
     if has_mp3:
         cmd += ["-filter_complex",
-                "[1:a]volume=0.55[bg];[2:a]volume=1.0[fx];[bg][fx]amix=inputs=2:duration=first:dropout_transition=0[a]",
+                "[1:a]aresample=async=1:first_pts=0,volume=0.55[bg];"
+                "[2:a]aresample=async=1:first_pts=0,volume=1.0[fx];"
+                "[bg][fx]amix=inputs=2:duration=longest:dropout_transition=0[a]",
                 "-map", "0:v", "-map", "[a]"]
     else:
-        cmd += ["-map", "0:v", "-map", "1:a"]
+        cmd += ["-af", "aresample=async=1:first_pts=0", "-map", "0:v", "-map", "1:a"]
     if live:
         cmd += ["-f", "flv", f"rtmp://a.rtmp.youtube.com/live2/{KEY}"]
     else:
         cmd += ["pratinjau.mp4"]
     return cmd
+
+class FramePacer:
+    """Penulis frame realtime: mengirim frame terakhir tepat FPS kali/detik
+    wallclock ke ffmpeg, menduplikasinya bila render lebih lambat.
+
+    Inilah perbaikan "buffering lalu ngebut": sebelumnya frame dikirim
+    secepat render selesai dan rawvideo memberi timestamp frame/FPS,
+    sehingga di CPU kewalahan 6 detik nyata menjadi <2 detik video.
+    Sekarang jumlah frame selalu = detik nyata x FPS, timestamp cocok
+    dengan audio PCM yang juga dipacing realtime.
+    """
+    def __init__(self, stream):
+        self.stream = stream
+        self.latest = None
+        self.lock = threading.Lock()
+        self.stop = False
+        self.sent = 0
+        self.duplicated = 0
+    def update(self, frame_bytes):
+        with self.lock:
+            self.latest = frame_bytes
+    def run(self):
+        deadline = time.monotonic()
+        last_sent = None
+        try:
+            while not self.stop:
+                deadline += 1.0 / FPS
+                delay = deadline - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                elif delay < -0.25:
+                    deadline = time.monotonic()  # jangan burst mengejar
+                with self.lock:
+                    frame = self.latest
+                if frame is None:
+                    continue
+                if frame is last_sent:
+                    self.duplicated += 1
+                last_sent = frame
+                self.stream.write(frame)
+                self.sent += 1
+        except (BrokenPipeError, OSError):
+            pass
 
 DEMO_SCRIPT = [(0.6, "comment", "Budi", "bakso satu bang!"), (2.2, "comment", "Sari", "aku juga bakso"),
                (4.0, "like", "Andi", "like"), (5.6, "comment", "Rina", "bakso pedas ya"),
@@ -749,8 +860,21 @@ def main():
     audio = AudioMixer(music=not os.path.exists(AUDIO))
     threading.Thread(target=audio.run, daemon=True).start()
     proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd), stdin=subprocess.PIPE,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0,
                             pass_fds=(audio.rfd,))
+    def _ffmpeg_log():
+        # stderr ffmpeg ke log panel, stream key disensor. Dulu dibuang ke
+        # DEVNULL sehingga ffmpeg mati pun terlihat "Selesai" tanpa suara.
+        for raw in proc.stderr:
+            line = raw.decode("utf-8", "ignore").rstrip()
+            if KEY:
+                line = line.replace(KEY, "***")
+            if line:
+                print("ffmpeg:", line, flush=True)
+    threading.Thread(target=_ffmpeg_log, daemon=True).start()
+    pacer = FramePacer(proc.stdin) if live else None
+    if pacer:
+        threading.Thread(target=pacer.run, daemon=True).start()
     scene, start, frame, fired = Scene(), time.time(), 0, set()
     try:
         while True:
@@ -761,23 +885,38 @@ def main():
                 for i, (at, kind, name, msg) in enumerate(DEMO_SCRIPT):
                     if t >= at and i not in fired:
                         fired.add(i); push(kind, name, msg)
+            if proc.poll() is not None:
+                print(f"ffmpeg berhenti (kode {proc.returncode}), lihat log di atas.",
+                      flush=True)
+                break
             while not events.empty():
                 scene.handle(events.get(), t)
-            proc.stdin.write(scene.draw(t).tobytes())
+            frame_bytes = scene.draw(t).tobytes()
             frame += 1
-            if live:
+            if pacer:
+                # Live: pacer mengirim tepat 20fps wallclock (duplikasi
+                # frame terakhir bila render lambat). Loop render bebas
+                # secepat CPU mampu; t adegan selalu waktu nyata.
+                pacer.update(frame_bytes)
+            else:
+                # Demo: kirim langsung dengan pacing realtime yang sama,
+                # supaya durasi demo dan sinkron A/V terbukti apa adanya.
+                proc.stdin.write(frame_bytes)
                 delay = start + frame / FPS - time.time()
                 if delay > 0:
                     time.sleep(delay)
-                elif delay < -0.25:
-                    # render tertinggal: geser jadwal, jangan kirim burst mengejar
-                    start = time.time() - frame / FPS
     except (BrokenPipeError, KeyboardInterrupt):
         pass
     finally:
+        if pacer: pacer.stop = True
         try: proc.stdin.close()
         except Exception: pass
-        proc.wait(timeout=30)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.terminate()  # audio pipe tak berujung: ffmpeg tak akan selesai sendiri
+            try: proc.wait(timeout=5)
+            except subprocess.TimeoutExpired: proc.kill()
     print("Selesai.", "Live berhenti." if live else "pratinjau.mp4 jadi.", flush=True)
     return 0
 
