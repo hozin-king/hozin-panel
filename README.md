@@ -26,6 +26,15 @@ UI bahasa Indonesia.
   dst. — proses panel dari start.sh sering ber-PATH sempit) dan diperbarui
   real-time tanpa refresh; setelah pasang, binary diverifikasi benar-benar
   ketemu, kalau tidak statusnya gagal, bukan "belum terpasang" diam-diam.
+- **Warung Bakso Live (YouTube Shorts)** — dari menu Pasang Aplikasi: isi
+  stream key YouTube (tersimpan mode 600 di `bakso.conf`, tidak ditampilkan
+  lagi, tidak masuk log/file manager/API agen) + video ID opsional untuk
+  live chat, tekan **Pasang & Start**. Panel memasang Python/FFmpeg/
+  Pillow/pytchat lewat antrean install dengan progres, menulis aplikasi
+  warung bakso (tertanam di binary panel), mendaftarkannya auto-start
+  dengan stream key sebagai env, lalu menjalankannya. Start/Stop/Log dan
+  status live real-time dari kartunya. Komentar penonton jadi pelanggan,
+  LIKE = kuah ngebul, SUBSCRIBE = lampu nyala, Super Chat = hujan bakso.
 - **WordPress sekali klik** — dari menu Pasang Aplikasi: PHP + ekstensi,
   WordPress resmi terbaru (checksum SHA-1 diverifikasi), `wp-config.php`
   dengan salt acak (mode 600, tidak bisa diunduh/diedit dari file manager
