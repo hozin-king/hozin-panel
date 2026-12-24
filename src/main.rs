@@ -2082,7 +2082,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
         if proc_running(&st, &key) {
             // FULL AUTO: main.py versi panel ini ditulis atomik; game yang
             // sedang live hot-reload sendiri (ffmpeg tidak putus, state
-            // lanjut) dan menulis ack hash. Ack tidak datang 30 detik
+            // lanjut) dan menulis ack hash. Ack tidak datang 10 detik
             // (game lama tanpa hot-reload / gagal muat) -> restart game
             // sekali sebagai cadangan, tetap tanpa campur tangan Kas.
             let cur = fs::read_to_string(bakso_dir(&st).join("main.py")).unwrap_or_default();
@@ -2107,9 +2107,9 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                 if ack.trim() == hex(&sha256(BAKSO_MAIN_PY.as_bytes())) {
                     hot_pending = None;
                     elog(&st, "hot-reload Warung Bakso berhasil: game baru tampil di live, state dilanjutkan");
-                } else if since.elapsed() > Duration::from_secs(30) {
+                } else if since.elapsed() > Duration::from_secs(10) {
                     hot_pending = None;
-                    elog(&st, "hot-reload tidak terkonfirmasi 30 detik; restart Warung Bakso otomatis sebagai cadangan");
+                    elog(&st, "hot-reload tidak terkonfirmasi 10 detik; restart Warung Bakso otomatis sebagai cadangan");
                     let _ = stop_proc(&st, &key);
                     was_running = false; started = None; next = Instant::now();
                     continue;
@@ -3146,7 +3146,7 @@ fn check_update(st: &Arc<State>) -> Result<UpdateInfo, String> {
         let repo = std::env::var("PANEL_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
         format!("https://api.github.com/repos/{}/releases/latest", repo)
     });
-    // Cek tiap 1 menit: pakai ETag (If-None-Match). Respons 304 tidak
+    // Cek tiap 15 detik: pakai ETag (If-None-Match). Respons 304 tidak
     // memakan kuota API GitHub (60/jam tanpa token) dan berarti belum
     // ada rilis baru; info terakhir tetap dipakai.
     let prev = st.update.lock().unwrap().clone();
@@ -3188,7 +3188,8 @@ fn update_json(st: &Arc<State>, info: &UpdateInfo) -> String {
 }
 /// Catat percobaan update versi ini, supaya auto-update tidak berputar
 /// restart tanpa henti bila binary baru gagal jalan & rollback: versi yang
-/// sama hanya dicoba otomatis lagi setelah 6 jam (manual tetap bisa).
+/// sama dicoba otomatis lagi setelah 10 menit (bukan 6 jam: update harus
+/// langsung diterapkan; manual tetap bisa kapan pun).
 fn update_attempt_record(st: &Arc<State>, version: &str) {
     let _ = fs::write(st.home.join("update-attempt.conf"),
         format!("version={}\nat={}\n", version, now()));
@@ -3200,7 +3201,7 @@ fn update_attempt_recent(st: &Arc<State>, version: &str) -> bool {
         if let Some(x) = line.strip_prefix("version=") { v = x; }
         if let Some(x) = line.strip_prefix("at=") { at = x.parse().unwrap_or(0); }
     }
-    v == version && now().saturating_sub(at) < 6 * 3600
+    v == version && now().saturating_sub(at) < 600
 }
 fn sh_quote(p: &Path) -> String { format!("'{}'", p.display().to_string().replace('\'', "'\\''")) }
 // Unduh + verifikasi checksum, lalu jadwalkan ganti binary + restart + rollback.
@@ -3347,7 +3348,7 @@ fn maybe_auto_update(st: &Arc<State>) {
                 return;
             }
             if update_attempt_recent(st, &info.latest) {
-                elog(st, &format!("auto-update v{} dilewati: percobaan terakhir belum 6 jam (gagal/rollback sebelumnya); Update sekarang tetap bisa manual", info.latest));
+                elog(st, &format!("auto-update v{} dilewati: percobaan terakhir belum 10 menit (gagal/rollback sebelumnya); Update sekarang tetap bisa manual", info.latest));
                 return;
             }
             elog(st, &format!("auto-update: memasang v{} sekarang (panel + aplikasi restart otomatis)", info.latest));
@@ -3358,7 +3359,7 @@ fn maybe_auto_update(st: &Arc<State>) {
         Err(e) => elog(st, &format!("cek update gagal: {}", e)),
     }
 }
-/// Cek update otomatis: langsung saat panel start, lalu tiap 1 menit
+/// Cek update otomatis: langsung saat panel start, lalu tiap 15 detik
 /// (ETag/304 supaya tidak kena batas API GitHub), versi baru langsung
 /// dipasang real-time bila auto-update aktif.
 /// Auto-update default AKTIF (menu Sistem): versi baru langsung diunduh,
@@ -3366,7 +3367,7 @@ fn maybe_auto_update(st: &Arc<State>) {
 /// (termasuk Warung Bakso dengan game terbaru) jalan lagi sendiri.
 fn update_scheduler(st: Arc<State>) {
     let interval: u64 = std::env::var("PANEL_UPDATE_INTERVAL_SECS").ok()
-        .and_then(|v| v.parse().ok()).filter(|v| *v >= 1).unwrap_or(60);
+        .and_then(|v| v.parse().ok()).filter(|v| *v >= 1).unwrap_or(15);
     loop {
         maybe_auto_update(&st);
         std::thread::sleep(Duration::from_secs(interval));
@@ -4219,7 +4220,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 bakso_tts_voice(&b.tts_voice)));
         }
         ("GET", "/api/bakso/preview.mjpg") => {
-            handle_bakso_preview(st, stream, 125); // panel ~8fps, delay kecil
+            handle_bakso_preview(st, stream, 250); // panel ~4fps: MJPEG tidak merebut uplink RTMP
         }
         ("POST", "/api/bakso/tiktok") => {
             // Simpan server/key/username TikTok. Key kosong = pakai
@@ -4802,7 +4803,7 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         handle_public_live(st, stream); return;
     }
     if req.method == "GET" && req.path == "/live/stream.mjpg" {
-        handle_bakso_preview(st, stream, 200); return; // publik ~5fps, tetap ringan
+        handle_bakso_preview(st, stream, 333); return; // publik ~3fps: uplink RTMP didahulukan
     }
     if req.method == "GET" && req.path == "/live/frame.jpg" {
         match bakso_preview_frame() {

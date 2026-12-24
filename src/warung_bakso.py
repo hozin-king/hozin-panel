@@ -2,8 +2,8 @@
 """Warung Bakso Live — live interaktif YouTube Shorts.
 
 Tajam stabil: render langsung keluaran 720x1280 60fps, bitrate adaptif
-500-4500k (mulai 3500k; turun bertingkat cepat bila speed ffmpeg <0,9x dua
-statistik berturut supaya tidak buffering, naik perlahan bila stabil),
+500-2500k (mulai 2500k, TIDAK pernah naik di atas itu; turun bertingkat
+bila speed ffmpeg <0,9x tiga statistik berturut supaya tidak buffering),
 keyframe 2 detik, tune zerolatency, kunci file satu
 instance, proses yatim dibersihkan sebelum start, watchdog restart ffmpeg dengan
 backoff (tidak beruntun) bila mati/stall.
@@ -26,7 +26,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 60  # 60fps mulus; CPU dijaga cache RAM + pacing deadline
-SESSION_VERSION = 3  # pacing/ffmpeg/QR/TikTok: berubah = game wajib restart, hot-reload scene saja tidak cukup
+SESSION_VERSION = 4  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -1199,19 +1199,27 @@ def parse_orders(msg):
 # jadi tidak hilang saat game restart. Penonton biasa yang mengetik
 # perintah sama TIDAK mengubah harga.
 def is_owner(name, identity=None):
-    """Pemilik = handle YouTube (YT_HANDLE) atau username TikTok
-    (TIKTOK_USERNAME) yang terisi di panel. Nama tampil YouTube
-    pemilik berbentuk '@handle'; TikTok memakai display_id."""
-    owners = {HANDLE.lower()}
+    """Pemilik dikenali dari BADGE pemilik YouTube (authorBadges
+    OWNER / pytchat isOwner) lebih dulu: nama tampil pemilik bisa
+    berupa nama channel ("Hozin King"), bukan handle, dan pembaca
+    yang menang dedupe menentukan nama yang sampai ke sini -- itu
+    sebabnya pencocokan nama saja gagal di live asli. Cadangan:
+    handle YouTube (YT_HANDLE), username TikTok, BAKSO_OWNER
+    (boleh beberapa, pisah koma)."""
+    if isinstance(identity, dict) and identity.get("owner"):
+        return True
+    def _norm(v):
+        return re.sub(r"[^0-9a-z]+", "", str(v or "").strip().lstrip("@").lower())
+    owners = {_norm(HANDLE)}
     if TIKTOK_USER:
-        owners.add(TIKTOK_USER.lower())
-    extra = os.environ.get("BAKSO_OWNER", "").strip().lstrip("@").lower()
-    if extra:
-        owners.add(extra)
+        owners.add(_norm(TIKTOK_USER))
+    for extra in os.environ.get("BAKSO_OWNER", "").split(","):
+        if _norm(extra):
+            owners.add(_norm(extra))
     cands = [str(name or "")]
     if isinstance(identity, dict):
         cands.append(str(identity.get("username") or ""))
-    return any(c.strip().lstrip("@").lower() in owners for c in cands)
+    return any(_norm(c) and _norm(c) in owners for c in cands)
 
 def parse_owner_price_cmd(text):
     """(delta_rupiah, [label menu] | 'semua') atau None.
@@ -1565,7 +1573,7 @@ def _runs_text(obj):
                        if isinstance(r, dict))
     return ""
 def parse_chat_actions(data):
-    """Ambil (id, nama, pesan, channel_id, jenis) dari struktur
+    """Ambil (id, nama, pesan, channel_id, jenis, pemilik) dari struktur
     liveChatTextMessageRenderer/liveChatPaidMessageRenderer di mana
     pun di JSON Innertube (halaman awal maupun polling)."""
     out = []
@@ -1578,9 +1586,22 @@ def parse_chat_actions(data):
                     name = _runs_text(r.get("authorName", {}))
                     msg = _runs_text(r.get("message", {}))
                     if name and msg:
+                        # Badge pemilik channel: iconType OWNER atau
+                        # tooltip Owner/Pemilik di authorBadges.
+                        owner = False
+                        for b in r.get("authorBadges") or []:
+                            br = (b or {}).get(
+                                "liveChatAuthorBadgeRenderer") or {}
+                            icon = str((br.get("icon") or {}).get(
+                                "iconType", "")).upper()
+                            tip = str(br.get("tooltip", "")).lower()
+                            if icon == "OWNER" or "owner" in tip \
+                                    or "pemilik" in tip:
+                                owner = True
                         out.append((str(r.get("id", "")), name, msg,
                                     str(r.get("authorExternalChannelId", "")),
-                                    "superchat" if "Paid" in k else ""))
+                                    "superchat" if "Paid" in k else "",
+                                    owner))
             for v in o.values(): walk(v)
         elif isinstance(o, list):
             for v in o: walk(v)
@@ -1617,9 +1638,10 @@ def innertube_chat(vid, stop):
             if not key_m or not cont_m:
                 raise RuntimeError("continuation live chat tidak ditemukan")
             awal = parse_chat_actions(_initial_data(html))
-            baru = sum(1 for mid, name, msg, cid, kind in awal
+            baru = sum(1 for mid, name, msg, cid, kind, owner in awal
                        if _emit_chat(name, msg,
-                                     {"channel_id": cid, "username": name},
+                                     {"channel_id": cid, "username": name,
+                                      "owner": owner},
                                      kind, mid))
             print(f"Pembaca chat fallback jalan untuk video {vid} "
                   f"({len(awal)} pesan awal, {baru} baru).", flush=True)
@@ -1638,9 +1660,10 @@ def innertube_chat(vid, stop):
                              "Content-Type": "application/json"})
                 with urllib.request.urlopen(req, timeout=20) as r:
                     resp = json.loads(r.read().decode("utf-8", "ignore"))
-                for mid, name, msg, cid, kind in parse_chat_actions(resp):
+                for mid, name, msg, cid, kind, owner in parse_chat_actions(resp):
                     _emit_chat(name, msg,
-                               {"channel_id": cid, "username": name},
+                               {"channel_id": cid, "username": name,
+                                "owner": owner},
                                kind, mid)
                 conts = ((resp.get("continuationContents") or {})
                          .get("liveChatContinuation") or {}).get(
@@ -1732,7 +1755,11 @@ def yt_chat():
                                 getattr(author, "channelId", "")
                                 or getattr(author, "channel_id", "")
                                 or getattr(author, "id", "") or ""),
-                            "username": str(getattr(author, "name", "") or "")}
+                            "username": str(getattr(author, "name", "") or ""),
+                            # Badge pemilik dari pytchat: nama tampil
+                            # pemilik bisa nama channel, bukan handle.
+                            "owner": bool(getattr(author, "isOwner", False)
+                                          or getattr(author, "is_owner", False))}
                         _emit_chat(author.name,
                                    str(getattr(c, "message", "") or ""),
                                    identity,
@@ -2123,15 +2150,17 @@ def _set_preview_frame(img):
 def _preview_jpeg():
     now = time.monotonic()
     with _PREVIEW["lock"]:
-        if _PREVIEW["jpeg"] and now - _PREVIEW["jpeg_at"] < 0.08:
+        if _PREVIEW["jpeg"] and now - _PREVIEW["jpeg_at"] < 0.25:
             return _PREVIEW["jpeg"]
         frame = _PREVIEW["frame"]
         if frame is None:
             return b""
         try:
             buf = io.BytesIO()
-            frame.resize((288, 512), Image.BILINEAR).save(
-                buf, "JPEG", quality=58, optimize=False)
+            # Kecil + cache 250ms: MJPEG pratinjau/publik tidak
+            # merebut uplink RTMP (penyebab buffering) maupun CPU.
+            frame.resize((240, 427), Image.BILINEAR).save(
+                buf, "JPEG", quality=50, optimize=False)
             _PREVIEW["jpeg"] = buf.getvalue()
             _PREVIEW["jpeg_at"] = now
             return _PREVIEW["jpeg"]
@@ -2517,6 +2546,8 @@ class Scene:
         self.helper_task = None  # tugas pembantu: antar pesanan / belanja pasar
         self.stock = dict(STOCK_CAP)  # stok bahan bakso/mie/minuman
         self.property_stage = 0       # indeks PROPERTY_STAGES
+        self.property_transition = None  # renovasi bertahap {from,to,start,dur}
+        self._renov_cache = None
         self._market_cooldown_until = 0
         self.offer_until = 0; self.offer_text = ""; self.offer_menu = None
         self.votes = {}          # vote menu penonton: viewer -> label
@@ -2599,6 +2630,15 @@ class Scene:
                                              int(st.get("property_stage", 0))))
         except (TypeError, ValueError):
             self.property_stage = 0
+        tr = st.get("property_transition") or {}
+        if isinstance(tr, dict) and isinstance(tr.get("to"), int) \
+                and self.property_stage < tr["to"] < len(PROPERTY_STAGES):
+            # Lanjutkan renovasi dari fraksi tersimpan (start dihitung
+            # ulang pada frame pertama, t sesi baru mulai dari nol).
+            self.property_transition = {
+                "from": self.property_stage, "to": tr["to"],
+                "start": None, "dur": 12.0,
+                "frac0": max(0.0, min(0.95, float(tr.get("frac", 0))))}
         for cd in sorted(st.get("customers", []), key=lambda c: c.get("state") != "seated")[:MAX_CUSTOMERS]:
             menu = menu_by_label((cd.get("menu") or ["Bakso Biasa"])[0])
             saved_orders = [(tuple(m), q) for m, q in cd.get("orders", []) if m]
@@ -2635,6 +2675,10 @@ class Scene:
             "likes": self.likes, "subs": self.subs, "shares": self.shares,
             "stock": dict(getattr(self, "stock", STOCK_CAP)),
             "property_stage": getattr(self, "property_stage", 0),
+            "property_transition": (
+                {"to": self.property_transition["to"],
+                 "frac": self._renov_frac(t)}
+                if getattr(self, "property_transition", None) else None),
             "customers": [{
                 "name": c["name"], "menu": list(c["menu"]) if c.get("menu") else None,
                 "orders": [[list(m), q] for m, q in c.get("orders", [])],
@@ -2897,25 +2941,122 @@ class Scene:
             if self.level >= lv and self.money >= money:
                 stage = i
         return stage
+    def _renov_frac(self, t):
+        tr = getattr(self, "property_transition", None)
+        if not tr or tr.get("start") is None:
+            return float((tr or {}).get("frac0", 0.0))
+        return max(0.0, min(1.0, (t - tr["start"]) / tr["dur"]))
     def _update_property(self, t):
-        """Naik kelas warung permanen sesuai level+uang: gerobak ->
-        gerobak premium -> sewa ruko -> ruko sendiri. Visual berubah
-        (latar digambar ulang sekali), banner + lampu merayakan."""
+        """Naik kelas warung BERTAHAP, tidak instan: renovasi 12 detik
+        per tahap (persiapan -> membangun -> finishing -> peresmian),
+        satu tahap sekali jalan walau syarat melompat dua tahap.
+        Selama renovasi warung tetap melayani pelanggan."""
         if not hasattr(self, "property_stage"):
             self.property_stage = 0
+        if not hasattr(self, "property_transition"):
+            self.property_transition = None
+        tr = self.property_transition
+        if tr is not None:
+            if tr.get("start") is None:
+                tr["start"] = t - tr.get("frac0", 0.0) * tr["dur"]
+            if self._renov_frac(t) < 1.0:
+                return
+            # Peresmian: tahap resmi naik, latar digambar ulang sekali.
+            self.property_stage = tr["to"]
+            self.property_transition = None
+            self._renov_cache = None
+            name = PROPERTY_STAGES[self.property_stage][0]
+            self.bg = None; self._static_img = None; self._static_key = None
+            self.levelup_until = t + 6
+            self.lamp_until = max(self.lamp_until, t + 6)
+            self.set_banner("level", f"PERESMIAN: {name.upper()}!", t)
+            speak_text(f"Selamat! Warung naik kelas menjadi {name}.")
+            if audio: audio.trigger("subscribe")
+            print(f"renovasi selesai, properti warung: {name} "
+                  f"(level {self.level}, uang Rp{self.money})", flush=True)
+            self._save_state(t, force=True)
+            return
         eligible = self._property_eligible()
         if eligible <= self.property_stage:
             return
-        self.property_stage = eligible
-        name = PROPERTY_STAGES[eligible][0]
-        self.bg = None; self._static_img = None; self._static_key = None
-        self.levelup_until = t + 6
-        self.lamp_until = max(self.lamp_until, t + 6)
-        self.set_banner("level", f"WARUNG NAIK KELAS: {name.upper()}!", t)
-        if audio: audio.trigger("subscribe")
-        print(f"properti warung naik kelas: {name} "
-              f"(level {self.level}, uang Rp{self.money})", flush=True)
+        to = self.property_stage + 1  # satu tahap dulu, lalu berikutnya
+        self.property_transition = {"from": self.property_stage, "to": to,
+                                    "start": t, "dur": 12.0, "frac0": 0.0}
+        self._renov_cache = None
+        name = PROPERTY_STAGES[to][0]
+        self.set_banner("level", f"RENOVASI DIMULAI: menuju {name}", t)
+        speak_text(f"Renovasi dimulai. Warung akan naik kelas menjadi {name}.")
+        print(f"renovasi warung dimulai: "
+              f"{PROPERTY_STAGES[self.property_stage][0]} -> {name} "
+              f"(12 detik bertahap)", flush=True)
         self._save_state(t, force=True)
+    def _renovation_overlay(self, img, d, t):
+        """Animasi renovasi: fasad/meja tahap baru naik bertahap dari
+        bawah (gambar tahap baru di-cache sekali, tiap frame tinggal
+        tempel potongannya), perancah, debu, papan progres."""
+        tr = getattr(self, "property_transition", None)
+        if not tr:
+            return
+        frac = self._renov_frac(t)
+        if frac < 0.15:
+            phase, build = "Persiapan", 0.0
+        elif frac < 0.85:
+            phase = "Membangun"
+            build = ease((frac - 0.15) / 0.70)
+        elif frac < 0.97:
+            phase, build = "Finishing", 1.0
+        else:
+            phase, build = "Peresmian", 1.0
+        key = (tr["from"], tr["to"], BAKSO_PRICE, img.size)
+        if getattr(self, "_renov_cache", None) is None or \
+                self._renov_cache[0] != key:
+            ov = Image.new("RGBA", img.size, (0, 0, 0, 0))
+            od = make_draw(ov)
+            old_stage = self.property_stage
+            self.property_stage = tr["to"]
+            try:
+                self._stall_static(od)
+            finally:
+                self.property_stage = old_stage
+            self._renov_cache = (key, ov)
+        if build > 0:
+            ov = self._renov_cache[1]
+            top = int(lerp(940, 360, build) * S)
+            box = (int(24 * S), top, int(696 * S), int(946 * S))
+            img.paste(ov.crop(box), (box[0], box[1]), ov.crop(box))
+        # Perancah: tiang + papan melintang + diagonal, muncul di awal,
+        # dibongkar saat finishing.
+        if frac < 0.92:
+            sway = 2 * math.sin(t * 2.0)
+            for x in (40, W - 40):
+                d.line([(x, 380), (x, 940)], fill=(120, 90, 60), width=7)
+                d.line([(x, 380), (x, 940)], fill=(160, 124, 84), width=3)
+            for i, y in enumerate((470, 620, 770)):
+                yy = y + sway * (1 if i % 2 else -1)
+                d.line([(40, yy), (W - 40, yy)], fill=(140, 104, 70), width=6)
+            d.line([(40, 940), (W - 40, 470)], fill=(120, 90, 60, 160), width=4)
+            d.line([(W - 40, 940), (40, 470)], fill=(120, 90, 60, 160), width=4)
+            # Debu pembangunan melayang di garis kerja.
+            work_y = lerp(940, 360, build) if build > 0 else 900
+            for i in range(16):
+                ph = (t * 0.35 + i / 16) % 1
+                x = 70 + (i * 97) % 580 + 18 * math.sin(t * 1.7 + i)
+                y = work_y - ph * 90
+                r = 4 + ph * 13
+                d.ellipse([x - r, y - r * 0.6, x + r, y + r * 0.6],
+                          fill=(226, 214, 196, int(120 * (1 - ph))))
+        # Papan progres renovasi di tengah atas area warung.
+        name = PROPERTY_STAGES[tr["to"]][0]
+        txt = f"RENOVASI {name.upper()} • {phase} {int(frac * 100)}%"
+        d.rounded_rectangle([140, 306, 580, 356], 16,
+                            fill=(14, 16, 34, 215),
+                            outline=(255, 205, 90), width=3)
+        d.text((360, 324), txt, font=F_MENU,
+               fill=(255, 235, 200), anchor="mm")
+        d.rounded_rectangle([170, 338, 550, 348], 5, fill=(52, 56, 76))
+        if frac > 0.02:
+            d.rounded_rectangle([170, 338, 170 + max(12, 380 * frac), 348], 5,
+                                fill=(255, 205, 90))
     def _maybe_market(self, t):
         """Stok menipis -> pembantu belanja ke pasar. Tidak berangkat
         bila sedang mengantar/membuat pesanan; stok kritis tetap
@@ -3278,7 +3419,8 @@ class Scene:
             if not is_owner(name, identity):
                 banner(f"{short_name(name)}, harga hanya bisa diubah pemilik warung ya")
                 print(f"perintah harga ditolak (bukan pemilik): "
-                      f"{short_name(name)}: {text[:60]}", flush=True)
+                      f"{name} owner={bool((identity or {}).get('owner'))} "
+                      f"handle_panel=@{HANDLE}: {text[:60]}", flush=True)
                 return True
             labels = ([lab for _slug, lab, _p in MENU_ITEMS]
                       if targets == "semua" else targets)
@@ -4934,13 +5076,25 @@ class Scene:
             d.text((318, y), str(val), font=F_MENU,
                    fill=(255, 235, 200), anchor="rm")
         stage = getattr(self, "property_stage", 0)
-        name = PROPERTY_STAGES[stage][0]
+        tr = getattr(self, "property_transition", None)
+        name = (f"Renovasi {PROPERTY_STAGES[tr['to']][0]}"
+                if tr else PROPERTY_STAGES[stage][0])
         d.rounded_rectangle([390, 792, 628, 880], 14,
                             fill=(14, 16, 34, 205),
                             outline=(120, 220, 160), width=2)
         d.text((509, 808), name.upper(), font=F_MENU,
                fill=(170, 245, 200), anchor="mm")
-        if stage + 1 < len(PROPERTY_STAGES):
+        if tr:
+            frac = self._renov_frac(t)
+            d.text((509, 832), f"membangun {int(frac * 100)}%",
+                   font=F_MENU, fill=(255, 255, 255), anchor="mm")
+            d.rounded_rectangle([414, 846, 604, 858], 6, fill=(52, 56, 76))
+            if frac > 0.03:
+                d.rounded_rectangle([414, 846, 414 + max(12, 190 * frac), 858], 6,
+                                    fill=(255, 205, 90))
+            d.text((509, 870), "warung tetap buka!",
+                   font=F_MENU, fill=(255, 235, 200), anchor="mm")
+        elif stage + 1 < len(PROPERTY_STAGES):
             nname, nlv, nmoney = PROPERTY_STAGES[stage + 1]
             d.text((509, 832), f"→ {nname}", font=F_MENU,
                    fill=(255, 255, 255), anchor="mm")
@@ -4995,6 +5149,7 @@ class Scene:
         img = self._static_layer(t)
         d = make_draw(img)
         self._animated_layer(img, d, t)
+        self._renovation_overlay(img, d, t)
         self.snowfall(d, t)
         self._active_overlay(img, d, t)
         if not getattr(self, "helper_task", None):
@@ -5078,6 +5233,11 @@ def _try_hot_reload(scene, t):
         # Infrastruktur hidup diteruskan: audio/ffmpeg, antrean event dari
         # thread chat+HTTP lama, agregat, dan worker TTS tunggal.
         mod.audio = audio; mod.events = events
+        # Harga terkini (panel/chat pemilik) + menu dinamis diteruskan:
+        # modul baru membaca env lama, tanpa ini hot-reload mengembalikan
+        # harga ke nilai saat game start.
+        mod.apply_menu_prices(dict(MENU_PRICES))
+        mod.restore_dynamic_menus(dict(DYNAMIC_MENUS))
         mod._PREVIEW = _PREVIEW  # handler pratinjau lama tetap dapat frame baru
         mod._agg = _agg; mod._agg_lock = _agg_lock
         mod._TTS_QUEUE = _TTS_QUEUE; mod._TTS_PENDING = _TTS_PENDING
@@ -5208,19 +5368,20 @@ def cleanup_orphans():
             except OSError: pass
 
 class AdaptiveBitrate:
-    """Bitrate adaptif anti-buffering: speed ffmpeg <0,9x = pengiriman
-    tertinggal dari realtime -> turun satu tingkat. Stabil >=0,98x selama
-    30 statistik berturut (statistik tiap 2 dtk = 60 dtk) -> tingkat
-    berikutnya dicatat untuk sesi ffmpeg BERIKUTNYA saja, maksimal 4500k.
-    Prioritas stabil/tidak burik/lancar/tidak buffering di atas angka upload. Turun butuh 2 statistik rendah berturut
-    (4 dtk) supaya satu statistik jelek sesaat tidak menurunkan kualitas,
-    lalu jeda 10 dtk antar penurunan.
-    Naik bitrate TIDAK PERNAH me-restart ffmpeg (live tidak boleh putus
-    hanya demi kualitas); hanya turun bitrate yang restart sesi."""
-    LEVELS = [500, 800, 1200, 1800, 2500, 3500, 4500]
-    def __init__(self, start_kbps=3500):
+    """Bitrate adaptif anti-buffering, prioritas STABIL di atas tajam.
+
+    Audit buffering: mulai 3500k lalu dicatat naik ke 4500k untuk sesi
+    berikutnya membuat uplink sandbox (teramati ~3,3Mbps keluar) jenuh;
+    VBV 0,25 dtk + keyframe 1 dtk + rtmp_buffer 100ms membuat ledakan
+    paket; dan tiap penurunan me-restart ffmpeg = celah ingest =
+    buffering di penonton. Sekarang: mulai & maksimal 2500k (total
+    ~2,6Mbps dengan audio, ada headroom), TIDAK pernah naik, turun
+    hanya bila speed <0,9x tiga statistik berturut (3 dtk) atau
+    <0,65x langsung dua tingkat, jeda 20 dtk antar penurunan supaya
+    restart tidak beruntun."""
+    LEVELS = [500, 800, 1200, 1800, 2500]
+    def __init__(self, start_kbps=2500):
         self.idx = self.LEVELS.index(start_kbps)
-        self.stable = 0
         self.low_streak = 0
         self.last_change = -1e18
         self.pending_reason = ""
@@ -5228,33 +5389,21 @@ class AdaptiveBitrate:
     def kbps(self):
         return self.LEVELS[self.idx]
     def force_min(self):
-        self.idx = 0; self.stable = 0; self.low_streak = 0
+        self.idx = 0; self.low_streak = 0
     def on_stats(self, speed, now=None):
         now = time.monotonic() if now is None else now
-        if speed < 0.9:
-            self.stable = 0
-            self.low_streak += 1
-            if self.idx > 0 and self.low_streak >= 2 and now - self.last_change >= 10:
-                self.idx -= 1; self.last_change = now; self.low_streak = 0
-                self.pending_reason = (f"bitrate adaptif turun ke {self.kbps}k "
-                                       f"(speed ffmpeg {speed:.2f}x < 0,90x)")
-                return self.kbps
+        if speed >= 0.9:
+            self.low_streak = 0
             return None
-        self.low_streak = 0
-        if speed >= 0.98:
-            self.stable += 1
-            if (self.idx < len(self.LEVELS) - 1 and self.stable >= 30
-                    and now - self.last_change >= 60):
-                self.idx += 1; self.stable = 0; self.last_change = now
-                # Tanpa pending_reason: sesi ffmpeg yang sedang jalan
-                # dibiarkan; bitrate lebih tinggi dipakai mulai sesi
-                # berikutnya bila ffmpeg memang harus restart karena lain.
-                print(f"anti-buffering: stabil speed {speed:.2f}x, bitrate "
-                      f"{self.kbps}k dicatat untuk sesi berikutnya "
-                      f"(ffmpeg tidak direstart demi naik bitrate).", flush=True)
-                return None
-            return None
-        self.stable = 0
+        self.low_streak += 1
+        steps = 2 if speed < 0.65 else 1
+        if (self.idx > 0 and now - self.last_change >= 20
+                and (speed < 0.65 or self.low_streak >= 3)):
+            self.idx = max(0, self.idx - steps)
+            self.last_change = now; self.low_streak = 0
+            self.pending_reason = (f"bitrate adaptif turun ke {self.kbps}k "
+                                   f"(speed ffmpeg {speed:.2f}x < 0,90x)")
+            return self.kbps
         return None
 
 def restart_delay(consecutive, recent_restarts):
@@ -5262,7 +5411,7 @@ def restart_delay(consecutive, recent_restarts):
     mati lebih dari 5 detik termasuk waktu start ffmpeg."""
     return min(2.0, 0.5 * (1 << min(consecutive, 2)))
 
-def ffmpeg_cmd(live, audio_fd, bitrate_kbps=3500):
+def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2500):
     # Pacing realtime dilakukan penulis frame di Python (lihat main):
     # frame terakhir dikirim tepat 20x/detik wallclock, diduplikasi bila
     # render lambat. Rawvideo "-r 20" memberi timestamp frame/20, yang
@@ -5277,20 +5426,22 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=3500):
     # Musik (lagu file/sintesis/event) + efek + TTS sudah dicampur mixer
     # Python dengan ducking; ffmpeg cukup satu input PCM.
     cmd += ["-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
-    # Tajam+stabil: preset superfast (ultrafast membuat teks buram, veryfast CPU-nya lebih berat),
-    # bitrate CBR cukup untuk 720p, VBV hanya 0,5 detik,
-    # keyframe tiap 1 detik, zerolatency (tanpa B-frame/lookahead).
+    # Stabil di atas delay ultra-rendah: preset superfast threads=1
+    # (terukur encode ~42% satu core termasuk decode sumber; threads=2
+    # tidak lebih cepat, veryfast 55%, ultrafast 31% tapi buram).
+    # VBR terkendali TANPA minrate/filler CBR: adegan diam tidak
+    # memaksa uplink penuh terus; VBV 1 detik menyerap ledakan
+    # keyframe; keyframe 2 detik (rekomendasi YouTube) menghalangi
+    # ledakan IDR tiap detik. Buffer RTMP 1000ms (bukan 100ms):
+    # jitter jaringan tidak langsung mengeringkan ingest.
     cmd += ["-c:v", "libx264", "-preset", "superfast", "-tune", "zerolatency",
             "-pix_fmt", "yuv420p", "-profile:v", "main",
-            "-b:v", f"{bitrate_kbps}k", "-minrate", f"{bitrate_kbps}k",
+            "-b:v", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
-            "-bufsize", f"{max(125, bitrate_kbps // 4)}k", "-threads", "1",
-            "-g", str(FPS), "-keyint_min", str(FPS), "-sc_threshold", "0",
-            "-x264-params", f"nal-hrd=cbr:force-cfr=1:keyint={FPS}:min-keyint={FPS}",
-            # Delay serendah mungkin: paket langsung di-flush, muxer
-            # tidak menahan; buffer RTMP bawaan ffmpeg 3000ms
-            # diturunkan ke 100ms + TCP_NODELAY (tanpa Nagle).
-            "-flush_packets", "1", "-max_delay", "0",
+            "-bufsize", f"{bitrate_kbps}k", "-threads", "1",
+            "-g", str(2 * FPS), "-keyint_min", str(2 * FPS),
+            "-sc_threshold", "0",
+            "-x264-params", f"force-cfr=1:keyint={2 * FPS}:min-keyint={2 * FPS}",
             # Statistik lewat -progress pipe:1 (key=value, newline, flush
             # berkala). Statistik stderr lama (-stats) memakai \r tanpa
             # newline, jadi iterasi baris Python tidak pernah membacanya
@@ -5307,7 +5458,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=3500):
     if live:
         dests = live_destinations()
         if len(dests) <= 1:
-            cmd += ["-rtmp_buffer", "100", "-tcp_nodelay", "1",
+            cmd += ["-rtmp_buffer", "1000", "-tcp_nodelay", "1",
                     "-f", "flv", dests[0][1]]
         else:
             # YouTube+TikTok: SATU encode, tee muxer menyalin paket
@@ -5322,7 +5473,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=3500):
                          .replace("|", "\\|").replace("[", "\\[")
                          .replace("]", "\\]"))
             slaves = "|".join(
-                f"[f=flv:rtmp_buffer=100:tcp_nodelay=1:flush_packets=1:"
+                f"[f=flv:rtmp_buffer=1000:tcp_nodelay=1:"
                 f"onfail={'abort' if name == 'YouTube' else 'ignore'}]"
                 f"{_esc(url)}" for name, url in dests)
             cmd += ["-use_fifo", "1",
@@ -5463,7 +5614,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     global audio
     audio = AudioMixer(music=True)
     threading.Thread(target=audio.run, daemon=True).start()
-    kbps = adaptive.kbps if adaptive else 3500
+    kbps = adaptive.kbps if adaptive else 2500
     if live:
         print(f"anti-buffering: sesi ffmpeg bitrate {kbps}k restart={restart_count}", flush=True)
     proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps), stdin=subprocess.PIPE,
@@ -5631,7 +5782,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 60fps bitrate adaptif 500-4500k (mulai 3500k, stabil+tajam)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 60fps bitrate adaptif 500-2500k (mulai 2500k, stabil anti-buffering)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
@@ -5654,7 +5805,7 @@ def main():
     restarts = 0
     consecutive = 0
     restart_times = []
-    adaptive = AdaptiveBitrate(3500)
+    adaptive = AdaptiveBitrate(2500)
     while True:
         session_start = time.monotonic()
         reason = _run_session(True, scene, start, fired, restarts, adaptive)
@@ -5669,7 +5820,7 @@ def main():
         if len(restart_times) > 5:
             adaptive.force_min()
             print("anti-buffering: restart terlalu sering, bitrate diturunkan "
-                  "ke minimum 350k.", flush=True)
+                  "ke minimum 500k.", flush=True)
         delay = restart_delay(consecutive, len(restart_times))
         print(f"Watchdog: ffmpeg direstart ke-{restarts} ({reason or 'berhenti'}), "
               f"jeda {delay} detik (backoff, tidak beruntun), live lanjut "
