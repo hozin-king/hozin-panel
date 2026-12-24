@@ -79,6 +79,7 @@ struct State {
     apps: Mutex<Vec<App>>,
     procs: Mutex<HashMap<String, Child>>, // "app:<name>" / "php:<site>"
     install_state: Mutex<HashMap<String, String>>, // recipe -> running/done/error
+    install_lock: Mutex<()>, // antrean pasang: apt tidak boleh paralel (lock dpkg)
     login_fails: Mutex<HashMap<String, (u32, Instant)>>, // ip -> (gagal, kunci sampai)
     telegram: Mutex<Telegram>,
     agent: Mutex<Agent>,
@@ -1033,6 +1034,8 @@ fn wp_run(st: &Arc<State>, label: &str, cmd: &str, envs: &[(&str, &str)]) -> Res
 }
 fn php_sq(s: &str) -> String { s.replace('\\', "\\\\").replace('\'', "\\'") }
 fn wp_install(st: Arc<State>, name: String, choice: WpDbChoice) {
+    wp_log(&st, "Menunggu antrean pemasangan (apt satu-satu)...");
+    let _antre = st.install_lock.lock().unwrap();
     let result = (|| -> Result<String, String> {
         let existing = st.wp.lock().unwrap().clone();
         if !existing.site.is_empty() && existing.site != name {
@@ -2292,7 +2295,9 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 let logdir = st2.home.join("logs");
                 let _ = fs::create_dir_all(&logdir);
                 let logpath = logdir.join(format!("install-{}.log", rid));
-                let _ = fs::write(&logpath, format!("=== pasang {} ===\n$ {}\n", rid, cmd));
+                let _ = fs::write(&logpath, format!("=== pasang {} ===\n$ {}\nMenunggu antrean pemasangan (apt satu-satu supaya tidak bentrok lock)...\n", rid, cmd));
+                let _antre = st2.install_lock.lock().unwrap();
+                if let Ok(mut l) = OpenOptions::new().append(true).open(&logpath) { let _ = writeln!(l, "Giliran {} jalan sekarang.", rid); }
                 let log = OpenOptions::new().append(true).open(&logpath).ok();
                 let status = log.and_then(|l| {
                     let l2 = l.try_clone().ok()?;
@@ -2786,6 +2791,7 @@ fn main() {
         sessions: Mutex::new(HashMap::new()),
         procs: Mutex::new(HashMap::new()),
         install_state: Mutex::new(HashMap::new()),
+        install_lock: Mutex::new(()),
         login_fails: Mutex::new(HashMap::new()),
         telegram: Mutex::new(Telegram::default()),
         agent: Mutex::new(Agent::default()),
