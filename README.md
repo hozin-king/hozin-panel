@@ -38,6 +38,11 @@ UI bahasa Indonesia.
   Pasang ulang; `backsound.mp3`/`events.txt` tidak ditimpa. Start/Stop/Log
   dan status live real-time dari kartunya. Komentar penonton jadi pelanggan,
   LIKE = kuah ngebul, SUBSCRIBE = lampu nyala, Super Chat = hujan bakso.
+  Penonton bisa pesan menu lewat chat (bakso urat/mercon/beranak/telur,
+  mie ayam, es teh, es jeruk, kerupuk) dengan skor uang, ada leaderboard
+  Pelanggan Setia top 3, warung naik level tiap target terlayani, dan
+  penonton baru disapa namanya dengan TTS lokal espeak-ng (dipasang
+  sekalian saat Pasang & Start; tanpa TTS fallback bunyi sambutan).
 - **WordPress sekali klik** — dari menu Pasang Aplikasi: PHP + ekstensi,
   WordPress resmi terbaru (checksum SHA-1 diverifikasi), `wp-config.php`
   dengan salt acak (mode 600, tidak bisa diunduh/diedit dari file manager
