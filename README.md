@@ -201,16 +201,23 @@ UI bahasa Indonesia.
   Override pengujian/relay sendiri: `PANEL_SMTP_HOST`, `PANEL_SMTP_PORT`,
   `PANEL_SMTP_FROM`.
 - Header keamanan (CSP, nosniff, frame, referrer), path traversal ditolak.
-- **Mode Uji Ramai Warung Bakso (v1.0.61)** — tombol **Uji Ramai
-  (10 menit)** di kartu Warung Bakso Live (Status & kontrol live)
-  membuat live asli langsung sangat ramai sementara: pelanggan contoh
-  berlabel **(uji)** duduk, antre, dan masuk daftar tunggu besar, pil
-  **MODE UJI RAMAI** tampil di layar, efek like/subscribe/share hanya
-  visual. Data asli tidak berubah: uang, terlayani, level, stok, poin,
-  database penonton, dan state tersimpan tidak disentuh pelanggan uji;
-  pesanan penonton asli didahulukan dari daftar tunggu uji. Mati
-  otomatis 10 menit atau tekan tombolnya lagi (**Matikan Uji Ramai**);
-  pelanggan uji pulang berjalan keluar dan warung kembali normal.
+- **Mode Uji Ramai Warung Bakso (v1.0.61, otomatis v1.0.62)** — tombol
+  **Uji Ramai (10 menit)** di kartu Warung Bakso Live (Status & kontrol
+  live) membuat live asli langsung sangat ramai sementara: pelanggan
+  contoh berlabel **(uji)** duduk, antre, dan masuk daftar tunggu
+  besar, pil **MODE UJI RAMAI** tampil di layar, efek
+  like/subscribe/share hanya visual. Data asli tidak berubah: uang,
+  terlayani, level, stok, poin, database penonton, dan state tersimpan
+  tidak disentuh pelanggan uji; pesanan penonton asli didahulukan dari
+  daftar tunggu uji. Mati otomatis 10 menit atau tekan tombolnya lagi
+  (**Matikan Uji Ramai**); pelanggan uji pulang berjalan keluar dan
+  warung kembali normal. Sejak v1.0.62 mode ini juga hidup
+  **otomatis sekali tiap versi panel baru masuk** (sesudah game
+  hot-reload/restart selesai, penanda versi persisten
+  `bakso-uji-auto.conf` tersembunyi dari file manager), supaya live
+  ramai langsung terlihat sesudah update tanpa mencari tombol;
+  restart panel/game tidak mengulanginya dan **Matikan Uji Ramai**
+  tetap menang (tidak dihidupkan lagi oleh supervisor).
 - **Warung Bakso saat sangat ramai (v1.0.60)** — pesanan yang belum muat
   di antrean tampil masuk **daftar tunggu FIFO maks 200** (tersimpan di
   state game, naik otomatis saat tempat kosong, nomor tunggu tampil di
