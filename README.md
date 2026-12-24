@@ -26,7 +26,7 @@ UI bahasa Indonesia.
   dst. — proses panel dari start.sh sering ber-PATH sempit) dan diperbarui
   real-time tanpa refresh; setelah pasang, binary diverifikasi benar-benar
   ketemu, kalau tidak statusnya gagal, bukan "belum terpasang" diam-diam.
-- **Warung Bakso Live (YouTube Shorts)** — dari menu Pasang Aplikasi: isi
+- **Warung Bakso Live (YouTube Shorts)** — 540x960 20fps, bitrate adaptif 350-3000k mulai 2500k (titik tengah stabil+tajam, turun cepat bila speed ffmpeg <0,9x supaya tidak buffering); dari menu Pasang Aplikasi: isi
   stream key YouTube (tersimpan mode 600 di `bakso.conf`, tidak ditampilkan
   lagi, tidak masuk log/file manager/API agen) + video ID opsional untuk
   live chat, tekan **Pasang & Start**. Panel memasang Python/FFmpeg/
@@ -112,7 +112,7 @@ UI bahasa Indonesia.
   restart tidak perlu env ulang. Saat panel menyala, ia otomatis
   menjalankan WordPress (MariaDB lokal bila mode lokal + PHP situsnya)
   dan aplikasi yang ditandai auto-start.
-- **Status & peringatan real-time** — CPU/RAM/disk, **Uptime server**
+- **Status & peringatan real-time** — CPU/RAM/disk, **grafik jaringan masuk/keluar KB/s** (canvas ringan, riwayat 60 detik dari `/proc/net/dev`, total masuk/keluar tersimpan terus di `network-totals.conf` dan tidak reset saat panel/sandbox restart), **Uptime server**
   (dari `/proc/uptime`; di container/sandbox angka ini umur host node dan
   diberi label jujur "host node", restart sandbox tidak meresetnya) dan
   **Uptime panel** terpisah, semuanya diperbarui otomatis
