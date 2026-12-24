@@ -358,6 +358,11 @@ password acak dan mencetaknya sekali di log. Bila password sudah tersimpan,
   menipis -> pembantu pergi belanja ke pasar membawa keranjang,
   menunggu, lalu pulang membawa kantong belanjaan dan stok penuh lagi.
   Ketik `stok` di chat untuk melihat stok.
+- **Bereskan meja kotor**: pelanggan selesai makan meninggalkan
+  mangkuk, piring, dan gelas kotor sesuai pesanannya di meja.
+  Pembantu datang membereskannya dengan nampan saat tidak sedang
+  membuat/mengantar pesanan atau belanja, lalu membawanya kembali
+  ke gerobak; pelanggan baru diutamakan duduk di meja bersih.
 - **Progresi warung**: Gerobak Kaki Lima -> Gerobak Premium
   (Lv3 + Rp300rb) -> Sewa Ruko (Lv6 + Rp1,5jt) -> Ruko Sendiri
   (Lv9 + Rp5jt), permanen dan tersimpan; visual gerobak/fasad ruko
@@ -366,12 +371,17 @@ password acak dan mencetaknya sekali di log. Bila password sudah tersimpan,
   (mis. pizza, nasi goreng, ramen) -> penjual menyodorkan
   mangkok menu yang tersedia dengan gelembung kata, banner, dan TTS
   tawaran; pelanggan menerima menu tawaran itu.
-- **Pratinjau stream langsung**: kartu Warung Bakso di panel
-  menampilkan pratinjau MJPEG ringan (~8fps di panel, ~5fps di halaman publik, tanpa suara). Halaman
-  tontonan publik tanpa login di `https://domain-panel-kamu/live`
-  (alias `/tonton`) hanya menampilkan gambar stream + tautan
-  YouTube/TikTok, tanpa kontrol/API dan tanpa stream key; penonton
-  pratinjau dibatasi bersamaan supaya bandwidth sandbox aman.
+- **Live web publik + pratinjau panel**: halaman tontonan publik
+  tanpa login di `https://domain-panel-kamu/live` (alias `/tonton`)
+  menampilkan video HLS fMP4 720x1280 30fps + suara AAC dari render
+  yang sama (bukan MJPEG kecil burik/patah), dengan tombol
+  **Nyalakan suara** karena browser melarang autoplay bersuara.
+  Maksimal 4 penonton HLS bersamaan, segmen diunduh terpacing, dan
+  bitrate web ikut turun bersama bitrate adaptif RTMP supaya live
+  YouTube/TikTok tidak ikut buffering. Tidak ada kontrol/API atau
+  stream key di halaman publik. Pratinjau kecil di kartu panel tetap
+  MJPEG ringan tanpa suara; MJPEG juga jadi cadangan halaman publik
+  bila pemutar video browser tidak mendukung HLS/MSE.
 - **Delay minimal tanpa buffering**: keyframe 1 detik, VBV 0,25 detik,
   buffer RTMP ffmpeg diturunkan 3000ms -> 100ms + TCP_NODELAY,
   paket langsung di-flush, polling chat mengikuti timeout YouTube
