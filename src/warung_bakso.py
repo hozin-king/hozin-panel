@@ -150,8 +150,21 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
     def log_message(self, *a): pass
 
+class _ReuseHTTPServer(HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
 def http_server():
-    HTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
+    for attempt in range(10):
+        try:
+            _ReuseHTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
+            return
+        except OSError as e:
+            print(f"Port event 8765 masih dipakai proses lama ({e}); "
+                  f"coba lagi {attempt + 1}/10...", flush=True)
+            time.sleep(2)
+    print("Port event 8765 tetap bentrok; tombol Tes/Coba tidak aktif, "
+          "live tetap jalan. Stop proses lama lalu Start lagi.", flush=True)
 
 def yt_chat():
     if not VIDEO_ID:

@@ -95,6 +95,9 @@ nav button:hover:not(:disabled){box-shadow:none}
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function toast(msg){let t=$('toast');if(!t){t=document.createElement('div');t.id='toast';t.style.cssText='position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#14532d;color:#fff;padding:10px 18px;border-radius:10px;z-index:9999;box-shadow:0 4px 16px rgba(0,0,0,.4);font-size:14px';document.body.appendChild(t)}t.textContent=msg;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',2200)}
+async function copyLog(btn){const pre=btn.closest('.card').querySelector('pre');const text=pre?pre.textContent:'';try{await navigator.clipboard.writeText(text);toast('Log tersalin')}catch(e){const ta=document.createElement('textarea');ta.value=text;ta.style.cssText='position:fixed;opacity:0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');toast('Log tersalin')}catch(_){toast('Gagal menyalin log')}ta.remove()}}
+const copyBtn='<button class="alt" onclick="copyLog(this)">Salin log</button>';
 const fmt=n=>{if(!n)return'0 B';const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(1)+' '+u[i]};
 async function api(method,path,body,raw){
   const o={method,headers:{}};
@@ -259,7 +262,7 @@ async function save(p){await api('POST','/api/file?path='+encodeURIComponent(p),
 // ---- Terminal ----
 let termHist=[];
 function terminal(){
-  $('main').innerHTML=`<div class="card"><b>Terminal</b> <span class="muted">perintah sekali jalan, maks 60 detik. Proses lama pakai menu Aplikasi.</span>
+  $('main').innerHTML=`<div class="card"><b>Terminal</b> ${copyBtn} <span class="muted">perintah sekali jalan, maks 60 detik. Proses lama pakai menu Aplikasi.</span>
   <pre id="tout">${esc(termHist.join('\n'))}</pre>
   <div class="row"><span id="tcwd" class="muted"></span>
   <input id="tcmd" placeholder="ketik perintah lalu Enter, contoh: ls -la" style="flex:1;font-family:monospace"
@@ -305,7 +308,7 @@ async function baksoTest(btn){
 }
 async function baksoLog(){
   const j=await apiJ('GET','/api/apps/log?name=warung-bakso').catch(e=>({log:'error: '+e.message}));
-  const box=$('ilog');if(box)box.innerHTML='<div class="card"><b>Log Warung Bakso Live</b><pre>'+esc(j.log||'(kosong)')+'</pre></div>';
+  const box=$('ilog');if(box)box.innerHTML='<div class="card"><b>Log Warung Bakso Live</b> '+copyBtn+'<pre>'+esc(j.log||'(kosong)')+'</pre></div>';
 }
 async function pasang(){
   skeleton(6);
@@ -452,7 +455,7 @@ async function installLog(id,keep){
   const label={running:'⏳ memasang…',done:'<span class="ok">● berhasil</span>',error:'<span class="bad">● gagal</span>'};
   const show=async()=>{const j=await apiJ('GET','/api/install-log?id='+id);
     const box=$('ilog');if(!box){clearInterval(logTimer);return}
-    box.innerHTML=`<div class="card"><b>Log pasang ${esc(id)}</b> ${label[j.state]||''}<pre>${esc(j.log)}</pre></div>`;
+    box.innerHTML=`<div class="card"><b>Log pasang ${esc(id)}</b> ${label[j.state]||''} ${copyBtn}<pre>${esc(j.log)}</pre></div>`;
     if(j.state!=='running'){
       clearInterval(logTimer);
       if(cur==='pasang')pollPasang();
@@ -496,7 +499,7 @@ async function primarySite(n){await apiJ('POST','/api/sites/primary',{name:n});s
 async function delSite(n){if(!confirm('Hapus situs '+n+'? File di folder tidak ikut terhapus.'))return;await apiJ('POST','/api/sites/delete',{name:n});situs()}
 async function siteAct(n,a){try{await apiJ('POST','/api/sites/action',{name:n,action:a})}catch(e){alert(e.message)}situs()}
 async function siteLog(n){const j=await apiJ('GET','/api/sites/log?name='+encodeURIComponent(n));
-  $('slog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b><pre>${esc(j.log)||'(kosong)'}</pre></div>`}
+  $('slog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b> ${copyBtn}<pre>${esc(j.log)||'(kosong)'}</pre></div>`}
 // ---- Aplikasi ----
 async function aplikasi(){
   skeleton(3);
@@ -542,7 +545,7 @@ async function appAuto(n,on){await apiJ('POST','/api/apps/autostart',{name:n,aut
 async function delApp(n){if(!confirm('Hapus aplikasi '+n+'?'))return;await apiJ('POST','/api/apps/delete',{name:n});aplikasi()}
 async function appAct(n,a){try{await apiJ('POST','/api/apps/action',{name:n,action:a})}catch(e){alert(e.message)}aplikasi()}
 async function appLog(n){const j=await apiJ('GET','/api/apps/log?name='+encodeURIComponent(n));
-  $('alog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b><pre>${esc(j.log)||'(kosong)'}</pre></div>`}
+  $('alog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b> ${copyBtn}<pre>${esc(j.log)||'(kosong)'}</pre></div>`}
 
 // ---- Backup Telegram ----
 async function backup(){
@@ -648,7 +651,7 @@ async function updateNow(){
 async function log(){
   skeleton(1);
   const j=await apiJ('GET','/api/logs');
-  $('main').innerHTML=`<div class="card"><b>Log panel</b> <span class="muted">diperbarui otomatis</span>
+  $('main').innerHTML=`<div class="card"><b>Log panel</b> <span class="muted">diperbarui otomatis</span> ${copyBtn}
   <pre id="logpre">${esc(j.log)||'(kosong)'}</pre></div>`;
   const pre=$('logpre');pre.scrollTop=pre.scrollHeight;
 }
