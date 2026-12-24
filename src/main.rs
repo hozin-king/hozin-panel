@@ -107,8 +107,11 @@ impl Default for Wp {
         ext_pass: String::new(), ext_ssl: true } }
 }
 impl Wp { fn external(&self) -> bool { self.db_mode == "external" } }
-#[derive(Clone, Default)]
-struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)> } // hash, kedaluwarsa, ip terakhir
+#[derive(Clone)]
+struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)>, // hash, kedaluwarsa, ip terakhir
+             smtp_host: String, smtp_port: u16, smtp_user: String, smtp_pass: String, smtp_from: String }
+impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enabled: false, devices: Vec::new(),
+    smtp_host: String::new(), smtp_port: 587, smtp_user: String::new(), smtp_pass: String::new(), smtp_from: String::new() } } }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -1331,6 +1334,11 @@ fn otp_load(st: &Arc<State>) {
             match k {
                 "email" => o.email = v.into(),
                 "enabled" => o.enabled = v == "1",
+                "smtp_host" => o.smtp_host = v.into(),
+                "smtp_port" => o.smtp_port = v.parse().unwrap_or(587),
+                "smtp_user" => o.smtp_user = v.into(),
+                "smtp_pass" => o.smtp_pass = v.into(),
+                "smtp_from" => o.smtp_from = v.into(),
                 "device" => {
                     let parts: Vec<&str> = v.split(':').collect();
                     if parts.len() >= 2 {
@@ -1347,7 +1355,8 @@ fn otp_load(st: &Arc<State>) {
 }
 fn otp_save(st: &Arc<State>) {
     let o = st.otp.lock().unwrap().clone();
-    let mut txt = format!("email={}\nenabled={}\n", o.email, if o.enabled {1} else {0});
+    let mut txt = format!("email={}\nenabled={}\nsmtp_host={}\nsmtp_port={}\nsmtp_user={}\nsmtp_pass={}\nsmtp_from={}\n",
+        o.email, if o.enabled {1} else {0}, o.smtp_host, o.smtp_port, o.smtp_user, o.smtp_pass, o.smtp_from);
     for (h, exp, ip) in &o.devices { txt.push_str(&format!("device={}:{}:{}\n", h, exp, ip)); }
     let _ = fs::write(otp_conf_path(st), txt);
     #[cfg(unix)]
@@ -1439,7 +1448,89 @@ fn mx_hosts(domain: &str) -> Vec<String> {
     }
     vec![domain.to_string()]
 }
-fn send_email(to: &str, subject: &str, body: &str) -> Result<(), String> {
+fn b64(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = ((c[0] as u32) << 16) | ((*c.get(1).unwrap_or(&0) as u32) << 8) | (*c.get(2).unwrap_or(&0) as u32);
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+/// Kirim lewat SMTP relay eksternal (Brevo/Gmail dll): 587 STARTTLS,
+/// 465 TLS langsung, port lain polos (tes lokal). Transport TLS memakai
+/// openssl s_client; password hanya lewat stdin, tidak pernah di argv/log.
+fn send_email_relay(o: &Otp, to: &str, subject: &str, body: &str) -> Result<(), String> {
+    let from = if o.smtp_from.contains('@') { o.smtp_from.clone() }
+        else if o.smtp_user.contains('@') { o.smtp_user.clone() }
+        else { return Err("Email pengirim relay belum diisi (wajib alamat email valid)".into()); };
+    let hostname = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
+    let hostname = if hostname.is_empty() { "panel".to_string() } else { hostname };
+    let mut script = format!("EHLO {}\r\n", hostname);
+    if !o.smtp_user.is_empty() {
+        script.push_str(&format!("AUTH LOGIN\r\n{}\r\n{}\r\n", b64(o.smtp_user.as_bytes()), b64(o.smtp_pass.as_bytes())));
+    }
+    script.push_str(&format!("MAIL FROM:<{}>\r\nRCPT TO:<{}>\r\nDATA\r\nFrom: Hozin Panel <{}>\r\nTo: <{}>\r\nSubject: {}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n.\r\nQUIT\r\n",
+        from, to, from, to, subject, body.replace('\n', "\r\n")));
+    let out = if o.smtp_port == 587 || o.smtp_port == 465 {
+        let mut cmd = Command::new("openssl");
+        cmd.args(["s_client", "-quiet", "-crlf", "-connect", &format!("{}:{}", o.smtp_host, o.smtp_port),
+                  "-servername", &o.smtp_host]);
+        if o.smtp_port == 587 { cmd.args(["-starttls", "smtp"]); }
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("openssl tidak bisa jalan ({}): pasang openssl atau kosongkan host relay", e))?;
+        if let Some(mut si) = child.stdin.take() { let _ = si.write_all(script.as_bytes()); }
+        child.wait_with_output().map_err(|e| e.to_string())?
+    } else {
+        // port polos: TCP langsung (relay lokal / tes)
+        use std::net::ToSocketAddrs;
+        let addr = (o.smtp_host.as_str(), o.smtp_port).to_socket_addrs().map_err(|e| e.to_string())?
+            .next().ok_or("host relay tidak ter-resolve")?;
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(15))
+            .map_err(|e| format!("konek relay {}:{} gagal: {}", o.smtp_host, o.smtp_port, e))?;
+        stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
+        let _ = smtp_read(&mut stream)?;
+        stream.write_all(script.as_bytes()).map_err(|e| e.to_string())?;
+        let mut buf = String::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            match stream.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => { buf.push_str(&String::from_utf8_lossy(&tmp[..n]));
+                           if buf.contains("221") || buf.len() > 65536 { break; } }
+                Err(_) => break,
+            }
+        }
+        // bungkus sebagai Output palsu lewat jalur yang sama di bawah
+        return relay_verdict(&buf, o);
+    };
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    relay_verdict(&text, o)
+}
+fn relay_verdict(text: &str, o: &Otp) -> Result<(), String> {
+    let has = |code: &str| text.lines().any(|l| l.starts_with(code));
+    if !o.smtp_user.is_empty() && !has("235") {
+        let why = text.lines().find(|l| l.starts_with("535") || l.starts_with("530") || l.starts_with("454"))
+            .unwrap_or("tidak ada balasan 235").trim();
+        return Err(format!("Login SMTP relay ditolak ({}:{}): {}. Cek username/password (Gmail: pakai App Password, Brevo: SMTP key).",
+            o.smtp_host, o.smtp_port, why));
+    }
+    if has("250") && (text.contains("250 2.0.0") || text.matches("250").count() >= 3) && !text.lines().any(|l| l.starts_with("550") || l.starts_with("553")) {
+        return Ok(());
+    }
+    let why = text.lines().rev().find(|l| l.len() >= 3 && l.as_bytes()[0].is_ascii_digit())
+        .unwrap_or("tidak ada balasan SMTP").trim();
+    Err(format!("Relay {}:{} gagal: {}", o.smtp_host, o.smtp_port, why))
+}
+fn send_email(st: &Arc<State>, to: &str, subject: &str, body: &str) -> Result<(), String> {
+    let o = st.otp.lock().unwrap().clone();
+    if !o.smtp_host.trim().is_empty() {
+        if !to.contains('@') { return Err("Alamat email tujuan tidak valid".into()); }
+        return send_email_relay(&o, to, subject, body);
+    }
     let domain = to.rsplit('@').next().unwrap_or("").trim().to_lowercase();
     if domain.is_empty() || !to.contains('@') { return Err("Alamat email tujuan tidak valid".into()); }
     let port: u16 = std::env::var("PANEL_SMTP_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
@@ -1785,10 +1876,13 @@ fi
         .spawn().map_err(|e| fail(st, e.to_string()))?;
     Ok(format!("Update ke v{} dimulai. Panel restart sebentar; muat ulang halaman ini setelah ±10 detik.", info.latest))
 }
+/// Cek update otomatis: langsung saat panel start, lalu tiap 10 menit.
+/// Hanya mengecek + menandai tersedia (badge/banner di UI); TIDAK pernah
+/// memasang update sendiri — pemasangan tetap menunggu klik pengguna.
 fn update_scheduler(st: Arc<State>) {
     loop {
         let _ = check_update(&st);
-        std::thread::sleep(Duration::from_secs(6 * 3600));
+        std::thread::sleep(Duration::from_secs(10 * 60));
     }
 }
 
@@ -2196,7 +2290,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                     });
                 }
                 let body = format!("Kode OTP login Hozin Panel kamu: {}\n\nBerlaku 10 menit. Kalau bukan kamu yang login, abaikan email ini dan ganti password panel.", code);
-                match send_email(&otp_cfg.email, "Kode OTP login Hozin Panel", &body) {
+                match send_email(st, &otp_cfg.email, "Kode OTP login Hozin Panel", &body) {
                     Ok(()) => {
                         elog(st, &format!("OTP terkirim untuk login perangkat baru dari {}", req.ip));
                         if f.contains_key("form") {
@@ -2284,16 +2378,30 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     match (req.method.as_str(), path) {
         ("GET", "/api/otp-settings") => {
             let o = st.otp.lock().unwrap().clone();
-            json(stream, 200, format!("{{\"ok\":true,\"email\":\"{}\",\"enabled\":{},\"devices\":{}}}",
-                jesc(&o.email), o.enabled, o.devices.len()));
+            json(stream, 200, format!("{{\"ok\":true,\"email\":\"{}\",\"enabled\":{},\"devices\":{},\"smtp_host\":\"{}\",\"smtp_port\":{},\"smtp_user\":\"{}\",\"smtp_from\":\"{}\",\"smtp_has_pass\":{}}}",
+                jesc(&o.email), o.enabled, o.devices.len(), jesc(&o.smtp_host), o.smtp_port,
+                jesc(&o.smtp_user), jesc(&o.smtp_from), !o.smtp_pass.is_empty()));
         }
         ("POST", "/api/otp-settings") => {
             let email = f.get("email").cloned().unwrap_or_default().trim().to_lowercase();
             let enabled = f.get("enabled").map(|v| v == "1").unwrap_or(false);
             if enabled && !email.contains('@') { err(stream, 400, "Email tujuan wajib valid untuk mengaktifkan OTP"); return; }
+            let clean = |k: &str| f.get(k).cloned().unwrap_or_default().trim().to_string();
+            let (sh, su, sf) = (clean("smtp_host"), clean("smtp_user"), clean("smtp_from"));
+            let sp: u16 = clean("smtp_port").parse().unwrap_or(587);
+            let spass = f.get("smtp_pass").cloned().unwrap_or_default();
+            for (label, v) in [("host relay", &sh), ("username relay", &su), ("email pengirim", &sf)] {
+                if v.chars().any(|c| c.is_whitespace()) { err(stream, 400, &format!("{} tidak boleh mengandung spasi", label)); return; }
+            }
+            if !sf.is_empty() && !sf.contains('@') { err(stream, 400, "Email pengirim harus alamat email valid"); return; }
+            if spass.chars().any(|c| c == '\n' || c == '\r') { err(stream, 400, "Password relay tidak boleh mengandung baris baru"); return; }
             {
                 let mut o = st.otp.lock().unwrap();
                 o.email = email; o.enabled = enabled;
+                o.smtp_host = sh; o.smtp_port = if sp == 0 { 587 } else { sp };
+                o.smtp_user = su; o.smtp_from = sf;
+                if !spass.is_empty() { o.smtp_pass = spass; } // kosong = pakai tersimpan
+                if o.smtp_host.is_empty() { o.smtp_pass.clear(); }
             }
             otp_save(st);
             // perangkat yang sedang dipakai ini langsung dikenal (jangan kunci pemilik keluar)
@@ -2306,8 +2414,8 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         ("POST", "/api/otp-test") => {
             let email = st.otp.lock().unwrap().email.clone();
             if email.is_empty() { err(stream, 400, "Email tujuan belum diisi"); return; }
-            match send_email(&email, "Tes email Hozin Panel",
-                "Ini email tes dari Hozin Panel. Kalau email ini sampai, pengiriman OTP langsung dari server bekerja (tetap cek folder spam).") {
+            match send_email(st, &email, "Tes email Hozin Panel",
+                "Ini email tes dari Hozin Panel. Kalau email ini sampai, pengiriman OTP bekerja (tetap cek folder spam).") {
                 Ok(()) => json(stream, 200, "{\"ok\":true,\"msg\":\"Email tes terkirim, cek inbox/spam\"}".into()),
                 Err(e) => { elog(st, &format!("PERINGATAN tes email OTP gagal: {}", e)); err(stream, 502, &e); }
             }

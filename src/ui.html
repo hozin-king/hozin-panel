@@ -24,6 +24,9 @@ a{color:#7fb0ff;cursor:pointer}.muted{color:#8fa3c4;font-size:13px}.ok{color:#4a
 .skel-line{height:14px;margin:10px 0}.skel-big{height:34px;width:55%;margin:12px 0}
 #live{font-size:13px}.live-on{color:#4ade80}.live-off{color:#f87171}
 .bar i{transition:width .6s ease}
+.upd-badge{display:none;background:#e11d48;color:#fff;border-radius:999px;padding:1px 8px;margin-left:7px;font-size:11px;font-weight:700;vertical-align:2px}
+.upd-badge.show{display:inline-block;animation:updpulse 1.2s infinite}
+@keyframes updpulse{0%,100%{opacity:1}50%{opacity:.45}}
 </style></head><body>
 <div id="login" class="card">
 <h2>Panel Server</h2><p class="muted">Masuk dengan password panel.</p>
@@ -72,8 +75,13 @@ async function loginOtp(){
 async function logout(){await api('POST','/api/logout');setLive(false);showLogin()}
 const TABS=[['beranda','Beranda'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
 let cur='';
-function tab(t){cur=t;$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}</button>`).join('');
+let updAvail=false,updLatest='';
+function tab(t){cur=t;$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}${x[0]==='sistem'?`<span id="upd-badge" class="upd-badge${updAvail?' show':''}" title="Update panel tersedia">● baru</span>`:''}</button>`).join('');
   ({beranda,file,terminal,pasang,situs,aplikasi,backup,agen,sistem,log}[t])()}
+function setUpdBadge(u){
+  updAvail=!!(u&&u.available);updLatest=u?u.latest:'';
+  const b=$('upd-badge');if(b)b.classList.toggle('show',updAvail);
+}
 function skeleton(cards){
   const c='<div class="card"><div class="skel skel-line" style="width:35%"></div><div class="skel skel-big"></div><div class="skel skel-line"></div></div>';
   $('main').innerHTML='<div class="grid">'+c.repeat(cards||4)+'</div>';
@@ -93,9 +101,10 @@ async function poll(){
     setLive(true);
     $('host').textContent=s.host;
     if(cur==='beranda')fillStatus(s);
+    const u=await apiJ('GET','/api/update').catch(()=>null);
+    setUpdBadge(u);
     if(cur==='beranda'){
       const w=await apiJ('GET','/api/warnings').catch(()=>({items:[]}));
-      const u=await apiJ('GET','/api/update').catch(()=>null);
       fillBanners(w,u);
     }
     if(cur==='pasang')pollPasang();
@@ -465,7 +474,7 @@ async function backupNow(){await saveBackup();$('bmsg').textContent='Membuat & m
 // ---- Sistem & update ----
 async function sistem(){
   skeleton(1);
-  const u=await apiJ('GET','/api/update');
+  const u=await apiJ('GET','/api/update');setUpdBadge(u);
   const otp=await apiJ('GET','/api/otp-settings').catch(()=>({email:'',enabled:false,devices:0}));
   $('main').innerHTML=`<div class="card"><b>Sistem &amp; update panel</b>
   <p>Versi panel sekarang: <b>v${esc(u.version)}</b></p>
@@ -479,6 +488,7 @@ async function sistem(){
     ${u.available?'<button onclick="updateNow()">Update sekarang</button>':''}
     <span id="umsg"></span>
   </div>
+  <p class="muted">Panel mengecek update otomatis saat start dan tiap 10 menit; bila ada versi baru, badge ● baru muncul di tombol menu Sistem dan banner di Beranda. Update tidak dipasang sendiri — tetap menunggu kamu menekan Update sekarang.</p>
   <p class="muted">Update mengunduh binary baru dari GitHub Releases, memverifikasi checksum SHA-256,
   membackup binary lama, lalu restart panel sendiri. Kalau binary baru gagal jalan, panel otomatis
   rollback ke versi lama. Password, situs, dan pengaturan tidak berubah.</p>
@@ -491,11 +501,21 @@ async function sistem(){
   <div class="card"><b>OTP email perangkat baru</b>
   <p class="muted">Login dari perangkat baru wajib kode OTP 6 digit ke email (berlaku 10 menit, maks 5 percobaan).
   Perangkat ini langsung dikenal saat kamu mengaktifkan, dan dikenal 90 hari (diperpanjang tiap login).
-  Panel mengirim email <b>langsung dari server ini</b> (SMTP port 25, tanpa relay/SMTP eksternal):
-  email bisa masuk spam atau ditolak penerima karena tanpa SPF/DKIM. Tes dulu sebelum mengandalkan.</p>
+  Tanpa relay, panel mengirim <b>langsung dari server ini</b> (port 25): sering ditolak/masuk spam
+  karena tanpa SPF/DKIM. <b>Disarankan isi SMTP relay eksternal</b> di bawah, contoh:
+  Brevo host <code>smtp-relay.brevo.com</code> port 587 (username = email Brevo, password = SMTP key),
+  atau Gmail host <code>smtp.gmail.com</code> port 587 (username = email Gmail, password = App Password,
+  bukan password akun). Kosongkan host relay untuk kembali kirim langsung.</p>
   <div class="grid" style="margin-top:10px">
     <input id="otpemail" placeholder="email tujuan OTP" value="${esc(otp.email)}">
     <label><input type="checkbox" id="otpenabled" style="width:auto" ${otp.enabled?'checked':''}> Aktifkan OTP perangkat baru</label>
+  </div>
+  <div class="grid" style="margin-top:10px">
+    <input id="smtphost" placeholder="host SMTP relay (kosong = kirim langsung)" value="${esc(otp.smtp_host||'')}">
+    <input id="smtpport" type="number" placeholder="port (587 STARTTLS / 465 TLS)" value="${otp.smtp_port||587}">
+    <input id="smtpuser" placeholder="username relay" value="${esc(otp.smtp_user||'')}">
+    <input id="smtppass" type="password" placeholder="password relay${otp.smtp_has_pass?' (tersimpan, kosongkan bila tidak diganti)':''}">
+    <input id="smtpfrom" placeholder="email pengirim" value="${esc(otp.smtp_from||'')}">
   </div>
   <p class="muted">Perangkat dikenal: ${otp.devices}</p>
   <div class="row"><button onclick="saveOtp()">Simpan</button>
@@ -504,7 +524,7 @@ async function sistem(){
   binary panel dengan <code>--reset-otp</code> untuk mematikan OTP, lalu restart panel.</p>
   </div>`;
 }
-async function saveOtp(){try{await apiJ('POST','/api/otp-settings',{email:$('otpemail').value,enabled:$('otpenabled').checked?'1':'0'});$('otpmsg2').textContent='Tersimpan ✓'}catch(e){$('otpmsg2').textContent=e.message}}
+async function saveOtp(){try{await apiJ('POST','/api/otp-settings',{email:$('otpemail').value,enabled:$('otpenabled').checked?'1':'0',smtp_host:$('smtphost').value,smtp_port:$('smtpport').value,smtp_user:$('smtpuser').value,smtp_pass:$('smtppass').value,smtp_from:$('smtpfrom').value});$('smtppass').value='';$('otpmsg2').textContent='Tersimpan ✓'}catch(e){$('otpmsg2').textContent=e.message;throw e}}
 async function testOtp(){await saveOtp();$('otpmsg2').textContent='Mengirim…';try{const j=await apiJ('POST','/api/otp-test');$('otpmsg2').textContent=j.msg}catch(e){$('otpmsg2').textContent=e.message}}
 async function cekUpdate(){$('umsg').textContent='Mengecek GitHub…';try{await apiJ('POST','/api/update/check');sistem()}catch(e){$('umsg').textContent=e.message}}
 async function updateNow(){
