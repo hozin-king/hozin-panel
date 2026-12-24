@@ -155,6 +155,12 @@ UI bahasa Indonesia.
   ke PHP/app, dan `wp-config.php` memakainya untuk `WP_HOME`/`WP_SITEURL`
   dinamis — URL aset WordPress jadi `https://domain-publik/...`, bukan
   `http://alamat-upstream:port/...` yang diblokir sebagai mixed content.
+  **Chat live API murni (v1.0.67)**: komentar live di sandbox tidak
+  terdeteksi meski publik terbaca — pembaca lama bergantung halaman
+  HTML live_chat/pytchat yang dari IP datacenter bisa diblokir.
+  Sekarang pembaca ketiga Innertube API murni (resolve_url deteksi
+  live, next continuation, get_live_chat) jalan paralel, dan status
+  chat (video/pembaca/polling/pesan/error terakhir) tampil di panel.
   **Paksa HTTPS WordPress (v1.0.66)**: login WordPress tampil polos tanpa
   CSS karena URL aset/form masih `http://domain-publik/...` (mixed content
   diblokir browser) — instalasi lama tidak ikut berubah saat panel update.
