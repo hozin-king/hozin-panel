@@ -27,6 +27,47 @@ a{color:#7fb0ff;cursor:pointer}.muted{color:#8fa3c4;font-size:13px}.ok{color:#4a
 .upd-badge{display:none;background:#e11d48;color:#fff;border-radius:999px;padding:1px 8px;margin-left:7px;font-size:11px;font-weight:700;vertical-align:2px}
 .upd-badge.show{display:inline-block;animation:updpulse 1.2s infinite}
 @keyframes updpulse{0%,100%{opacity:1}50%{opacity:.45}}
+
+/* ---- efek UI v1.0.18 (ringan, hormati reduced-motion & sentuh) ---- */
+html{scroll-behavior:smooth}
+header{transition:padding .25s ease,box-shadow .25s ease}
+header.shrink{padding:6px 16px;box-shadow:0 6px 18px rgba(0,0,0,.35)}
+header.shrink b{font-size:15px}
+header b{transition:font-size .25s ease}
+button{transition:transform .15s ease,filter .15s ease,box-shadow .15s ease}
+button:hover:not(:disabled){filter:brightness(1.12);transform:translateY(-1px);box-shadow:0 4px 14px rgba(47,111,237,.35)}
+button:active:not(:disabled){transform:scale(.97)}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid #7fb0ff;outline-offset:2px}
+nav button:hover:not(:disabled){box-shadow:none}
+.card{position:relative;overflow:hidden}
+.card::before{content:"";position:absolute;inset:0;pointer-events:none;opacity:0;transition:opacity .3s ease;
+ background:radial-gradient(320px circle at var(--mx,50%) var(--my,50%),rgba(127,176,255,.14),transparent 65%)}
+@media(hover:hover) and (pointer:fine){.card:hover::before{opacity:1}}
+.grid .card,#login{will-change:transform}
+.reveal{opacity:0}
+.reveal.in{animation:revealIn .5s ease both}
+@keyframes revealIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+.usermenu{position:relative}
+.dropdown{position:absolute;right:0;top:calc(100% + 8px);min-width:170px;background:#161e30;border:1px solid #2c3d63;
+ border-radius:10px;padding:6px;box-shadow:0 12px 30px rgba(0,0,0,.45);display:none;z-index:20}
+.dropdown.open{display:block;animation:dropIn .18s ease both}
+@keyframes dropIn{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}
+.dropdown button{display:block;width:100%;text-align:left;background:transparent;color:#e6ebf5;padding:9px 12px;border-radius:7px}
+.dropdown button:hover:not(:disabled){background:#243354;transform:none;box-shadow:none;filter:none}
+#backtop{position:fixed;right:16px;bottom:16px;width:44px;height:44px;border-radius:50%;font-size:19px;line-height:1;
+ opacity:0;pointer-events:none;transform:translateY(10px);transition:opacity .25s ease,transform .25s ease;z-index:30;
+ box-shadow:0 8px 22px rgba(0,0,0,.45)}
+#backtop.show{opacity:1;pointer-events:auto;transform:none}
+#cursor-ring{position:fixed;left:0;top:0;width:26px;height:26px;border:1.5px solid rgba(127,176,255,.75);border-radius:50%;
+ pointer-events:none;z-index:999;transform:translate(-50%,-50%);transition:width .18s ease,height .18s ease,border-color .18s ease;display:none}
+#cursor-ring.big{width:42px;height:42px;border-color:rgba(74,222,128,.85)}
+@media(hover:hover) and (pointer:fine){#cursor-ring.on{display:block}}
+@media(prefers-reduced-motion:reduce){
+ html{scroll-behavior:auto}
+ *,*::before,*::after{animation-duration:.001s!important;animation-iteration-count:1!important;transition-duration:.001s!important}
+ .reveal{opacity:1}
+ #cursor-ring{display:none!important}
+}
 </style></head><body>
 <div id="login" class="card">
 <h2>Panel Server</h2><p class="muted">Masuk dengan password panel.</p>
@@ -42,8 +83,14 @@ a{color:#7fb0ff;cursor:pointer}.muted{color:#8fa3c4;font-size:13px}.ok{color:#4a
 </div>
 <div id="app" style="display:none">
 <header><b>Panel Server</b><span id="host" class="muted"></span><span id="live" class="live-off">● menghubungkan…</span><span style="flex:1"></span>
-<button class="alt" onclick="logout()">Keluar</button></header>
+<div class="usermenu"><button class="alt" id="userbtn" aria-haspopup="true" aria-expanded="false" onclick="toggleUserMenu(event)">Pengguna ▾</button>
+<div class="dropdown" id="usermenu" role="menu">
+<button role="menuitem" onclick="closeUserMenu();tab('sistem')">Sistem</button>
+<button role="menuitem" onclick="closeUserMenu();logout()">Keluar</button>
+</div></div></header>
 <nav id="nav"></nav><main id="main"></main>
+<button id="backtop" aria-label="Kembali ke atas" title="Kembali ke atas" onclick="window.scrollTo({top:0,behavior:fxReduced?'auto':'smooth'})">↑</button>
+<div id="cursor-ring"></div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -627,6 +674,65 @@ async function agentToken(){
   $('atoken').innerHTML=`<p>Token agen (salin sekarang, tidak ditampilkan lagi):</p><pre>${esc(j.token)}</pre>`;
 }
 async function agentRevoke(){if(!confirm('Cabut token agen? Stella tidak bisa akses lagi.'))return;await apiJ('POST','/api/agent-token/revoke');agen()}
+
+// ---- efek UI v1.0.18 ----
+const fxReduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+const fxFine=matchMedia('(hover:hover) and (pointer:fine)').matches;
+function toggleUserMenu(e){e.stopPropagation();const m=$('usermenu');const open=m.classList.toggle('open');$('userbtn').setAttribute('aria-expanded',open)}
+function closeUserMenu(){const m=$('usermenu');if(m){m.classList.remove('open');$('userbtn').setAttribute('aria-expanded','false')}}
+document.addEventListener('click',e=>{if(!e.target.closest('.usermenu'))closeUserMenu()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeUserMenu()});
+addEventListener('scroll',()=>{
+  const y=scrollY;
+  document.querySelector('header')?.classList.toggle('shrink',y>40);
+  $('backtop')?.classList.toggle('show',y>400);
+},{passive:true});
+// scroll reveal sekali per kartu (kartu baru dari render/polling ikut terdaftar)
+const fxIO=fxReduced?null:new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){e.target.classList.add('in');fxIO.unobserve(e.target)}},{threshold:.08});
+function fxScan(root){
+  (root||document).querySelectorAll('.card:not(.fx-init)').forEach(c=>{
+    c.classList.add('fx-init');
+    if(fxReduced||!fxIO){c.classList.add('reveal','in')}
+    else{c.classList.add('reveal');fxIO.observe(c)}
+  });
+}
+new MutationObserver(()=>fxScan($('main'))).observe($('main'),{childList:true,subtree:true});
+fxScan(document);
+if(fxFine&&!fxReduced){
+  // spotlight + tilt halus (desktop saja) dan magnetic button utama
+  document.addEventListener('pointermove',e=>{
+    const card=e.target.closest?.('.card');
+    if(card){
+      const r=card.getBoundingClientRect();
+      card.style.setProperty('--mx',((e.clientX-r.left)/r.width*100)+'%');
+      card.style.setProperty('--my',((e.clientY-r.top)/r.height*100)+'%');
+      if(card.closest('.grid')||card.id==='login'){
+        const rx=((e.clientY-r.top)/r.height-.5)*-4, ry=((e.clientX-r.left)/r.width-.5)*4;
+        card.style.transform=`perspective(800px) rotateX(${rx.toFixed(2)}deg) rotateY(${ry.toFixed(2)}deg)`;
+      }
+    }
+    const btn=e.target.closest?.('button:not(.alt):not(.danger)');
+    if(btn&&!btn.disabled){
+      const r=btn.getBoundingClientRect();
+      const dx=(e.clientX-(r.left+r.width/2))/r.width*8, dy=(e.clientY-(r.top+r.height/2))/r.height*6;
+      btn.style.transform=`translate(${dx.toFixed(1)}px,${dy.toFixed(1)}px)`;
+    }
+  },{passive:true});
+  document.addEventListener('pointerout',e=>{
+    const card=e.target.closest?.('.card');
+    if(card&&!card.contains(e.relatedTarget))card.style.transform='';
+    const btn=e.target.closest?.('button');
+    if(btn&&!btn.contains(e.relatedTarget))btn.style.transform='';
+  },{passive:true});
+  // custom cursor halus: cincin mengikuti, kursor asli tetap tampil
+  const ring=$('cursor-ring');let cx=innerWidth/2,cy=innerHeight/2,tx=cx,ty=cy;
+  addEventListener('pointermove',e=>{
+    tx=e.clientX;ty=e.clientY;ring.classList.add('on');
+    ring.classList.toggle('big',!!e.target.closest?.('button,a,input,select,textarea,label'));
+  },{passive:true});
+  document.documentElement.addEventListener('pointerleave',()=>ring.classList.remove('on'));
+  (function loop(){cx+=(tx-cx)*.18;cy+=(ty-cy)*.18;ring.style.left=cx+'px';ring.style.top=cy+'px';requestAnimationFrame(loop)})();
+}
 // ---- mulai ----
 (async()=>{const er=new URLSearchParams(location.search).get('err');if(er)$('lerr').textContent=er==='kunci'?'Terlalu banyak gagal login. Coba lagi dalam beberapa menit.':'Password salah';try{await apiJ('GET','/api/status');$('login').style.display='none';$('app').style.display='block';tab('beranda');startPoll()}catch(e){showLogin()}})();
 </script></body></html>
