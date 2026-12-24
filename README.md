@@ -174,6 +174,24 @@ UI bahasa Indonesia.
   (HTML/CSS/JS/JSON, termasuk action form login) dan header `Location`,
   serta menambah `Secure` pada cookie — jadi CSS termuat dan form mengirim
   ke https walau database WordPress masih menyimpan alamat http.
+  **WP_SECRETS_KEY otomatis (v1.0.69)**: WordPress AI Key Encryption
+  mewajibkan `WP_SECRETS_KEY` di `wp-config.php` (tanpanya API key
+  provider tersimpan tidak terenkripsi dan muncul peringatan). Panel
+  membuatnya otomatis — base64 dari 32 byte acak kriptografis, mode 600,
+  nilai tidak pernah tampil di UI/log/API — untuk instalasi baru maupun
+  lama (repair `wp-config.php` yang sama, idempoten, cek sintaks PHP).
+  Key layak yang sudah ada **tidak pernah diganti/di-rotate**, termasuk
+  saat pasang ulang WordPress (menggantinya membuat secret terenkripsi
+  tidak terbaca); hanya nilai kosong/placeholder/salinan salt — yang
+  ditolak WordPress — yang diganti. Sesudah update panel, muat ulang
+  halaman WordPress AI: peringatan hilang dan API key terenkripsi pada
+  muatan berikutnya. **Konektor Stella**: Stella tidak ada di
+  Settings → Connectors karena halaman itu khusus provider model ber-API
+  key (Anthropic/Google/OpenAI) dan Stella tidak punya API key/endpoint
+  model untuk dimasukkan ke sana; jalur Stella adalah menu Agen Stella
+  panel untuk mengatur server. Fitur AI WordPress memakai API key
+  provider yang dipasang di Connectors, dan key itulah yang dienkripsi
+  `WP_SECRETS_KEY`.
 - **Manajer proses** — start/stop/restart aplikasi (bot, server game, dll)
   lengkap dengan log, plus tanda **auto-start** per aplikasi.
 - **Auto-start setelah restart sandbox/server** — install (dan panel saat
