@@ -97,6 +97,8 @@ struct State {
     stats_cache: Mutex<Option<(Instant, SysStats)>>,
     supervisor_off: Mutex<HashSet<String>>, // dihentikan manual: supervisor umum tidak menghidupkan lagi (Warung Bakso brutal tetap paksa)
     net: Mutex<NetState>,
+    github_webhook_last: Mutex<u64>, // terakhir webhook GitHub valid diterima (unix)
+    github_deliveries: Mutex<Vec<String>>, // id pengiriman webhook terakhir (anti dobel)
 }
 #[derive(Clone, Default)]
 struct UpdateInfo { checked: u64, latest: String, notes: String, url: String, checksum_url: String, available: bool, state: String, error: String, progress: u32, stage: String, etag: String }
@@ -3631,8 +3633,15 @@ fn check_update_api(st: &Arc<State>) -> Result<UpdateInfo, String> {
     Ok(info)
 }
 fn update_json(st: &Arc<State>, info: &UpdateInfo) -> String {
-    format!("{{\"ok\":true,\"version\":\"{}\",\"latest\":\"{}\",\"available\":{},\"notes\":\"{}\",\"checked\":{},\"state\":\"{}\",\"error\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"auto_update\":{}}}",
-        VERSION, jesc(&info.latest), info.available, jesc(&info.notes), info.checked, jesc(&info.state), jesc(&info.error), info.progress, jesc(&info.stage), auto_update_enabled(&st.home))
+    // Hitung dulu sebelum format!: guard mutex tidak boleh hidup
+    // selama format! karena update_poll_secs mengunci mutex yang sama
+    // (deadlock /api/update, ketahuan di smoke v1.0.59).
+    let webhook_configured = !github_webhook_secret(st).is_empty();
+    let webhook_last = *st.github_webhook_last.lock().unwrap();
+    let poll_secs = update_poll_secs(st);
+    format!("{{\"ok\":true,\"version\":\"{}\",\"latest\":\"{}\",\"available\":{},\"notes\":\"{}\",\"checked\":{},\"state\":\"{}\",\"error\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"auto_update\":{},\"webhook_configured\":{},\"webhook_last\":{},\"poll_secs\":{}}}",
+        VERSION, jesc(&info.latest), info.available, jesc(&info.notes), info.checked, jesc(&info.state), jesc(&info.error), info.progress, jesc(&info.stage), auto_update_enabled(&st.home),
+        webhook_configured, webhook_last, poll_secs)
 }
 /// Catat percobaan update versi ini, supaya auto-update tidak berputar
 /// restart tanpa henti bila binary baru gagal jalan & rollback: versi yang
@@ -3808,6 +3817,128 @@ fn maybe_auto_update(st: &Arc<State>) -> bool {
         Err(e) => { elog(st, &format!("cek update gagal: {}; cek berikutnya ditunda (backoff)", e)); false }
     }
 }
+
+// ---------- Komunikasi dua arah panel <-> GitHub (v1.0.59) ----------
+// Arah GitHub -> panel: webhook rilis. Saat rilis diterbitkan, GitHub
+// POST ke /webhook/github-release dengan tanda tangan
+// X-Hub-Signature-256 = HMAC-SHA256(secret, body). Panel membalas ack
+// seketika (GitHub tahu panel menerima), lalu memverifikasi tag lewat
+// redirect halaman rilis sebelum update: URL/tag dari payload TIDAK
+// pernah dipercaya mentah, checksum binary tetap diverifikasi.
+// Arah panel -> GitHub: cek berkala lewat redirect halaman rilis
+// (tanpa kuota API) dengan User-Agent berisi versi panel; API hanya
+// dipanggil sekali saat versi baru terdeteksi. Bila webhook terbukti
+// hidup (pernah diterima < 7 hari), polling fallback melambat ke
+// 15 menit; bila webhook mati/belum dipasang, polling 60 detik tetap
+// menjaga update real-time. Jadi tidak ada jalur yang kena limit API.
+fn github_webhook_secret(st: &Arc<State>) -> String {
+    if let Ok(v) = std::env::var("PANEL_GITHUB_WEBHOOK_SECRET") {
+        if !v.trim().is_empty() { return v.trim().to_string(); }
+    }
+    for line in fs::read_to_string(st.home.join("github-webhook.conf")).unwrap_or_default().lines() {
+        if let Some(v) = line.strip_prefix("secret=") { return v.trim().to_string(); }
+    }
+    String::new()
+}
+fn github_webhook_secret_save(st: &Arc<State>, secret: &str) {
+    let last = *st.github_webhook_last.lock().unwrap();
+    let path = st.home.join("github-webhook.conf");
+    let _ = fs::write(&path, format!("secret={}\nlast={}\n", secret, last));
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
+}
+fn github_webhook_last_load(home: &Path) -> u64 {
+    for line in fs::read_to_string(home.join("github-webhook.conf")).unwrap_or_default().lines() {
+        if let Some(v) = line.strip_prefix("last=") { return v.trim().parse().unwrap_or(0); }
+    }
+    0
+}
+fn github_webhook_touch(st: &Arc<State>) {
+    *st.github_webhook_last.lock().unwrap() = now();
+    let secret = github_webhook_secret(st);
+    if !secret.is_empty() && std::env::var("PANEL_GITHUB_WEBHOOK_SECRET").is_err() {
+        github_webhook_secret_save(st, &secret);
+    }
+}
+/// Interval polling fallback: webhook hidup -> 15 menit (GitHub yang
+/// memberi tahu duluan), webhook mati/belum ada -> 60 detik.
+fn update_poll_secs(st: &Arc<State>) -> u64 {
+    if let Ok(v) = std::env::var("PANEL_UPDATE_INTERVAL_SECS") {
+        if let Ok(n) = v.parse::<u64>() { if n >= 30 { return n; } }
+    }
+    let last = *st.github_webhook_last.lock().unwrap();
+    if !github_webhook_secret(st).is_empty() && last > 0 && now().saturating_sub(last) < 7 * 86400 {
+        900
+    } else { 60 }
+}
+fn handle_github_webhook(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
+    if req.method != "POST" { err(stream, 400, "Webhook GitHub hanya menerima POST"); return; }
+    if req.body.len() > 262144 { err(stream, 400, "Payload terlalu besar"); return; }
+    let secret = github_webhook_secret(st);
+    if secret.is_empty() {
+        err(stream, 503, "Webhook GitHub belum aktif: buat secret di menu Sistem dulu");
+        return;
+    }
+    // Verifikasi tanda tangan GitHub atas body mentah persis.
+    let sig = req.headers.get("x-hub-signature-256").cloned().unwrap_or_default();
+    let expect = format!("sha256={}", hex(&hmac_sha256(secret.as_bytes(), &req.body)));
+    if sig.is_empty() || !ct_eq(sig.trim().to_lowercase().as_str(), &expect) {
+        elog(st, &format!("PERINGATAN webhook GitHub ditolak: tanda tangan tidak cocok dari {}", req.ip));
+        err(stream, 401, "Tanda tangan webhook tidak cocok");
+        return;
+    }
+    let event = req.headers.get("x-github-event").cloned().unwrap_or_default();
+    let delivery = req.headers.get("x-github-delivery").cloned().unwrap_or_default();
+    if !delivery.is_empty() {
+        let mut seen = st.github_deliveries.lock().unwrap();
+        if seen.contains(&delivery) {
+            json(stream, 200, "{\"ok\":true,\"duplicate\":true}".into());
+            return;
+        }
+        seen.push(delivery);
+        if seen.len() > 50 { seen.remove(0); }
+    }
+    github_webhook_touch(st);
+    if event == "ping" {
+        elog(st, "webhook GitHub tersambung (ping diterima); polling fallback melambat ke 15 menit");
+        json(stream, 200, format!("{{\"ok\":true,\"panel\":\"hozin-panel\",\"version\":\"{}\",\"pong\":true}}", VERSION));
+        return;
+    }
+    if event != "release" {
+        json(stream, 200, "{\"ok\":true,\"ignored\":true}".into());
+        return;
+    }
+    let body = String::from_utf8_lossy(&req.body).into_owned();
+    let action = json_str(&body, "action");
+    let repo = json_str(&body, "full_name");
+    let tag = json_str(&body, "tag_name");
+    let want_repo = std::env::var("PANEL_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
+    if repo != want_repo {
+        elog(st, &format!("PERINGATAN webhook GitHub ditolak: repo '{}' bukan '{}'", repo, want_repo));
+        err(stream, 403, "Repo tidak cocok");
+        return;
+    }
+    if action != "published" && action != "released" {
+        json(stream, 200, "{\"ok\":true,\"ignored\":true}".into());
+        return;
+    }
+    // Tag hanya pola vX.Y.Z; sisanya diverifikasi ulang ke GitHub.
+    let ver = tag.trim_start_matches('v');
+    let pola_ok = tag.starts_with('v') && !ver.is_empty()
+        && ver.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if !pola_ok {
+        err(stream, 400, "Tag rilis tidak dikenal");
+        return;
+    }
+    elog(st, &format!("webhook GitHub: rilis {} diterbitkan; panel memverifikasi ke GitHub lalu update bila auto-update aktif", tag));
+    // Ack seketika supaya GitHub tidak timeout/retry; verifikasi +
+    // update jalan di thread sendiri (check_update membaca tag terbaru
+    // dari redirect halaman rilis, bukan percaya payload).
+    json(stream, 202, format!("{{\"ok\":true,\"panel\":\"hozin-panel\",\"version\":\"{}\",\"release\":\"{}\",\"accepted\":true}}", VERSION, jesc(&tag)));
+    let st2 = st.clone();
+    std::thread::spawn(move || { maybe_auto_update(&st2); });
+}
+
 /// Cek update otomatis: langsung saat panel start, lalu tiap 60 detik
 /// lewat redirect halaman rilis (tanpa kuota API GitHub; cek API
 /// tiap 15 detik dulu membuat HTTP 403, lihat latest_tag_via_redirect).
@@ -3817,10 +3948,9 @@ fn maybe_auto_update(st: &Arc<State>) -> bool {
 /// diverifikasi SHA-256, dipasang, panel restart, aplikasi auto-start
 /// (termasuk Warung Bakso dengan game terbaru) jalan lagi sendiri.
 fn update_scheduler(st: Arc<State>) {
-    let interval: u64 = std::env::var("PANEL_UPDATE_INTERVAL_SECS").ok()
-        .and_then(|v| v.parse().ok()).filter(|v| *v >= 30).unwrap_or(60);
     loop {
         let ok = maybe_auto_update(&st);
+        let interval = update_poll_secs(&st);
         std::thread::sleep(Duration::from_secs(if ok { interval } else { interval.max(300) }));
     }
 }
@@ -4075,11 +4205,11 @@ fn is_secret(st: &Arc<State>, p: &str) -> bool {
     let canon = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     canon == st.home.join("password.hash") || canon == st.home.join("telegram.conf")
         || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf") || canon == st.home.join("bakso.conf")
-        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("network-totals.conf") || canon == st.home.join("sandbox-uptime.conf") || canon == st.home.join("saweria-pending.jsonl") || canon == st.home.join("bakso-viewers.db") || canon == st.home.join("bakso-viewers.db-wal") || canon == st.home.join("bakso-viewers.db-shm")
+        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("github-webhook.conf") || canon == st.home.join("network-totals.conf") || canon == st.home.join("sandbox-uptime.conf") || canon == st.home.join("saweria-pending.jsonl") || canon == st.home.join("bakso-viewers.db") || canon == st.home.join("bakso-viewers.db-wal") || canon == st.home.join("bakso-viewers.db-shm")
         || canon.starts_with(st.home.join("mariadb-data"))
         || p.ends_with("password.hash") || p.ends_with("telegram.conf")
         || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf") || p.ends_with("bakso.conf")
-        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("network-totals.conf") || p.ends_with("sandbox-uptime.conf") || p.ends_with("saweria-pending.jsonl") || p.ends_with("bakso-viewers.db") || p.ends_with("bakso-viewers.db-wal") || p.ends_with("bakso-viewers.db-shm")
+        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("github-webhook.conf") || p.ends_with("network-totals.conf") || p.ends_with("sandbox-uptime.conf") || p.ends_with("saweria-pending.jsonl") || p.ends_with("bakso-viewers.db") || p.ends_with("bakso-viewers.db-wal") || p.ends_with("bakso-viewers.db-shm")
         || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
 }
 
@@ -5164,6 +5294,20 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             std::thread::spawn(move || { let _ = apply_update(&st2); });
             json(stream, 200, "{\"ok\":true,\"msg\":\"Update dimulai\"}".into());
         }
+        ("POST", "/api/update/webhook-secret") => {
+            // Secret dibuat panel, tampil SEKALI untuk ditempel ke
+            // GitHub repo Settings > Webhooks; sesudah itu tidak
+            // pernah ditampilkan lagi (tersimpan mode 600, tersembunyi).
+            let secret = rand_token();
+            github_webhook_secret_save(st, &secret);
+            elog(st, "secret webhook GitHub dibuat/diganti (secret lama tidak berlaku)");
+            json(stream, 200, format!("{{\"ok\":true,\"secret\":\"{}\"}}", secret));
+        }
+        ("POST", "/api/update/webhook-secret/delete") => {
+            let _ = fs::remove_file(st.home.join("github-webhook.conf"));
+            elog(st, "secret webhook GitHub dihapus; webhook rilis nonaktif, polling fallback tetap jalan");
+            json(stream, 200, "{\"ok\":true}".into());
+        }
         ("GET", "/api/agent-settings") => {
             let a = st.agent.lock().unwrap().clone();
             json(stream, 200, format!("{{\"ok\":true,\"mode\":\"{}\",\"has_token\":{}}}", a.mode, !a.token_hash.is_empty()));
@@ -5247,6 +5391,7 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         return;
     }
     if req.path == "/webhook/saweria" { handle_saweria_webhook(st, stream, req); return; }
+    if req.path == "/webhook/github-release" { handle_github_webhook(st, stream, req); return; }
     // Halaman tontonan publik tanpa login: video HLS + suara,
     // tanpa kontrol/API. Penonton dan unduhan segmen dibatasi.
     if req.method == "GET" && (req.path == "/live" || req.path == "/live/"
@@ -5466,7 +5611,7 @@ fn main() {
         sites: Mutex::new(load_sites(&home)),
         apps: Mutex::new(load_apps(&home)),
         net: Mutex::new(net_load(&home)),
-        home, pass_hash,
+        home: home.clone(), pass_hash,
         sessions: Mutex::new(HashMap::new()),
         procs: Mutex::new(HashMap::new()),
         adopted: Mutex::new(HashMap::new()),
@@ -5487,6 +5632,8 @@ fn main() {
         web_downloads: Mutex::new(0),
         stats_cache: Mutex::new(None),
         supervisor_off: Mutex::new(HashSet::new()),
+        github_webhook_last: Mutex::new(github_webhook_last_load(&home)),
+        github_deliveries: Mutex::new(Vec::new()),
     });
     agent_load(&st);
     tg_load(&st);

@@ -873,7 +873,14 @@ async function sistem(){
     <span id="umsg"></span>
   </div>
   <label style="display:block;margin:10px 0"><input type="checkbox" style="width:auto" ${u.auto_update?'checked':''} onchange="saveAutoUpdate(this.checked)"> <b>Auto-update panel</b> (default aktif)</label>
-  <p class="muted">Panel mengecek update saat start dan tiap 1 menit. Bila auto-update aktif dan ada versi baru, panel langsung mengunduh, memverifikasi SHA-256, memasang, dan restart sendiri — aplikasi auto-start termasuk Warung Bakso (game ditulis ulang versi terbaru) jalan lagi otomatis, dan tampilan ini berubah di tempat tanpa refresh halaman. Bila dimatikan, update hanya ditandai badge ● baru dan menunggu kamu menekan Update sekarang.</p>
+  <p class="muted"><b>Komunikasi dua arah panel ↔ GitHub:</b> ${u.webhook_configured
+    ? 'webhook rilis <b>aktif</b>'+(u.webhook_last?' (terakhir diterima '+new Date(u.webhook_last*1000).toLocaleString('id-ID')+')':' (menunggu ping pertama dari GitHub)')
+    : 'webhook rilis <b>belum dipasang</b>'} — polling fallback tiap ${Math.round((u.poll_secs||60)/60)} menit lewat halaman rilis (tanpa kuota API GitHub, tidak kena limit/HTTP 403). Bila webhook dipasang, GitHub memberi tahu panel seketika saat rilis terbit dan panel membalas tanda terima; tag tetap diverifikasi ulang ke GitHub dan checksum binary tetap dicek sebelum update.</p>
+  <p class="muted">Pasang webhook (sekali saja): di GitHub repo <code>hozin-king/hozin-panel</code> → Settings → Webhooks → Add webhook. Payload URL: <code>${location.origin}/webhook/github-release</code>, Content type: <code>application/json</code>, Secret: hasil tombol di bawah (tampil sekali), event: <b>Releases</b> saja.</p>
+  <div class="row"><button class="alt" onclick="buatWebhookSecret()">${u.webhook_configured?'Ganti secret webhook':'Buat secret webhook'}</button>
+  ${u.webhook_configured?'<button class="alt" onclick="hapusWebhookSecret()">Hapus secret</button>':''}
+  <span id="whmsg"></span></div>
+  <p class="muted">Panel mengecek update saat start dan berkala (fallback di atas). Bila auto-update aktif dan ada versi baru, panel langsung mengunduh, memverifikasi SHA-256, memasang, dan restart sendiri — aplikasi auto-start termasuk Warung Bakso (game ditulis ulang versi terbaru) jalan lagi otomatis, dan tampilan ini berubah di tempat tanpa refresh halaman. Bila dimatikan, update hanya ditandai badge ● baru dan menunggu kamu menekan Update sekarang.</p>
   <p class="muted">Update mengunduh binary baru dari GitHub Releases, memverifikasi checksum SHA-256,
   membackup binary lama, lalu restart panel sendiri. Kalau binary baru gagal jalan, panel otomatis
   rollback ke versi lama. Password, situs, dan pengaturan tidak berubah.</p>
@@ -912,6 +919,8 @@ async function sistem(){
 async function saveOtp(){try{await apiJ('POST','/api/otp-settings',{email:$('otpemail').value,enabled:$('otpenabled').checked?'1':'0',smtp_host:$('smtphost').value,smtp_port:$('smtpport').value,smtp_user:$('smtpuser').value,smtp_pass:$('smtppass').value,smtp_from:$('smtpfrom').value});$('smtppass').value='';$('otpmsg2').textContent='Tersimpan ✓'}catch(e){$('otpmsg2').textContent=e.message;throw e}}
 async function testOtp(){await saveOtp();$('otpmsg2').textContent='Mengirim…';try{const j=await apiJ('POST','/api/otp-test');$('otpmsg2').textContent=j.msg}catch(e){$('otpmsg2').textContent=e.message}}
 async function saveAutoUpdate(on){try{await apiJ('POST','/api/update/auto',{enabled:on?'1':'0'});$('umsg').textContent=on?'Auto-update aktif ✓':'Auto-update mati';if(on)setTimeout(sistem,1500)}catch(e){$('umsg').textContent=e.message}}
+async function buatWebhookSecret(){try{const j=await apiJ('POST','/api/update/webhook-secret');$('whmsg').innerHTML='Secret (salin sekarang, tampil sekali): <code>'+esc(j.secret)+'</code>'}catch(e){$('whmsg').textContent=e.message}}
+async function hapusWebhookSecret(){if(!confirm('Hapus secret webhook GitHub? Webhook rilis nonaktif, polling fallback tetap jalan.'))return;try{await apiJ('POST','/api/update/webhook-secret/delete');sistem()}catch(e){$('whmsg').textContent=e.message}}
 async function cekUpdate(){$('umsg').textContent='Mengecek GitHub…';try{await apiJ('POST','/api/update/check');sistem()}catch(e){$('umsg').textContent=e.message}}
 async function updateNow(){
   if(!confirm('Update panel sekarang? Panel restart sebentar, aplikasi yang jalan dihentikan lalu dijalankan lagi otomatis dengan versi baru.'))return;
