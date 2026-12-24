@@ -75,6 +75,26 @@ UI bahasa Indonesia.
   pelanggan/20 MB); pelanggan aktif/setia tidak dihapus.
   penonton baru disapa namanya dengan TTS lokal espeak-ng (dipasang
   sekalian saat Pasang & Start; tanpa TTS fallback bunyi sambutan).
+  **Event musiman otomatis WIB (Asia/Jakarta):** Natal (20–26 Des,
+  malam Natal 24 Des termasuk), Tahun Baru (27 Des–2 Jan, hitung
+  mundur WIB + kembang api/mercon), Ramadan dan Idulfitri (kalender
+  Islam, jendela longgar karena penetapan resmi bisa bergeser sehari),
+  HUT RI (10–18 Agu), Halloween (29–31 Okt), Imlek (tabel tanggal
+  sampai 2035) — dekorasi, banner, menu spesial lewat chat (Bakso
+  Natal/Tahun Baru/Ketupat, Kolak Takjil, Bakso Merah Putih/Labu/Hoki),
+  kostum pelanggan/penjual (topi Santa dll), efek salju/kembang api/
+  lentera/bunting/kelelawar/koin emas, backsound melodi Natal/Tahun
+  Baru hasil sintesis sendiri; berganti tengah malam WIB tanpa restart.
+  **Tidak boleh mati >5 detik:** supervisor cek 500ms menghidupkan lagi
+  panel (watchdog eksternal), Warung Bakso, ffmpeg (jeda restart maks
+  2 detik), pembaca live chat (reconnect 2–5 detik), WordPress
+  (PHP/MariaDB), dan aplikasi auto-start; state game (level, uang,
+  terlayani, pelanggan antre/duduk, leaderboard) tersimpan di database
+  SQLite dan dilanjutkan saat start lagi.
+  Aset tiap event dibuat prosedural di kode (tanpa berkas gambar
+  tambahan), jadwalnya diatur di kode dalam WIB, dan perpindahan
+  event real-time tanpa restart live: dekorasi crossfade 10 detik,
+  backsound crossfade 8 detik tepat pergantian tanggal.
 - **WordPress sekali klik** — dari menu Pasang Aplikasi: PHP + ekstensi,
   WordPress resmi terbaru (checksum SHA-1 diverifikasi), `wp-config.php`
   dengan salt acak (mode 600, tidak bisa diunduh/diedit dari file manager
