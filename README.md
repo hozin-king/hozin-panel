@@ -384,6 +384,12 @@ password acak dan mencetaknya sekali di log. Bila password sudah tersimpan,
 - **Harga bakso** bisa dinaikkan/diturunkan dari panel (tombol
   **Harga -1rb/+1rb**, tersimpan di `bakso.conf`); papan nama, papan menu,
   dan uang pesanan mengikuti harga baru secara live.
+- **Harga dari live chat (pemilik saja)**: pemilik channel mengetik
+  `harga naik 1rb` / `harga turun 1rb` di live chat YouTube/TikTok dan
+  harga langsung berubah (tanpa nominal = 1rb; `harga mie ayam naik 2rb`
+  mengubah menu itu saja, `harga semua turun 500` mengubah semua menu).
+  Penonton biasa tidak bisa mengubah harga. Perubahan tersinkron ke
+  panel/`bakso.conf`, jadi tetap berlaku sesudah restart.
 - **Full auto sesudah update**: panel auto-update menulis game baru dan
   game yang sedang live **hot-reload** di proses yang sama — ffmpeg/RTMP
   tidak putus, state (pelanggan, uang, level) dilanjutkan, tanpa restart
