@@ -235,9 +235,29 @@ function recipeStatus(r){
   if(r.state==='error')return '<span class="bad">● Gagal dipasang — lihat Log</span>';
   return '<span class="muted">○ Belum terpasang</span>';
 }
+function baksoStatus(bk){
+  if(bk.state==='running')return '<span>⏳ Memasang… '+(bk.progress||0)+'%</span><div style="height:12px;background:#1e293b;border-radius:6px;overflow:hidden;margin:8px 0"><div style="height:100%;width:'+(bk.progress||0)+'%;background:#2563eb;transition:width .5s"></div></div><span class="muted">'+esc(bk.stage||'')+'</span>';
+  if(bk.running)return '<span class="ok">● Live jalan</span>'+(bk.video_id?' <span class="muted">video '+esc(bk.video_id)+'</span>':' <span class="muted">(live chat belum aktif: isi video ID)</span>');
+  if(bk.installed)return '<span class="bad">○ Terpasang, live berhenti</span>';
+  if(bk.state==='error')return '<span class="bad">● Gagal dipasang — lihat Log pasang</span>';
+  return '<span class="muted">○ Belum terpasang</span>';
+}
+async function installBakso(){
+  try{await apiJ('POST','/api/install',{id:'bakso',stream_key:$('baksokey').value,video_id:$('baksovid').value.trim()})}
+  catch(e){alert(e.message);return}
+  $('baksokey').value='';
+  const btn=$('btn-bakso');if(btn)btn.disabled=true;
+  installLog('bakso');
+}
+async function baksoAct(a){try{await apiJ('POST','/api/bakso/action',{action:a})}catch(e){alert(e.message)}pollPasang()}
+async function baksoLog(){
+  const j=await apiJ('GET','/api/apps/log?name=warung-bakso').catch(e=>({log:'error: '+e.message}));
+  const box=$('ilog');if(box)box.innerHTML='<div class="card"><b>Log Warung Bakso Live</b><pre>'+esc(j.log||'(kosong)')+'</pre></div>';
+}
 async function pasang(){
   skeleton(6);
   const j=await apiJ('GET','/api/recipes');
+  const bk=await apiJ('GET','/api/bakso').catch(()=>({installed:false,has_key:false,video_id:'',running:false,state:''}));
   const wp=await apiJ('GET','/api/wordpress').catch(()=>({installed:false,db_mode:'local',db_port:3306}));
   const ext=wp.db_mode==='external';
   const wpFormHtml=`
@@ -289,7 +309,26 @@ async function pasang(){
     <button class="alt" onclick="installLog('wordpress')">Log</button></div>
     <div id="wpform" style="display:none">${wpFormHtml}</div></div>`
   :`<div class="card"><b>WordPress (sekali klik)</b>${wpFormHtml}</div>`;
-  $('main').innerHTML=wpCard+`<div class="grid">${j.items.filter(r=>r.id!=='wordpress').map(r=>`<div class="card"><b>${esc(r.name)}</b>
+
+  const bkCard=`<div class="card"><b>Warung Bakso Live (YouTube Shorts)</b>
+    <p class="muted">Live interaktif siap pakai: komentar penonton jadi pelanggan warung, kata LIKE bikin kuah ngebul,
+    SUBSCRIBE menyalakan lampu, Super Chat hujan bakso. Ambil stream key di YouTube Studio &gt; Go Live &gt; Stream settings.
+    Stream key tersimpan aman di panel dan tidak ditampilkan lagi; kosongkan untuk memakai yang tersimpan.
+    Video ID opsional untuk membaca live chat (isi setelah live dibuat).</p>
+    <p id="bakso-st">${baksoStatus(bk)}</p>
+    <div class="grid" style="margin-top:10px">
+      <input id="baksokey" type="password" autocomplete="new-password"
+        placeholder="${bk.has_key?'stream key YouTube (kosongkan bila tidak diganti)':'stream key YouTube'}">
+      <input id="baksovid" placeholder="video ID live (opsional, untuk live chat)" value="${esc(bk.video_id||'')}">
+    </div>
+    <div class="row">
+      <button id="btn-bakso" ${bk.state==='running'?'disabled':''} onclick="installBakso()">${bk.installed?'Pasang ulang & Start':'Pasang & Start'}</button>
+      <button class="alt" onclick="baksoAct('start')">Start</button>
+      <button class="alt" onclick="baksoAct('stop')">Stop</button>
+      <button class="alt" onclick="baksoLog()">Log</button>
+      <button class="alt" onclick="installLog('bakso')">Log pasang</button>
+    </div></div>`;
+  $('main').innerHTML=bkCard+wpCard+`<div class="grid">${j.items.filter(r=>r.id!=='wordpress'&&r.id!=='bakso').map(r=>`<div class="card"><b>${esc(r.name)}</b>
     <p class="muted">${esc(r.note)}</p>
     <p id="st-${r.id}">${recipeStatus(r)}</p>
     <div class="row"><button id="btn-${r.id}" ${r.state==='running'?'disabled':''} onclick="install('${r.id}')">${r.installed?'Pasang ulang':'Pasang'}</button>
@@ -304,9 +343,15 @@ async function pollPasang(){
     let wpRunning=false;
     for(const r of j.items){
       if(r.id==='wordpress'){wpRunning=r.state==='running';continue}
+      if(r.id==='bakso')continue
       const st=$('st-'+r.id),btn=$('btn-'+r.id);
       if(st)st.innerHTML=recipeStatus(r);
       if(btn){btn.disabled=r.state==='running';btn.textContent=r.installed?'Pasang ulang':'Pasang'}
+    }
+    if($('bakso-st')){
+      const bk=await apiJ('GET','/api/bakso').catch(()=>null);
+      if(bk){$('bakso-st').innerHTML=baksoStatus(bk);
+        const bb=$('btn-bakso');if(bb)bb.disabled=bk.state==='running';}
     }
     if(wpRunning||$('wp-db-st')){
       const wp=await apiJ('GET','/api/wordpress').catch(()=>null);
@@ -358,7 +403,7 @@ async function installLog(id,keep){
       clearInterval(logTimer);
       if(cur==='pasang')pollPasang();
       // WordPress baru selesai: render ulang jadi kartu ringkas, log tetap dibuka.
-      if(id==='wordpress'&&!keep&&cur==='pasang'){await pasang();installLog(id,true)}
+      if((id==='wordpress'||id==='bakso')&&!keep&&cur==='pasang'){await pasang();installLog(id,true)}
     }};
   show();logTimer=setInterval(show,3000);
 }

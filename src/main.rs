@@ -89,6 +89,7 @@ struct State {
     wp_show_pass: Mutex<bool>,
     otp: Mutex<Otp>,
     otp_pending: Mutex<HashMap<String, OtpPending>>,
+    bakso: Mutex<Bakso>,
 }
 #[derive(Clone, Default)]
 struct UpdateInfo { checked: u64, latest: String, notes: String, url: String, checksum_url: String, available: bool, state: String, error: String, progress: u32, stage: String }
@@ -112,6 +113,8 @@ struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)>, 
              smtp_host: String, smtp_port: u16, smtp_user: String, smtp_pass: String, smtp_from: String }
 impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enabled: false, devices: Vec::new(),
     smtp_host: String::new(), smtp_port: 587, smtp_user: String::new(), smtp_pass: String::new(), smtp_from: String::new() } } }
+#[derive(Clone, Default)]
+struct Bakso { key: String, video_id: String, installed: bool }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -241,6 +244,7 @@ const RECIPES: &[Recipe] = &[
     Recipe { id:"mariadb", name:"MariaDB (MySQL)", check:&["mariadb","mysql","mariadbd","mysqld"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server && mkdir -p /run/mysqld && chown mysql:mysql /run/mysqld && (mysqld_safe --skip-grant-tables=0 >/var/log/mariadb.log 2>&1 &) && sleep 5 && echo 'MariaDB jalan di 127.0.0.1:3306'", note:"Database MySQL-compatible, jalan manual tanpa systemd" },
     Recipe { id:"postgres", name:"PostgreSQL", check:&["psql","postgres"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql && su postgres -c '/usr/lib/postgresql/*/bin/pg_ctl -D /etc/postgresql/*/main start' || service postgresql start || echo 'cek manual: pg_lsclusters'", note:"Database PostgreSQL" },
     Recipe { id:"wordpress", name:"WordPress (sekali klik)", check:&["wordpress-panel"], install:"", note:"PHP + WordPress resmi, database MariaDB lokal atau MySQL eksternal (mis. Altare), wp-config otomatis. Buka lewat HTTPS." },
+    Recipe { id:"bakso", name:"Warung Bakso Live (YouTube)", check:&["warung-bakso-panel"], install:"", note:"Live interaktif YouTube Shorts: komentar penonton jadi pelanggan. Isi stream key, Pasang & Start." },
     Recipe { id:"redis", name:"Redis", check:&["redis-server","redis-cli"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server && (redis-server --daemonize yes --protected-mode no --bind 127.0.0.1) && echo 'Redis jalan di 127.0.0.1:6379'", note:"Cache/database in-memory" },
 ];
 /// PATH lengkap untuk deteksi & proses anak. Proses panel yang start dari
@@ -644,7 +648,9 @@ fn autostart_all(st: Arc<State>) {
         .map(|a| App { name: a.name.clone(), command: a.command.clone(), cwd: a.cwd.clone(), autostart: true })
         .collect();
     for a in apps {
-        match start_proc(&st, &format!("app:{}", a.name), &a.command, &a.cwd) {
+        let r = if a.name == BAKSO_APP { bakso_start(&st) }
+                else { start_proc(&st, &format!("app:{}", a.name), &a.command, &a.cwd) };
+        match r {
             Ok(()) => elog(&st, &format!("auto-start aplikasi '{}' jalan", a.name)),
             Err(e) => elog(&st, &format!("PERINGATAN auto-start aplikasi '{}' gagal: {}", a.name, e)),
         }
@@ -653,6 +659,9 @@ fn autostart_all(st: Arc<State>) {
 
 // ---------- Proses ----------
 fn start_proc(st: &Arc<State>, key: &str, command: &str, cwd: &str) -> Result<(), String> {
+    start_proc_env(st, key, command, cwd, &[])
+}
+fn start_proc_env(st: &Arc<State>, key: &str, command: &str, cwd: &str, envs: &[(String, String)]) -> Result<(), String> {
     {
         let mut p = st.procs.lock().unwrap();
         if let Some(c) = p.get_mut(key) {
@@ -666,8 +675,12 @@ fn start_proc(st: &Arc<State>, key: &str, command: &str, cwd: &str) -> Result<()
     let log = OpenOptions::new().create(true).append(true).open(logdir.join(format!("{}.log", logname))).map_err(|e| e.to_string())?;
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
     let _ = writeln!(&log, "\n=== mulai {} : {} ===", now(), command);
-    let child = Command::new("sh").arg("-c").arg(command)
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(command)
         .current_dir(if cwd.is_empty() { "/root" } else { cwd })
+        .env("PATH", full_path());
+    for (k, v) in envs { cmd.env(k, v); }
+    let child = cmd
         .stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(log2))
         .spawn().map_err(|e| e.to_string())?;
     st.procs.lock().unwrap().insert(key.to_string(), child);
@@ -703,6 +716,13 @@ fn install_progress(st: &Arc<State>, id: &str, state: &str) -> (u32, String) {
     if state == "error" { return (100, "Gagal".into()); }
     if state != "running" { return (0, String::new()); }
     let t = fs::read_to_string(st.home.join("logs").join(format!("install-{}.log", id))).unwrap_or_default();
+    if id == "bakso" {
+        for (mark, pct, stage) in [("[bakso 95%]",95,"Menjalankan live"),("[bakso 80%]",80,"Menulis aplikasi"),
+            ("[bakso 55%]",55,"Memasang Pillow + pytchat"),("[bakso 25%]",25,"Memasang Python + FFmpeg"),
+            ("[bakso 10%]",10,"Menyiapkan")] {
+            if t.contains(mark) { return (pct, stage.into()); }
+        }
+    }
     if t.contains("Menunggu antrean") && !t.contains("Giliran") { return (5, "Menunggu antrean".into()); }
     let mut total = 0u32;
     for line in t.lines() {
@@ -850,6 +870,107 @@ fn serve_site(st: &Arc<State>, stream: &mut TcpStream, req: &Req, site: &Site, r
 }
 
 
+
+
+// ---------- Warung Bakso Live (YouTube Shorts interaktif) ----------
+// main.py prototipe tertanam di binary; stream key hanya di bakso.conf
+// (mode 600, rahasia) dan diteruskan sebagai env saat proses start —
+// tidak masuk apps.tsv, UI, atau log.
+const BAKSO_MAIN_PY: &str = include_str!("warung_bakso.py");
+const BAKSO_APP: &str = "warung-bakso";
+fn bakso_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("bakso.conf") }
+fn bakso_dir(st: &Arc<State>) -> PathBuf { st.home.join("apps").join(BAKSO_APP) }
+fn bakso_load(st: &Arc<State>) {
+    let t = fs::read_to_string(bakso_conf_path(st)).unwrap_or_default();
+    let mut b = Bakso::default();
+    for line in t.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k { "key" => b.key = v.into(), "video_id" => b.video_id = v.into(),
+                      "installed" => b.installed = v == "1", _ => {} }
+        }
+    }
+    if b.installed && !bakso_dir(st).join("main.py").exists() { b.installed = false; }
+    *st.bakso.lock().unwrap() = b;
+}
+fn bakso_save(st: &Arc<State>) {
+    let b = st.bakso.lock().unwrap().clone();
+    let txt = format!("key={}\nvideo_id={}\ninstalled={}\n", b.key, b.video_id, if b.installed {1} else {0});
+    let _ = fs::write(bakso_conf_path(st), txt);
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(bakso_conf_path(st), fs::Permissions::from_mode(0o600)); }
+}
+fn bakso_log(st: &Arc<State>, msg: &str) {
+    let logdir = st.home.join("logs");
+    let _ = fs::create_dir_all(&logdir);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(logdir.join("install-bakso.log")) {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+fn bakso_run(st: &Arc<State>, label: &str, cmd: &str) -> Result<(), String> {
+    bakso_log(st, &format!("$ {}", label));
+    let logpath = st.home.join("logs").join("install-bakso.log");
+    let log = OpenOptions::new().append(true).open(&logpath).map_err(|e| e.to_string())?;
+    let log2 = log.try_clone().map_err(|e| e.to_string())?;
+    let status = Command::new("sh").arg("-c").arg(cmd)
+        .env("DEBIAN_FRONTEND", "noninteractive").env("PATH", full_path())
+        .stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(log2))
+        .status().map_err(|e| e.to_string())?;
+    if status.success() { Ok(()) } else { Err(format!("{} gagal (cek Log Warung Bakso)", label)) }
+}
+fn bakso_start(st: &Arc<State>) -> Result<(), String> {
+    let b = st.bakso.lock().unwrap().clone();
+    if b.key.is_empty() { return Err("Stream key YouTube belum diisi".into()); }
+    if !bakso_dir(st).join("main.py").exists() { return Err("Warung Bakso belum terpasang, tekan Pasang & Start".into()); }
+    let envs = vec![("YT_STREAM_KEY".to_string(), b.key), ("YT_VIDEO_ID".to_string(), b.video_id)];
+    start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
+                   &bakso_dir(st).to_string_lossy(), &envs)
+}
+fn bakso_install(st: Arc<State>) {
+    let _antre = st.install_lock.lock().unwrap();
+    bakso_log(&st, "Giliran pasang Warung Bakso jalan sekarang.");
+    let r = (|| -> Result<(), String> {
+        bakso_log(&st, "[bakso 10%] Menyiapkan Warung Bakso Live...");
+        if !which("python3") || !which("ffmpeg") {
+            bakso_log(&st, "[bakso 25%] Memasang Python 3 + FFmpeg...");
+            bakso_run(&st, "apt install python3 ffmpeg",
+                "(apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update || echo apt-update-sebagian-gagal-lanjut) && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-pip ffmpeg fonts-dejavu-core")?;
+        } else {
+            bakso_log(&st, "[bakso 25%] Python 3 + FFmpeg sudah ada.");
+        }
+        bakso_log(&st, "[bakso 55%] Memasang Pillow + pytchat...");
+        bakso_run(&st, "pip install Pillow pytchat",
+            "python3 -m pip install --break-system-packages Pillow pytchat || python3 -m pip install Pillow pytchat")?;
+        bakso_log(&st, "[bakso 80%] Menulis aplikasi warung bakso...");
+        let dir = bakso_dir(&st);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        fs::write(dir.join("main.py"), BAKSO_MAIN_PY).map_err(|e| e.to_string())?;
+        {
+            let mut apps = st.apps.lock().unwrap();
+            apps.retain(|a| a.name != BAKSO_APP);
+            apps.push(App { name: BAKSO_APP.into(), command: "python3 main.py".into(),
+                            cwd: dir.to_string_lossy().into_owned(), autostart: true });
+        }
+        st.save_apps();
+        { st.bakso.lock().unwrap().installed = true; }
+        bakso_save(&st);
+        bakso_log(&st, "[bakso 95%] Menjalankan live...");
+        let _ = stop_proc(&st, &format!("app:{}", BAKSO_APP));
+        bakso_start(&st)?;
+        bakso_log(&st, "=== BERHASIL: Warung Bakso Live jalan (auto-start aktif) ===");
+        Ok(())
+    })();
+    match r {
+        Ok(()) => {
+            elog(&st, "Warung Bakso Live terpasang dan jalan");
+            st.install_state.lock().unwrap().insert("bakso".into(), "done".into());
+        }
+        Err(e) => {
+            bakso_log(&st, &format!("=== GAGAL: {} ===", e));
+            elog(&st, &format!("PERINGATAN pasang Warung Bakso gagal: {}", e));
+            st.install_state.lock().unwrap().insert("bakso".into(), "error".into());
+        }
+    }
+}
 
 // ---------- WordPress sekali klik ----------
 fn wp_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("wordpress.conf") }
@@ -1970,7 +2091,7 @@ fn agent_path(st: &Arc<State>, p: &str) -> Result<PathBuf, String> {
     }
     if !norm.starts_with(&base) { return Err("Agen hanya boleh mengakses folder panel".into()); }
     if norm.ends_with("password.hash") || norm.ends_with("telegram.conf") || norm.ends_with("agent.conf")
-        || norm.ends_with("wordpress.conf") || norm.ends_with("otp.conf") || norm.ends_with("wp-config.php")
+        || norm.ends_with("wordpress.conf") || norm.ends_with("otp.conf") || norm.ends_with("bakso.conf") || norm.ends_with("wp-config.php")
         || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.to_string_lossy().contains("/mariadb-data/") {
         return Err("File rahasia panel tidak bisa diakses agen".into());
     }
@@ -2088,8 +2209,10 @@ fn handle_agent(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 Some((cmd, cwd)) => {
                     let key = format!("app:{}", name);
                     let r = match action.as_str() {
+                        "start" if name == BAKSO_APP => bakso_start(st),
                         "start" => start_proc(st, &key, &cmd, &cwd),
                         "stop" => stop_proc(st, &key),
+                        "restart" if name == BAKSO_APP => { let _ = stop_proc(st, &key); bakso_start(st) }
                         "restart" => { let _ = stop_proc(st, &key); start_proc(st, &key, &cmd, &cwd) }
                         _ => Err("Aksi tidak dikenal".into()),
                     };
@@ -2162,11 +2285,11 @@ fn authed(st: &Arc<State>, req: &Req) -> Option<(String, bool)> {
 fn is_secret(st: &Arc<State>, p: &str) -> bool {
     let canon = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     canon == st.home.join("password.hash") || canon == st.home.join("telegram.conf")
-        || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf")
+        || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf") || canon == st.home.join("bakso.conf")
         || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf")
         || canon.starts_with(st.home.join("mariadb-data"))
         || p.ends_with("password.hash") || p.ends_with("telegram.conf")
-        || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf")
+        || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf") || p.ends_with("bakso.conf")
         || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf")
         || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
 }
@@ -2204,7 +2327,7 @@ fn run_zip_python(mode: &str, src: &Path, dst: &Path) -> Result<String, String> 
     let script = r#"
 import os, sys, zipfile, stat
 mode, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
-SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","panel.conf","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
+SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
 MAXU = 1024*1024*1024
 if mode == "zip":
     parent = os.path.dirname(src.rstrip("/")) or "/"
@@ -2603,9 +2726,11 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         ("GET", "/api/recipes") => {
             let states = st.install_state.lock().unwrap().clone();
             let wp_installed = !st.wp.lock().unwrap().site.is_empty();
+            let bakso_installed = st.bakso.lock().unwrap().installed;
             let items: Vec<String> = RECIPES.iter().map(|r| {
                 let bin = recipe_binary(r);
-                let installed = if r.id == "wordpress" { wp_installed } else { bin.is_some() };
+                let installed = if r.id == "wordpress" { wp_installed }
+                                else if r.id == "bakso" { bakso_installed } else { bin.is_some() };
                 let mut state = states.get(r.id).cloned().unwrap_or_default();
                 // Pasang pernah "done" tapi binary tidak ketemu = gagal, jangan
                 // tampilkan seolah berhasil / belum terpasang tanpa penjelasan.
@@ -2620,6 +2745,33 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         }
         ("POST", "/api/install") => {
             let id = f.get("id").cloned().unwrap_or_default();
+            if id == "bakso" {
+                let key = f.get("stream_key").cloned().unwrap_or_default().trim().to_string();
+                let vid = f.get("video_id").cloned().unwrap_or_default().trim().to_string();
+                if key.contains(char::is_whitespace) { err(stream, 400, "Stream key tidak boleh mengandung spasi"); return; }
+                if !vid.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+                    err(stream, 400, "Video ID hanya boleh huruf, angka, - dan _"); return;
+                }
+                {
+                    let mut b = st.bakso.lock().unwrap();
+                    if !key.is_empty() { b.key = key; } // kosong = pakai tersimpan
+                    b.video_id = vid;
+                    if b.key.is_empty() { err(stream, 400, "Isi stream key YouTube dulu (YouTube Studio > Go Live)"); return; }
+                }
+                bakso_save(&st);
+                {
+                    let mut s = st.install_state.lock().unwrap();
+                    if s.get("bakso").map(|v| v.as_str()) == Some("running") { err(stream, 400, "Sedang dipasang"); return; }
+                    s.insert("bakso".into(), "running".into());
+                }
+                let _ = fs::create_dir_all(st.home.join("logs"));
+                let _ = fs::write(st.home.join("logs").join("install-bakso.log"),
+                    "=== pasang warung bakso live ===\nMenunggu antrean pemasangan...\n");
+                let st2 = st.clone();
+                std::thread::spawn(move || bakso_install(st2));
+                json(stream, 200, "{\"ok\":true}".into());
+                return;
+            }
             if id == "wordpress" {
                 let name = f.get("name").cloned().unwrap_or_else(|| "wordpress".into()).trim().to_lowercase()
                     .chars().filter(|c| c.is_alphanumeric() || *c == '-').collect::<String>();
@@ -2695,6 +2847,25 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let state = st.install_state.lock().unwrap().get(&id).cloned().unwrap_or_default();
             let log = tail_log(st, &format!("install-{}", id), 200);
             json(stream, 200, format!("{{\"ok\":true,\"state\":\"{}\",\"log\":\"{}\"}}", state, jesc(&log)));
+        }
+        ("GET", "/api/bakso") => {
+            let b = st.bakso.lock().unwrap().clone();
+            let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
+            let (prog, stage) = install_progress(st, "bakso", &state);
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\"}}",
+                b.installed, !b.key.is_empty(), jesc(&b.video_id),
+                proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage)));
+        }
+        ("POST", "/api/bakso/action") => {
+            let action = f.get("action").cloned().unwrap_or_default();
+            let key = format!("app:{}", BAKSO_APP);
+            let r = match action.as_str() {
+                "start" => bakso_start(st),
+                "stop" => stop_proc(st, &key),
+                "restart" => { let _ = stop_proc(st, &key); bakso_start(st) }
+                _ => Err("Aksi tidak dikenal".into()),
+            };
+            match r { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e) }
         }
         ("GET", "/api/wordpress") => {
             let w = st.wp.lock().unwrap().clone();
@@ -3194,11 +3365,13 @@ fn main() {
         wp_show_pass: Mutex::new(false),
         otp: Mutex::new(Otp::default()),
         otp_pending: Mutex::new(HashMap::new()),
+        bakso: Mutex::new(Bakso::default()),
     });
     agent_load(&st);
     tg_load(&st);
     wp_load(&st);
     otp_load(&st);
+    bakso_load(&st);
     sessions_load(&st);
     { let st3 = st.clone(); std::thread::spawn(move || backup_scheduler(st3)); }
     if args.iter().any(|a| a == "--reset-otp") {
