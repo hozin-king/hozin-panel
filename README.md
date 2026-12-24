@@ -201,6 +201,16 @@ UI bahasa Indonesia.
   Override pengujian/relay sendiri: `PANEL_SMTP_HOST`, `PANEL_SMTP_PORT`,
   `PANEL_SMTP_FROM`.
 - Header keamanan (CSP, nosniff, frame, referrer), path traversal ditolak.
+- **Warung Bakso saat sangat ramai (v1.0.60)** — pesanan yang belum muat
+  di antrean tampil masuk **daftar tunggu FIFO maks 200** (tersimpan di
+  state game, naik otomatis saat tempat kosong, nomor tunggu tampil di
+  banner dan HUD `Antre` menghitung antrean + daftar tunggu), bukan
+  hilang diam-diam. Komentar tanpa pesanan tidak merebut antrean saat
+  ramai, layanan dipercepat saat daftar tunggu panjang, poin
+  like/share/subscribe massal dan catatan pesanan ditulis ke database
+  dalam satu transaksi, dan render dioptimalkan (detektor frame hitam
+  `reduce()`, downscale sprite BOX, label menu terpisah dari sprite
+  badan pelanggan).
 - **Auto-update (default AKTIF, bisa dimatikan di menu Sistem)** — komunikasi
   dua arah panel ↔ GitHub tanpa kena limit: (1) **webhook rilis** — GitHub
   memberi tahu panel seketika saat rilis terbit lewat
