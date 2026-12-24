@@ -155,6 +155,19 @@ UI bahasa Indonesia.
   ke PHP/app, dan `wp-config.php` memakainya untuk `WP_HOME`/`WP_SITEURL`
   dinamis — URL aset WordPress jadi `https://domain-publik/...`, bukan
   `http://alamat-upstream:port/...` yang diblokir sebagai mixed content.
+  **Paksa HTTPS WordPress (v1.0.66)**: login WordPress tampil polos tanpa
+  CSS karena URL aset/form masih `http://domain-publik/...` (mixed content
+  diblokir browser) — instalasi lama tidak ikut berubah saat panel update.
+  Sekarang panel memperbaiki `wp-config.php` yang sudah ada secara otomatis
+  (blok berpenanda `hozin-panel https`, idempoten, cek sintaks PHP, mode
+  600, rahasia DB tidak disentuh): skema publik dibaca dari
+  `X-Forwarded-Proto`/`CF-Visitor`/domain `*.go.altare.global`,
+  `FORCE_SSL_ADMIN` aktif, `WP_HOME`/`WP_SITEURL` dinamis https. Proxy juga
+  meneruskan `Forwarded`/`X-Forwarded-Port`/`X-Forwarded-Ssl`, menulis ulang
+  `http://domain-publik` → `https://domain-publik` di badan teks
+  (HTML/CSS/JS/JSON, termasuk action form login) dan header `Location`,
+  serta menambah `Secure` pada cookie — jadi CSS termuat dan form mengirim
+  ke https walau database WordPress masih menyimpan alamat http.
 - **Manajer proses** — start/stop/restart aplikasi (bot, server game, dll)
   lengkap dengan log, plus tanda **auto-start** per aplikasi.
 - **Auto-start setelah restart sandbox/server** — install (dan panel saat
