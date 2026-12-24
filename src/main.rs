@@ -91,6 +91,7 @@ struct State {
     otp: Mutex<Otp>,
     otp_pending: Mutex<HashMap<String, OtpPending>>,
     bakso: Mutex<Bakso>,
+    stats_cache: Mutex<Option<(Instant, SysStats)>>,
 }
 #[derive(Clone, Default)]
 struct UpdateInfo { checked: u64, latest: String, notes: String, url: String, checksum_url: String, available: bool, state: String, error: String, progress: u32, stage: String, etag: String }
@@ -381,30 +382,24 @@ fn host_cpu_counters() -> (u64, u64) {
     let v: Vec<u64> = l.split_whitespace().skip(1).filter_map(|x| x.parse().ok()).collect();
     if v.len() >= 4 { (v[3] + v.get(4).copied().unwrap_or(0), v.iter().sum()) } else { (0, 0) }
 }
-/// Persen CPU dari selisih dua sampel; sampel disimpan supaya polling
-/// 2 detik memberi angka nyata tanpa tidur. Sampel pertama tidur 200 ms.
+/// Persen CPU dari selisih dua sampel; sampler latar memanggil ini tiap
+/// 250 ms. TIDAK pernah tidur: sampel pertama/kurang dari 50 ms
+/// mengembalikan nilai terakhir (refresh data maks 100 ms).
 fn cpu_pct(cores_quota: Option<f64>) -> f64 {
     use std::sync::Mutex;
-    static LAST: Mutex<Option<(Instant, u64, u64, u64)>> = Mutex::new(None);
+    static LAST: Mutex<Option<(Instant, u64, u64, u64, f64)>> = Mutex::new(None);
     let sample = || { let (idle, total) = host_cpu_counters();
         (Instant::now(), cgroup_cpu_usage_usec().unwrap_or(0), idle, total) };
     let mut last = LAST.lock().unwrap();
     let cur = sample();
     match *last {
-        Some(prev) if cur.0.duration_since(prev.0) >= Duration::from_millis(100) => {
-            *last = Some(cur);
-            cpu_pct_calc(prev, cur, cores_quota)
+        Some(prev) if cur.0.duration_since(prev.0) >= Duration::from_millis(50) => {
+            let v = cpu_pct_calc((prev.0, prev.1, prev.2, prev.3), cur, cores_quota);
+            *last = Some((cur.0, cur.1, cur.2, cur.3, v));
+            v
         }
-        _ => {
-            *last = Some(cur);
-            drop(last);
-            std::thread::sleep(Duration::from_millis(200));
-            let cur2 = sample();
-            let mut last = LAST.lock().unwrap();
-            let prev = last.unwrap();
-            *last = Some(cur2);
-            cpu_pct_calc(prev, cur2, cores_quota)
-        }
+        Some(prev) => prev.4,
+        None => { *last = Some((cur.0, cur.1, cur.2, cur.3, 0.0)); 0.0 }
     }
 }
 fn cpu_pct_calc(prev: (Instant, u64, u64, u64), cur: (Instant, u64, u64, u64), cores_quota: Option<f64>) -> f64 {
@@ -428,28 +423,30 @@ fn mem_info() -> (u64, u64) {
     (get("MemTotal:"), get("MemAvailable:"))
 }
 fn disk_info(path: &Path) -> (u64, u64) {
-    let out = Command::new("df").arg("-k").arg(path).output();
-    if let Ok(o) = out {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(Instant, String, u64, u64)>> = Mutex::new(None);
+    let key = path.to_string_lossy().into_owned();
+    {
+        let c = CACHE.lock().unwrap();
+        if let Some((t, p, total, avail)) = &*c {
+            if *p == key && t.elapsed() < Duration::from_secs(5) { return (*total, *avail); }
+        }
+    }
+    let mut result = (0u64, 0u64);
+    if let Ok(o) = Command::new("df").arg("-k").arg(path).output() {
         let t = String::from_utf8_lossy(&o.stdout).into_owned();
         if let Some(l) = t.lines().nth(1) {
             let v: Vec<&str> = l.split_whitespace().collect();
             if v.len() >= 4 {
-                let total: u64 = v[1].parse().unwrap_or(0);
-                let avail: u64 = v[3].parse().unwrap_or(0);
-                return (total * 1024, avail * 1024);
+                result = (v[1].parse::<u64>().unwrap_or(0) * 1024,
+                          v[3].parse::<u64>().unwrap_or(0) * 1024);
             }
         }
     }
-    (0, 0)
+    *CACHE.lock().unwrap() = Some((Instant::now(), key, result.0, result.1));
+    result
 }
-/// Ukuran folder (du) dengan cache 60 detik, untuk kuota disk container.
-fn du_cached(path: &str) -> u64 {
-    use std::sync::Mutex;
-    static CACHE: Mutex<Option<(Instant, String, u64)>> = Mutex::new(None);
-    let mut c = CACHE.lock().unwrap();
-    if let Some((t, p, v)) = &*c {
-        if p == path && t.elapsed() < Duration::from_secs(60) { return *v; }
-    }
+fn du_compute(path: &str) -> u64 {
     let mut v = Command::new("du").args(["-sb", path]).output().ok()
         .and_then(|o| String::from_utf8_lossy(&o.stdout).split_whitespace().next().and_then(|x| x.parse::<u64>().ok()))
         .unwrap_or(0);
@@ -471,9 +468,36 @@ fn du_cached(path: &str) -> u64 {
         walk(Path::new(path), &mut total, 0);
         v = total;
     }
-    *c = Some((Instant::now(), path.to_string(), v));
     v
 }
+/// Ukuran folder (du) cache 60 detik, stale-while-revalidate: refresh
+/// yang menemukan cache basi langsung memakai nilai lama dan du jalan
+/// di thread latar, tidak pernah memblokir respons status.
+fn du_cached(path: &str) -> u64 {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(Instant, String, u64, bool)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    if let Some((t, p, v, refreshing)) = &mut *c {
+        if p == path {
+            if t.elapsed() < Duration::from_secs(60) { return *v; }
+            let stale = *v;
+            if !*refreshing {
+                *refreshing = true;
+                let path2 = path.to_string();
+                std::thread::spawn(move || {
+                    let v2 = du_compute(&path2);
+                    *CACHE.lock().unwrap() = Some((Instant::now(), path2, v2, false));
+                });
+            }
+            return stale;
+        }
+    }
+    drop(c);
+    let v = du_compute(path);
+    *CACHE.lock().unwrap() = Some((Instant::now(), path.to_string(), v, false));
+    v
+}
+#[derive(Clone)]
 pub struct SysStats {
     pub cpu: f64, pub cpu_cores: f64, pub cpu_scope: &'static str,
     pub mem_total: u64, pub mem_used: u64, pub mem_scope: &'static str,
@@ -513,6 +537,27 @@ fn sys_stats(home: &Path) -> SysStats {
     SysStats {
         cpu: cpu_pct(cores_quota), cpu_cores, cpu_scope,
         mem_total, mem_used, mem_scope, disk_total, disk_used, disk_scope,
+    }
+}
+/// Statistik dari cache sampler latar (diperbarui tiap 250 ms):
+/// /api/status menjawab dari RAM dalam <1 ms, polling cepat UI tidak
+/// membebani CPU (tidak ada df/du/tidur di jalur request).
+fn stats_cached(st: &Arc<State>) -> SysStats {
+    {
+        let c = st.stats_cache.lock().unwrap();
+        if let Some((t, ss)) = &*c {
+            if t.elapsed() < Duration::from_secs(2) { return ss.clone(); }
+        }
+    }
+    let ss = sys_stats(&st.home);
+    *st.stats_cache.lock().unwrap() = Some((Instant::now(), ss.clone()));
+    ss
+}
+fn stats_sampler(st: Arc<State>) {
+    loop {
+        let ss = sys_stats(&st.home);
+        *st.stats_cache.lock().unwrap() = Some((Instant::now(), ss));
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 fn stats_json(s: &SysStats) -> String {
@@ -651,8 +696,18 @@ fn install_autostart_hook(home: &Path) -> Result<bool, String> {
     Ok(true)
 }
 fn autostart_hook_installed() -> bool {
-    fs::read_to_string(sandbox_dir().join("start.sh"))
-        .map(|t| t.contains(HOOK_BEGIN)).unwrap_or(false)
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    {
+        let c = CACHE.lock().unwrap();
+        if let Some((t, v)) = &*c {
+            if t.elapsed() < Duration::from_secs(5) { return *v; }
+        }
+    }
+    let v = fs::read_to_string(sandbox_dir().join("start.sh"))
+        .map(|t| t.contains(HOOK_BEGIN)).unwrap_or(false);
+    *CACHE.lock().unwrap() = Some((Instant::now(), v));
+    v
 }
 /// Saat panel start: jalankan WordPress (MariaDB lokal bila mode lokal,
 /// PHP situsnya) dan aplikasi yang ditandai auto-start.
@@ -2076,7 +2131,7 @@ fn elog(st: &Arc<State>, msg: &str) {
 }
 fn warnings(st: &Arc<State>) -> Vec<String> {
     let mut w = Vec::new();
-    let ss = sys_stats(&st.home);
+    let ss = stats_cached(st);
     if ss.mem_total > 0 && ss.mem_used as f64 / ss.mem_total as f64 > 0.90 { w.push("RAM terpakai di atas 90%".into()); }
     if ss.disk_scope == "container" && ss.disk_total > 0 && ss.disk_used as f64 / ss.disk_total as f64 > 0.85 { w.push("Disk terpakai di atas 85%".into()); }
     {
@@ -2597,7 +2652,7 @@ fn handle_agent(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/agent/status") => {
             elog(st, "AGEN membaca status");
-            let ss = sys_stats(&st.home);
+            let ss = stats_cached(st);
             let w: Vec<String> = warnings(st).iter().map(|x| format!("\"{}\"", jesc(x))).collect();
             let sites: Vec<String> = st.sites.lock().unwrap().iter()
                 .map(|s| format!("{{\"name\":\"{}\",\"kind\":\"{}\",\"port\":{},\"folder\":\"{}\"}}", jesc(&s.name), s.kind, s.port, jesc(&s.folder))).collect();
@@ -3071,7 +3126,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 &format!("Set-Cookie: panel_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}\r\n", secure));
         }
         ("GET", "/api/status") => {
-            let ss = sys_stats(&st.home);
+            let ss = stats_cached(st);
             let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
             let body = format!("{{\"ok\":true,{},\"host\":\"{}\",{},\"cores\":{:.2},\"autostart\":{},\"version\":\"{}\"}}",
                 stats_json(&ss), jesc(&host), uptime_json(), ss.cpu_cores, autostart_hook_installed(), VERSION);
@@ -3945,6 +4000,7 @@ fn main() {
         otp: Mutex::new(Otp::default()),
         otp_pending: Mutex::new(HashMap::new()),
         bakso: Mutex::new(Bakso::default()),
+        stats_cache: Mutex::new(None),
     });
     agent_load(&st);
     tg_load(&st);
@@ -3992,6 +4048,7 @@ fn main() {
     adopt_procs(&st);
     { let st5 = st.clone(); std::thread::spawn(move || autostart_all(st5)); }
     { let st6 = st.clone(); std::thread::spawn(move || bakso_brutal_supervisor(st6)); }
+    { let st7 = st.clone(); std::thread::spawn(move || stats_sampler(st7)); }
     println!("Panel Server jalan di http://0.0.0.0:{} (data: {})", port, st.home.display());
     for stream in listener.incoming() {
         if let Ok(mut s) = stream {

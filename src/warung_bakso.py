@@ -6,12 +6,17 @@ bitrate adaptif 350-1000k (mulai 800k, turun otomatis bila speed ffmpeg <0,9x,
 naik perlahan bila stabil), keyframe 1 detik, tune zerolatency, kunci file satu
 instance, proses yatim dibersihkan sebelum start, watchdog restart ffmpeg dengan
 backoff (tidak beruntun) bila mati/stall.
+RAM ditukar untuk CPU: siklus frame latar animasi, sprite pelanggan semua
+varian, teks, audio/TTS di-cache di RAM dengan budget dari kuota cgroup
+(target total pemakaian <=70% kuota, cadangan aman, eviksi otomatis bila
+pemakaian naik) supaya render per frame tinggal menyalin + menempel.
 - Ada YT_STREAM_KEY  -> live RTMP ke YouTube.
 - Tanpa key          -> mode demo, menghasilkan pratinjau.mp4 (15 detik).
 Stream key hanya dari env, tidak pernah ditulis ke log.
 """
 import array, fcntl, io, json, math, os, queue, random, re, shutil, signal, struct, subprocess, sys, threading, time, wave
 import urllib.request
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 15  # 15fps: CPU ditekan, gerakan tetap cukup mulus
@@ -36,6 +41,73 @@ if _RAW_VIDEO_ID and not VIDEO_ID:
 HANDLE = os.environ.get("YT_HANDLE", "hozinwate").strip().lstrip("@") or "hozinwate"
 AUDIO = os.environ.get("BACKSOUND", "backsound.mp3")
 DEMO_SECONDS = int(os.environ.get("DEMO_SECONDS", "15"))
+
+# ---------- budget cache RAM (tukar RAM untuk CPU, anti-OOM) ----------
+# Kuota sandbox 4 GB, RAM longgar, CPU sempit: cache boleh besar asal
+# total pemakaian container tetap <=~70% kuota. Budget dihitung dari
+# cgroup saat start (target 70% - pemakaian sekarang - cadangan 256 MB
+# untuk panel/WordPress/ffmpeg), dibatasi maks 2 GB. Tanpa kuota cgroup
+# terbaca, budget konservatif 384 MB. BAKSO_RAM_CACHE_MB menimpa manual.
+def _cgroup_mem():
+    """(kuota, terpakai) byte dari cgroup v2/v1, atau (0,0)."""
+    for lim_p, cur_p in (("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
+                         ("/sys/fs/cgroup/memory/memory.limit_in_bytes",
+                          "/sys/fs/cgroup/memory/memory.usage_in_bytes")):
+        try:
+            with open(lim_p) as f: lim_raw = f.read().strip()
+            with open(cur_p) as f: cur = int(f.read().strip())
+            lim = 0 if lim_raw == "max" else int(lim_raw)
+            if 0 < lim < (1 << 62):
+                return lim, cur
+        except (OSError, ValueError):
+            continue
+    return 0, 0
+
+def _cache_budget():
+    env = os.environ.get("BAKSO_RAM_CACHE_MB", "").strip()
+    if env:
+        try: return max(16, int(env)) * 1024 * 1024
+        except ValueError: pass
+    quota, current = _cgroup_mem()
+    if quota:
+        budget = int(quota * 0.70) - current - 256 * 1024 * 1024
+        return max(128 * 1024 * 1024, min(budget, 2048 * 1024 * 1024))
+    return 384 * 1024 * 1024
+
+CACHE_BUDGET = _cache_budget()
+LAYER_BUDGET = int(CACHE_BUDGET * 0.58)    # siklus frame latar animasi
+SPRITE_BUDGET = int(CACHE_BUDGET * 0.27)   # sprite pelanggan/glow/puff/sign/banner
+TEXT_BUDGET = int(CACHE_BUDGET * 0.07)     # sprite teks + label nama
+TTS_BUDGET = int(CACHE_BUDGET * 0.08)      # sapaan TTS per nama
+
+class ByteLRU:
+    """Cache LRU dibatasi byte (bukan jumlah entri): entri besar tidak
+    bisa diam-diam membengkakkan RAM melewati budget."""
+    def __init__(self, budget):
+        self.budget = budget; self.bytes = 0; self.map = OrderedDict()
+    def get(self, key):
+        v = self.map.get(key)
+        if v is not None:
+            self.map.move_to_end(key)
+            return v[0]
+        return None
+    def put(self, key, value, size):
+        old = self.map.pop(key, None)
+        if old: self.bytes -= old[1]
+        if size > self.budget:
+            return value
+        while self.bytes + size > self.budget and self.map:
+            _k, (_v, s) = self.map.popitem(last=False)
+            self.bytes -= s
+        self.map[key] = (value, size); self.bytes += size
+        return value
+    def clear(self):
+        self.map.clear(); self.bytes = 0
+    def __len__(self):
+        return len(self.map)
+
+def _img_bytes(img):
+    return img.width * img.height * len(img.getbands())
 
 # Antrean chat dibatasi + digabung supaya banjir penonton tidak menaikkan
 # CPU: like/share/subscribe massal tidak antre satu-satu, melainkan
@@ -130,24 +202,41 @@ def _sfx(kind):
         out.extend(_note(f, d, .34, "sine"))
     return out
 
-_SFX_CACHE = {}
+# Musik + SFX di-cache global sebagai PCM s16 siap kirim: restart sesi
+# ffmpeg tidak menghitung ulang sintesis (dulu _music_loop jalan tiap
+# sesi), dan mixer tanpa efek tinggal menyalin potongan PCM dari RAM
+# tanpa loop Python per sampel.
+_MUSIC_PCM = None
+_SFX_PCM = {}
+def _to_pcm(samples, gain=1.0):
+    return array.array("h", [int(max(-1, min(1, v * gain)) * 26000)
+                             for v in samples]).tobytes()
+def _music_pcm():
+    global _MUSIC_PCM
+    if _MUSIC_PCM is None:
+        _MUSIC_PCM = _to_pcm(_music_loop(), .8)
+    return _MUSIC_PCM
+
 class AudioMixer:
-    """Menulis PCM s16le stereo ke pipe ffmpeg: musik loop + efek event."""
+    """Menulis PCM s16le mono ke pipe ffmpeg: musik loop + efek event."""
     def __init__(self, music=True):
-        self.music = _music_loop() if music else None
+        self.music = _music_pcm() if music else None
         self.pos = 0; self.voices = []; self.lock = threading.Lock()
         self.rfd, self.wfd = os.pipe()
+        for kind in ("comment", "welcome", "like", "subscribe", "share", "superchat"):
+            if kind not in _SFX_PCM: _SFX_PCM[kind] = _to_pcm(_sfx(kind))
     def trigger(self, kind):
-        if kind not in _SFX_CACHE: _SFX_CACHE[kind] = _sfx(kind)
-        self.play(_SFX_CACHE[kind])
+        self.play_pcm(_SFX_PCM.get(kind) or _SFX_PCM["comment"])
     def play(self, samples):
+        self.play_pcm(_to_pcm(samples))
+    def play_pcm(self, pcm):
         with self.lock:
-            if len(self.voices) < 6: self.voices.append([samples, 0])
+            if len(self.voices) < 6: self.voices.append([pcm, 0])
     def run(self):
         # Tulis PCM tepat realtime wallclock. Tanpa pacing, audio lari mendahului
         # video (timestamp sampel >> waktu nyata), muxer menumpuk lalu membuang/
         # menggeser audio -> di YouTube terdengar hilang dan A/V tidak sinkron.
-        chunk = 1024
+        chunk = 1024; nbytes = chunk * 2
         deadline = time.monotonic()
         try:
             while True:
@@ -157,22 +246,36 @@ class AudioMixer:
                     time.sleep(delay)
                 elif delay < -0.25:
                     deadline = time.monotonic()  # tertinggal jauh: jangan burst
-                mix = array.array("f", bytes(4 * chunk))
+                with self.lock:
+                    voices = self.voices
+                if self.music and not voices:
+                    # Jalur cepat: salin PCM musik dari cache RAM.
+                    end = self.pos + nbytes
+                    if end <= len(self.music):
+                        data = self.music[self.pos:end]
+                    else:
+                        data = self.music[self.pos:] + self.music[:end - len(self.music)]
+                    self.pos = end % len(self.music)
+                    os.write(self.wfd, data)
+                    continue
+                mix = array.array("h", bytes(nbytes))
                 if self.music:
                     for i in range(chunk):
-                        mix[i] += self.music[(self.pos + i) % len(self.music)] * .8
-                    self.pos = (self.pos + chunk) % len(self.music)
+                        mix[i] = int.from_bytes(
+                            self.music[(self.pos + i * 2) % len(self.music):
+                                       (self.pos + i * 2) % len(self.music) + 2],
+                            "little", signed=True)
+                    self.pos = (self.pos + nbytes) % len(self.music)
                 with self.lock:
                     alive = []
-                    for samples, at in self.voices:
-                        for i in range(chunk):
-                            if at + i < len(samples): mix[i] += samples[at + i]
-                        if at + chunk < len(samples): alive.append([samples, at + chunk])
+                    for pcm, at in self.voices:
+                        seg = pcm[at:at + nbytes]
+                        vals = array.array("h"); vals.frombytes(seg[:len(seg) // 2 * 2])
+                        for i, v in enumerate(vals):
+                            mix[i] = max(-32768, min(32767, mix[i] + v))
+                        if at + nbytes < len(pcm): alive.append([pcm, at + nbytes])
                     self.voices = alive
-                pcm = array.array("h", bytes(2 * chunk))
-                for i, v in enumerate(mix):
-                    pcm[i] = int(max(-1, min(1, v)) * 26000)
-                os.write(self.wfd, pcm.tobytes())
+                os.write(self.wfd, mix.tobytes())
         except (BrokenPipeError, OSError, ValueError):
             pass
 audio = None
@@ -181,7 +284,7 @@ audio = None
 _TTS_BIN = shutil.which("espeak-ng") or shutil.which("espeak")
 _PIPER = shutil.which("piper")
 _PIPER_MODEL = os.environ.get("PIPER_MODEL", "")
-_TTS_CACHE = {}
+_TTS_CACHE = ByteLRU(TTS_BUDGET)
 def tts_available():
     return bool(_TTS_BIN or (_PIPER and _PIPER_MODEL and os.path.exists(_PIPER_MODEL)))
 def _resample(samples, src_sr):
@@ -194,7 +297,8 @@ def _resample(samples, src_sr):
     return out
 def _tts_samples(name):
     clean = re.sub(r"[^A-Za-z0-9 ]", " ", name).strip()[:24] or "penonton"
-    if clean in _TTS_CACHE: return _TTS_CACHE[clean]
+    hit = _TTS_CACHE.get(clean)
+    if hit is not None: return hit
     text = f"Selamat datang {clean} di warung bakso!"
     samples = None
     try:
@@ -214,8 +318,8 @@ def _tts_samples(name):
                 samples = _resample(array.array("f", [max(-1, min(1, v * 1.15)) for v in mono]), rate)
     except Exception as e:
         print(f"TTS sapaan gagal ({e}); pakai bunyi sambutan.", flush=True)
-    if samples is not None and len(_TTS_CACHE) < 64:
-        _TTS_CACHE[clean] = samples
+    if samples is not None:
+        _TTS_CACHE.put(clean, samples, len(samples) * 4)
     return samples
 def speak_welcome(name):
     def run():
@@ -377,19 +481,25 @@ def _scaled_font(f):
     if f not in _FONT_CACHE:
         _FONT_CACHE[f] = font(max(8, int(f.size * S))) if hasattr(f, "size") else f
     return _FONT_CACHE[f]
-_TEXT_SPRITE = {}
+_TEXT_SPRITE = ByteLRU(TEXT_BUDGET)
 class ScaledDraw:
     """ImageDraw yang mengecilkan koordinat/font ke kanvas OUT_W x OUT_H.
     Metode di-cache per instance dan teks dirender sekali jadi sprite di
     RAM (RAM longgar, tukar untuk CPU): label nama/menu/papan yang sama
-    tidak dirender ulang tiap frame."""
-    def __init__(self, img):
-        self.img = img
+    tidak dirender ulang tiap frame. ox/oy = geser asal koordinat logis,
+    untuk merender potongan layar (sign/banner/pelanggan) jadi sprite."""
+    def __init__(self, img, ox=0, oy=0):
+        self.img = img; self.ox = ox; self.oy = oy
         self.d = ImageDraw.Draw(img, "RGBA")
     def _c(self, v):
         if isinstance(v, (list, tuple)):
             if v and isinstance(v[0], (list, tuple)):
-                return [(round(a * S), round(b * S)) for a, b in v]
+                return [(round((a - self.ox) * S), round((b - self.oy) * S)) for a, b in v]
+            if len(v) == 4:
+                return [round((v[0] - self.ox) * S), round((v[1] - self.oy) * S),
+                        round((v[2] - self.ox) * S), round((v[3] - self.oy) * S)]
+            if len(v) == 2:
+                return [round((v[0] - self.ox) * S), round((v[1] - self.oy) * S)]
             return [round(x * S) for x in v]
         return v
     def text(self, xy, txt, font=None, fill=None, anchor=None,
@@ -413,10 +523,11 @@ class ScaledDraw:
             ImageDraw.Draw(spr).text((-bbox[0] + 1, -bbox[1] + 1), txt, font=sf,
                                      fill=fill, anchor=anchor,
                                      stroke_width=sw, stroke_fill=stroke_fill)
-            if len(_TEXT_SPRITE) > 512: _TEXT_SPRITE.clear()
-            cached = _TEXT_SPRITE[key] = (spr, bbox[0] - 1, bbox[1] - 1)
+            cached = (spr, bbox[0] - 1, bbox[1] - 1)
+            _TEXT_SPRITE.put(key, cached, _img_bytes(spr))
         spr, ox, oy = cached
-        self.img.alpha_composite(spr, (int(xy[0] * S + ox), int(xy[1] * S + oy)))
+        self.img.alpha_composite(spr, (int((xy[0] - self.ox) * S + ox),
+                                       int((xy[1] - self.oy) * S + oy)))
     def __getattr__(self, name):
         fn = getattr(self.d, name)
         def wrap(*args, **kw):
@@ -430,9 +541,8 @@ class ScaledDraw:
         self.__dict__[name] = wrap
         return wrap
 
-def make_draw(img):
-    # S=1: ImageDraw langsung, tanpa overhead transformasi koordinat per panggilan.
-    return ImageDraw.Draw(img, "RGBA") if S == 1 else ScaledDraw(img)
+def make_draw(img, ox=0, oy=0):
+    return ScaledDraw(img, ox, oy)
 
 _TEXT_W = {}
 _BANNER_TXT = {}
@@ -440,7 +550,7 @@ def text_w(d, txt, font):
     key = (txt, id(font))
     w = _TEXT_W.get(key)
     if w is None:
-        if len(_TEXT_W) > 512: _TEXT_W.clear()
+        if len(_TEXT_W) > 4096: _TEXT_W.clear()
         w = _TEXT_W[key] = d.textlength(txt, font=font)
     return w
 
@@ -479,9 +589,9 @@ def sprites():
         PUFF = puff_sprite()
     return GLOW_WARM, GLOW_PINK, PUFF
 
-_SPRITE_CACHE = {}
+_SPRITE_CACHE = ByteLRU(SPRITE_BUDGET)
 def paste_center(img, spr, x, y, scale=1.0, alpha=1.0):
-    # varian sprite di-cache (skala/alpha dikuantisasi) agar ringan 30 fps
+    # varian sprite di-cache LRU berbatas byte (skala/alpha dikuantisasi)
     key = (id(spr), round(scale * S * 8), round(alpha * 8))
     var = _SPRITE_CACHE.get(key)
     if var is None:
@@ -492,9 +602,40 @@ def paste_center(img, spr, x, y, scale=1.0, alpha=1.0):
         if key[2] < 8:
             var = var.copy()
             var.putalpha(var.getchannel("A").point(lambda a: int(a * key[2] / 8)))
-        if len(_SPRITE_CACHE) > 512: _SPRITE_CACHE.clear()  # RAM longgar
-        _SPRITE_CACHE[key] = var
-    img.alpha_composite(var, (int(x * S - var.width / 2), int(y * S - var.height / 2)))
+        _SPRITE_CACHE.put(key, var, _img_bytes(var))
+    # paste+mask 3x lebih cepat dari alpha_composite dan hasilnya sama
+    # di atas latar opak (frame utama selalu opak).
+    img.paste(var, (int(x * S - var.width / 2), int(y * S - var.height / 2)), var)
+
+_HEART = _BAKSO_BALL = None
+def heart_sprite():
+    global _HEART
+    if _HEART is None:
+        s = Image.new("RGBA", (64, 64), (0, 0, 0, 0)); d = ImageDraw.Draw(s)
+        d.ellipse([6, 10, 32, 36], fill=(245, 84, 128, 235))
+        d.ellipse([32, 10, 58, 36], fill=(245, 84, 128, 235))
+        d.polygon([(8, 30), (56, 30), (32, 60)], fill=(232, 62, 110, 235))
+        _HEART = s
+    return _HEART
+def bakso_ball_sprite():
+    global _BAKSO_BALL
+    if _BAKSO_BALL is None:
+        s = Image.new("RGBA", (64, 64), (0, 0, 0, 0)); d = ImageDraw.Draw(s)
+        d.ellipse([4, 4, 60, 60], fill=(165, 115, 75, 255))
+        d.ellipse([16, 12, 38, 30], fill=(205, 160, 112, 255))
+        d.ellipse([36, 36, 52, 52], fill=(140, 96, 62, 255))
+        _BAKSO_BALL = s
+    return _BAKSO_BALL
+def prewarm_sprites():
+    """Isi cache varian glow/puff yang memang dipakai, sekali di awal,
+    supaya frame live pertama tidak membayar resize/alpha."""
+    glow, pink, puff = sprites()
+    dummy = Image.new("RGBA", (8, 8))
+    for spr, scales in ((glow, (0.45, 1.0, 2.3, 2.6)), (pink, (0.45,)),
+                        (puff, (0.32, 0.6, 0.9, 1.2, 1.6))):
+        for sc in scales:
+            for al in (0.25, 0.5, 0.75, 0.9, 1.0):
+                paste_center(dummy, spr, 0, 0, sc, al)
 
 # kursi pelanggan: (x, y_lantai, skala, hadap)  hadap 1=kanan -1=kiri
 _rng = random.Random(23)
@@ -531,6 +672,96 @@ class Scene:
                         random.choice(SHIRTS), random.uniform(0, 6.28)) for _ in range(10)]
         self.bg = None
         self.seed = random.randint(0, 999)
+        # Siklus frame layer animasi (latar+bintang+lampu tali+gerobak+
+        # penjual+panci+uap) di-cache di RAM: frame berikutnya dalam
+        # siklus yang sama tinggal disalin, tidak digambar ulang.
+        # Panjang siklus dari budget RAM, maks 60 detik (900 frame).
+        frame_bytes = OUT_W * OUT_H * 4  # layer RGBA
+        self._layer_cycle = max(60, min(FPS * 60, LAYER_BUDGET // frame_bytes))
+        self._layer_cache = {}
+        self._layer_bytes = 0
+        self._layer_disabled_until = 0
+        self._mem_check_at = 0
+        print(f"cache RAM: budget {CACHE_BUDGET // 1048576}MB "
+              f"(layer {LAYER_BUDGET // 1048576}MB siklus {self._layer_cycle} frame/"
+              f"{self._layer_cycle / FPS:.0f}dtk, sprite {SPRITE_BUDGET // 1048576}MB, "
+              f"teks {TEXT_BUDGET // 1048576}MB, TTS {TTS_BUDGET // 1048576}MB) "
+              "target total <=70% kuota", flush=True)
+
+    def cache_mb(self):
+        return (self._layer_bytes + _SPRITE_CACHE.bytes + _TEXT_SPRITE.bytes
+                + _TTS_CACHE.bytes) // 1048576
+
+    def _memory_guard(self, t):
+        """Anti-OOM: pemakaian container melewati 78% kuota -> buang
+        separuh cache layer + sprite/teks; melewati 86% -> buang semua
+        cache layer dan matikan siklus 60 detik."""
+        if t < self._mem_check_at:
+            return
+        self._mem_check_at = t + 5
+        quota, current = _cgroup_mem()
+        if not quota:
+            return
+        frac = current / quota
+        if frac > 0.86 and self._layer_cache:
+            print(f"cache RAM: pemakaian {frac:.0%} kuota, cache layer dibuang "
+                  "dan siklus dimatikan 60 detik (anti-OOM)", flush=True)
+            self._layer_cache.clear(); self._layer_bytes = 0
+            self._layer_disabled_until = t + 60
+            _SPRITE_CACHE.clear(); _TEXT_SPRITE.clear()
+        elif frac > 0.78 and len(self._layer_cache) > 60:
+            for k in sorted(self._layer_cache)[:len(self._layer_cache) // 2]:
+                self._layer_bytes -= _img_bytes(self._layer_cache.pop(k))
+            _SPRITE_CACHE.clear(); _TEXT_SPRITE.clear()
+            print(f"cache RAM: pemakaian {frac:.0%} kuota, cache dipangkas "
+                  f"jadi {self.cache_mb()}MB (anti-OOM)", flush=True)
+
+    def _layer_frame(self, t):
+        """Frame layer animasi dari cache siklus (salinan siap ditimpa
+        pelanggan/efek), atau render + simpan bila belum ada."""
+        idx = int(t * FPS) % self._layer_cycle
+        if t >= self._layer_disabled_until:
+            hit = self._layer_cache.get(idx)
+            if hit is not None:
+                return hit.copy()
+        img = self.background().copy()
+        d = make_draw(img)
+        for x, y in TWINKLES:
+            a = int(120 + 110 * math.sin(t * 3 + x))
+            d.line([(x - 7, y), (x + 7, y)], fill=(255, 250, 220, a), width=2)
+            d.line([(x, y - 7), (x, y + 7)], fill=(255, 250, 220, a), width=2)
+        for pts, bulbs in STRING_LIGHTS:
+            d.line(pts, fill=(30, 30, 44), width=3)
+            for i, (x, y) in enumerate(bulbs):
+                col = SHIRTS[i % len(SHIRTS)]
+                d.line([(x, y), (x, y + 12)], fill=(30, 30, 44), width=3)
+                d.ellipse([x - 9, y + 10, x + 9, y + 30], fill=col)
+                d.ellipse([x - 4, y + 14, x + 2, y + 21], fill=(255, 255, 255, 170))
+        self.stall(img, d, t, neutral=True)
+        if t >= self._layer_disabled_until:
+            size = _img_bytes(img)
+            if self._layer_bytes + size <= LAYER_BUDGET:
+                self._layer_cache[idx] = img
+                self._layer_bytes += size
+                return img.copy()
+        return img
+
+    def _active_overlay(self, img, d, t):
+        """Lampu menyala + uap besar di atas layer netral yang di-cache."""
+        glow, _, puff = sprites()
+        if t < self.lamp_until:
+            for i, x in enumerate((128, 288, 448, 600)):
+                sway = 10 * math.sin(t * 1.7 + i * 1.3)
+                paste_center(img, glow, x + sway, 596, 1.0, .9)
+                d.ellipse([x + sway - 13, 588, x + sway + 13, 614],
+                          fill=(255, 226, 150))
+        if t < self.steam_until:
+            px, py = 428, 706
+            for i in range(4):
+                ph = (t * 0.42 + i / 4) % 1
+                x = px + 58 * math.sin(i * 2.4) + 26 * math.sin(ph * 8 + i)
+                paste_center(img, puff, x, py - 46 - ph * 215,
+                             .6 + ph * 1.0, .55 * (1 - ph))
 
     # ---------- latar statis ----------
     def background(self):
@@ -696,15 +927,28 @@ class Scene:
             on = (int(t * 2.4) + i) % 2 == 0
             d.ellipse([x - 7, y - 7, x + 7, y + 7],
                       fill=(255, 224, 140) if on else (170, 110, 70))
-        # skor pil kiri/kanan
-        self.pill(d, 48, 300, f"Terlayani {self.served}", (46, 160, 90))
-        txt = f"Antre {len(self.customers)}"
-        tw = text_w(d, txt, F_SMALL)
-        self.pill(d, 640 - 30 - tw, 300, txt, (210, 120, 40))
-        mid = f"Lv{self.level}  Rp{self.money // 1000}rb"
-        mw = text_w(d, mid, F_SMALL)
-        self.pill(d, 360 - (mw + 30) / 2, 300, mid, (255, 210, 70))
-        self.leaderboard_draw(d, t)
+        # Pil skor + leaderboard di-cache jadi sprite: hanya dirender
+        # ulang bila angkanya benar-benar berubah.
+        if self._lb_dirty or t - self._lb_at >= 1:
+            self._lb_top = sorted(self.leaderboard.items(),
+                                  key=lambda kv: -kv[1])[:3]
+            self._lb_dirty = False; self._lb_at = t
+        key = ("sign", self.served, len(self.customers), self.level,
+               self.money // 1000, tuple(self._lb_top))
+        spr = _SPRITE_CACHE.get(key)
+        if spr is None:
+            spr = Image.new("RGBA", (int(620 * S), int(218 * S)), (0, 0, 0, 0))
+            sd = make_draw(spr, ox=40, oy=292)
+            self.pill(sd, 48, 300, f"Terlayani {self.served}", (46, 160, 90))
+            txt = f"Antre {len(self.customers)}"
+            tw = text_w(sd, txt, F_SMALL)
+            self.pill(sd, 640 - 30 - tw, 300, txt, (210, 120, 40))
+            mid = f"Lv{self.level}  Rp{self.money // 1000}rb"
+            mw = text_w(sd, mid, F_SMALL)
+            self.pill(sd, 360 - (mw + 30) / 2, 300, mid, (255, 210, 70))
+            self.leaderboard_draw(sd, t)
+            _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
+        img.paste(spr, (int(40 * S), int(292 * S)), spr)
 
     def leaderboard_draw(self, d, t=0):
         # Top-3 dihitung ulang maks 1x/detik, bukan tiap frame.
@@ -782,9 +1026,11 @@ class Scene:
         for i, (nm, pr) in enumerate([("Urat", "15k"), ("Mie", "8k"), ("EsTeh", "5k")]):
             d.text((516, 646 + i * 32), nm, font=F_MENU, fill=(235, 240, 245), anchor="lm")
             d.text((626, 646 + i * 32), pr, font=F_MENU, fill=(255, 214, 120), anchor="rm")
-    def stall(self, img, d, t):
+    def stall(self, img, d, t, neutral=False):
         glow, _, puff = sprites()
-        lamp_on = t < self.lamp_until
+        # neutral=True untuk frame layer yang di-cache: lampu mati + uap
+        # normal; keadaan aktif ditambah overlay murah di draw().
+        lamp_on = (t < self.lamp_until) and not neutral
         # lampu gantung
         for i, x in enumerate((128, 288, 448, 600)):
             sway = 10 * math.sin(t * 1.7 + i * 1.3)
@@ -815,7 +1061,7 @@ class Scene:
             gy = py - 22 + (i * 17) % 22
             d.ellipse([gx - 5, gy - 3, gx + 5, gy + 3], fill=(92, 190, 92))
         # uap animasi
-        steam = 1.0 if t < self.steam_until else 0.45
+        steam = 0.45 if neutral else (1.0 if t < self.steam_until else 0.45)
         for i in range(4):
             ph = (t * 0.42 + i / 4) % 1
             x = px + 58 * math.sin(i * 2.4) + 26 * math.sin(ph * 8 + i)
@@ -940,9 +1186,55 @@ class Scene:
         if leave > 0:
             x = lerp(sx, start_x, leave)
         walking = walk < 1 or leave > 0
-        step = math.sin(t * 11 + c["phase"]) if walking else 0
-        bob = abs(math.sin(t * 11 + c["phase"])) * 7 if walking else 2.5 * math.sin(t * 2.4 + c["phase"])
-        ground = sy
+        # Pose dikuantisasi 8 langkah: sprite badan semua varian
+        # (kursi/baju/kulit/rambut/gaya/menu/pose) di-cache di RAM,
+        # frame berikutnya tinggal menempel sprite.
+        if walking:
+            pose_q = int(((t * 11 + c["phase"]) % 6.2832) / 6.2832 * 8) % 8
+            ang = pose_q / 8 * 6.2832
+            step = math.sin(ang); bob = abs(math.sin(ang)) * 7; lift = 0
+        else:
+            pose_q = int(((t * 2.4 + c["phase"]) % 6.2832) / 6.2832 * 8) % 8
+            ang = pose_q / 8 * 6.2832
+            step = 0; bob = 2.5 * math.sin(ang)
+            lift = 6 * s * max(0, math.sin(ang * 2.6 / 2.4))
+        menu = c.get("menu")
+        key = ("cust", round(s, 2), c["shirt"], c["skin"], c["hair"], c["style"],
+               walking, pose_q, menu[2] if menu else "", menu[0] if menu else "",
+               bool(c["bowl"] or age > 2.6))
+        spr = _SPRITE_CACHE.get(key)
+        if spr is None:
+            spr = Image.new("RGBA", (int(220 * S), int(350 * S)), (0, 0, 0, 0))
+            self._customer_body(spr, make_draw(spr), c, 110, 110, 330, s,
+                                walking, step, bob, lift, age)
+            _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
+        img.paste(spr, (int((x - 110) * S), int((sy - 330) * S)), spr)
+        if not walking and (c["bowl"] or age > 2.6):
+            _, _, puff = sprites()
+            top = sy - 74 * s - bob - 96 * s
+            ph = (t * .7 + c["phase"]) % 1
+            paste_center(img, puff, x + 6 * s + 10 * math.sin(ph * 7),
+                         top + 52 * s - ph * 46 * s, .32 + ph * .3, (1 - ph) * .7)
+        # label nama: sprite di-cache per nama+warna baju
+        label = c["name"][:12]
+        lkey = ("label", label, c["shirt"])
+        lspr = _TEXT_SPRITE.get(lkey)
+        if lspr is None:
+            tw = text_w(d, label, F_TINY)
+            lspr = Image.new("RGBA", (int((tw + 26) * S), int(36 * S)), (0, 0, 0, 0))
+            ld = make_draw(lspr)
+            ld.rounded_rectangle([1, 1, tw + 25, 35], 16,
+                                 fill=(14, 16, 32, 200), outline=c["shirt"], width=2)
+            ld.text(((tw + 26) / 2, 18), label, font=F_TINY,
+                    fill=(255, 255, 255), anchor="mm")
+            _TEXT_SPRITE.put(lkey, lspr, _img_bytes(lspr))
+        lx = max(76, min(612, x))
+        ly = sy - 74 * s - bob - 96 * s - 40 * s - 78 * s
+        img.paste(lspr, (int(lx * S - lspr.width / 2),
+                         int(ly * S - lspr.height / 2)), lspr)
+        return age > 10.6
+
+    def _customer_body(self, img, d, c, x, sx, ground, s, walking, step, bob, lift, age):
         hip = ground - 74 * s - bob
         # bayangan + bangku
         d.ellipse([x - 52 * s, ground - 8, x + 52 * s, ground + 14], fill=(0, 0, 0, 90))
@@ -978,7 +1270,6 @@ class Scene:
         else:
             d.line([(x - 38 * s, top + 18 * s), (x - 30 * s, top + 74 * s)],
                    fill=c["skin"], width=int(15 * s))
-            lift = 6 * s * max(0, math.sin(t * 2.6 + c["phase"]))  # menyuap
             d.line([(x + 38 * s, top + 18 * s), (x + 34 * s, top + 66 * s - lift)],
                    fill=c["skin"], width=int(15 * s))
         # kepala
@@ -1004,20 +1295,6 @@ class Scene:
         # mangkok di depan saat duduk
         if not walking and (c["bowl"] or age > 2.6):
             self.menu_item(d, x + 6 * s, top + 88 * s, .82 * s, c.get("menu"))
-            _, _, puff = sprites()
-            for i in range(1):
-                ph = (t * .7 + i * .5 + c["phase"]) % 1
-                paste_center(img, puff, x + 6 * s + 10 * math.sin(ph * 7 + i),
-                             top + 52 * s - ph * 46 * s, .32 + ph * .3, (1 - ph) * .7)
-        # label nama
-        label = c["name"][:12]
-        tw = text_w(d, label, F_TINY)
-        ly = hy - 78 * s
-        x = max(76, min(612, x))
-        d.rounded_rectangle([x - tw / 2 - 12, ly - 17, x + tw / 2 + 12, ly + 17], 16,
-                            fill=(14, 16, 32, 200), outline=c["shirt"], width=2)
-        d.text((x, ly), label, font=F_TINY, fill=(255, 255, 255), anchor="mm")
-        return age > 10.6
 
     def effects(self, img, d, t):
         glow, pink, _ = sprites()
@@ -1026,13 +1303,10 @@ class Scene:
                 ph = (t * .45 + off) % 1
                 hx = x + 26 * math.sin(ph * 9 + off * 20)
                 hy = 900 - ph * 620
-                a = int(235 * math.sin(math.pi * ph))
                 paste_center(img, pink, hx, hy, .45, .5 * math.sin(math.pi * ph))
                 s = r * (0.7 + .3 * math.sin(t * 6 + off * 30))
-                d.ellipse([hx - s, hy - s * .8, hx - s * .05, hy + s * .25], fill=(245, 84, 128, a))
-                d.ellipse([hx + s * .05, hy - s * .8, hx + s, hy + s * .25], fill=(245, 84, 128, a))
-                d.polygon([(hx - s * .92, hy), (hx + s * .92, hy), (hx, hy + s * 1.25)],
-                          fill=(232, 62, 110, a))
+                paste_center(img, heart_sprite(), hx, hy, s / 26,
+                             math.sin(math.pi * ph))
         if t < self.lamp_until:  # confetti saat SUBSCRIBE
             for (x, off, col, rot) in self.confetti:
                 ph = (t * .32 + off) % 1
@@ -1052,51 +1326,44 @@ class Scene:
         if t < self.rain_until:  # hujan bakso SUPER CHAT
             for (x, y0, r, spd) in self.rain:
                 y = (y0 + t * spd) % (H + 90) - 45
-                d.ellipse([x - r, y - r, x + r, y + r], fill=(165, 115, 75))
-                d.ellipse([x - r * .4, y - r * .55, x + r * .25, y - r * .1],
-                          fill=(205, 160, 112))
-                d.ellipse([x + r * .1, y + r * .15, x + r * .45, y + r * .5],
-                          fill=(140, 96, 62))
+                paste_center(img, bakso_ball_sprite(), x, y, r / 30)
 
-    def banner_draw(self, d, t):
+    def banner_draw(self, img, d, t):
         if t >= self.banner_until or not self.banner:
             return
         slide = ease((t - self.banner_at) / .35)
-        y = lerp(H + 40, 972, slide)
-        colors = {"comment": (66, 135, 245), "like": (245, 84, 128),
-                  "subscribe": (245, 176, 65), "superchat": (168, 102, 230),
-                  "share": (64, 201, 201), "welcome": (72, 199, 116), "order": (255, 150, 60), "level": (255, 210, 70)}
-        col = colors.get(self.banner_kind, (66, 135, 245))
-        d.rounded_rectangle([48, y - 34, 640, y + 34], 22, fill=(14, 16, 34, 228),
-                            outline=col, width=4)
-        d.ellipse([64, y - 19, 102, y + 19], fill=col)
-        d.text((83, y), "!", font=F_MED, fill=(255, 255, 255), anchor="mm")
-        txt = _BANNER_TXT.get(self.banner)
-        if txt is None:
-            txt = self.banner
-            while text_w(d, txt, F_SMALL) > 500 and len(txt) > 4:
-                txt = txt[:-2]
-            if len(_BANNER_TXT) > 64: _BANNER_TXT.clear()
-            _BANNER_TXT[self.banner] = txt
-        d.text((116, y), txt, font=F_SMALL, fill=(255, 244, 214), anchor="lm")
+        dy = lerp(H + 40, 972, slide) - 972
+        key = ("banner", self.banner_kind, self.banner)
+        spr = _SPRITE_CACHE.get(key)
+        if spr is None:
+            colors = {"comment": (66, 135, 245), "like": (245, 84, 128),
+                      "subscribe": (245, 176, 65), "superchat": (168, 102, 230),
+                      "share": (64, 201, 201), "welcome": (72, 199, 116), "order": (255, 150, 60), "level": (255, 210, 70)}
+            col = colors.get(self.banner_kind, (66, 135, 245))
+            spr = Image.new("RGBA", (int(610 * S), int(84 * S)), (0, 0, 0, 0))
+            bd = make_draw(spr, ox=40, oy=930)
+            bd.rounded_rectangle([48, 938, 640, 1006], 22, fill=(14, 16, 34, 228),
+                                 outline=col, width=4)
+            bd.ellipse([64, 953, 102, 991], fill=col)
+            bd.text((83, 972), "!", font=F_MED, fill=(255, 255, 255), anchor="mm")
+            txt = _BANNER_TXT.get(self.banner)
+            if txt is None:
+                txt = self.banner
+                while text_w(bd, txt, F_SMALL) > 500 and len(txt) > 4:
+                    txt = txt[:-2]
+                if len(_BANNER_TXT) > 256: _BANNER_TXT.clear()
+                _BANNER_TXT[self.banner] = txt
+            bd.text((116, 972), txt, font=F_SMALL, fill=(255, 244, 214), anchor="lm")
+            _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
+        img.paste(spr, (int(40 * S), int((930 + dy) * S)), spr)
 
     def draw(self, t):
-        img = self.background().copy()
+        self._memory_guard(t)
+        # Layer animasi dari cache siklus RAM (latar/bintang/lampu tali/
+        # gerobak/penjual/panci/uap): tinggal salin + overlay aktif.
+        img = self._layer_frame(t)
         d = make_draw(img)
-        # bintang berkelip
-        for x, y in TWINKLES:
-            a = int(120 + 110 * math.sin(t * 3 + x))
-            d.line([(x - 7, y), (x + 7, y)], fill=(255, 250, 220, a), width=2)
-            d.line([(x, y - 7), (x, y + 7)], fill=(255, 250, 220, a), width=2)
-        # lampu tali melengkung di atas warung
-        for pts, bulbs in STRING_LIGHTS:
-            d.line(pts, fill=(30, 30, 44), width=3)
-            for i, (x, y) in enumerate(bulbs):
-                col = SHIRTS[i % len(SHIRTS)]
-                d.line([(x, y), (x, y + 12)], fill=(30, 30, 44), width=3)
-                d.ellipse([x - 9, y + 10, x + 9, y + 30], fill=col)
-                d.ellipse([x - 4, y + 14, x + 2, y + 21], fill=(255, 255, 255, 170))
-        self.stall(img, d, t)
+        self._active_overlay(img, d, t)
         # pelanggan (yang di belakang dulu)
         alive = []
         for c in sorted(self.customers, key=lambda c: SEATS[c["seat"]][1]):
@@ -1129,12 +1396,18 @@ class Scene:
         self.effects(img, d, t)
         self.sign(img, d, t)
         self._rotate_banner(t)
-        self.banner_draw(d, t)
-        # petunjuk bawah bila banner tidak tampil
+        self.banner_draw(img, d, t)
+        # petunjuk bawah bila banner tidak tampil: sprite statis di-cache
         if t >= self.banner_until:
-            d.rounded_rectangle([90, 946, 630, 1002], 24, fill=(14, 16, 34, 190))
-            d.text((360, 974), "Ketik BAKSO • LIKE • SHARE", font=F_SMALL,
-                   fill=(255, 238, 200), anchor="mm")
+            spr = _SPRITE_CACHE.get("hint")
+            if spr is None:
+                spr = Image.new("RGBA", (int(540 * S), int(56 * S)), (0, 0, 0, 0))
+                hd = make_draw(spr, ox=90, oy=946)
+                hd.rounded_rectangle([90, 946, 630, 1002], 24, fill=(14, 16, 34, 190))
+                hd.text((360, 974), "Ketik BAKSO \u2022 LIKE \u2022 SHARE", font=F_SMALL,
+                        fill=(255, 238, 200), anchor="mm")
+                _SPRITE_CACHE.put("hint", spr, _img_bytes(spr))
+            img.paste(spr, (int(90 * S), int(946 * S)), spr)
         return img.convert("RGB")
 
 # ---------- ffmpeg ----------
@@ -1488,7 +1761,8 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             print(f"anti-buffering: frame={stats['frame']} fps={stats['fps']:.0f} "
                   f"bitrate={stats['bitrate_kbps']:.0f}kbps speed={spd}x "
                   f"pacer_sent={pacer.sent if pacer else '-'} "
-                  f"duplikat={pacer.duplicated if pacer else '-'} restart={restart_count}",
+                  f"duplikat={pacer.duplicated if pacer else '-'} restart={restart_count} "
+                  f"cache_ram={scene.cache_mb()}MB/{CACHE_BUDGET // 1048576}MB",
                   flush=True)
     def _ffmpeg_progress():
         # -progress pipe:1 -> blok key=value diakhiri progress=continue/end,
@@ -1618,6 +1892,7 @@ def main():
         cleanup_orphans()
         for fn in (file_watcher, http_server, yt_chat):
             threading.Thread(target=fn, daemon=True).start()
+    prewarm_sprites()
     scene, start, fired = Scene(), time.time(), set()
     if not live:
         _run_session(False, scene, start, fired, 0)

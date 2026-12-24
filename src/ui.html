@@ -244,28 +244,27 @@ function setLive(on){
   el.textContent=on?'● langsung':'● terputus';
   el.className=on?'live-on':'live-off';
 }
-// Polling real-time tiap 2 detik: hanya memperbarui angka/peringatan/log
-// di tempat, tanpa reload dan tanpa menyentuh form atau posisi scroll.
-let pollTimer=null,lastWarn='',lastUpd='';
+// Refresh data real-time: polling tiap 500 ms, server menjawab dari
+// cache sampler (<100 ms, biasanya <5 ms) jadi CPU tidak terbebani.
+// Request paralel, tidak pernah tumpuk (in-flight guard), berhenti
+// saat tab tersembunyi, log dibatasi 1 detik.
+const POLL_MS=500;
+let pollTimer=null,lastWarn='',lastUpd='',pollBusy=false,pollTick=0;
 async function poll(){
-  // Versi dicek terus, juga saat panel restart / layar login: begitu
-  // panel baru menjawab dengan versi beda, UI diperbarui di tempat.
-  await checkPanelVersion();
-  if($('app').style.display==='none')return;
+  if(pollBusy||document.hidden)return;
+  pollBusy=true;pollTick++;
   try{
-    const s=await apiJ('GET','/api/status');
+    if($('app').style.display==='none'){await checkPanelVersion();return}
+    const jobs=[apiJ('GET','/api/status'),apiJ('GET','/api/update').catch(()=>null)];
+    if(cur==='beranda')jobs.push(apiJ('GET','/api/warnings').catch(()=>({items:[]})));
+    const [s,u,w]=await Promise.all(jobs);
     notePanelVersion(s.version);
     setLive(true);
     $('host').textContent=s.host;
-    if(cur==='beranda')fillStatus(s);
-    const u=await apiJ('GET','/api/update').catch(()=>null);
+    if(cur==='beranda'){fillStatus(s);fillBanners(w||{items:[]},u)}
     setUpdBadge(u);
-    if(cur==='beranda'){
-      const w=await apiJ('GET','/api/warnings').catch(()=>({items:[]}));
-      fillBanners(w,u);
-    }
     if(cur==='pasang')pollPasang();
-    if(cur==='log'){
+    if(cur==='log'&&pollTick%2===0){
       const j=await apiJ('GET','/api/logs');
       const pre=$('logpre');
       if(pre&&pre.textContent!==(j.log||'(kosong)')){
@@ -274,9 +273,14 @@ async function poll(){
         if(stick)pre.scrollTop=pre.scrollHeight;
       }
     }
-  }catch(e){ if(e.message!=='belum login')setLive(false); }
+  }catch(e){
+    if(e.message!=='belum login'){setLive(false);checkPanelVersion()}
+  }finally{pollBusy=false}
 }
-function startPoll(){if(!pollTimer){poll();pollTimer=setInterval(poll,2000)}}
+function startPoll(){
+  if(!pollTimer){poll();pollTimer=setInterval(poll,POLL_MS)}
+}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()});
 function fillBanners(w,u){
   const box=$('banners');if(!box)return;
   const updHtml=u&&u.available?`<div class="card" style="border-color:#2f6fed"><b>⬆ Update panel v${esc(u.latest)} tersedia</b>
@@ -318,7 +322,7 @@ async function beranda(){
     +`<div class="card"><div class="muted" id="st-srvup-t">Uptime server</div><h2 id="st-srvup"></h2>
       <p class="muted" id="st-srvup-note"></p></div>`
     +`<div class="card"><div class="muted">Uptime panel</div><h2 id="st-up"></h2>
-      <p class="muted">Statistik diperbarui otomatis tiap 2 detik.</p></div>`
+      <p class="muted">Statistik diperbarui otomatis real-time (500 ms).</p></div>`
     +`</div><div class="card"><b>Cara pakai cepat</b><p class="muted">Pasang aplikasi dari menu Pasang Aplikasi. Buat situs di menu Situs Web (statis, PHP, atau proxy ke app lokal), lalu buka lewat alamat /s/nama-situs/ atau domain yang diarahkan ke server ini. Proses lama (bot, server game) jalankan dari menu Aplikasi supaya tetap jalan dan log-nya tercatat.</p></div>`;
   lastWarn='\u0000';
   fillStatus(s);
@@ -571,7 +575,7 @@ async function installLog(id,keep){rememberOpenLog('install',id);
       // WordPress baru selesai: render ulang jadi kartu ringkas, log tetap dibuka.
       if((id==='wordpress'||id==='bakso')&&!keep&&cur==='pasang'){await pasang();installLog(id,true)}
     }};
-  show();logTimer=setInterval(show,3000);
+  show();logTimer=setInterval(show,1000);
 }
 // ---- Situs ----
 async function situs(){
