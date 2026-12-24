@@ -36,7 +36,18 @@ UI bahasa Indonesia.
   (termasuk auto-start) panel menulis ulang `main.py` dari salinan tertanam
   di binary panel, jadi update panel langsung mengganti game lama tanpa
   Pasang ulang; `backsound.mp3`/`events.txt` tidak ditimpa. Start/Stop/Log
-  dan status live real-time dari kartunya. Komentar penonton jadi pelanggan,
+  dan status live real-time dari kartunya. **Mode brutal:** selama stream
+  key tersimpan, Warung Bakso tidak boleh menetap berhenti — supervisor
+  panel mengecek tiap detik dan menghidupkannya lagi otomatis (backoff
+  1–10 detik) apa pun sebab berhentinya: crash, dibunuh, Stop manual,
+  habis update/restart panel/sandbox, entri aplikasi terhapus, atau
+  auto-start dimatikan (dipaksa aktif lagi). **Update panel tidak
+  mematikan aplikasi yang jalan**: hanya binary panel yang diganti,
+  panel baru mengambil alih pemantauan proses lama lewat catatan pid,
+  dan game Warung Bakso versi baru ditulis ke disk tanpa memutus live
+  (berlaku mulai restart alami berikutnya). Naik bitrate adaptif tidak
+  pernah me-restart ffmpeg; bitrate lebih tinggi hanya dicatat untuk sesi
+  berikutnya. Komentar penonton jadi pelanggan,
   LIKE = kuah ngebul, SUBSCRIBE = lampu nyala, Super Chat = hujan bakso.
   Penonton bisa pesan menu lewat chat (bakso urat/mercon/beranak/telur,
   mie ayam, es teh, es jeruk, kerupuk) dengan skor uang, ada leaderboard
