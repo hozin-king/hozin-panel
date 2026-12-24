@@ -242,13 +242,13 @@ async function pasang(){
     </div>
     <div id="wpext" style="display:${ext?'block':'none'}">
       <div class="grid" style="margin-top:10px">
-        <input id="wpdbhost" placeholder="host database (dari Altare)" value="${ext?esc(wp.db_host):''}">
-        <input id="wpdbport" type="number" placeholder="port (3306)" value="${ext?wp.db_port:3306}">
-        <input id="wpdbname" placeholder="nama database" value="${ext?esc(wp.db):''}">
-        <input id="wpdbuser" placeholder="user database" value="${ext?esc(wp.user):''}">
+        <input id="wpdbhost" placeholder="host database (dari Altare)" value="${esc(wp.ext_host||'')}">
+        <input id="wpdbport" type="number" placeholder="port (3306)" value="${wp.ext_port||3306}">
+        <input id="wpdbname" placeholder="nama database" value="${esc(wp.ext_db||'')}">
+        <input id="wpdbuser" placeholder="user database" value="${esc(wp.ext_user||'')}">
         <input id="wpdbpass" type="password" autocomplete="new-password"
           placeholder="${wp.installed&&ext?'password (kosongkan bila tidak diganti)':'password database'}">
-        <label><input type="checkbox" id="wpdbssl" style="width:auto" ${(!wp.installed||wp.db_ssl)?'checked':''}>
+        <label><input type="checkbox" id="wpdbssl" style="width:auto" ${(!wp.installed||wp.ext_ssl)?'checked':''}>
           SSL/TLS wajib (MySQL Altare: ya)</label>
       </div>
       <textarea id="wpdbca" rows="3" style="margin-top:10px"

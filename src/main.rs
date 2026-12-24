@@ -95,11 +95,16 @@ struct UpdateInfo { checked: u64, latest: String, notes: String, url: String, ch
 #[derive(Clone)]
 struct Wp { site: String, db: String, user: String, pass: String,
             db_mode: String, db_host: String, db_port: u16,
-            db_ssl: bool, db_ssl_ca: bool } // db_mode: local|external
+            db_ssl: bool, db_ssl_ca: bool,
+            // konfigurasi eksternal terakhir, dipertahankan walau mode lokal
+            ext_host: String, ext_port: u16, ext_db: String, ext_user: String,
+            ext_pass: String, ext_ssl: bool } // db_mode: local|external
 impl Default for Wp {
     fn default() -> Self { Wp { site: String::new(), db: String::new(), user: String::new(),
         pass: String::new(), db_mode: "local".into(), db_host: "127.0.0.1".into(), db_port: 3306,
-        db_ssl: false, db_ssl_ca: false } }
+        db_ssl: false, db_ssl_ca: false,
+        ext_host: String::new(), ext_port: 3306, ext_db: String::new(), ext_user: String::new(),
+        ext_pass: String::new(), ext_ssl: true } }
 }
 impl Wp { fn external(&self) -> bool { self.db_mode == "external" } }
 #[derive(Clone, Default)]
@@ -858,19 +863,32 @@ fn wp_load(st: &Arc<State>) {
                       "db_port" => w.db_port = v.parse().unwrap_or(3306),
                       "db_ssl" => w.db_ssl = v == "1",
                       "db_ssl_ca" => w.db_ssl_ca = v == "1",
+                      "ext_host" => w.ext_host = v.into(),
+                      "ext_port" => w.ext_port = v.parse().unwrap_or(3306),
+                      "ext_db" => w.ext_db = v.into(),
+                      "ext_user" => w.ext_user = v.into(),
+                      "ext_pass" => w.ext_pass = v.into(),
+                      "ext_ssl" => w.ext_ssl = v == "1",
                       _ => {} }
         }
     }
     if w.db_host.is_empty() { w.db_host = "127.0.0.1".into(); }
     if w.db_port == 0 { w.db_port = 3306; }
     if w.db_ssl_ca && !wp_ca_path(st).exists() { w.db_ssl_ca = false; }
+    if w.ext_host.is_empty() && w.external() {
+        w.ext_host = w.db_host.clone(); w.ext_port = w.db_port;
+        w.ext_db = w.db.clone(); w.ext_user = w.user.clone();
+        w.ext_pass = w.pass.clone(); w.ext_ssl = w.db_ssl;
+    }
     *st.wp.lock().unwrap() = w;
 }
 fn wp_save(st: &Arc<State>) {
     let w = st.wp.lock().unwrap().clone();
-    let txt = format!("site={}\ndb={}\nuser={}\npass={}\ndb_mode={}\ndb_host={}\ndb_port={}\ndb_ssl={}\ndb_ssl_ca={}\n",
+    let txt = format!("site={}\ndb={}\nuser={}\npass={}\ndb_mode={}\ndb_host={}\ndb_port={}\ndb_ssl={}\ndb_ssl_ca={}\next_host={}\next_port={}\next_db={}\next_user={}\next_pass={}\next_ssl={}\n",
         w.site, w.db, w.user, w.pass, w.db_mode, w.db_host, w.db_port,
-        if w.db_ssl {1} else {0}, if w.db_ssl_ca {1} else {0});
+        if w.db_ssl {1} else {0}, if w.db_ssl_ca {1} else {0},
+        w.ext_host, w.ext_port, w.ext_db, w.ext_user, w.ext_pass,
+        if w.ext_ssl {1} else {0});
     let _ = fs::write(wp_conf_path(st), txt);
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(wp_conf_path(st), fs::Permissions::from_mode(0o600)); }
@@ -912,9 +930,9 @@ fn wp_choice_from_form(st: &Arc<State>, f: &HashMap<String, String>) -> Result<W
     if pass.is_empty() {
         // pasang ulang: pakai password tersimpan bila tujuannya sama persis
         let w = st.wp.lock().unwrap().clone();
-        if w.external() && w.db_host == host && w.db_port == port && w.db == db && w.user == user
-            && !w.pass.is_empty() {
-            pass = w.pass.clone();
+        if w.ext_host == host && w.ext_port == port && w.ext_db == db && w.ext_user == user
+            && !w.ext_pass.is_empty() {
+            pass = w.ext_pass.clone();
         } else {
             return Err("Password database eksternal wajib diisi".into());
         }
@@ -1268,9 +1286,17 @@ require_once ABSPATH . 'wp-settings.php';
         };
         st.save_sites();
         { let mut w = st.wp.lock().unwrap();
+          let (eh, ep, ed, eu, epw, es) = if external {
+              (db_host.clone(), db_port, db.clone(), user.clone(), pass.clone(), db_ssl)
+          } else {
+              (existing.ext_host.clone(), existing.ext_port, existing.ext_db.clone(),
+               existing.ext_user.clone(), existing.ext_pass.clone(), existing.ext_ssl)
+          };
           *w = Wp { site: name.clone(), db, user, pass,
                     db_mode: if external { "external".into() } else { "local".into() },
-                    db_host, db_port, db_ssl, db_ssl_ca }; }
+                    db_host, db_port, db_ssl, db_ssl_ca,
+                    ext_host: eh, ext_port: ep, ext_db: ed, ext_user: eu,
+                    ext_pass: epw, ext_ssl: es }; }
         wp_save(&st);
         // password acak lokal ditampilkan sekali; password eksternal milik
         // pengguna sendiri tidak pernah ditampilkan lagi setelah simpan
@@ -2382,11 +2408,12 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let show = { let mut s = st.wp_show_pass.lock().unwrap(); let v = *s; if v { *s = false; } v };
             // password eksternal tidak pernah ditampilkan; password acak lokal sekali saja
             let pass = if show && !w.external() { jesc(&w.pass) } else { String::new() };
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"site\":\"{}\",\"db\":\"{}\",\"user\":\"{}\",\"pass\":\"{}\",\"state\":\"{}\",\"db_mode\":\"{}\",\"db_host\":\"{}\",\"db_port\":{},\"db_ssl\":{},\"db_ssl_ca\":{},\"db_running\":{},\"mariadb_running\":{},\"php_running\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"site\":\"{}\",\"db\":\"{}\",\"user\":\"{}\",\"pass\":\"{}\",\"state\":\"{}\",\"db_mode\":\"{}\",\"db_host\":\"{}\",\"db_port\":{},\"db_ssl\":{},\"db_ssl_ca\":{},\"db_running\":{},\"mariadb_running\":{},\"php_running\":{},\"ext_host\":\"{}\",\"ext_port\":{},\"ext_db\":\"{}\",\"ext_user\":\"{}\",\"ext_ssl\":{}}}",
                 !w.site.is_empty(), jesc(&w.site), jesc(&w.db), jesc(&w.user), pass, state,
                 w.db_mode, jesc(&w.db_host), w.db_port, w.db_ssl, w.db_ssl_ca,
                 wp_db_running(st), mariadb_running(),
-                !w.site.is_empty() && proc_running(st, &format!("php:{}", w.site))));
+                !w.site.is_empty() && proc_running(st, &format!("php:{}", w.site)),
+                jesc(&w.ext_host), w.ext_port, jesc(&w.ext_db), jesc(&w.ext_user), w.ext_ssl));
         }
         ("POST", "/api/wordpress/test-db") => {
             // Tes saja, tidak menyimpan apa pun (password/CA tidak disimpan di sini).
