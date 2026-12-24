@@ -1327,6 +1327,13 @@ fn forwarded_host(req: &Req) -> Option<String> {
 /// panel hampir pasti di belakang terminator TLS (Altare/Cloudflare):
 /// anggap https supaya aset WordPress tidak jadi mixed-content http.
 fn forwarded_proto(req: &Req) -> String {
+    // Cloudflare di depan gateway Altare mengirim CF-Visitor berisi skema
+    // publik asli, walau X-Forwarded-Proto dari gateway bisa "http"
+    // (gateway->panel memang http). Skema publik https menang.
+    if let Some(v) = req.headers.get("cf-visitor") {
+        let v = v.to_lowercase().replace(' ', "");
+        if v.contains("\"scheme\":\"https\"") { return "https".into(); }
+    }
     if let Some(v) = req.headers.get("x-forwarded-proto") {
         let p = v.split(',').next().unwrap_or("").trim().to_lowercase();
         if p == "https" || p == "http" { return p; }
@@ -1344,7 +1351,28 @@ fn forwarded_proto(req: &Req) -> String {
         return "https".into();
     }
     if forwarded_host(req).is_some() { return "https".into(); }
+    // Domain publik Altare (mis. laswate.go.altare.global, tanpa port
+    // upstream) hanya melayani HTTPS di gateway; Host upstream langsung
+    // selalu membawa port panel (us-dal02...:27981) jadi tidak kena ini.
+    let host = req.headers.get("host").map(|h| h.to_lowercase()).unwrap_or_default();
+    let host_noport = host.strip_suffix(":443").unwrap_or(&host);
+    if host_noport.ends_with(".go.altare.global") && !host_noport.contains(':') {
+        return "https".into();
+    }
     "http".into()
+}
+/// Tulis ulang URL http://host-publik -> https://host-publik di badan
+/// teks (HTML/CSS/JS/JSON). Ini jaring pengaman terakhir mixed-content:
+/// walau wp-config/DB WordPress masih menyimpan alamat http (instalasi
+/// lama), CSS/JS/form yang sampai ke browser sudah https semua.
+fn rewrite_https_urls(body: &[u8], host: &str) -> Vec<u8> {
+    let text = String::from_utf8_lossy(body);
+    let plain = format!("http://{}", host);
+    let escaped = format!("http:\\/\\/{}", host);
+    if !text.contains(&plain) && !text.contains(&escaped) { return body.to_vec(); }
+    text.replace(&plain, &format!("https://{}", host))
+        .replace(&escaped, &format!("https:\\/\\/{}", host))
+        .into_bytes()
 }
 fn proxy(stream: &mut TcpStream, req: &Req, port: u16, rel_path: &str, prefix: &str) {
     let mut up = match TcpStream::connect(("127.0.0.1", port)) {
@@ -1360,11 +1388,17 @@ fn proxy(stream: &mut TcpStream, req: &Req, port: u16, rel_path: &str, prefix: &
         .or_else(|| req.headers.get("host").cloned())
         .unwrap_or_else(|| format!("127.0.0.1:{}", port));
     let proto = forwarded_proto(req);
-    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nX-Forwarded-Host: {}\r\nX-Forwarded-Proto: {}\r\n", req.method, path, orig_host, orig_host, proto);
+    let https = proto == "https";
+    let mut head = format!("{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nX-Forwarded-Host: {}\r\nX-Forwarded-Proto: {}\r\nX-Forwarded-Port: {}\r\nForwarded: host={};proto={}\r\n",
+        req.method, path, orig_host, orig_host, proto, if https { 443 } else { 80 }, orig_host, proto);
+    if https { head.push_str("X-Forwarded-Ssl: on\r\n"); }
     if !prefix.is_empty() { head.push_str(&format!("X-Panel-Prefix: {}\r\n", prefix)); }
     for (k, v) in &req.headers {
+        // accept-encoding dibuang: badan teks harus identity supaya bisa
+        // ditulis ulang http->https (gzip tidak bisa di-replace mentah).
         if k != "host" && k != "connection" && k != "x-forwarded-host" && k != "x-forwarded-proto"
-            && k != "forwarded" && k != "x-forwarded-ssl" && k != "x-forwarded-scheme" && k != "x-panel-prefix" {
+            && k != "x-forwarded-port" && k != "x-forwarded-ssl" && k != "accept-encoding"
+            && k != "forwarded" && k != "x-forwarded-scheme" && k != "x-panel-prefix" {
             head.push_str(&format!("{}: {}\r\n", k, v));
         }
     }
@@ -1372,16 +1406,209 @@ fn proxy(stream: &mut TcpStream, req: &Req, port: u16, rel_path: &str, prefix: &
     if up.write_all(head.as_bytes()).is_err() || up.write_all(&req.body).is_err() {
         respond(stream, 502, "text/plain", b"502 proxy gagal", ""); return;
     }
-    let mut buf = [0u8; 16384];
+    // Baca kepala respons dulu: Location/Set-Cookie diperbaiki, badan teks
+    // di-buffer untuk rewrite; sisanya (gambar/video/dll) tetap streaming.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 16384];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos + 4; }
+        if buf.len() > 65536 { break buf.len(); }
+        match up.read(&mut chunk) {
+            Ok(0) => break buf.len(),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => break buf.len(),
+        }
+    };
+    if head_end == 0 { return; }
+    let head_text = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head_text.lines();
+    let status_line = lines.next().unwrap_or("HTTP/1.1 502 Bad Gateway").to_string();
+    let status: u16 = status_line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(502);
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_lowercase(), v.trim().to_string()));
+        }
+    }
+    let get_h = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+    let ctype = get_h("content-type").unwrap_or_default().to_lowercase();
+    let textual = ctype.starts_with("text/") || ctype.contains("json")
+        || ctype.contains("javascript") || ctype.contains("xml");
+    let encoded = get_h("content-encoding").map(|v| !v.is_empty() && v != "identity").unwrap_or(false);
+    let clen: Option<usize> = get_h("content-length").and_then(|v| v.parse().ok());
+    let chunked = get_h("transfer-encoding").map(|v| v.to_lowercase().contains("chunked")).unwrap_or(false);
+    let no_body = req.method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status);
+    let buffer_body = https && textual && !encoded && !no_body
+        && clen.map(|n| n <= 16 * 1024 * 1024).unwrap_or(true);
+    // Kepala keluar: hop-by-hop dibuang, Location http->https, cookie Secure.
+    let mut out_head = format!("{}\r\n", status_line);
+    for (k, v) in &headers {
+        if ["connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade"].contains(&k.as_str()) { continue; }
+        if buffer_body && (k == "content-length" || k == "transfer-encoding") { continue; }
+        let mut val = v.clone();
+        if https && k == "location" {
+            val = val.replace(&format!("http://{}", orig_host), &format!("https://{}", orig_host));
+        }
+        if https && k == "set-cookie" && !val.to_lowercase().contains("secure") {
+            val.push_str("; Secure");
+        }
+        out_head.push_str(&format!("{}: {}\r\n", k, val));
+    }
+    let rest = buf[head_end..].to_vec();
+    if !buffer_body {
+        out_head.push_str("Connection: close\r\n\r\n");
+        if stream.write_all(out_head.as_bytes()).is_err() { return; }
+        if stream.write_all(&rest).is_err() { return; }
+        loop {
+            match up.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => { if stream.write_all(&chunk[..n]).is_err() { break; } }
+                Err(_) => break,
+            }
+        }
+        return;
+    }
+    // Badan teks: baca sampai habis (content-length / chunked / tutup).
+    let mut raw = rest;
     loop {
-        match up.read(&mut buf) {
+        let done = if let Some(n) = clen { raw.len() >= n }
+            else if chunked { raw.windows(5).any(|w| w == b"\r\n0\r\n") || raw.starts_with(b"0\r\n") }
+            else { false };
+        if done || raw.len() > 32 * 1024 * 1024 { break; }
+        match up.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => { if stream.write_all(&buf[..n]).is_err() { break; } }
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
             Err(_) => break,
         }
     }
+    let body: Vec<u8> = if chunked {
+        // Dekode chunked sederhana.
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let Some(eol) = raw[pos..].windows(2).position(|w| w == b"\r\n") else { break };
+            let size_s = String::from_utf8_lossy(&raw[pos..pos + eol]).into_owned();
+            let size = usize::from_str_radix(size_s.split(';').next().unwrap_or("").trim(), 16).unwrap_or(0);
+            pos += eol + 2;
+            if size == 0 { break; }
+            let take = size.min(raw.len().saturating_sub(pos));
+            out.extend_from_slice(&raw[pos..pos + take]);
+            pos += take + 2; // data + CRLF
+        }
+        out
+    } else if let Some(n) = clen {
+        raw[..n.min(raw.len())].to_vec()
+    } else { raw };
+    let body = rewrite_https_urls(&body, &orig_host);
+    out_head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()));
+    let _ = stream.write_all(out_head.as_bytes());
+    let _ = stream.write_all(&body);
+}
+
+// ---------- Paksa HTTPS WordPress (anti mixed-content) ----------
+// Blok ini disisipkan panel ke wp-config.php (instalasi baru maupun lama).
+// Tanpa ini WordPress di belakang gateway HTTPS Altare mengira skemanya
+// http: URL CSS/JS dan action form login jadi http://... lalu diblokir
+// browser sebagai mixed content (tampilan polos tanpa CSS).
+const WP_HTTPS_BEGIN: &str = "// BEGIN hozin-panel https";
+const WP_HTTPS_END: &str = "// END hozin-panel https";
+fn wp_https_block() -> &'static str {
+    r#"// BEGIN hozin-panel https (dikelola panel, jangan edit manual)
+$wp_fwd_proto = isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] )
+    ? strtolower( trim( explode( ',', $_SERVER['HTTP_X_FORWARDED_PROTO'] )[0] ) ) : '';
+if ( isset( $_SERVER['HTTP_CF_VISITOR'] )
+    && strpos( str_replace( ' ', '', strtolower( $_SERVER['HTTP_CF_VISITOR'] ) ), '"scheme":"https"' ) !== false ) {
+    $wp_fwd_proto = 'https';
+}
+$wp_fwd_host = isset( $_SERVER['HTTP_X_FORWARDED_HOST'] )
+    ? trim( explode( ',', $_SERVER['HTTP_X_FORWARDED_HOST'] )[0] ) : '';
+if ( $wp_fwd_host !== '' && ! preg_match( '/^[A-Za-z0-9.\-:\[\]]+$/', $wp_fwd_host ) ) { $wp_fwd_host = ''; }
+$wp_host = $wp_fwd_host !== '' ? $wp_fwd_host
+    : ( isset( $_SERVER['HTTP_HOST'] ) ? $_SERVER['HTTP_HOST'] : '' );
+if ( $wp_host !== '' && ! preg_match( '/^[A-Za-z0-9.\-:\[\]]+$/', $wp_host ) ) { $wp_host = ''; }
+$wp_is_https = $wp_fwd_proto === 'https'
+    || ( $wp_fwd_proto === '' && $wp_fwd_host !== '' )
+    || ( isset( $_SERVER['HTTP_X_FORWARDED_SSL'] ) && strtolower( $_SERVER['HTTP_X_FORWARDED_SSL'] ) === 'on' )
+    || (bool) preg_match( '/\.go\.altare\.global(?::443)?$/', $wp_host );
+if ( $wp_is_https ) {
+    $_SERVER['HTTPS'] = 'on';
+    $_SERVER['SERVER_PORT'] = 443;
+    if ( ! defined( 'FORCE_SSL_ADMIN' ) ) { define( 'FORCE_SSL_ADMIN', true ); }
+}
+if ( $wp_host !== '' && ! defined( 'WP_HOME' ) ) {
+    $wp_scheme = $wp_is_https ? 'https' : 'http';
+    $wp_prefix = isset( $_SERVER['HTTP_X_PANEL_PREFIX'] ) ? $_SERVER['HTTP_X_PANEL_PREFIX'] : '';
+    if ( ! preg_match( '#^/[A-Za-z0-9._\-/]*$#', $wp_prefix ) ) { $wp_prefix = ''; }
+    define( 'WP_HOME', $wp_scheme . '://' . $wp_host . $wp_prefix );
+    if ( ! defined( 'WP_SITEURL' ) ) { define( 'WP_SITEURL', WP_HOME ); }
+}
+// END hozin-panel https
+"#
+}
+/// Perbaiki wp-config.php yang sudah ada: ganti blok HTTPS lama panel
+/// (termasuk blok versi lama tanpa penanda) dengan blok terbaru, sisipkan
+/// sebelum wp-settings dimuat. Rahasia/DB di file tidak disentuh selain
+/// blok itu. Idempoten; true bila file berubah.
+fn repair_wp_config(folder: &Path) -> Result<bool, String> {
+    let path = folder.join("wp-config.php");
+    let old = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => return Ok(false), // bukan WordPress / belum ada config
+    };
+    let block = wp_https_block();
+    if old.contains(block) { return Ok(false); }
+    let mut text = old.clone();
+    // Buang blok berpenanda versi sebelumnya.
+    if let (Some(a), Some(b)) = (text.find(WP_HTTPS_BEGIN), text.find(WP_HTTPS_END)) {
+        if b > a {
+            let end = b + WP_HTTPS_END.len();
+            let end = if text[end..].starts_with('\n') { end + 1 } else { end };
+            text.replace_range(a..end, "");
+        }
+    }
+    // Buang blok lama tanpa penanda (template install <= v1.0.65): dari
+    // komentar pembukanya sampai sebelum ABSPATH/wp-settings.
+    if let Some(a) = text.find("// Di belakang HTTPS Altare") {
+        let tail = &text[a..];
+        let cut = tail.find("if ( ! defined( 'ABSPATH' ) )")
+            .or_else(|| tail.find("require_once ABSPATH"));
+        if let Some(c) = cut { text.replace_range(a..a + c, ""); }
+    }
+    // Sisipkan blok baru sebelum wp-settings dimuat.
+    let insert_at = text.find("if ( ! defined( 'ABSPATH' ) )")
+        .or_else(|| text.find("require_once ABSPATH"))
+        .or_else(|| text.find("require_once( ABSPATH"))
+        .unwrap_or(text.len());
+    text.insert_str(insert_at, block);
+    if text == old { return Ok(false); }
+    // Tulis atomik + cek sintaks PHP dulu; config rusak tidak boleh lolos.
+    let tmp = folder.join("wp-config.php.tmp-panel");
+    fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt;
+      let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)); }
+    if which("php") {
+        let ok = Command::new("php").arg("-l").arg(&tmp)
+            .stdout(Stdio::null()).stderr(Stdio::null())
+            .status().map(|s| s.success()).unwrap_or(false);
+        if !ok {
+            let _ = fs::remove_file(&tmp);
+            return Err("wp-config hasil perbaikan gagal cek sintaks PHP, config lama dipertahankan".into());
+        }
+    }
+    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt;
+      let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
+    Ok(true)
 }
 fn ensure_php(st: &Arc<State>, site: &Site) -> Result<(), String> {
+    // WordPress lama: paksa HTTPS di wp-config (anti CSS polos/mixed-content).
+    match repair_wp_config(Path::new(&site.folder)) {
+        Ok(true) => elog(st, &format!("wp-config situs '{}' diperbaiki: paksa HTTPS (anti mixed-content)", site.name)),
+        Ok(false) => {}
+        Err(e) => elog(st, &format!("PERINGATAN perbaikan wp-config situs '{}': {}", site.name, e)),
+    }
     let key = format!("php:{}", site.name);
     if proc_running(st, &key) { return Ok(()); }
     if !which("php") { return Err("PHP belum terpasang. Pasang dulu dari menu Pasang Aplikasi.".into()); }
@@ -2997,33 +3224,11 @@ define( 'NONCE_SALT', '{s8}' );
 $table_prefix = 'wp_';
 define( 'FS_METHOD', 'direct' );
 define( 'DISALLOW_FILE_EDIT', true );
-// Di belakang HTTPS Altare/reverse proxy: host & skema publik ada di
-// X-Forwarded-Host / X-Forwarded-Proto, BUKAN Host upstream panel
-// (mis. us-dal02...:27981). Tanpa ini URL aset jadi http://upstream
-// dan diblokir browser sebagai mixed content (halaman tanpa CSS).
-$wp_fwd_proto = isset( $_SERVER['HTTP_X_FORWARDED_PROTO'] )
-    ? strtolower( trim( explode( ',', $_SERVER['HTTP_X_FORWARDED_PROTO'] )[0] ) ) : '';
-$wp_fwd_host = isset( $_SERVER['HTTP_X_FORWARDED_HOST'] )
-    ? trim( explode( ',', $_SERVER['HTTP_X_FORWARDED_HOST'] )[0] ) : '';
-if ( $wp_fwd_host !== '' && ! preg_match( '/^[A-Za-z0-9.\-:\[\]]+$/', $wp_fwd_host ) ) {{ $wp_fwd_host = ''; }}
-if ( $wp_fwd_proto === 'https' || ( $wp_fwd_proto === '' && $wp_fwd_host !== '' ) ) {{
-    $_SERVER['HTTPS'] = 'on';
-    define( 'FORCE_SSL_ADMIN', true );
-}}
-// Alamat dinamis: jalan di domain sendiri maupun /s/nama-situs/ di alamat panel.
-$wp_host = $wp_fwd_host !== '' ? $wp_fwd_host
-    : ( isset( $_SERVER['HTTP_HOST'] ) ? $_SERVER['HTTP_HOST'] : '' );
-if ( $wp_host !== '' ) {{
-    $wp_scheme = ( isset( $_SERVER['HTTPS'] ) && $_SERVER['HTTPS'] === 'on' ) ? 'https' : 'http';
-    $wp_prefix = isset( $_SERVER['HTTP_X_PANEL_PREFIX'] ) ? $_SERVER['HTTP_X_PANEL_PREFIX'] : '';
-    define( 'WP_HOME', $wp_scheme . '://' . $wp_host . $wp_prefix );
-    define( 'WP_SITEURL', WP_HOME );
-}}
-if ( ! defined( 'ABSPATH' ) ) {{ define( 'ABSPATH', __DIR__ . '/' ); }}
+{https_block}if ( ! defined( 'ABSPATH' ) ) {{ define( 'ABSPATH', __DIR__ . '/' ); }}
 require_once ABSPATH . 'wp-settings.php';
 "#,
             db = php_sq(&db), user = php_sq(&user), pass = php_sq(&pass),
-            host_port = php_sq(&host_port), ssl_block = ssl_block,
+            host_port = php_sq(&host_port), ssl_block = ssl_block, https_block = wp_https_block(),
             s1 = salt(), s2 = salt(), s3 = salt(), s4 = salt(),
             s5 = salt(), s6 = salt(), s7 = salt(), s8 = salt());
         fs::write(folder.join("wp-config.php"), cfg).map_err(|e| e.to_string())?;
