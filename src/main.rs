@@ -1820,7 +1820,7 @@ fn public_handle(v: &str) -> String {
         .take(40).collect()
 }
 // ---------- Live web publik HLS (video + suara) ----------
-// Game menulis HLS fMP4 540x960 30fps veryfast maks 850k + AAC 48k
+// Game menulis HLS fMP4 540x960 30fps veryfast maks 550k + AAC 48k
 // ke apps/warung-bakso/web-live (segmen 2 detik, rolling). Panel
 // hanya menyajikan playlist/init/segmen dengan nama persis; tidak
 // ada stream key, kontrol, atau API di jalur publik ini. Penonton
@@ -1828,7 +1828,7 @@ fn public_handle(v: &str) -> String {
 // 300 KB/detik dihapus — pacing membuat segmen sampai lebih lambat
 // dari realtime saat uplink berbagi dengan RTMP, pemutar tertinggal
 // dan buffering tidak pernah pulih; perlindungan uplink sekarang
-// dari bitrate web yang jauh lebih kecil (850k vs 1500k).
+// dari bitrate web yang jauh lebih kecil (550k vs 1500k).
 const WEB_LIVE_MAX_VIEWERS: usize = 4;
 const WEB_LIVE_MAX_DOWNLOADS: usize = 8;
 fn web_live_viewer_id(req: &Req) -> String {
