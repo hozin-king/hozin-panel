@@ -972,39 +972,108 @@ fn auto_update_set(home: &Path, on: bool) {
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
 }
 fn sandbox_dir() -> PathBuf {
+    sandbox_dirs().into_iter().next().unwrap_or_else(|| PathBuf::from("/root/.sandbox"))
+}
+/// Semua lokasi `.sandbox` yang mungkin dipakai startup Altare.
+/// Startup command Altare adalah `./.sandbox/start.sh` (relatif), jadi
+/// berkas yang benar-benar dijalankan tergantung direktori kerja dan
+/// HOME proses startup — bisa /root, bisa /home/container. Dulu hook
+/// hanya ditulis ke `$HOME/.sandbox`; bila startup berjalan dari home
+/// lain, hook tidak pernah terbaca dan panel tidak auto-start.
+/// Sekarang hook ditulis ke semua kandidat yang masuk akal.
+fn sandbox_dirs() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    let mut push = |d: PathBuf| { if !v.contains(&d) { v.push(d); } };
     if let Ok(d) = std::env::var("PANEL_SANDBOX_DIR") {
-        if !d.trim().is_empty() { return PathBuf::from(d); }
+        if !d.trim().is_empty() { push(PathBuf::from(d)); }
     }
     if let Ok(h) = std::env::var("HOME") {
-        if !h.trim().is_empty() { return PathBuf::from(h).join(".sandbox"); }
+        if !h.trim().is_empty() { push(PathBuf::from(h).join(".sandbox")); }
     }
-    PathBuf::from("/root/.sandbox")
+    for base in ["/root", "/home/container"] {
+        if Path::new(base).is_dir() { push(Path::new(base).join(".sandbox")); }
+    }
+    // Direktori kerja proses panel hanya bila .sandbox sudah ada di sana
+    // atau cwd adalah home yang dikenal (hindari mengotori folder lain).
+    if let Ok(cwd) = std::env::current_dir() {
+        let cand = cwd.join(".sandbox");
+        if cand.is_dir() || cwd == Path::new("/root") || cwd == Path::new("/home/container") {
+            push(cand);
+        }
+    }
+    if v.is_empty() { v.push(PathBuf::from("/root/.sandbox")); }
+    v
 }
 const HOOK_BEGIN: &str = "# >>> hozin-panel autostart >>>";
 const HOOK_END: &str = "# <<< hozin-panel autostart <<<";
-fn hook_block(exe: &Path, home: &Path) -> String {
+/// Isi autostart.sh mandiri: watchdog shell yang menghidupkan panel
+/// bila mati. Ditulis panel ke panel-data/autostart.sh DAN ditulis
+/// ulang oleh blok hook start.sh setiap boot (self-healing bila
+/// berkasnya terhapus). Log ke panel-data/autostart.log supaya
+/// kegagalan auto-start terlihat, tidak diam-diam.
+fn autostart_script(exe: &Path, home: &Path) -> String {
     let log = exe.parent().map(|d| d.join("panel.log")).unwrap_or_else(|| home.join("panel.log"));
-    // Watchdog TIDAK boleh menghidupkan panel selama update berjalan:
-    // dulu watchdog (cek tiap 500ms) menghidupkan binary LAMA dalam jeda
-    // pkill->mv script update, health-check lolos oleh proses lama, dan
-    // versi tidak naik (update harus 2x). Lock update-in-progress menahan
-    // watchdog; flock membuat watchdog tunggal (tidak menumpuk tiap install).
-    format!("{begin}\n# Ditulis Hozin Panel: watchdog menjaga panel tetap hidup (Altare: ./.sandbox/start.sh).\n# Port & kuota dibaca panel dari panel.conf. Blok ini diperbarui otomatis, jangan edit manual.\nif [ -x {exe} ]; then\n  ( exec 9>{home}/watchdog.lock; if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi\n    while :; do\n      if [ -f {home}/update-in-progress ]; then\n        _now=$(date +%s); _mt=$(stat -c %Y {home}/update-in-progress 2>/dev/null || echo 0)\n        if [ $((_now-_mt)) -lt 180 ]; then sleep 0.5; continue; fi\n      fi\n      if ! pgrep -x hozin-panel >/dev/null 2>&1; then\n        ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {log} 2>&1 8>&- 9>&- & sleep 1 )\n      fi\n      sleep 0.5\n    done ) >/dev/null 2>&1 &\nfi\n{end}\n",
-        begin = HOOK_BEGIN, end = HOOK_END,
+    format!("#!/bin/sh\n\
+# Hozin Panel auto-start watchdog — ditulis otomatis, jangan edit manual.\n\
+export PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH\"\n\
+HP_HOME={home}\nHP_EXE={exe}\nHP_LOG={log}\n\
+mkdir -p \"$HP_HOME\" 2>/dev/null\n\
+exec 9>\"$HP_HOME/watchdog.lock\"\n\
+if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi\n\
+echo \"[autostart] $(date '+%F %T' 2>/dev/null) watchdog jalan (pid $$)\" >> \"$HP_HOME/autostart.log\" 2>/dev/null\n\
+hp_alive() {{\n\
+  pgrep -x hozin-panel >/dev/null 2>&1 && return 0\n\
+  _port=$(sed -n 's/^port=//p' \"$HP_HOME/panel.conf\" 2>/dev/null | head -1)\n\
+  [ -n \"$_port\" ] && command -v curl >/dev/null 2>&1 && curl -fsS -m 2 \"http://127.0.0.1:$_port/api/version\" >/dev/null 2>&1\n\
+}}\n\
+while :; do\n\
+  if [ -f \"$HP_HOME/update-in-progress\" ]; then\n\
+    _now=$(date +%s); _mt=$(stat -c %Y \"$HP_HOME/update-in-progress\" 2>/dev/null || echo 0)\n\
+    if [ $((_now-_mt)) -lt 180 ]; then sleep 1; continue; fi\n\
+  fi\n\
+  if [ -x \"$HP_EXE\" ] && ! hp_alive; then\n\
+    echo \"[autostart] $(date '+%F %T' 2>/dev/null) panel mati, dihidupkan\" >> \"$HP_HOME/autostart.log\" 2>/dev/null\n\
+    ( exec 8>\"$HP_HOME/panel-start.lock\"; flock -n 8 || exit 0; hp_alive || PANEL_HOME=\"$HP_HOME\" nohup \"$HP_EXE\" >> \"$HP_LOG\" 2>&1 8>&- 9>&- & sleep 1 )\n\
+  fi\n\
+  sleep 2\n\
+done\n",
         exe = shell_quote(&exe.to_string_lossy()),
         home = shell_quote(&home.to_string_lossy()),
         log = shell_quote(&log.to_string_lossy()))
 }
-/// Pasang/perbarui hook di .sandbox/start.sh secara idempotent:
-/// perintah lain milik pengguna dipertahankan, berkas lama dicadangkan
-/// ke start.sh.bak hanya bila isinya benar-benar berubah.
-fn install_autostart_hook(home: &Path) -> Result<bool, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = sandbox_dir();
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let file = dir.join("start.sh");
-    let old = fs::read_to_string(&file).unwrap_or_default();
-    // buang blok lama, pertahankan sisanya apa adanya
+/// Blok hook untuk start.sh. WAJIB di paling atas berkas (sesudah
+/// shebang): isi bawaan start.sh sandbox bisa berakhir dengan
+/// exec/wait (mis. sshd foreground) sehingga blok yang ditempel di
+/// ekor tidak pernah tercapai — itu penyebab panel tidak auto-start
+/// sesudah sandbox Start/restart. Watchdog dijalankan dengan setsid
+/// (sesi sendiri) supaya tidak ikut mati saat start.sh selesai dan
+/// grup proses startup dibersihkan.
+fn hook_block(exe: &Path, home: &Path) -> String {
+    let script = autostart_script(exe, home);
+    format!("{begin}\n\
+# Ditulis Hozin Panel: auto-start panel sesudah sandbox Start/restart.\n\
+# Blok ini SENGAJA di paling atas: isi start.sh lain bisa exec/wait\n\
+# sehingga blok di ekor tidak pernah jalan. Jangan edit manual.\n\
+if [ -x {exe} ]; then\n\
+  mkdir -p {home} 2>/dev/null\n\
+  cat > {home}/autostart.sh <<'HOZIN_AUTOSTART_EOF'\n{script}HOZIN_AUTOSTART_EOF\n\
+  chmod +x {home}/autostart.sh 2>/dev/null\n\
+  echo \"[autostart] $(date '+%F %T' 2>/dev/null) start.sh jalan, watchdog dimulai\" >> {home}/autostart.log 2>/dev/null\n\
+  if command -v setsid >/dev/null 2>&1; then\n\
+    setsid sh {home}/autostart.sh >/dev/null 2>&1 </dev/null &\n\
+  else\n\
+    nohup sh {home}/autostart.sh >/dev/null 2>&1 </dev/null &\n\
+  fi\n\
+fi\n{end}\n",
+        begin = HOOK_BEGIN, end = HOOK_END,
+        exe = shell_quote(&exe.to_string_lossy()),
+        home = shell_quote(&home.to_string_lossy()),
+        script = script)
+}
+/// Sisipkan blok hook tepat sesudah shebang (atau di baris pertama),
+/// buang blok lama di mana pun posisinya, pertahankan isi lain apa
+/// adanya. Mengembalikan isi baru; sama dengan lama = tidak berubah.
+fn hook_insert(old: &str, block: &str) -> String {
     let mut kept: Vec<&str> = Vec::new();
     let mut in_block = false;
     for line in old.lines() {
@@ -1012,24 +1081,100 @@ fn install_autostart_hook(home: &Path) -> Result<bool, String> {
         if line.trim() == HOOK_END { in_block = false; continue; }
         if !in_block { kept.push(line); }
     }
-    while kept.last().map(|l| l.trim().is_empty()).unwrap_or(false) { kept.pop(); }
+    while kept.first().map(|l| l.trim().is_empty()).unwrap_or(false) { kept.remove(0); }
     let mut new = String::new();
     if kept.is_empty() {
-        new.push_str("#!/bin/sh\n# Startup sandbox. Perintahmu sendiri boleh ditambah di berkas ini;\n# blok hozin-panel di bawah diperbarui otomatis oleh panel.\n");
+        new.push_str("#!/bin/sh\n");
+        new.push_str(block);
+        new.push_str("# Startup sandbox. Perintahmu sendiri boleh ditambah di berkas ini;\n# blok hozin-panel di atas diperbarui otomatis oleh panel.\n");
+        return new;
+    }
+    if kept[0].starts_with("#!") {
+        new.push_str(kept[0]); new.push('\n');
+        new.push_str(block);
+        new.push_str(&kept[1..].join("\n"));
     } else {
+        new.push_str("#!/bin/sh\n");
+        new.push_str(block);
         new.push_str(&kept.join("\n"));
-        new.push('\n');
-        if !new.starts_with("#!") { new = format!("#!/bin/sh\n{}", new); }
     }
-    new.push_str(&hook_block(&exe, home));
-    if new == old { return Ok(false); }
-    if !old.is_empty() {
-        let _ = fs::copy(&file, dir.join("start.sh.bak"));
+    if !new.ends_with('\n') { new.push('\n'); }
+    new
+}
+/// Pasang/perbarui hook auto-start di semua kandidat .sandbox/start.sh
+/// secara idempotent, tulis autostart.sh mandiri, dan tambahkan
+/// pemicu cadangan di .bashrc/.profile (panel hidup lagi saat login
+/// SSH bila startup sandbox tidak menjalankan start.sh sama sekali).
+/// Berkas lama dicadangkan ke start.sh.bak hanya bila berubah.
+fn install_autostart_hook(home: &Path) -> Result<bool, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let block = hook_block(&exe, home);
+    let mut changed = false;
+    let mut first_err: Option<String> = None;
+    // autostart.sh mandiri di panel-data (dipakai hook & pemicu shell)
+    let auto = home.join("autostart.sh");
+    let script = autostart_script(&exe, home);
+    if fs::read_to_string(&auto).unwrap_or_default() != script {
+        match fs::write(&auto, &script) {
+            Ok(()) => {
+                changed = true;
+                #[cfg(unix)]
+                { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&auto, fs::Permissions::from_mode(0o755)); }
+            }
+            Err(e) => first_err = Some(e.to_string()),
+        }
     }
-    fs::write(&file, &new).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o755)); }
-    Ok(true)
+    for dir in sandbox_dirs() {
+        if let Err(e) = fs::create_dir_all(&dir) {
+            if first_err.is_none() { first_err = Some(e.to_string()); }
+            continue;
+        }
+        let file = dir.join("start.sh");
+        let old = fs::read_to_string(&file).unwrap_or_default();
+        let new = hook_insert(&old, &block);
+        if new == old { continue; }
+        if !old.is_empty() { let _ = fs::copy(&file, dir.join("start.sh.bak")); }
+        match fs::write(&file, &new) {
+            Ok(()) => {
+                changed = true;
+                #[cfg(unix)]
+                { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o755)); }
+            }
+            Err(e) => if first_err.is_none() { first_err = Some(e.to_string()); },
+        }
+    }
+    // Pemicu cadangan login shell (idempotent, berpenanda sama)
+    let trigger = format!("{begin}\nif [ -x {home}/autostart.sh ]; then (setsid sh {home}/autostart.sh >/dev/null 2>&1 </dev/null &) 2>/dev/null || (nohup sh {home}/autostart.sh >/dev/null 2>&1 </dev/null &); fi\n{end}\n",
+        begin = HOOK_BEGIN, end = HOOK_END, home = shell_quote(&home.to_string_lossy()));
+    let mut rc_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(h) = std::env::var("HOME") { if !h.trim().is_empty() { rc_dirs.push(PathBuf::from(h)); } }
+    for base in ["/root", "/home/container"] {
+        let b = PathBuf::from(base);
+        if b.is_dir() && !rc_dirs.contains(&b) { rc_dirs.push(b); }
+    }
+    for base in rc_dirs {
+        for name in [".bashrc", ".profile"] {
+            let file = base.join(name);
+            if !file.exists() { continue; }
+            let old = fs::read_to_string(&file).unwrap_or_default();
+            let mut kept: Vec<&str> = Vec::new();
+            let mut in_block = false;
+            for line in old.lines() {
+                if line.trim() == HOOK_BEGIN { in_block = true; continue; }
+                if line.trim() == HOOK_END { in_block = false; continue; }
+                if !in_block { kept.push(line); }
+            }
+            while kept.last().map(|l| l.trim().is_empty()).unwrap_or(false) { kept.pop(); }
+            let mut new = kept.join("\n");
+            if !new.is_empty() { new.push('\n'); }
+            new.push_str(&trigger);
+            if new != old && fs::write(&file, &new).is_ok() { changed = true; }
+        }
+    }
+    match first_err {
+        Some(e) if !changed => Err(e),
+        _ => Ok(changed),
+    }
 }
 fn autostart_hook_installed() -> bool {
     use std::sync::Mutex;
@@ -1040,8 +1185,18 @@ fn autostart_hook_installed() -> bool {
             if t.elapsed() < Duration::from_secs(5) { return *v; }
         }
     }
-    let v = fs::read_to_string(sandbox_dir().join("start.sh"))
-        .map(|t| t.contains(HOOK_BEGIN)).unwrap_or(false);
+    // Terpasang = blok ada DAN di atas isi lain (sebelum baris perintah
+    // pertama yang bukan shebang/komentar/kosong) di salah satu kandidat.
+    let v = sandbox_dirs().iter().any(|dir| {
+        let t = match fs::read_to_string(dir.join("start.sh")) { Ok(t) => t, Err(_) => return false };
+        for line in t.lines() {
+            let l = line.trim();
+            if l == HOOK_BEGIN { return true; }
+            if l.is_empty() || l.starts_with('#') { continue; }
+            return false;
+        }
+        false
+    });
     *CACHE.lock().unwrap() = Some((Instant::now(), v));
     v
 }
@@ -6218,6 +6373,15 @@ fn main() {
     ensure_panel_watchdog(&st);
     { let st6 = st.clone(); std::thread::spawn(move || bakso_brutal_supervisor(st6)); }
     { let st8 = st.clone(); std::thread::spawn(move || autostart_supervisor(st8)); }
+    // Perbaiki hook auto-start berkala: bila start.sh direset/ditimpa
+    // saat panel masih hidup, hook dipasang lagi sebelum restart
+    // berikutnya (idempotent, hanya menulis bila berubah).
+    { let st9 = st.clone(); std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(60));
+        if let Ok(true) = install_autostart_hook(&st9.home) {
+            elog(&st9, "hook auto-start .sandbox/start.sh dipasang/diperbaiki lagi");
+        }
+    }); }
     { let st7 = st.clone(); std::thread::spawn(move || stats_sampler(st7)); }
     println!("Panel Server jalan di http://0.0.0.0:{} (data: {})", port, st.home.display());
     for stream in listener.incoming() {
