@@ -1883,9 +1883,44 @@ fn repair_wp_config(folder: &Path) -> Result<bool, String> {
       let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
     Ok(true)
 }
+
+/// Penjaga tema WordPress: functions.php tema yang error sintaks membuat
+/// situs + wp-admin 500 total dan pemilik tidak bisa masuk untuk
+/// memperbaikinya. Bila php -l membuktikan error, berkas rusak disimpan
+/// sebagai .rusak-<waktu> dan diganti functions.php minimal yang aman,
+/// supaya situs hidup lagi. Dicek per berkas berdasarkan mtime+ukuran.
+fn guard_wp_theme(st: &Arc<State>, folder: &Path) {
+    if !folder.join("wp-config.php").exists() || !which("php") { return; }
+    static CACHE: Mutex<Option<HashMap<PathBuf, (u64, u64)>>> = Mutex::new(None);
+    let themes = folder.join("wp-content").join("themes");
+    let Ok(rd) = fs::read_dir(&themes) else { return };
+    for e in rd.flatten() {
+        let f = e.path().join("functions.php");
+        let Ok(md) = fs::metadata(&f) else { continue };
+        let mtime = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
+        let sig = (mtime, md.len());
+        {
+            let mut g = CACHE.lock().unwrap();
+            let map = g.get_or_insert_with(HashMap::new);
+            if map.get(&f) == Some(&sig) { continue; }
+            map.insert(f.clone(), sig);
+        }
+        let ok = Command::new("php").arg("-l").arg(&f)
+            .stdout(Stdio::null()).stderr(Stdio::null())
+            .status().map(|x| x.success()).unwrap_or(true);
+        if ok { continue; }
+        let bak = e.path().join(format!("functions.php.rusak-{}", now()));
+        if fs::rename(&f, &bak).is_ok() {
+            let minimal = "<?php\n// functions.php lama error sintaks dan membuat situs 500;\n// panel menyimpannya sebagai functions.php.rusak-* dan memasang\n// pengganti minimal ini supaya situs hidup lagi.\nadd_action('after_setup_theme', function () { add_theme_support('title-tag'); });\nadd_action('wp_enqueue_scripts', function () { wp_enqueue_style('laswate-style', get_stylesheet_uri(), [], '1.0'); });\n";
+            let _ = fs::write(&f, minimal);
+            elog(st, &format!("PERINGATAN tema '{}' functions.php error sintaks: disimpan ke {} dan diganti minimal, situs dipulihkan", e.file_name().to_string_lossy(), bak.display()));
+        }
+    }
+}
 fn ensure_php(st: &Arc<State>, site: &Site) -> Result<(), String> {
     // WordPress lama: paksa HTTPS + WP_SECRETS_KEY di wp-config
     // (anti CSS polos/mixed-content; enkripsi API key WordPress AI).
+    guard_wp_theme(st, Path::new(&site.folder));
     match repair_wp_config(Path::new(&site.folder)) {
         Ok(true) => elog(st, &format!("wp-config situs '{}' diperbaiki: paksa HTTPS + WP_SECRETS_KEY (nilai tidak dicatat)", site.name)),
         Ok(false) => {}
@@ -3780,7 +3815,7 @@ fn send_email_relay(o: &Otp, to: &str, subject: &str, body: &str) -> Result<(), 
         use std::net::ToSocketAddrs;
         let addr = (o.smtp_host.as_str(), o.smtp_port).to_socket_addrs().map_err(|e| e.to_string())?
             .next().ok_or("host relay tidak ter-resolve")?;
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(15))
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
             .map_err(|e| format!("konek relay {}:{} gagal: {}", o.smtp_host, o.smtp_port, e))?;
         stream.set_read_timeout(Some(Duration::from_secs(15))).ok();
         let _ = smtp_read(&mut stream)?;
@@ -4945,6 +4980,32 @@ fn unzip_path(st: &Arc<State>, p: &str) -> Result<String, String> {
 }
 
 // ---------- API ----------
+
+/// Status ping keepalive eksternal (Cloudflare Worker tiap 1 menit) untuk
+/// kartu Beranda. Hanya untuk domain Las Wate; panel lain null. Diambil
+/// server-side dengan curl, cache 20 detik, gagal = null (bukan error).
+fn keepalive_json(req: &Req) -> String {
+    let host = req.headers.get("host").cloned().unwrap_or_default().to_lowercase();
+    if !host.contains("laswate.go.altare.global") { return "null".into(); }
+    static CACHE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    {
+        let g = CACHE.lock().unwrap();
+        if let Some((t, v)) = g.as_ref() {
+            if t.elapsed() < Duration::from_secs(20) { return v.clone(); }
+        }
+    }
+    let out = Command::new("curl").args(["-fsS", "-m", "4",
+        "https://laswate-keepalive.muchammadhozin.workers.dev/?format=json"]).output();
+    let v = match out {
+        Ok(o) if o.status.success() => {
+            let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if t.starts_with('{') && t.len() < 8192 { t } else { "null".into() }
+        }
+        _ => "null".into(),
+    };
+    *CACHE.lock().unwrap() = Some((Instant::now(), v.clone()));
+    v
+}
 fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     let path = req.path.as_str();
     if path == "/api/login" && req.method == "POST" {
@@ -4967,7 +5028,17 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         if check_pass(st, &pass) {
             st.login_fails.lock().unwrap().remove(&req.ip);
             let otp_cfg = st.otp.lock().unwrap().clone();
-            if otp_cfg.enabled && !otp_cfg.email.is_empty() && !device_known(st, req) {
+            // OTP hanya ditegakkan bila relay SMTP diatur. Email langsung
+            // port 25 di sandbox hampir selalu timeout (15 dtk x banyak MX)
+            // dan mengunci pemilik sendiri di luar panel; tanpa relay,
+            // password + rate-limit tetap berlaku dan peringatan dicatat.
+            if otp_cfg.enabled && !otp_cfg.email.is_empty() && otp_cfg.smtp_host.trim().is_empty() && !device_known(st, req) {
+                static OTP_SKIP_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !OTP_SKIP_LOG.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    elog(st, "PERINGATAN OTP dilewati: relay SMTP belum diatur, email langsung port 25 tidak andal. Atur relay di Sistem agar OTP perangkat baru aktif.");
+                }
+            }
+            if otp_cfg.enabled && !otp_cfg.email.is_empty() && !otp_cfg.smtp_host.trim().is_empty() && !device_known(st, req) {
                 // perangkat baru: kirim OTP 6 digit, kedaluwarsa 10 menit
                 let code = otp_code();
                 let challenge = rand_token();
@@ -4981,7 +5052,18 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                     });
                 }
                 let body = format!("Kode OTP login Hozin Panel kamu: {}\n\nBerlaku 10 menit. Kalau bukan kamu yang login, abaikan email ini dan ganti password panel.", code);
-                match send_email(st, &otp_cfg.email, "Kode OTP login Hozin Panel", &body) {
+                // Jeda kegagalan: relay yang gagal tidak dicoba ulang tiap
+                // klik Masuk (spam log + login menggantung). 10 menit.
+                static OTP_FAIL: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+                let cooled = { let g = OTP_FAIL.lock().unwrap();
+                    g.as_ref().filter(|(t, _)| t.elapsed() < Duration::from_secs(600)).map(|(_, e)| e.clone()) };
+                let send_res = match cooled {
+                    Some(e) => Err(format!("{} (jeda 10 menit setelah kegagalan terakhir)", e)),
+                    None => { let r = send_email(st, &otp_cfg.email, "Kode OTP login Hozin Panel", &body);
+                        if let Err(e) = &r { *OTP_FAIL.lock().unwrap() = Some((Instant::now(), e.clone())); }
+                        r }
+                };
+                match send_res {
                     Ok(()) => {
                         elog(st, &format!("OTP terkirim untuk login perangkat baru dari {}", req.ip));
                         if f.contains_key("form") {
@@ -5121,8 +5203,8 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         ("GET", "/api/status") => {
             let ss = stats_cached(st);
             let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
-            let body = format!("{{\"ok\":true,{},\"host\":\"{}\",{},\"cores\":{:.2},\"autostart\":{},\"version\":\"{}\"}}",
-                stats_json(&ss), jesc(&host), uptime_json(&st.home), ss.cpu_cores, autostart_hook_installed(), VERSION);
+            let body = format!("{{\"ok\":true,{},\"host\":\"{}\",{},\"cores\":{:.2},\"autostart\":{},\"version\":\"{}\",\"keepalive\":{}}}",
+                stats_json(&ss), jesc(&host), uptime_json(&st.home), ss.cpu_cores, autostart_hook_installed(), VERSION, keepalive_json(req));
             let extra = if sess_extended {
                 session_token(req).map(|t| session_cookie_header(req, &t)).unwrap_or_default()
             } else { String::new() };
