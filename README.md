@@ -46,7 +46,7 @@ UI bahasa Indonesia.
   panel baru mengambil alih pemantauan proses lama lewat catatan pid,
   dan game Warung Bakso versi baru langsung diterapkan: hot-reload
   tanpa memutus live, atau restart game sekali otomatis bila kode
-  sesi/ffmpeg/pembaca chat berubah. Cek update tiap 15 detik dan
+  sesi/ffmpeg/pembaca chat berubah (dengan transisi animasi crossfade + pil "Warung diperbarui" saat hot-reload, dan running LED nama channel di bawah papan Ruko Sendiri). Cek update tiap 60 detik lewat redirect halaman rilis GitHub (tanpa kuota API; cek API tiap 15 detik dulu kena HTTP 403 batas 60/jam tanpa token) dan
   versi baru langsung dipasang (auto-update aktif). Bitrate tidak
   pernah naik di atas 2500k. Komentar penonton jadi pelanggan,
   LIKE = kuah ngebul, SUBSCRIBE = lampu nyala, Super Chat = hujan bakso.
@@ -202,7 +202,7 @@ UI bahasa Indonesia.
   `PANEL_SMTP_FROM`.
 - Header keamanan (CSP, nosniff, frame, referrer), path traversal ditolak.
 - **Auto-update (default AKTIF, bisa dimatikan di menu Sistem)** — panel
-  mengecek rilis terbaru di GitHub saat start dan tiap 1 menit (ETag/304, tidak kena batas API); bila ada
+  mengecek rilis terbaru di GitHub saat start dan tiap 1 menit lewat redirect halaman rilis (tidak memakan kuota API 60/jam tanpa token yang dulu membuat HTTP 403; API hanya dipanggil sekali saat versi baru terdeteksi, gagal cek ditunda 5 menit); bila ada
   versi baru langsung diunduh, diverifikasi checksum SHA-256 + versi
   binary, dipasang, dan panel restart sendiri. Aplikasi yang sedang jalan
   dan yang ditandai auto-start (termasuk Warung Bakso, game-nya ditulis
