@@ -5445,25 +5445,27 @@ class Scene:
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
             with _ssaa():
-                spr = Image.new("RGBA", (int(560 * S), int(104 * S)), (0, 0, 0, 0))
-                self._hud_draw(make_draw(spr, ox=84, oy=784), t)
+                spr = Image.new("RGBA", (int(560 * S), int(98 * S)), (0, 0, 0, 0))
+                self._hud_draw(make_draw(spr, ox=84, oy=760), t)
             spr = _down(spr)
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
-        img.paste(spr, (int(84 * S), int(784 * S)), spr)
+        img.paste(spr, (int(84 * S), int(760 * S)), spr)
 
     def _hud_draw(self, d, t):
-        """Panel kecil di depan gerobak/meja kasir: stok bahan +
-        progresi properti berikutnya. Tidak menimpa menu/pembantu."""
+        """Papan stok + progresi di fasad gerobak/meja kasir (y768-852).
+        Digambar SEBELUM pelanggan/pembantu (lihat draw): papan
+        menempel di gerobak, pelanggan yang berdiri/duduk di
+        depannya yang menutupi papan -- bukan sebaliknya."""
         stock = getattr(self, "stock", STOCK_CAP)
-        d.rounded_rectangle([92, 792, 330, 880], 14,
+        d.rounded_rectangle([92, 768, 330, 852], 14,
                             fill=(14, 16, 34, 205),
                             outline=(255, 205, 90), width=2)
-        d.text((106, 806), "STOK BAHAN", font=F_MENU,
+        d.text((106, 780), "STOK BAHAN", font=F_MENU,
                fill=(255, 220, 130), anchor="lm")
         cols = {"bakso": (255, 176, 65), "mie": (255, 220, 120),
                 "minuman": (110, 210, 240)}
         for i, k in enumerate(STOCK_CAP):
-            y = 830 + i * 17
+            y = 804 + i * 17
             val, cap = stock.get(k, 0), STOCK_CAP[k]
             d.text((106, y), STOCK_LABEL[k], font=F_MENU,
                    fill=(255, 255, 255), anchor="lm")
@@ -5480,36 +5482,36 @@ class Scene:
         tr = getattr(self, "property_transition", None)
         name = (f"Renovasi {PROPERTY_STAGES[tr['to']][0]}"
                 if tr else PROPERTY_STAGES[stage][0])
-        d.rounded_rectangle([390, 792, 628, 880], 14,
+        d.rounded_rectangle([390, 768, 628, 852], 14,
                             fill=(14, 16, 34, 205),
                             outline=(120, 220, 160), width=2)
-        d.text((509, 808), name.upper(), font=F_MENU,
+        d.text((509, 782), name.upper(), font=F_MENU,
                fill=(170, 245, 200), anchor="mm")
         if tr:
             frac = self._renov_frac(t)
-            d.text((509, 832), f"membangun {int(frac * 100)}%",
+            d.text((509, 806), f"membangun {int(frac * 100)}%",
                    font=F_MENU, fill=(255, 255, 255), anchor="mm")
-            d.rounded_rectangle([414, 846, 604, 858], 6, fill=(52, 56, 76))
+            d.rounded_rectangle([414, 820, 604, 832], 6, fill=(52, 56, 76))
             if frac > 0.03:
-                d.rounded_rectangle([414, 846, 414 + max(12, 190 * frac), 858], 6,
+                d.rounded_rectangle([414, 820, 414 + max(12, 190 * frac), 832], 6,
                                     fill=(255, 205, 90))
-            d.text((509, 870), "warung tetap buka!",
+            d.text((509, 844), "warung tetap buka!",
                    font=F_MENU, fill=(255, 235, 200), anchor="mm")
         elif stage + 1 < len(PROPERTY_STAGES):
             nname, nlv, nmoney = PROPERTY_STAGES[stage + 1]
-            d.text((509, 832), f"→ {nname}", font=F_MENU,
+            d.text((509, 806), f"→ {nname}", font=F_MENU,
                    fill=(255, 255, 255), anchor="mm")
             frac = min(1.0, self.money / nmoney) if nmoney else 1
-            d.rounded_rectangle([414, 846, 604, 858], 6, fill=(52, 56, 76))
+            d.rounded_rectangle([414, 820, 604, 832], 6, fill=(52, 56, 76))
             if frac > 0:
-                d.rounded_rectangle([414, 846, 414 + 190 * frac, 858], 6,
+                d.rounded_rectangle([414, 820, 414 + 190 * frac, 832], 6,
                                     fill=(120, 220, 160))
-            d.text((509, 870),
+            d.text((509, 844),
                    f"Lv{self.level}/{nlv} • {fmt_uang(self.money)}/"
                    f"{fmt_uang(nmoney)}",
                    font=F_MENU, fill=(255, 235, 200), anchor="mm")
         else:
-            d.text((509, 840), "Milik sendiri!", font=F_MENU,
+            d.text((509, 814), "Milik sendiri!", font=F_MENU,
                    fill=(255, 235, 200), anchor="mm")
     def banner_draw(self, img, d, t):
         if t >= self.banner_until or not self.banner:
@@ -5553,6 +5555,9 @@ class Scene:
         self._renovation_overlay(img, d, t)
         self.snowfall(d, t)
         self._active_overlay(img, d, t)
+        # Papan stok/ruko di fasad gerobak: digambar sebelum
+        # pelanggan & pembantu supaya tidak pernah menutupi mereka.
+        self.stock_property_hud(img, d, t)
         self.dirty_dishes_draw(d, t)
         if not getattr(self, "helper_task", None):
             self.helper_draw(d, t)
@@ -5571,7 +5576,6 @@ class Scene:
                           fill=(255, 220, 90, 235))
         self.effects(img, d, t)
         self.sign(img, d, t)
-        self.stock_property_hud(img, d, t)
         self.offer_draw(d, t)
         self._rotate_banner(t)
         self.banner_draw(img, d, t)
