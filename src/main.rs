@@ -118,7 +118,7 @@ struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)>, 
 impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enabled: false, devices: Vec::new(),
     smtp_host: String::new(), smtp_port: 587, smtp_user: String::new(), smtp_pass: String::new(), smtp_from: String::new() } } }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, tiktok_server: String, tiktok_key: String, tiktok_user: String }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -1425,9 +1425,11 @@ fn bakso_load(st: &Arc<State>) {
                       "saweria_token" => b.saweria_token = v.into(), "saweria_qr" => b.saweria_qr = bakso_saweria_qr(v),
                       "tiktok_server" => b.tiktok_server = v.into(), "tiktok_key" => b.tiktok_key = v.into(),
                       "tiktok_user" => b.tiktok_user = v.trim_start_matches('@').into(),
+                      "tts_voice" => b.tts_voice = bakso_tts_voice(v),
                       "price" => b.price = v.parse().unwrap_or(10000), _ => {} }
         }
     }
+    if b.tts_voice.is_empty() { b.tts_voice = "ardi".into(); }
     if b.price <= 0 { b.price = 10000; }
     b.price = bakso_clamp_price(b.price);
     b.video_id = bakso_parse_video_id(&b.video_id); // ID lama invalid dibuang
@@ -1436,7 +1438,7 @@ fn bakso_load(st: &Arc<State>) {
 }
 fn bakso_save(st: &Arc<State>) {
     let b = st.bakso.lock().unwrap().clone();
-    let txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_clamp_price(b.price), b.tiktok_server, b.tiktok_key, b.tiktok_user);
+    let txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\ntts_voice={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_clamp_price(b.price), b.tiktok_server, b.tiktok_key, b.tiktok_user, bakso_tts_voice(&b.tts_voice));
     let _ = fs::write(bakso_conf_path(st), txt);
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(bakso_conf_path(st), fs::Permissions::from_mode(0o600)); }
@@ -1450,6 +1452,11 @@ fn bakso_saweria_qr(v: &str) -> String {
     }
     let u: String = u.chars().take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '_' || *c == '-').collect();
     if u.len() >= 3 && u.len() <= 40 && !["widgets","admin","login","register","overlay","integrations"].contains(&u.as_str()) { u } else { String::new() }
+}
+fn bakso_tts_voice(v: &str) -> String {
+    // Narator manusia Indonesia saja (preset edge-tts id-ID).
+    match v.trim() { "gadis" | "ardi-pelan" | "gadis-pelan" => v.trim().into(),
+                     _ => "ardi".into() }
 }
 fn bakso_clamp_price(v: i64) -> i64 { ((v + 250) / 500 * 500).clamp(1000, 100000) }
 fn bakso_tiktok_server_ok(v: &str) -> bool {
@@ -1558,7 +1565,8 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
                     // + username publik untuk chat/gift.
                     ("TIKTOK_RTMP_SERVER".to_string(), b.tiktok_server.clone()),
                     ("TIKTOK_STREAM_KEY".to_string(), b.tiktok_key.clone()),
-                    ("TIKTOK_USERNAME".to_string(), b.tiktok_user.clone())];
+                    ("TIKTOK_USERNAME".to_string(), b.tiktok_user.clone()),
+                    ("BAKSO_TTS_VOICE".to_string(), bakso_tts_voice(&b.tts_voice))];
     start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
                    &bakso_dir(st).to_string_lossy(), &envs)
 }
@@ -4039,11 +4047,12 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let b = st.bakso.lock().unwrap().clone();
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\"}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\"}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
                 !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_clamp_price(b.price),
-                jesc(&b.tiktok_server), !b.tiktok_key.is_empty(), jesc(&b.tiktok_user)));
+                jesc(&b.tiktok_server), !b.tiktok_key.is_empty(), jesc(&b.tiktok_user),
+                bakso_tts_voice(&b.tts_voice)));
         }
         ("POST", "/api/bakso/tiktok") => {
             // Simpan server/key/username TikTok. Key kosong = pakai
@@ -4118,6 +4127,30 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 Ok(()) => json(stream, 200, "{\"ok\":true,\"msg\":\"Donasi contoh Rp25.000 terkirim: hujan bakso + uang, banner, klunting/TTS. Lihat live-nya.\"}".into()),
                 Err(e) => err(stream, 400, &e),
             }
+        }
+        ("POST", "/api/bakso/tts") => {
+            // Pilih narator manusia Indonesia + tes suara di live.
+            let voice = bakso_tts_voice(f.get("tts_voice").map(|v| v.as_str()).unwrap_or("ardi"));
+            let test = f.get("test").map(|v| v == "1").unwrap_or(false);
+            st.bakso.lock().unwrap().tts_voice = voice.clone();
+            bakso_save(st);
+            elog(st, &format!("suara narator Warung Bakso: {}", voice));
+            let live = proc_running(st, &format!("app:{}", BAKSO_APP));
+            if live {
+                let ev = format!("{{\"kind\":\"tts\",\"voice\":\"{}\",\"test\":{}}}",
+                                 voice, if test { "true" } else { "false" });
+                if let Err(e) = bakso_send_event(&ev) {
+                    err(stream, 400, &e); return;
+                }
+            } else if test {
+                err(stream, 400, "Suara tersimpan. Warung Bakso belum jalan: tekan Start dulu, baru Tes suara.");
+                return;
+            }
+            json(stream, 200, format!("{{\"ok\":true,\"tts_voice\":\"{}\",\"msg\":\"{}\"}}",
+                voice,
+                if test { "Tes suara terkirim, dengarkan di live." }
+                else if live { "Suara narator tersimpan dan langsung berlaku di live." }
+                else { "Suara narator tersimpan, berlaku saat live start." }));
         }
         ("POST", "/api/bakso/price") => {
             // Naik/turun harga bakso dari panel: tersimpan di bakso.conf,

@@ -456,6 +456,13 @@ async function saweriaTest(btn){
   catch(e){alert(e.message)}
   if(btn)btn.disabled=false;
 }
+async function baksoTts(test,btn){
+  if(btn)btn.disabled=true;
+  try{const j=await apiJ('POST','/api/bakso/tts',{tts_voice:$('ttsvoice').value,test:test?'1':''});
+    alert(j.msg||'Suara narator tersimpan.');}
+  catch(e){alert(e.message)}
+  if(btn)btn.disabled=false;
+}
 async function baksoPrice(delta){
   const inp=$('baksoprice');let v=parseInt(inp.value||'10000',10)||10000;
   if(delta){v=Math.max(1000,Math.min(100000,v+delta));inp.value=v;}
@@ -564,6 +571,12 @@ async function pasang(){
       <input id="ttkey" type="password" autocomplete="new-password"
         placeholder="${bk.has_tiktok_key?'stream key TikTok (kosongkan bila tidak diganti)':'stream key TikTok'}">
       <input id="ttuser" placeholder="username TikTok untuk chat/gift (tanpa @)" value="${esc(bk.tiktok_user||'')}">
+      <select id="ttsvoice" title="Suara narator manusia Indonesia">
+        <option value="ardi" ${bk.tts_voice==='ardi'||!bk.tts_voice?'selected':''}>Narator: Ardi (pria natural)</option>
+        <option value="gadis" ${bk.tts_voice==='gadis'?'selected':''}>Narator: Gadis (wanita natural)</option>
+        <option value="ardi-pelan" ${bk.tts_voice==='ardi-pelan'?'selected':''}>Narator: Ardi pelan &amp; dalam</option>
+        <option value="gadis-pelan" ${bk.tts_voice==='gadis-pelan'?'selected':''}>Narator: Gadis pelan</option>
+      </select>
     </div>
     <div class="row">
       <button id="btn-bakso" ${bk.state==='running'?'disabled':''} onclick="installBakso()">${bk.installed?'Pasang ulang & Start':'Pasang & Start'}</button>
@@ -578,6 +591,8 @@ async function pasang(){
       <button class="alt" onclick="tiktokSave(true)">Matikan TikTok</button>
       <button class="alt" onclick="saweriaCopyUrl()">Salin URL webhook</button>
       <button class="alt" onclick="saweriaTest(this)">Tes Donasi</button>
+      <button class="alt" onclick="baksoTts(false,this)">Simpan suara</button>
+      <button class="alt" onclick="baksoTts(true,this)">Tes suara</button>
       <button class="alt" onclick="baksoLog()">Log</button>
       <button class="alt" onclick="installLog('bakso')">Log pasang</button>
     </div></div>`;

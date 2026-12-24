@@ -634,9 +634,30 @@ audio = None
 # -> espeak-ng voice id (robot, fallback terakhir) -> klunting saja.
 # BAKSO_TTS=edge|piper|espeak|off memaksa satu mesin.
 _TTS_MODE = os.environ.get("BAKSO_TTS", "auto").lower()
-_TTS_VOICE = os.environ.get("BAKSO_TTS_VOICE", "id-ID-ArdiNeural")
-if not _TTS_VOICE.startswith("id-ID-"):
-    _TTS_VOICE = "id-ID-ArdiNeural"  # wajib suara Indonesia
+# Pilihan narator manusia Indonesia (panel): dua suara neural id-ID
+# resmi edge-tts + varian pelan. Rate diturunkan: default edge-tts
+# terasa ngebut/aneh untuk sapaan live.
+_TTS_PRESETS = {
+    "ardi": ("id-ID-ArdiNeural", "-8%", "+0Hz"),
+    "gadis": ("id-ID-GadisNeural", "-8%", "+0Hz"),
+    "ardi-pelan": ("id-ID-ArdiNeural", "-18%", "-10Hz"),
+    "gadis-pelan": ("id-ID-GadisNeural", "-18%", "+0Hz"),
+}
+_TTS_PRESET = os.environ.get("BAKSO_TTS_VOICE", "ardi").lower()
+if _TTS_PRESET not in _TTS_PRESETS:
+    # Nilai lama berupa nama suara mentah tetap diterima bila id-ID.
+    _TTS_PRESET = "gadis" if "Gadis" in _TTS_PRESET else "ardi"
+_TTS_VOICE, _TTS_RATE, _TTS_PITCH = _TTS_PRESETS[_TTS_PRESET]
+def set_tts_voice(preset):
+    """Ganti narator dari panel tanpa restart live."""
+    global _TTS_PRESET, _TTS_VOICE, _TTS_RATE, _TTS_PITCH
+    if preset not in _TTS_PRESETS:
+        return False
+    _TTS_PRESET = preset
+    _TTS_VOICE, _TTS_RATE, _TTS_PITCH = _TTS_PRESETS[preset]
+    print(f"narator diganti: {preset} ({_TTS_VOICE} rate {_TTS_RATE} "
+          f"pitch {_TTS_PITCH})", flush=True)
+    return True
 _EDGE_OK = None
 def _edge_available():
     global _EDGE_OK
@@ -670,8 +691,10 @@ def _ensure_edge_tts():
                         return
             except Exception:
                 pass
-        print("edge-tts gagal dipasang; TTS fallback dipakai.",
-              flush=True)
+        print("edge-tts gagal dipasang; TTS fallback dipakai, "
+              "coba pasang lagi 5 menit lagi.", flush=True)
+        time.sleep(300)
+        pasang()
     threading.Thread(target=pasang, daemon=True).start()
 _TTS_BIN = shutil.which("espeak-ng") or shutil.which("espeak")
 _PIPER = shutil.which("piper")
@@ -715,11 +738,21 @@ def _edge_tts_samples(text):
     async def ambil():
         data = b""
         async for chunk in edge_tts.Communicate(
-                text, _TTS_VOICE).stream():
+                text, _TTS_VOICE, rate=_TTS_RATE,
+                pitch=_TTS_PITCH).stream():
             if chunk.get("type") == "audio":
                 data += chunk["data"]
         return data
-    mp3 = asyncio.run(asyncio.wait_for(ambil(), timeout=10))
+    mp3 = b""
+    for percobaan in (1, 2):  # endpoint kadang gagal sekali
+        try:
+            mp3 = asyncio.run(asyncio.wait_for(ambil(), timeout=12))
+            if len(mp3) >= 1000:
+                break
+        except Exception:
+            if percobaan == 2:
+                raise
+            time.sleep(0.6)
     if len(mp3) < 1000:
         return None
     raw = subprocess.run(
@@ -729,8 +762,11 @@ def _edge_tts_samples(text):
     if len(raw) < SR:  # kurang dari 0,5 detik = bukan suara utuh
         return None
     pcm = array.array("h"); pcm.frombytes(raw[:len(raw) // 2 * 2])
-    return array.array("f", [max(-1, min(1, v / 32768 * 1.1))
-                             for v in pcm])
+    # Normalisasi puncak ke 0,89: gain tetap lama (x1,1) bisa clipping
+    # dan membuat suara pecah/aneh.
+    peak = max((abs(v) for v in pcm), default=0) / 32768
+    gain = 0.89 / peak if peak > 0.89 else 1.0
+    return array.array("f", [v / 32768 * gain for v in pcm])
 def _resample(samples, src_sr):
     if src_sr == SR: return samples
     n = int(len(samples) * SR / src_sr); out = array.array("f", bytes(4 * n))
@@ -751,19 +787,21 @@ def short_name(name):
 def welcome_text(name):
     return f"Selamat datang {short_name(name)}"
 def _tts_text_samples(text):
-    """Sintesis/cache TTS satu kalimat persis (kunci cache = kalimat,
-    jadi nama 2 kata yang sama tidak disintesis ulang)."""
-    hit = _TTS_CACHE.get(text)
-    if hit is not None: return hit
-    samples = None
+    """Sintesis/cache TTS. Kunci cache memuat suara+rate+pitch+mesin:
+    suara robot fallback yang ter-cache TIDAK boleh terus dipakai
+    sesudah narator natural tersedia / suara diganti di panel."""
     mesin = []
     if _TTS_MODE in ("auto", "edge") and _edge_available():
-        mesin.append(("edge-tts", _edge_tts_samples))
+        mesin.append(("edge-tts", _edge_tts_samples,
+                      f"edge|{_TTS_VOICE}|{_TTS_RATE}|{_TTS_PITCH}|{text}"))
     if _TTS_MODE in ("auto", "piper") and _piper_indonesian():
-        mesin.append(("piper", _piper_samples))
+        mesin.append(("piper", _piper_samples, f"piper|{text}"))
     if _TTS_MODE in ("auto", "espeak") and _espeak_indonesian():
-        mesin.append(("espeak", _espeak_samples))
-    for nama, fn in mesin:
+        mesin.append(("espeak", _espeak_samples, f"espeak|{text}"))
+    for nama, fn, kunci in mesin:
+        hit = _TTS_CACHE.get(kunci)
+        if hit is not None:
+            return hit
         try:
             samples = fn(text)
         except Exception as e:
@@ -771,11 +809,12 @@ def _tts_text_samples(text):
                   flush=True)
             samples = None
         if samples is not None and len(samples) > SR // 4:
-            break
-        samples = None
-    if samples is not None:
-        _TTS_CACHE.put(text, samples, len(samples) * 4)
-    return samples
+            print(f"TTS bicara via {nama}"
+                  + (f" {_TTS_VOICE} rate {_TTS_RATE}" if nama == "edge-tts" else "")
+                  + f": {text[:60]}", flush=True)
+            _TTS_CACHE.put(kunci, samples, len(samples) * 4)
+            return samples
+    return None
 def _piper_samples(text):
     raw = subprocess.run([_PIPER, "--model", _PIPER_MODEL, "--output-raw"],
                          input=text.encode(), capture_output=True,
@@ -783,7 +822,7 @@ def _piper_samples(text):
     pcm = array.array("h"); pcm.frombytes(raw[:len(raw) // 2 * 2])
     return _resample(array.array("f", [v / 32768 for v in pcm]), 22050)
 def _espeak_samples(text):
-    raw = subprocess.run([_TTS_BIN, "-v", "id", "-s", "155", "-p", "45",
+    raw = subprocess.run([_TTS_BIN, "-v", "id", "-s", "145", "-p", "40",
                           "--stdout", text],
                          capture_output=True, timeout=20).stdout
     with wave.open(io.BytesIO(raw)) as wf:
@@ -795,7 +834,7 @@ def _espeak_samples(text):
     pcm = array.array("h"); pcm.frombytes(frames[:len(frames) // 2 * 2])
     mono = [pcm[i] / 32768 for i in range(0, len(pcm), max(1, ch))]
     return _resample(array.array(
-        "f", [max(-1, min(1, v * 1.15)) for v in mono]), rate)
+        "f", [max(-1, min(1, v * 0.95)) for v in mono]), rate)
 def _tts_samples(name, greeting="new"):
     return _tts_text_samples(welcome_text(name))
 # Antrean suara sapaan/donasi: SATU worker, maks 3 menunggu. Banjir
@@ -982,7 +1021,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-            if data.get("kind") == "price":
+            if data.get("kind") == "tts":
+                push("tts", "Panel", "", {},
+                     extra={"voice": str(data.get("voice", ""))[:20],
+                            "test": bool(data.get("test"))})
+            elif data.get("kind") == "price":
                 push("price", "Panel", "", {}, extra={"price": int(data.get("price", 0) or 0)})
             elif data.get("kind") == "saweria":
                 push("saweria", str(data.get("name", "Anonim"))[:40],
@@ -1431,6 +1474,7 @@ class ScaledDraw:
     def __init__(self, img, ox=0, oy=0):
         self.img = img; self.ox = ox; self.oy = oy
         self.d = ImageDraw.Draw(img, "RGBA")
+        self._fast = (S == 1.0 and ox == 0 and oy == 0)
     def _c(self, v):
         if isinstance(v, (list, tuple)):
             if v and isinstance(v[0], (list, tuple)):
@@ -1470,6 +1514,9 @@ class ScaledDraw:
                                        int((xy[1] - self.oy) * S + oy)))
     def __getattr__(self, name):
         fn = getattr(self.d, name)
+        if self._fast and name != "textlength":
+            self.__dict__[name] = fn
+            return fn
         def wrap(*args, **kw):
             args = tuple(self._c(a) if i == 0 else (max(1, round(a * S)) if name == "rounded_rectangle" and i == 1 else a) for i, a in enumerate(args))
             if "width" in kw: kw["width"] = max(1, int(kw["width"] * S))
@@ -1925,6 +1972,9 @@ class Scene:
         self.crowd_ema = 0.0
         self.upgrade_tier = 0    # 0..4 dari level + keramaian
         self.helper_active = False
+        self.helper_task = None  # tugas antar pesanan pembantu
+        self.votes = {}          # vote menu penonton: viewer -> label
+        self.quiz_until = 0; self.quiz_next_at = 75; self.quiz_done = False
         self.open_tables = 3
         self._last_update_t = 0
         self.steam_until = self.lamp_until = self.rain_until = self.hearts_until = self.share_until = 0
@@ -1963,19 +2013,17 @@ class Scene:
             print(f"event musiman WIB: {self.event['title']} "
                   f"({datetime.now(WIB):%Y-%m-%d %H:%M} WIB)", flush=True)
         self.seed = random.randint(0, 999)
-        # Siklus frame layer animasi (latar+bintang+lampu tali+gerobak+
-        # penjual+panci+uap) di-cache di RAM: frame berikutnya dalam
-        # siklus yang sama tinggal disalin, tidak digambar ulang.
-        # Panjang siklus dari budget RAM, maks 60 detik (900 frame).
-        frame_bytes = CANVAS_W * CANVAS_H * 4  # layer RGBA supersampling
-        self._layer_cycle = max(15, min(60, int(LAYER_BUDGET * 0.92) // frame_bytes))  # wajib muat budget: idx tak ter-cache = render 125ms berulang = patah
-        self._layer_cache = {}
+        # Layer STATIS saja yang di-cache (latar+lampu tali+meja).
+        # Animasi (lampu gantung, penjual, uap, dekorasi musiman)
+        # digambar tiap frame 60fps dengan waktu nyata: tidak ada
+        # siklus cache 30fps yang melompat di titik putar, tidak ada
+        # pengisian bertahap yang memakai frame terdekat (tersendat).
+        self._static_img = None
+        self._static_key = None
         self._layer_bytes = 0
-        self._layer_disabled_until = 0
         self._mem_check_at = 0
         print(f"cache RAM: budget {CACHE_BUDGET // 1048576}MB "
-              f"(layer {LAYER_BUDGET // 1048576}MB siklus {self._layer_cycle} frame/"
-              f"{self._layer_cycle / (FPS/2):.0f}dtk, sprite {SPRITE_BUDGET // 1048576}MB, "
+              f"(layer statis 1 frame, sprite {SPRITE_BUDGET // 1048576}MB, "
               f"teks {TEXT_BUDGET // 1048576}MB, TTS {TTS_BUDGET // 1048576}MB) "
               "target total <=70% kuota", flush=True)
 
@@ -2037,8 +2085,7 @@ class Scene:
 
     def _memory_guard(self, t):
         """Anti-OOM: pemakaian container melewati 78% kuota -> buang
-        separuh cache layer + sprite/teks; melewati 86% -> buang semua
-        cache layer dan matikan siklus 60 detik."""
+        cache sprite/teks (layer statis hanya 1 frame, dipertahankan)."""
         if t < self._mem_check_at:
             return
         self._mem_check_at = t + 5
@@ -2046,82 +2093,51 @@ class Scene:
         if not quota:
             return
         frac = current / quota
-        if frac > 0.86 and self._layer_cache:
-            print(f"cache RAM: pemakaian {frac:.0%} kuota, cache layer dibuang "
-                  "dan siklus dimatikan 60 detik (anti-OOM)", flush=True)
-            self._layer_cache.clear(); self._layer_bytes = 0
-            self._layer_disabled_until = t + 60
+        if frac > 0.78 and (_SPRITE_CACHE.bytes or _TEXT_SPRITE.bytes):
             _SPRITE_CACHE.clear(); _TEXT_SPRITE.clear()
-        elif frac > 0.78 and len(self._layer_cache) > 60:
-            for k in sorted(self._layer_cache)[:len(self._layer_cache) // 2]:
-                self._layer_bytes -= _img_bytes(self._layer_cache.pop(k))
-            _SPRITE_CACHE.clear(); _TEXT_SPRITE.clear()
-            print(f"cache RAM: pemakaian {frac:.0%} kuota, cache dipangkas "
-                  f"jadi {self.cache_mb()}MB (anti-OOM)", flush=True)
+            print(f"cache RAM: pemakaian {frac:.0%} kuota, cache sprite/teks "
+                  "dibuang (anti-OOM)", flush=True)
 
-    def _layer_frame(self, t):
-        """Frame layer animasi dari cache siklus (salinan siap ditimpa
-        pelanggan/efek), atau render + simpan bila belum ada."""
-        # Dekorasi musiman/upgrade/meja ikut dibakar ke layer cache
-        # (30fps) supaya frame 60fps tinggal menyalin; kunci berubah
-        # -> cache dibuang dan layer digambar ulang.
+    def _static_layer(self, t):
+        """Satu frame statis ter-cache: latar + lampu tali + meja.
+        Kunci berubah (event/meja/level/harga) -> gambar ulang sekali."""
         fade_bucket = int(t - self._event_fade_at) \
             if self.event_prev is not None else -1
-        layer_key = (self.event["key"] if self.event else "",
-                     self.event_prev["key"] if self.event_prev else "",
-                     fade_bucket, self.open_tables, self.upgrade_tier,
-                     self.level)
-        if getattr(self, "_layer_key", None) != layer_key:
-            self._layer_key = layer_key
-            if self._layer_cache:
-                self._layer_cache.clear(); self._layer_bytes = 0
-        idx = int(t * FPS / 2) % self._layer_cycle  # layer 30fps, hemat render
-        if t >= self._layer_disabled_until:
-            hit = self._layer_cache.get(idx)
-            if hit is not None:
-                return hit.copy()
-            # Isi cache layer bertahap maks 2 frame baru/detik: render
-            # layer penuh itu mahal, mengisi 90 frame di 3 detik pertama
-            # membuat CPU melonjak dan live patah di awal. Selama belum
-            # terisi pakai frame layer terdekat yang sudah ada.
-            now = time.monotonic()
-            if self._layer_cache and now < getattr(self, "_layer_fill_at", 0):
-                near = min(self._layer_cache,
-                           key=lambda k: abs(k - idx))
-                return self._layer_cache[near].copy()
-            self._layer_fill_at = now + 0.5
-        if True:  # layer langsung 720p: SSAA 1440p bikin lonjakan 125ms = patah
-            # KRITIS kecepatan animasi: frame cache diisi bertahap
-            # (2/detik) tapi diputar 30/detik. Bila dirender dengan t
-            # absolut, animasi di layer (salju, adukan, uap, lampu)
-            # berjalan belasan kali lebih cepat dari waktu nyata.
-            # Render dengan waktu fase siklus lt = idx/30 detik supaya
-            # putaran cache = kecepatan waktu nyata persis.
-            lt = idx * 2.0 / FPS
+        key = (self.event["key"] if self.event else "",
+               self.event_prev["key"] if self.event_prev else "",
+               fade_bucket, self.open_tables, self.level, BAKSO_PRICE,
+               self.upgrade_tier)
+        if getattr(self, "_static_img", None) is None or \
+                getattr(self, "_static_key", None) != key:
+            self._static_key = key
             img = self.background().copy()
             d = make_draw(img)
-            for x, y in TWINKLES:
-                a = int(120 + 110 * math.sin(lt * 1.8 + x))
-                d.line([(x - 7, y), (x + 7, y)], fill=(255, 250, 220, a), width=2)
-                d.line([(x, y - 7), (x, y + 7)], fill=(255, 250, 220, a), width=2)
             for pts, bulbs in STRING_LIGHTS:
                 d.line(pts, fill=(30, 30, 44), width=3)
                 for i, (x, y) in enumerate(bulbs):
                     col = SHIRTS[i % len(SHIRTS)]
                     d.line([(x, y), (x, y + 12)], fill=(30, 30, 44), width=3)
                     d.ellipse([x - 9, y + 10, x + 9, y + 30], fill=col)
-                    d.ellipse([x - 4, y + 14, x + 2, y + 21], fill=(255, 255, 255, 170))
-            self.stall(img, d, lt, neutral=True)
-            self.upgrades_draw(img, d, lt)
-            self.seasonal_draw(img, d, t, anim_t=lt)
-            self.tables(img, d, lt, open_only=True)
-        if t >= self._layer_disabled_until:
-            size = _img_bytes(img)
-            if self._layer_bytes + size <= LAYER_BUDGET:
-                self._layer_cache[idx] = img
-                self._layer_bytes += size
-                return img.copy()
-        return img
+                    d.ellipse([x - 4, y + 14, x + 2, y + 21],
+                              fill=(255, 255, 255, 170))
+            self.tables(img, d, t, open_only=True)
+            self.upgrades_draw(img, d, t, static=True)
+            self._static_img = img
+            self._layer_bytes = _img_bytes(img)
+        return self._static_img.copy()
+
+    def _animated_layer(self, img, d, t):
+        """Semua animasi latar digambar tiap frame 60fps waktu nyata:
+        bintang berkelip, lampu gantung berayun, penjual mengaduk,
+        uap, dekorasi upgrade/musiman. Tanpa siklus cache = tanpa
+        lompatan putaran dan tanpa tersendat pengisian cache."""
+        for x, y in TWINKLES:
+            a = int(120 + 110 * math.sin(t * 1.8 + x))
+            d.line([(x - 7, y), (x + 7, y)], fill=(255, 250, 220, a), width=2)
+            d.line([(x, y - 7), (x, y + 7)], fill=(255, 250, 220, a), width=2)
+        self.stall(img, d, t, neutral=True)
+        self.upgrades_draw(img, d, t)
+        self.seasonal_draw(img, d, t, anim_t=t)
 
     def _active_overlay(self, img, d, t):
         """Lampu menyala + uap besar di atas layer netral yang di-cache."""
@@ -2223,7 +2239,8 @@ class Scene:
              "pos": (-90 if side < 0 else W + 90,
                      spot[1] + random.uniform(-46, 78)),
              "scale": spot[2], "moving": False, "target_key": None,
-             "order_dur": 0, "serve_dur": 0, "eat_dur": random.uniform(6, 10)}
+             "order_dur": 0, "serve_dur": 0, "eat_dur": random.uniform(6, 10),
+             "delivered": True}
         self.customers.append(c)
         self.queue.append(c)
         self._move_to(c, t, spot, next_state="queue",
@@ -2313,6 +2330,23 @@ class Scene:
             self.queue.remove(c)
         c["server"] = None
         seat = self._choose_seat()
+        # Pembagian tugas adaptif: antrean panjang -> pembantu fokus
+        # membuat pesanan, pelanggan bawa sendiri. Antrean pendek tapi
+        # warung ramai -> pembantu mengantar pesanan ke meja.
+        c["delivered"] = True
+        if seat is not None and self.helper_active \
+                and not getattr(self, "helper_task", None) \
+                and len(self.queue) <= 3 and len(self.customers) >= 4:
+            sx, sy, ss, _f, _ti = SEATS[seat]
+            self.helper_task = {
+                "customer": c, "phase": "to_table", "start": t,
+                "from": (462, 756), "to": (sx + 52 * ss, sy + 6),
+                "menu": c["menu"]}
+            dist = math.hypot(sx + 52 * ss - 462, sy + 6 - 756)
+            self.helper_task["dur"] = max(1.2, dist / 105)
+            c["delivered"] = False
+            self.set_banner("order",
+                            f"Pembantu antar {c['menu'][0]} ke {c['name']}", t)
         if seat is None:
             c["state"] = "wait_seat"; c["state_at"] = t
             spot = WAIT_SPOTS[min(sum(1 for o in self.customers
@@ -2397,7 +2431,7 @@ class Scene:
             if k >= .5 and not self._event_bg_swapped:
                 self._event_bg_swapped = True
                 self.bg = None
-                self._layer_cache.clear(); self._layer_bytes = 0
+                self._static_img = None; self.bg = None
             if k >= 1:
                 self.event_prev = None
         if self.event and not self._event_announced:
@@ -2406,7 +2440,37 @@ class Scene:
         elif self.event and t >= self._event_banner_at and t >= self.banner_until:
             self._event_banner_at = t + 50
             self.set_banner("event", self.event["banner"], t)
+    def _update_helper(self, t):
+        task = getattr(self, "helper_task", None)
+        if not task:
+            return
+        c = task["customer"]
+        if task["phase"] == "to_table" and c not in self.customers:
+            task.update({"phase": "return", "start": t,
+                         "from": task["to"], "to": (462, 756),
+                         "dur": max(1.0, math.hypot(task["to"][0] - 462,
+                                                    task["to"][1] - 756) / 115)})
+            return
+        if t - task["start"] < task["dur"]:
+            return
+        if task["phase"] == "to_table":
+            c["delivered"] = True
+            if c["state"] == "seated":
+                c["state_at"] = t  # mulai makan saat pesanan tiba
+            task.update({"phase": "return", "start": t,
+                         "from": task["to"], "to": (462, 756),
+                         "dur": max(1.0, math.hypot(task["to"][0] - 462,
+                                                    task["to"][1] - 756) / 115)})
+        else:
+            self.helper_task = None
+
     def _update_customers(self, t):
+        if t >= getattr(self, "quiz_next_at", 75) and t >= self.banner_until:
+            self.quiz_next_at = t + 120
+            self.quiz_until = t + 30; self.quiz_done = False
+            self.set_banner("level",
+                            "KUIS: berapa ribu harga Bakso Biasa? Ketik angkanya!", t)
+        self._update_helper(t)
         self._save_state(t)
         self._refresh_event(t)
         self._upgrade_state(t)
@@ -2426,10 +2490,17 @@ class Scene:
         # pembantu aktif, orang kedua dilayani pembantu bersamaan.
         busy = {c["server"] for c in self.queue
                 if c["state"] in ("ordering", "serving")}
+        if getattr(self, "helper_task", None):
+            busy.add("helper")  # pembantu sedang mengantar
         for i, c in enumerate(self.queue):
             if c["state"] != "queue" or c["moving"]:
                 continue
-            if i == 0 and "main" not in busy:
+            drink = c["menu"][2] in ("esteh", "esjeruk", "takjil")
+            # Adaptif: minuman dibuat pembantu (cepat), bakso penjual;
+            # antrean panjang semua tangan membuat pesanan bergilir.
+            if drink and self.helper_active and "helper" not in busy and i <= 2:
+                self._start_order(c, t, "helper"); busy.add("helper")
+            elif i == 0 and "main" not in busy:
                 self._start_order(c, t, "main"); busy.add("main")
             elif i <= 1 and self.helper_active and "helper" not in busy:
                 self._start_order(c, t, "helper"); busy.add("helper")
@@ -2447,7 +2518,7 @@ class Scene:
                     sx, sy, ss, _f, _ti = SEATS[seat]
                     c["state"] = "to_seat"
                     self._move_to(c, t, (sx, sy, ss), next_state="seated")
-            elif st == "seated" and t - c["state_at"] >= c["eat_dur"]:
+            elif st == "seated" and c.get("delivered", True) and t - c["state_at"] >= c["eat_dur"]:
                 side = random.choice((-1, 1))   # pergi ke sisi acak
                 c["state"] = "leaving"; c["state_at"] = t
                 self._move_to(c, t, (-90 if side < 0 else W + 90,
@@ -2479,9 +2550,90 @@ class Scene:
                               next_state="gone")
                 return
 
+    def _interactive(self, name, text, key, t):
+        """Perintah/reaksi chat penonton. True bila ditangani (bukan
+        pesanan biasa). Pelanggan milik penonton ikut beraksi."""
+        m = _norm_chat(text).strip()
+        cmd = m[1:].strip() if m.startswith("!") else m
+        mine = next((c for c in self.customers if c.get("viewer_key") == key
+                     or c["name"] == name), None)
+        def banner(txt):
+            self.set_banner("order", txt, t)  # interaktif langsung tampil
+        if cmd in ("menu", "daftar menu"):
+            banner("Menu: " + " • ".join(
+                f"{lab} {fmt_rb(pr)}" for _k, lab, pr, _t in
+                [(k, l, scaled_price(p), ty) for k, l, p, ty in MENU[:4]]))
+            return True
+        if cmd in ("harga", "harga bakso"):
+            banner(f"Bakso Biasa {fmt_rb(BAKSO_PRICE)} • ketik BAKSO untuk pesan")
+            return True
+        if cmd in ("level", "warung"):
+            banner(f"Warung Lv{self.level} • Terlayani {self.served} • Antre {len(self.queue)}")
+            return True
+        if cmd in ("antre", "antrian", "queue"):
+            banner(f"Antrean sekarang {len(self.queue)} orang" +
+                   (" • pembantu aktif!" if self.helper_active else ""))
+            return True
+        if cmd.startswith("vote"):
+            menu = find_menu(cmd[4:])
+            if menu:
+                self.votes[key or name] = menu[0]
+                tally = {}
+                for v in self.votes.values():
+                    tally[v] = tally.get(v, 0) + 1
+                top = sorted(tally.items(), key=lambda kv: -kv[1])[:3]
+                banner("Vote menu: " + " • ".join(f"{k} {v}" for k, v in top))
+                self._points(key, "comment", 1)
+                return True
+            banner("Vote: ketik vote bakso / vote mie / vote es teh")
+            return True
+        if cmd in ("traktir", "traktir dong"):
+            if self._spawn(f"Traktiran {short_name(name)}", t,
+                           ("Bakso Biasa", BAKSO_PRICE, "bakso"), npc=True):
+                self.money += BAKSO_PRICE
+                self._points(key, "superchat", 5)
+                banner(f"{short_name(name)} traktir bakso! Terima kasih!")
+                speak_text(f"Terima kasih {short_name(name)} sudah traktir bakso")
+            else:
+                banner("Warung lagi penuh, traktirnya menyusul ya")
+            return True
+        # Kuis tebak harga aktif: jawaban angka ribu / rupiah penuh.
+        if t < self.quiz_until and not self.quiz_done:
+            nums = re.findall(r"\d+", m.replace(".", ""))
+            if nums and int(nums[0]) in (BAKSO_PRICE, BAKSO_PRICE // 1000):
+                self.quiz_done = True
+                self._points(key, "superchat", 10)
+                banner(f"Benar! {short_name(name)} dapat 10 poin kuis")
+                speak_text(f"Selamat {short_name(name)}, jawaban kuisnya benar")
+                return True
+        actions = {"joget": ("dance_until", "joget"), "dance": ("dance_until", "joget"),
+                   "lompat": ("jump_until", "lompat"), "jump": ("jump_until", "lompat"),
+                   "halo": ("wave_until", "melambai"), "hai": ("wave_until", "melambai"),
+                   "lambai": ("wave_until", "melambai"),
+                   "pedas": ("spicy_until", "kepedasan"),
+                   "enak": ("love_until", "bilang enak"),
+                   "mantap": ("love_until", "bilang mantap")}
+        if cmd in actions and mine is not None:
+            flag, verb = actions[cmd]
+            mine[flag] = t + 4
+            if flag == "spicy_until":
+                self.steam_until = max(self.steam_until, t + 3)
+            if flag == "love_until":
+                self.hearts_until = max(self.hearts_until, t + 3)
+                self._points(key, "like", 1)
+            banner(f"{short_name(name)} {verb}!")
+            return True
+        return False
+
     def handle(self, ev, t):
         name = ev["name"] or "Penonton"
         kind = ev["kind"]
+        if kind == "tts":
+            set_tts_voice(str(ev.get("voice", "")))
+            if ev.get("test"):
+                speak_text("Halo, selamat datang di Warung Bakso. "
+                           "Baksonya masih hangat, silakan pesan.")
+            return
         if kind == "price":
             global BAKSO_PRICE
             baru = _clamp_price(ev.get("price", BAKSO_PRICE))
@@ -2489,7 +2641,7 @@ class Scene:
                 BAKSO_PRICE = baru
                 # Papan/menu ada di layer cache: buang supaya harga baru
                 # langsung tampil; pesanan berikutnya memakai harga baru.
-                self._layer_cache.clear(); self._layer_bytes = 0
+                self._static_img = None; self.bg = None
                 for c in self.customers:
                     if c.get("menu"): c["menu"] = menu_by_label(c["menu"][0])
                 self._save_state(t, force=True)
@@ -2510,6 +2662,11 @@ class Scene:
                       "regular": f"Langganan setia {name}! Kunjungan ke-{rec['visits']}"}
         if kind in ("comment", "order"):
             self.last_real_at = t
+            if not any(c.get("viewer_key") == key or c["name"] == name
+                       for c in self.customers):
+                self._spawn(name, t, None, viewer_key=key, regular=regular)
+            if self._interactive(name, ev["text"], key, t):
+                return
             menu = find_menu(ev["text"])
             self._points(key, kind, 3 if menu else 1)
             # Pelanggan antre dulu; uang + banner pesanan + catatan
@@ -2711,16 +2868,17 @@ class Scene:
             self._lb_dirty = False; self._lb_at = t
         top = self._lb_top
         if not top: return
-        d.rounded_rectangle([48, 350, 252, 350 + 34 + 28 * len(top)], 14,
-                            fill=(14, 16, 34, 185), outline=(255, 210, 70), width=2)
-        d.text((62, 367), "Pelanggan Setia", font=F_MENU, fill=(255, 220, 130), anchor="lm")
+        # Zona kiri bawah pill, kompak: tidak menimpa pill/spanduk.
+        d.rounded_rectangle([40, 350, 236, 350 + 30 + 24 * len(top)], 14,
+                            fill=(14, 16, 34, 200), outline=(255, 210, 70), width=2)
+        d.text((54, 365), "Pelanggan Setia", font=F_MENU, fill=(255, 220, 130), anchor="lm")
         medals = [(255, 210, 70), (210, 215, 225), (220, 150, 90)]
         for i, (nm, pts) in enumerate(top):
-            y = 398 + i * 28
-            d.ellipse([62, y - 10, 82, y + 10], fill=medals[i])
-            d.text((72, y), str(i + 1), font=F_MENU, fill=(40, 30, 10), anchor="mm")
-            d.text((90, y), nm[:9], font=F_MENU, fill=(255, 255, 255), anchor="lm")
-            d.text((240, y), f"{pts}pt", font=F_MENU, fill=(255, 230, 170), anchor="rm")
+            y = 392 + i * 24
+            d.ellipse([54, y - 9, 72, y + 9], fill=medals[i])
+            d.text((63, y), str(i + 1), font=F_MENU, fill=(40, 30, 10), anchor="mm")
+            d.text((80, y), nm[:8], font=F_MENU, fill=(255, 255, 255), anchor="lm")
+            d.text((224, y), f"{pts}pt", font=F_MENU, fill=(255, 230, 170), anchor="rm")
     def pill(self, d, x, y, txt, color):
         tw = text_w(d, txt, F_SMALL)
         d.rounded_rectangle([x, y, x + tw + 30, y + 42], 21, fill=(16, 18, 34, 205),
@@ -2748,9 +2906,9 @@ class Scene:
                   fill=(214, 64, 52))
         d.ellipse([W // 2 - 11, roof_y - 50, W // 2 + 11, roof_y - 28], fill=(255, 205, 90))
         # spanduk kain di bawah atap
-        d.rounded_rectangle([150, 498, W - 150, 546], 10, fill=(250, 244, 226),
+        d.rounded_rectangle([170, 500, W - 170, 544], 10, fill=(250, 244, 226),
                             outline=(190, 60, 48), width=3)
-        d.text((W // 2, 522), f"BAKSO SAPI ASLI • {BAKSO_PRICE // 1000} RIBU" if BAKSO_PRICE % 1000 == 0 else f"BAKSO SAPI ASLI • {fmt_rb(BAKSO_PRICE)}", font=F_SMALL,
+        d.text((W // 2, 522), f"BAKSO ASLI • {BAKSO_PRICE // 1000} RIBU" if BAKSO_PRICE % 1000 == 0 else f"BAKSO SAPI ASLI • {fmt_rb(BAKSO_PRICE)}", font=F_SMALL,
                fill=(178, 44, 36), anchor="mm")
         # badan gerobak kayu
         d.rounded_rectangle([78, 734, W - 78, 922], 14, fill=(146, 96, 58))
@@ -2773,19 +2931,20 @@ class Scene:
         d.line([(112, 734), (196, 606)], fill=(255, 255, 255, 70), width=7)
         d.line([(196, 734), (262, 634)], fill=(255, 255, 255, 45), width=5)
         # papan menu kanan
-        d.rounded_rectangle([506, 586, 636, 740], 10, fill=(38, 44, 52),
+        # Papan menu di kanan jauh: pembantu (x=462) tidak menutupinya.
+        d.rounded_rectangle([528, 600, 668, 742], 10, fill=(38, 44, 52),
                             outline=(150, 110, 70), width=5)
-        d.text((571, 612), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
+        d.text((598, 624), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
         for i, (nm, pr) in enumerate([("Urat", fmt_k(scaled_price(15000))), ("Mie", fmt_k(scaled_price(8000))), ("EsTeh", fmt_k(scaled_price(5000)))]):
-            d.text((516, 646 + i * 32), nm, font=F_MENU, fill=(235, 240, 245), anchor="lm")
-            d.text((626, 646 + i * 32), pr, font=F_MENU, fill=(255, 214, 120), anchor="rm")
+            d.text((540, 656 + i * 30), nm, font=F_MENU, fill=(235, 240, 245), anchor="lm")
+            d.text((656, 656 + i * 30), pr, font=F_MENU, fill=(255, 214, 120), anchor="rm")
     def stall(self, img, d, t, neutral=False):
         glow, _, puff = sprites()
         # neutral=True untuk frame layer yang di-cache: lampu mati + uap
         # normal; keadaan aktif ditambah overlay murah di draw().
         lamp_on = (t < self.lamp_until) and not neutral
         # lampu gantung
-        for i, x in enumerate((128, 288, 448, 600)):
+        for i, x in enumerate((128, 288, 448, 515)):
             sway = 10 * math.sin(t * 1.1 + i * 1.3)
             d.line([(x, 492), (x + sway, 572)], fill=(40, 36, 40), width=3)
             if lamp_on:
@@ -3033,10 +3192,12 @@ class Scene:
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
         img.paste(spr, (0, 0), spr)
 
-    def upgrades_draw(self, img, d, t):
+    def upgrades_draw(self, img, d, t, static=False):
         """Dekorasi/lampu/gerobak makin bagus mengikuti tier upgrade."""
         tier = self.upgrade_tier
-        if tier >= 1:  # lampu tali ekstra + glow
+        if not static and t is not None and getattr(self, "_upg_static_done", False):
+            pass  # bagian statis sudah di layer statis
+        if tier >= 1 and static:  # lampu tali ekstra + glow
             glow, _, _ = sprites()
             paste_center(img, glow, 360, 430, 2.6, .30 + .06 * tier)
             for row, y0 in enumerate((452, 472) if tier >= 3 else (452,)):
@@ -3046,7 +3207,7 @@ class Scene:
                     d.ellipse([x - 8, y - 8, x + 8, y + 8], fill=col)
                     d.ellipse([x - 3, y - 4, x + 2, y + 2],
                               fill=(255, 255, 255, 180))
-        if tier >= 2:  # tanaman + peti di sisi gerobak
+        if static and tier >= 2:  # tanaman + peti di sisi gerobak
             for x in (52, W - 52):
                 d.polygon([(x - 24, 922), (x + 24, 922), (x + 17, 968),
                            (x - 17, 968)], fill=(178, 92, 58))
@@ -3056,20 +3217,20 @@ class Scene:
             d.rounded_rectangle([596, 862, 652, 922], 6, fill=(146, 96, 58),
                                 outline=(110, 72, 42), width=4)
             d.line([(596, 892), (652, 892)], fill=(110, 72, 42), width=4)
-        if tier >= 2:  # lis emas + taplak gerobak makin rapi
+        if static and tier >= 2:  # lis emas + taplak gerobak makin rapi
             d.rounded_rectangle([78, 734, W - 78, 748], 7,
                                 fill=(255, 205, 90) if tier >= 4 else (214, 150, 70))
             for x in range(96, W - 90, 44):
                 d.polygon([(x, 748), (x + 22, 748), (x + 11, 772)],
                           fill=(214, 64, 52) if tier >= 3 else (250, 240, 224))
-        if tier >= 3:  # papan level + roda berhias
+        if static and tier >= 3:  # papan level + roda berhias
             d.rounded_rectangle([286, 884, 434, 918], 12, fill=(90, 44, 24),
                                 outline=(255, 205, 90), width=3)
             d.text((360, 901), f"WARUNG LV{self.level}", font=F_MENU,
                    fill=(255, 230, 170), anchor="mm")
             for x in (150, W - 150):
                 d.ellipse([x - 13, 915, x + 13, 941], fill=(255, 205, 90))
-        if tier >= 4:  # bintang hias di atap
+        if tier >= 4 and not static:  # bintang hias di atap (animasi)
             for i, x in enumerate(range(120, 640, 104)):
                 y = 366 + 10 * math.sin(t * 1.4 + i)
                 d.polygon([(x, y - 15), (x + 4, y - 4), (x + 15, y),
@@ -3080,13 +3241,27 @@ class Scene:
     def helper_draw(self, d, t):
         """Karyawan pembantu di belakang gerobak sisi kanan: muncul
         saat ramai/level cukup, ikut melayani antrean kedua."""
-        if not self.helper_active:
+        if not self.helper_active and not getattr(self, "helper_task", None):
             return
-        x, y = 522, 660
-        bob = 3 * math.sin(t * 1.7 + 1.2)
-        busy = any(c["server"] == "helper"
-                   and c["state"] in ("ordering", "serving")
-                   for c in self.queue)
+        task = getattr(self, "helper_task", None)
+        if task:
+            k = ease((t - task["start"]) / max(0.01, task["dur"]))
+            gx = lerp(task["from"][0], task["to"][0], k)
+            gy = lerp(task["from"][1], task["to"][1], k)
+            x, y = gx, gy - 96
+            bob = abs(math.sin(t * 5.6)) * 5
+            # kaki saat berjalan mengantar (di depan gerobak)
+            step = 24 * math.sin(t * 5.6)
+            d.line([(x - 14, y + 78), (x - 18 + step, gy - 4)],
+                   fill=(52, 56, 84), width=16)
+            d.line([(x + 14, y + 78), (x + 18 - step, gy - 4)],
+                   fill=(62, 66, 96), width=16)
+        else:
+            x, y = 462, 660  # kiri papan menu: menu terbaca penuh
+            bob = 3 * math.sin(t * 1.7 + 1.2)
+        making = next((c for c in self.queue if c["server"] == "helper"
+                       and c["state"] in ("ordering", "serving")), None)
+        busy = making is not None
         natal = bool(self.event and self.event["key"] == "natal")
         if natal:  # jaket puffer kuning tebal + kerah bulu
             d.rounded_rectangle([x - 46, y + bob, x + 46, y + 96], 20,
@@ -3114,8 +3289,11 @@ class Scene:
                             (x + 58, y + 62 - stir * .4)):
                 d.ellipse([hx - 14, hy2 - 14, hx + 14, hy2 + 14], fill=(214, 64, 52))
                 d.ellipse([hx - 14, hy2 - 16, hx + 14, hy2 - 5], fill=(250, 246, 238))
-        if busy:  # mangkok yang sedang disiapkan pembantu
-            self.bowl(d, x - 74, y + 66 + stir * .4, .62, steam=False)
+        if task and task["phase"] == "to_table":
+            self.menu_item(d, x + 62, y + 78 + bob, .62, task["menu"])
+        elif busy:  # yang sedang dibuat pembantu: bakso / minuman
+            self.menu_item(d, x - 74, y + 92 + stir * .4, .62,
+                           making["menu"])
         d.ellipse([x - 30, y - 56 + bob, x + 30, y + 6 + bob],
                   fill=(245, 205, 170))
         d.pieslice([x - 34, y - 66 + bob, x + 34, y + 2 + bob], 180, 360,
@@ -3136,6 +3314,19 @@ class Scene:
                            x + 18 + 40 * k + r, y - 12 + bob + r * .6],
                           fill=(255, 255, 255, int(150 * (1 - k))))
         if self.event: self.costume_draw(d, self.event["key"], x, y - 30 + bob, .82)
+        label = None
+        if task and task["phase"] == "to_table":
+            label = f"Antar {task['menu'][0]}"
+        elif making is not None:
+            label = f"Buat {making['menu'][0]}"
+        if label:
+            tw = text_w(d, label, F_MENU)
+            d.rounded_rectangle([x - tw / 2 - 9, y - 108 + bob,
+                                 x + tw / 2 + 9, y - 82 + bob], 12,
+                                fill=(14, 16, 34, 205),
+                                outline=(255, 176, 65), width=2)
+            d.text((x, y - 95 + bob), label, font=F_MENU,
+                   fill=(255, 235, 200), anchor="mm")
 
     def _text_label(self, img, d, text, color, x, y):
         key = ("label", text, color)
@@ -3152,9 +3343,11 @@ class Scene:
                         fill=(255, 255, 255), anchor="mm")
             spr = _down(spr)
             _TEXT_SPRITE.put(key, spr, _img_bytes(spr))
-        lx = max(76, min(612, x))
+        half = spr.width / (2 * S)
+        lx = max(half + 6, min(W - half - 6, x))
+        ly = max(24, min(H - 24, y))
         img.paste(spr, (int(lx * S - spr.width / 2),
-                        int(y * S - spr.height / 2)), spr)
+                        int(ly * S - spr.height / 2)), spr)
 
     def _cold_breath(self, img, x, y, s, t, phase):
         """Uap napas dingin: hembusan berkala dari mulut, membesar dan
@@ -3180,7 +3373,7 @@ class Scene:
         age = t - c["born"]
         seated = c["state"] == "seated"
         walking = c["moving"]
-        carrying = c["state"] in ("wait_seat", "to_seat", "seated")
+        carrying = c["state"] in ("wait_seat", "to_seat", "seated") and c.get("delivered", True)
         if walking:
             pose_q = int(((t * 5.6 + c["phase"]) % 6.2832) / 6.2832 * 8) % 8
             ang = pose_q / 8 * 6.2832
@@ -3208,7 +3401,39 @@ class Scene:
                                     costume=costume)
             spr = _down(spr)
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
-        img.paste(spr, (int((x - 110) * S), int((ground - 330) * S)), spr)
+        dx = dy = 0
+        if t < c.get("dance_until", 0):
+            dx = 14 * math.sin(t * 7 + c["phase"])
+            dy = -abs(math.sin(t * 7 + c["phase"])) * 12
+        if t < c.get("jump_until", 0):
+            dy = -abs(math.sin(t * 5 + c["phase"])) * 34
+        img.paste(spr, (int((x - 110 + dx) * S), int((ground - 330 + dy) * S)), spr)
+        top_y = ground - 330 + dy
+        if t < c.get("dance_until", 0):
+            for i in range(3):
+                nx = x + dx + 44 * math.sin(t * 3 + i * 2.1)
+                ny = top_y + 40 - ((t * 42 + i * 26) % 78)
+                d.text((nx, ny), "\u266a", font=F_MED,
+                       fill=(255, 220, 90), anchor="mm")
+        if t < c.get("wave_until", 0):
+            wx = x + dx + 52 * s
+            wy = top_y + 128 + 12 * math.sin(t * 9)
+            d.line([(x + dx + 34 * s, top_y + 168), (wx, wy)],
+                   fill=c["skin"], width=max(4, int(11 * s)))
+            d.ellipse([wx - 11, wy - 11, wx + 11, wy + 11], fill=c["skin"])
+        if t < c.get("spicy_until", 0):
+            for i in range(3):
+                fx = x + dx - 24 + i * 24
+                fy = top_y + 96 - ((t * 55 + i * 18) % 54)
+                d.polygon([(fx, fy - 18), (fx + 10, fy + 8), (fx - 10, fy + 8)],
+                          fill=(255, 110, 40, 220))
+        if t < c.get("love_until", 0):
+            for i in range(3):
+                hx = x + dx - 34 + i * 34
+                hy = top_y + 70 - ((t * 36 + i * 22) % 66)
+                d.polygon([(hx, hy + 12), (hx - 13, hy - 4), (hx - 6, hy - 14),
+                           (hx, hy - 6), (hx + 6, hy - 14), (hx + 13, hy - 4)],
+                          fill=(245, 90, 130, 235))
         if costume == "natal":
             self._cold_breath(img, x + 16 * s,
                               ground - 74 * s - bob - 96 * s - 34 * s,
@@ -3427,9 +3652,9 @@ class Scene:
                 y=404+16*math.sin(math.pi*x/W)
                 d.ellipse([x-8,y-8,x+8,y+8],fill=SHIRTS[i%len(SHIRTS)])
                 d.ellipse([x-3,y-4,x+2,y+2],fill=(255,255,255,190))
-            d.ellipse([322,452,398,528],outline=(46,160,90),width=14)  # karangan daun
+            d.ellipse([326,418,394,486],outline=(46,160,90),width=12)  # karangan daun di atas spanduk harga
             for i in range(8):
-                a=i*.785; d.ellipse([360+34*math.cos(a)-7,490+34*math.sin(a)-7,360+34*math.cos(a)+7,490+34*math.sin(a)+7],fill=(240,70,60))
+                a=i*.785; d.ellipse([360+30*math.cos(a)-6,452+30*math.sin(a)-6,360+30*math.cos(a)+6,452+30*math.sin(a)+6],fill=(240,70,60))
             # salju menumpuk: atap tenda, papan nama, gerobak, tanah
             for i in range(14):
                 x = 36 + i * 50
@@ -3439,7 +3664,7 @@ class Scene:
             d.rounded_rectangle([90, 728, 630, 742], 7, fill=(244, 248, 255, 220))
             for tx in (44, W - 44):  # salju di dahan pohon
                 for yy in (700, 772, 844):
-                    d.ellipse([tx - 34, yy - 10, tx + 34, yy + 8],
+                    d.ellipse([tx - 24, yy - 10, tx + 24, yy + 8],
                               fill=(248, 250, 255, 235))
             for gx, gw, gy in ((90, 220, 986), (590, 230, 986),
                                (180, 240, 1136), (540, 260, 1146)):
@@ -3698,14 +3923,18 @@ class Scene:
         self._update_customers(t)
         # Layer animasi dari cache siklus RAM (latar/bintang/lampu tali/
         # gerobak/penjual/panci/uap): tinggal salin + overlay aktif.
-        img = self._layer_frame(t)
+        img = self._static_layer(t)
         d = make_draw(img)
+        self._animated_layer(img, d, t)
         self.snowfall(d, t)
         self._active_overlay(img, d, t)
-        self.helper_draw(d, t)
+        if not getattr(self, "helper_task", None):
+            self.helper_draw(d, t)
         # pelanggan (yang di belakang dulu menurut posisi lantainya)
         for c in sorted(self.customers, key=lambda c: c["pos"][1]):
             self.customer(img, d, c, t)
+        if getattr(self, "helper_task", None):
+            self.helper_draw(d, t)  # pembantu mengantar: di depan meja
         self.snow_foreground(d, t)
         self.saweria_qr_draw(img, d, t)
         if t < self.levelup_until:  # bintang level up
@@ -3789,7 +4018,7 @@ def _try_hot_reload(scene, t):
         # Cache layer/latar dipertahankan bila ukuran kanvas sama: tidak
         # ada stutter render ulang sesudah hot-reload. Beda ukuran -> buang.
         if new.bg is not None and new.bg.size != (CANVAS_W, CANVAS_H):
-            new.bg = None; new._layer_cache = {}; new._layer_bytes = 0
+            new.bg = None; new._static_img = None; new._layer_bytes = 0
         new._event_prewarmed = None
         frame = new.draw(t)          # render uji sebelum tukar
         assert frame.size == (OUT_W, OUT_H), frame.size
