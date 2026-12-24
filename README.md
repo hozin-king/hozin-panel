@@ -194,6 +194,9 @@ UI bahasa Indonesia.
   `WP_SECRETS_KEY`.
 - **Manajer proses** — start/stop/restart aplikasi (bot, server game, dll)
   lengkap dengan log, plus tanda **auto-start** per aplikasi.
+- **Tanpa API key tertanam (v1.0.71)** — pembaca chat YouTube tidak lagi
+  membawa Google API key di source; endpoint Innertube dipanggil tanpa
+  key (terbukti jalan), jadi pemindai rahasia GitHub tidak terpicu.
 - **Auto-start setelah restart sandbox/server (diperbaiki v1.0.70)** —
   dulu blok hook ditempel di ekor `.sandbox/start.sh`; isi bawaan sandbox
   yang berakhir `exec`/menunggu (sshd) membuat blok itu tidak pernah
