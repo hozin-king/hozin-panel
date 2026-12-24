@@ -1985,6 +1985,20 @@ fn bakso_preview_frame() -> Option<Vec<u8>> {
     if body.len() < 100 || body[0] != 0xFF || body[1] != 0xD8 { return None; }
     Some(body)
 }
+fn bakso_chat_status() -> String {
+    // Status pembaca chat dari game (localhost): video, pembaca
+    // sehat, polling/pesan terakhir, error terakhir. Kegagalan chat
+    // di sandbox harus terlihat di panel, bukan diam.
+    let addr = "127.0.0.1:8765".parse().unwrap();
+    let Ok(mut c) = TcpStream::connect_timeout(&addr, Duration::from_millis(700)) else { return "null".into() };
+    let _ = c.set_read_timeout(Some(Duration::from_millis(700)));
+    if c.write_all(b"GET /chat-status.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").is_err() { return "null".into(); }
+    let mut raw = Vec::new(); let mut tmp = [0u8; 8192];
+    loop { match c.read(&mut tmp) { Ok(0) => break, Ok(n) => { raw.extend_from_slice(&tmp[..n]); if raw.len() > 65536 { return "null".into(); } } Err(_) => break } }
+    let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { return "null".into() };
+    let body = String::from_utf8_lossy(&raw[pos + 4..]).trim().to_string();
+    if body.starts_with('{') && body.ends_with('}') && body.contains("\"video_id\"") { body } else { "null".into() }
+}
 struct PreviewGuard(Arc<State>);
 impl Drop for PreviewGuard {
     fn drop(&mut self) {
@@ -5077,12 +5091,12 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
             let uji_sisa = (*st.bakso_uji_until.lock().unwrap()).saturating_sub(now());
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{}}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
                 !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_json(&b),
                 jesc(&b.tiktok_server), !b.tiktok_key.is_empty(), jesc(&b.tiktok_user),
-                bakso_tts_voice(&b.tts_voice), uji_sisa > 0, uji_sisa));
+                bakso_tts_voice(&b.tts_voice), uji_sisa > 0, uji_sisa, bakso_chat_status()));
         }
         ("GET", "/api/bakso/preview.mjpg") => {
             handle_bakso_preview(st, stream, 250); // panel ~4fps: MJPEG tidak merebut uplink RTMP

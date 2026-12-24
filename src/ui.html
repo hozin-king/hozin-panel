@@ -516,6 +516,11 @@ async function baksoUji(btn){
   catch(e){alert(e.message)}
   if(btn)btn.disabled=false;
 }
+function bkChatLabel(bk){const c=bk&&bk.chat;if(!c)return '<span class="muted">● Chat live: status belum terbaca (game belum jalan?)</span>';
+  const now=Math.floor(Date.now()/1000),poll=c.last_poll?now-c.last_poll:9999,msg=c.last_msg?now-c.last_msg:null;
+  const readers=Object.keys(c.readers||{}).filter(k=>now-c.readers[k]<30);
+  if(poll<30)return '<span class="ok">● Chat live terbaca</span> <span class="muted">video '+(c.video_id||'?')+' · pembaca: '+(readers.join('+')||'-')+' · polling '+poll+' dtk lalu'+(msg!==null?' · pesan terakhir '+msg+' dtk lalu: '+esc(c.last_text||''):' · belum ada pesan')+' · total '+(c.count||0)+'</span>';
+  return '<span class="bad">● Chat live TIDAK terbaca</span> <span class="muted">video '+(c.video_id||'?')+(c.error?' · error: '+esc(c.error):' · belum ada polling sukses')+'</span>'}
 function bkUjiLabel(bk){
   if(bk&&bk.uji_ramai){const m=Math.floor((bk.uji_sisa_detik||0)/60),d=(bk.uji_sisa_detik||0)%60;
     return '<span class="ok">● Uji Ramai HIDUP</span> <span class="muted">sisa '+m+':'+String(d).padStart(2,'0')+' — pelanggan contoh berlabel (uji), data asli aman</span>'}
@@ -604,6 +609,7 @@ async function pasang(){
         <button class="alt" onclick="installLog('bakso')">Log pasang</button>
       </div>
       <p id="bk-uji-st">${bkUjiLabel(bk)}</p>
+      <p id="bk-chat-st">${bkChatLabel(bk)}</p>
       <p class="muted"><b>Uji Ramai</b> membuat live asli langsung sangat ramai sementara dengan pelanggan
       contoh berlabel <b>(uji)</b> (pil MODE UJI RAMAI tampil di layar). Uang, terlayani, level, stok,
       poin, dan database penonton asli <b>tidak berubah</b>; pesanan penonton asli didahulukan.
@@ -739,7 +745,7 @@ async function pollPasang(){
         setSt('bk-sw-st',bkSaved(bk.has_saweria_token,'Token Saweria tersimpan — webhook aktif','Token Saweria belum diisi')
           +(bk.saweria_qr?' · QR tersimpan: <code>saweria.co/'+esc(bk.saweria_qr)+'</code>':' · QR donasi belum diisi'));
         setSt('bk-voice-st',bkSaved(true,'Narator tersimpan: '+bkVoiceLabel(bk.tts_voice),''));
-        setSt('bk-uji-st',bkUjiLabel(bk));
+        setSt('bk-uji-st',bkUjiLabel(bk));setSt('bk-chat-st',bkChatLabel(bk));
         const bu=$('btn-uji');if(bu){bu.dataset.on=bk.uji_ramai?'1':'0';
           bu.textContent=bk.uji_ramai?'Matikan Uji Ramai':'Uji Ramai (10 menit)';}}
     }

@@ -111,6 +111,17 @@ gagal. SESSION_VERSION 8 -> 9: restart game sekali sesudah update
 supaya encoder + pembaca chat baru aktif, state dilanjutkan.
 supaya encoder + pembaca chat baru benar-benar aktif (hot-reload
 scene saja tidak mengganti ffmpeg/thread chat lama); state lanjut.
+v1.0.67 darurat chat: di sandbox Kas komentar live tetap tidak
+terdeteksi meski halaman publik terbaca dari luar -- pembaca lama
+bergantung halaman HTML live_chat + pytchat yang dari IP datacenter
+sandbox bisa diblokir/dialihkan YouTube tanpa continuation.
+Sekarang tiga pembaca paralel: (1) Innertube API murni tanpa HTML
+(navigation/resolve_url untuk deteksi live dari handle, next untuk
+continuation liveChatRenderer, get_live_chat polling), (2) halaman
+live_chat lama, (3) pytchat; dedupe ID mencegah dobel. Status chat
+(video, pembaca sehat, polling/pesan terakhir, error terakhir)
+tersedia di 127.0.0.1:8765/chat-status.json dan ditampilkan panel,
+jadi kegagalan sandbox terlihat, bukan diam. SESSION_VERSION 9->10.
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -122,7 +133,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 30  # 30fps unik mulus; 60fps membuat CPU sandbox penuh (98,1%) -> buffering
-SESSION_VERSION = 9  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
+SESSION_VERSION = 10  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -1544,6 +1555,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         # Hanya pratinjau JPEG untuk panel (localhost saja, server ini
         # memang bind 127.0.0.1). Publik mengakses lewat panel /live.
+        if self.path.split("?")[0] == "/chat-status.json":
+            with _chat_status_lock:
+                body = json.dumps(CHAT_STATUS).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers(); self.wfile.write(body); return
         if self.path.split("?")[0] != "/preview.jpg":
             self.send_response(404); self.end_headers(); return
         body = _preview_jpeg()
@@ -1619,7 +1638,35 @@ def parse_live_page(final_url, html):
         if m: return m.group(1)
     return ""
 
+_YT_API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
+_YT_CTX = {"client": {"clientName": "WEB",
+                      "clientVersion": "2.20261201.00.00",
+                      "hl": "id", "gl": "ID"}}
+def _yt_api(path, payload, timeout=15):
+    body = json.dumps({"context": _YT_CTX, **payload}).encode()
+    req = urllib.request.Request(
+        f"https://www.youtube.com/youtubei/v1/{path}?key={_YT_API_KEY}",
+        data=body, headers={**_YT_HEADERS,
+                            "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "ignore"))
+def _detect_live_api(handle):
+    """Deteksi live tanpa halaman HTML: resolve_url @handle/live ->
+    watchEndpoint.videoId. Dari IP datacenter sandbox halaman HTML
+    bisa diblokir/consent, API ini jalur berbeda."""
+    data = _yt_api("navigation/resolve_url",
+                   {"url": f"https://www.youtube.com/@{handle}/live"},
+                   timeout=8)
+    vid = str(((data.get("endpoint") or {}).get("watchEndpoint") or {})
+              .get("videoId", ""))
+    return vid if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) else ""
 def detect_live_id(handle):
+    try:
+        vid = _detect_live_api(handle)
+        if vid:
+            return vid
+    except Exception as e:
+        _chat_error("deteksi-api", e)
     for url in (f"https://www.youtube.com/@{handle}/live",
                 f"https://www.youtube.com/@{handle}/live?app=desktop"):
         try:
@@ -1655,6 +1702,20 @@ try:
 except OSError:
     pass
 _chat_seen_dirty = [False]
+CHAT_STATUS = {"video_id": "", "source": "", "readers": {},
+               "last_poll": 0, "last_msg": 0, "last_text": "",
+               "count": 0, "error": ""}
+_chat_status_lock = threading.Lock()
+def _chat_status(**kw):
+    with _chat_status_lock:
+        CHAT_STATUS.update(kw)
+def _chat_reader_ok(name):
+    with _chat_status_lock:
+        CHAT_STATUS["readers"][name] = int(time.time())
+        CHAT_STATUS["last_poll"] = int(time.time())
+def _chat_error(name, err):
+    with _chat_status_lock:
+        CHAT_STATUS["error"] = f"{name}: {err}"[:220]
 def _chat_seen_writer():
     # Menulis chat-seen.txt tiap pesan memblokir event chat di disk;
     # sekarang digabung: tulis maks 1x/detik di thread latar.
@@ -1681,6 +1742,10 @@ def _emit_chat(name, msg, identity=None, kind="", mid=""):
             _chat_seen[:] = _chat_seen[-800:]
             _chat_seen_set.intersection_update(_chat_seen)
         _chat_seen_dirty[0] = True  # ditulis thread latar (debounce)
+    with _chat_status_lock:
+        CHAT_STATUS["count"] += 1
+        CHAT_STATUS["last_msg"] = int(time.time())
+        CHAT_STATUS["last_text"] = f"{name}: {msg[:80]}"
     print(f"chat masuk: {name}: {msg[:80]}", flush=True)
     if kind == "superchat":
         push("superchat", name, msg, identity)
@@ -1775,11 +1840,11 @@ def _chat_candidates(detected, stored):
     for v in (detected, stored):
         if v and v not in out: out.append(v)
     return out
-def _chat_session_stale(now, started, inner_ok, pyt_ok):
+def _chat_session_stale(now, started, inner_ok, pyt_ok, api_ok=0):
     """Sesi chat dianggap macet: 20 detik tanpa satu pun pembaca
     sukses, atau keduanya tidak sukses >45 detik. Chat sepi bukan
     macet: kesehatan dihitung dari polling sukses, bukan pesan."""
-    last_ok = max(inner_ok or 0, pyt_ok or 0)
+    last_ok = max(inner_ok or 0, pyt_ok or 0, api_ok or 0)
     if not last_ok:
         return now - started > 20
     return now - last_ok > 45
@@ -1815,6 +1880,7 @@ def innertube_chat(vid, stop, health=None):
             print(f"Pembaca chat fallback jalan untuk video {vid} "
                   f"({len(awal)} pesan awal, {baru} baru).", flush=True)
             if health is not None: health["inner_ok"] = time.monotonic()
+            _chat_reader_ok("halaman")
             key, cont = key_m.group(1), cont0
             ctx_m = re.search(r'"INNERTUBE_CONTEXT":(\{.*?\}),"INNERTUBE_CONTEXT_CLIENT_NAME"',
                               html, re.S)
@@ -1841,6 +1907,7 @@ def innertube_chat(vid, stop, health=None):
                 with urllib.request.urlopen(req, timeout=20) as r:
                     resp = json.loads(r.read().decode("utf-8", "ignore"))
                 if health is not None: health["inner_ok"] = time.monotonic()
+                _chat_reader_ok("halaman")
                 for mid, name, msg, cid, kind, owner in parse_chat_actions(resp):
                     _emit_chat(name, msg,
                                {"channel_id": cid, "username": name,
@@ -1867,11 +1934,72 @@ def innertube_chat(vid, stop, health=None):
                 cont = nxt
                 stop.wait(wait)
         except Exception as e:
+            _chat_error("halaman", e)
             if not stop.is_set():
                 print(f"Pembaca chat fallback terputus ({e}); "
                       "coba lagi 5 detik.", flush=True)
                 stop.wait(5)
 
+def _livechat_continuation(data):
+    found = []
+    def walk(o):
+        if isinstance(o, dict):
+            r = o.get("liveChatRenderer")
+            if isinstance(r, dict):
+                for c in r.get("continuations") or []:
+                    if isinstance(c, dict):
+                        for d in c.values():
+                            if isinstance(d, dict) and d.get("continuation"):
+                                found.append(str(d["continuation"]))
+            for v in o.values(): walk(v)
+        elif isinstance(o, list):
+            for v in o: walk(v)
+    walk(data)
+    return found[0] if found else ""
+def innertube_api_chat(vid, stop, health=None):
+    """Pembaca chat API murni (tanpa HTML): next -> continuation
+    liveChatRenderer -> get_live_chat. Jalur utama dari sandbox:
+    halaman live_chat/pytchat dari IP datacenter bisa diblokir
+    YouTube, API ini terbukti membaca pesan live Kas dari luar."""
+    while not stop.is_set():
+        try:
+            cont = _livechat_continuation(
+                _yt_api("next", {"videoId": vid}))
+            if not cont:
+                raise RuntimeError("continuation liveChatRenderer kosong")
+            print(f"Pembaca chat API jalan untuk video {vid}.", flush=True)
+            while not stop.is_set():
+                resp = _yt_api("live_chat/get_live_chat",
+                               {"continuation": cont}, timeout=20)
+                if health is not None:
+                    health["api_ok"] = time.monotonic()
+                _chat_reader_ok("api")
+                for mid, name, msg, cid, kind, owner in \
+                        parse_chat_actions(resp):
+                    _emit_chat(name, msg,
+                               {"channel_id": cid, "username": name,
+                                "owner": owner}, kind, mid)
+                conts = ((resp.get("continuationContents") or {})
+                         .get("liveChatContinuation") or {}).get(
+                             "continuations") or []
+                nxt, wait = "", 1.0
+                for c in conts:
+                    if not isinstance(c, dict): continue
+                    for d in c.values():
+                        if isinstance(d, dict) and d.get("continuation"):
+                            nxt = str(d["continuation"])
+                            wait = max(0.3, min(2.0, int(
+                                d.get("timeoutMs", 1000)) / 1000))
+                if not nxt:
+                    raise RuntimeError("continuation API habis")
+                cont = nxt
+                stop.wait(wait)
+        except Exception as e:
+            _chat_error("api", e)
+            if not stop.is_set():
+                print(f"Pembaca chat API terputus ({e}); coba lagi "
+                      "5 detik.", flush=True)
+                stop.wait(5)
 def _pytchat_reader(vid, stop, health, pytchat):
     """pytchat di thread sendiri dengan reconnect: sync_items yang
     menggantung tidak lagi mengunci supervisor pembaca chat."""
@@ -1882,10 +2010,10 @@ def _pytchat_reader(vid, stop, health, pytchat):
             except TypeError:
                 chat = pytchat.create(video_id=vid)
             print(f"pytchat jalan untuk video {vid}.", flush=True)
-            health["pyt_ok"] = time.monotonic()
             while chat.is_alive() and not stop.is_set():
                 items = chat.get().sync_items()
                 health["pyt_ok"] = time.monotonic()
+                _chat_reader_ok("pytchat")
                 for c in items:
                     author = c.author
                     identity = {
@@ -1905,6 +2033,7 @@ def _pytchat_reader(vid, stop, health, pytchat):
             if not stop.is_set():
                 print("pytchat berakhir; reconnect 2 detik.", flush=True)
         except Exception as e:
+            _chat_error("pytchat", e)
             if not stop.is_set():
                 print(f"pytchat terputus ({e}); reconnect 2 detik.",
                       flush=True)
@@ -1947,7 +2076,10 @@ def yt_chat():
         print(f"Pembaca live chat untuk video {vid} ({sumber}).",
               flush=True)
         stop = threading.Event()
-        health = {"inner_ok": 0.0, "pyt_ok": 0.0}
+        health = {"inner_ok": 0.0, "pyt_ok": 0.0, "api_ok": 0.0}
+        _chat_status(video_id=vid, source=sumber, readers={})
+        threading.Thread(target=innertube_api_chat,
+                         args=(vid, stop, health), daemon=True).start()
         threading.Thread(target=innertube_chat, args=(vid, stop, health),
                          daemon=True).start()
         if pytchat is not None:
@@ -1969,7 +2101,7 @@ def yt_chat():
                     reason = f"live aktif pindah ke video {now_vid}"
                     break
             if _chat_session_stale(now, started, health["inner_ok"],
-                                   health["pyt_ok"]):
+                                   health["pyt_ok"], health["api_ok"]):
                 reason = "kedua pembaca chat tidak sukses polling"
                 break
         stop.set()
@@ -1978,7 +2110,8 @@ def yt_chat():
                   "deteksi ulang 2 detik.", flush=True)
         # Sesi tanpa satu pun sukses = kandidat ini gagal; sesi yang
         # sempat sehat tidak dihukum (live pindah bukan kegagalan).
-        failed_vid = vid if not (health["inner_ok"] or health["pyt_ok"]) else ""
+        failed_vid = vid if not (health["inner_ok"] or health["pyt_ok"]
+                                 or health["api_ok"]) else ""
         time.sleep(2)
 
 # ---------- chat/gift TikTok (ringan, opsional) ----------
