@@ -1889,6 +1889,16 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             // sekali sebagai cadangan, tetap tanpa campur tangan Kas.
             let cur = fs::read_to_string(bakso_dir(&st).join("main.py")).unwrap_or_default();
             if cur != BAKSO_MAIN_PY {
+                // Kode sesi/pacing berubah: hot-reload scene saja tidak
+                // mengganti loop pacing/ffmpeg lama, jadi restart sekali.
+                let sess = |txt: &str| txt.lines().find_map(|l| l.trim().strip_prefix("SESSION_VERSION ="))
+                    .and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
+                if sess(&cur) != sess(BAKSO_MAIN_PY) && bakso_write_main(&st).is_ok() {
+                    elog(&st, "kode sesi Warung Bakso berubah; restart sekali otomatis supaya pacing baru aktif");
+                    let _ = stop_proc(&st, &key);
+                    was_running = false; started = None; next = Instant::now();
+                    continue;
+                }
                 if bakso_write_main(&st).is_ok() && hot_pending.is_none() {
                     hot_pending = Some(Instant::now());
                     elog(&st, "game Warung Bakso versi baru ditulis; live hot-reload otomatis tanpa restart");
