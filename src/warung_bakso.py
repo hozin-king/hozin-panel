@@ -60,6 +60,16 @@ komentar tanpa pesanan tidak merebut antrean saat ramai, layanan
 dipercepat saat antrean+daftar tunggu panjang, dan detektor frame
 hitam memakai reduce() C yang jauh lebih murah daripada resize
 penuh tiap frame. SESSION_VERSION tetap 7 (hot-reload).
+v1.0.61: mode Uji Ramai dari panel -- live asli langsung sangat
+ramai sementara (pelanggan contoh berlabel "(uji)" duduk + antre +
+daftar tunggu, pil MODE UJI RAMAI tampil di layar, mati otomatis
+10 menit atau dimatikan dari panel). Pelanggan uji TIDAK menyentuh
+data asli: uang/terlayani/level/stok tidak berubah, tidak ada poin,
+catatan pesanan, atau baris database penonton, dan tidak masuk
+state tersimpan (restart saat uji = uji hilang, data asli utuh).
+Pesanan penonton asli didahulukan dari daftar tunggu uji.
+SESSION_VERSION tetap 7 (hot-reload; event panel memakai jalur
+teks Panel yang juga dikenali handler lama).
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -1519,6 +1529,10 @@ class Handler(BaseHTTPRequestHandler):
             elif data.get("kind") == "prices":
                 push("prices", "Panel", "", {},
                      extra={"prices": data.get("prices") if isinstance(data.get("prices"), dict) else {}})
+            elif data.get("kind") == "uji_ramai":
+                push("uji_ramai", "Panel",
+                     "uji ramai on" if data.get("on") else "uji ramai off",
+                     {}, extra={"on": bool(data.get("on"))})
             elif data.get("kind") == "saweria":
                 push("saweria", str(data.get("name", "Anonim"))[:40],
                      str(data.get("message", ""))[:160],
@@ -2684,6 +2698,11 @@ class Scene:
         self.customers = []
         self.queue = []          # pelanggan antre, urut kedatangan
         self.pending_orders = [] # pesanan banjir menunggu tempat (FIFO)
+        self.uji_ramai = False   # mode Uji Ramai panel (sementara)
+        self._uji_until = 0      # mati otomatis pada t ini
+        self._uji_next_at = 0    # jadwal pelanggan uji berikutnya
+        self._uji_fx_at = 0      # jadwal efek visual uji berikutnya
+        self._uji_seq = 0        # nomor pelanggan uji (nama unik)
         self.last_seat = -1      # kursi terakhir, dihindari berikutnya
         self.last_real_at = -999 # komentar/pesanan penonton terakhir
         self.next_npc_at = 14    # sepi: NPC datang sesekali
@@ -2789,6 +2808,8 @@ class Scene:
                 "start": None, "dur": 12.0,
                 "frac0": max(0.0, min(0.95, float(tr.get("frac", 0))))}
         for cd in sorted(st.get("customers", []), key=lambda c: c.get("state") != "seated")[:MAX_CUSTOMERS]:
+            if cd.get("uji"):
+                continue  # pelanggan uji tidak pernah dilanjutkan
             menu = menu_by_label((cd.get("menu") or ["Bakso Biasa"])[0])
             saved_orders = [(tuple(m), q) for m, q in cd.get("orders", []) if m]
             if self._spawn(cd.get("name", "Penonton"), 0, menu,
@@ -2822,7 +2843,7 @@ class Scene:
                     "items": items, "left_at": 0, "seed": random.uniform(0, 6.28)})
         self.pending_orders = []
         for pd in (st.get("pending_orders") or [])[:MAX_PENDING]:
-            if not isinstance(pd, dict) or not pd.get("name"):
+            if not isinstance(pd, dict) or not pd.get("name") or pd.get("uji"):
                 continue
             saved_orders = [(tuple(m), q) for m, q in pd.get("orders", []) if m]
             self.pending_orders.append({
@@ -2856,14 +2877,16 @@ class Scene:
             "dirty_dishes": [{
                 "table": dd.get("table"), "seat": dd.get("seat"),
                 "items": list(dd.get("items") or [])[:12],
-            } for dd in getattr(self, "dirty_dishes", [])[:12]],
+            } for dd in getattr(self, "dirty_dishes", [])[:12]
+              if not dd.get("uji")],
             "pending_orders": [{
                 "name": pd["name"], "viewer_key": pd.get("viewer_key"),
                 "regular": pd.get("regular"),
                 "orders": [[list(m), q] for m, q in (pd.get("orders") or [])],
                 "takeaway": bool(pd.get("takeaway")),
                 "npc": bool(pd.get("npc")),
-            } for pd in getattr(self, "pending_orders", [])[:MAX_PENDING]],
+            } for pd in getattr(self, "pending_orders", [])
+              if not pd.get("uji")][:MAX_PENDING],
             "customers": [{
                 "name": c["name"], "menu": list(c["menu"]) if c.get("menu") else None,
                 "orders": [[list(m), q] for m, q in c.get("orders", [])],
@@ -2872,7 +2895,8 @@ class Scene:
                 "viewer_key": c.get("viewer_key"), "regular": c.get("regular"),
                 "costume": c.get("costume"),
                 "takeaway": bool(c.get("takeaway")) and c["state"] != "seated",
-            } for c in self.customers if c["state"] != "leaving"],
+            } for c in self.customers
+              if c["state"] != "leaving" and not c.get("uji")],
         })
     def cache_mb(self):
         return (self._layer_bytes + _SPRITE_CACHE.bytes + _TEXT_SPRITE.bytes
@@ -3009,7 +3033,7 @@ class Scene:
     def _points(self, key, kind, pts, count=1):
         self.viewers.record_event(key, kind, pts, count)
         self._lb_dirty = True
-    def _spawn(self, name, t, menu=None, npc=False, viewer_key=None, regular=False, orders=None, takeaway=False):
+    def _spawn(self, name, t, menu=None, npc=False, viewer_key=None, regular=False, orders=None, takeaway=False, uji=False):
         """Pelanggan datang -> masuk antrean depan gerobak (bukan
         langsung duduk). Alur: antre -> pesan -> dilayani bergilir ->
         duduk acak -> selesai pergi, antrean maju. Meja/kursi penuh
@@ -3041,7 +3065,7 @@ class Scene:
                      spot[1] + random.uniform(-46, 78)),
              "scale": spot[2], "moving": False, "target_key": None,
              "order_dur": 0, "serve_dur": 0, "eat_dur": random.uniform(6, 10), "orders": orders,
-             "delivered": True, "takeaway": bool(takeaway),
+             "delivered": True, "takeaway": bool(takeaway), "uji": bool(uji),
              "takeaway_reason": "diminta" if takeaway else None,
              "bag": False}
         self.customers.append(c)
@@ -3055,7 +3079,7 @@ class Scene:
         return len(self.queue) + len(getattr(self, "pending_orders", []))
 
     def _enqueue_pending(self, name, t, orders=None, viewer_key=None,
-                         regular=False, takeaway=False, npc=False):
+                         regular=False, takeaway=False, npc=False, uji=False):
         """Pesanan belum muat tampil: masuk daftar tunggu FIFO.
         Penonton yang sama memesan lagi -> pesanannya diperbarui,
         bukan antre dua kali. Kembali nomor tunggu (1-based) atau
@@ -3074,24 +3098,25 @@ class Scene:
         self.pending_orders.append({
             "name": name, "viewer_key": viewer_key, "regular": regular,
             "orders": orders, "takeaway": bool(takeaway), "npc": npc,
-            "at": t})
+            "uji": bool(uji), "at": t})
         return len(self.pending_orders)
 
     def _spawn_or_pending(self, name, t, menu=None, orders=None,
                           viewer_key=None, regular=False,
-                          takeaway=False, npc=False):
+                          takeaway=False, npc=False, uji=False):
         """Tampilkan pelanggan sekarang, atau daftar tunggu bila
         antrean tampil penuh. Kembali (status, nomor_tunggu)."""
         if any(c["name"] == name or (viewer_key and c.get("viewer_key") == viewer_key)
                for c in self.customers):
             return "sudah", 0
         if self._spawn(name, t, menu, npc=npc, viewer_key=viewer_key,
-                       regular=regular, orders=orders, takeaway=takeaway):
+                       regular=regular, orders=orders, takeaway=takeaway,
+                       uji=uji):
             return "tampil", 0
         pos = self._enqueue_pending(name, t, orders=orders,
                                     viewer_key=viewer_key,
                                     regular=regular,
-                                    takeaway=takeaway, npc=npc)
+                                    takeaway=takeaway, npc=npc, uji=uji)
         return ("tunggu", pos) if pos else ("penuh", 0)
 
     def _promote_pending(self, t):
@@ -3103,19 +3128,24 @@ class Scene:
             return
         while pending and len(self.queue) < MAX_QUEUE \
                 and len(self.customers) < MAX_CUSTOMERS:
-            pd = pending[0]
+            # Penonton asli selalu didahulukan dari pelanggan uji:
+            # mode Uji Ramai tidak boleh menahan pesanan sungguhan.
+            idx = next((i for i, x in enumerate(pending)
+                        if not x.get("uji")), 0)
+            pd = pending[idx]
             if any(c["name"] == pd["name"] or
                    (pd.get("viewer_key") and c.get("viewer_key") == pd["viewer_key"])
                    for c in self.customers):
-                pending.pop(0)  # sudah tampil lewat jalur lain
+                pending.pop(idx)  # sudah tampil lewat jalur lain
                 continue
             menu = pd["orders"][0][0] if pd.get("orders") else None
             if self._spawn(pd["name"], t, menu, npc=pd.get("npc", False),
                            viewer_key=pd.get("viewer_key"),
                            regular=pd.get("regular", False),
                            orders=pd.get("orders"),
-                           takeaway=pd.get("takeaway", False)):
-                pending.pop(0)
+                           takeaway=pd.get("takeaway", False),
+                           uji=pd.get("uji", False)):
+                pending.pop(idx)
             else:
                 break
 
@@ -3366,11 +3396,14 @@ class Scene:
         for dd in self.dirty_dishes:
             if dd.get("table") == table and dd.get("seat") == seat:
                 dd["items"] = (list(dd.get("items") or []) + items)[:12]
+                if not c.get("uji"):
+                    dd["uji"] = False  # campuran asli: jangan dibuang
                 dd["left_at"] = t
                 c["dirty_left"] = True
                 return
         self.dirty_dishes.append({
             "table": table, "seat": seat, "items": items[:12],
+            "uji": bool(c.get("uji")),
             "left_at": t, "seed": random.uniform(0, 6.28)})
         self.dirty_dishes = self.dirty_dishes[-12:]
         c["dirty_left"] = True
@@ -3468,19 +3501,23 @@ class Scene:
         if not c.get("takeaway") and self._free_seat_count() == 0:
             c["takeaway"] = True; c["takeaway_reason"] = "penuh"
         stock_ok = True
-        for menu_item, qty in orders:
-            for _ in range(qty):
-                stock_ok = self._consume_stock(menu_item) and stock_ok
+        if not c.get("uji"):
+            for menu_item, qty in orders:
+                for _ in range(qty):
+                    stock_ok = self._consume_stock(menu_item) and stock_ok
         if not stock_ok:
             c["serve_dur"] *= 1.8  # stok habis, pembantu sedang belanja
         total = sum(m[1] * q for m, q in orders)
-        self.money += total
-        if c.get("viewer_key"):
+        if not c.get("uji"):
+            self.money += total
+        if c.get("viewer_key") and not c.get("uji"):
             self.viewers.record_orders(c["viewer_key"], orders)
             self._lb_dirty = True
         label = " + ".join(m[0] + (f" x{q}" if q > 1 else "") for m, q in orders)
         suffix = (" (bungkus, meja penuh)" if c.get("takeaway_reason") == "penuh"
                   else " (dibungkus)" if c.get("takeaway") else "")
+        if c.get("uji"):
+            suffix += " (uji, tidak dihitung)"
         self.set_banner("order", f"{c['name']} pesan {label} {fmt_rb(total)}{suffix}", t)
         if audio and t - self._last_audio >= 0.4:
             self._last_audio = t; audio.trigger("comment")
@@ -3518,10 +3555,11 @@ class Scene:
         """Selesai dilayani: hitung terlayani/level, keluar antrean
         (antrean maju), lalu duduk acak. Meja/kursi penuh atau minta
         dibungkus -> beli bungkus dan pulang membawa kantong."""
-        self.served += 1
+        if not c.get("uji"):
+            self.served += 1
         targets = [2, 5, 9, 14, 20, 28, 38, 50, 65, 85, 110, 140]
         new_level = 1 + sum(1 for tg in targets if self.served >= tg)
-        if new_level > self.level:
+        if not c.get("uji") and new_level > self.level:
             self.level = new_level; self.levelup_until = t + 6
             self.lamp_until = max(self.lamp_until, t + 6)
             self.set_banner("level", f"WARUNG NAIK LEVEL {self.level}!", t)
@@ -3593,6 +3631,8 @@ class Scene:
                               or (self.level >= 2 and bool(dirty)))
 
     def _npc_maybe(self, t):
+        if getattr(self, "uji_ramai", False):
+            return  # sudah ramai oleh pelanggan uji
         """Sepi tetap hidup: penonton lama tidak komentar -> pelanggan
         NPC sesekali datang antre seperti biasa (maks 1, tanpa poin)."""
         if t < self.next_npc_at:
@@ -3715,7 +3755,181 @@ class Scene:
         else:
             self.helper_task = None
 
+    # ---------- mode Uji Ramai (panel) ----------
+    UJI_DURASI = 600  # detik; mati otomatis, panel memakai angka sama
+    _UJI_NAMA = ("Rina", "Budi", "Sari", "Andi", "Dewi", "Rizky",
+                 "Putri", "Dimas", "Ayu", "Fajar", "Nadia", "Yoga",
+                 "Intan", "Bayu", "Citra", "Eko", "Maya", "Rian",
+                 "Lestari", "Gilang", "Tari", "Hadi", "Sinta", "Wahyu",
+                 "Rani", "Dedi", "Fitri", "Arief", "Nia", "Joko")
+    _UJI_MENU = ("Bakso Urat", "Mie Ayam Bakso", "Bakso Mercon",
+                 "Mie Ayam", "Bakso Jumbo", "Bakso Tusuk", "Es Teh",
+                 "Kopi Susu", "Bakso Beranak", "Es Jeruk", "Bakso Telur",
+                 "Mie Bakso")
+
+    def _uji_orders(self):
+        labels = list(self._UJI_MENU)
+        if self.event:
+            labels.insert(0, self.event["menu"][0])
+        orders = [(menu_by_label(random.choice(labels)), 1)]
+        if random.random() < .45:  # pesanan gabungan + minuman
+            orders.append((menu_by_label(random.choice(
+                ("Es Teh", "Es Jeruk", "Kopi Susu"))), 1))
+        return orders
+
+    def _uji_add_one(self, t):
+        """Satu pelanggan uji masuk antrean tampil / daftar tunggu.
+        Tanpa viewer_key: tidak ada baris database, poin, atau
+        catatan pesanan yang bisa tercemar."""
+        self._uji_seq = getattr(self, "_uji_seq", 0) + 1
+        nama = (f"{self._UJI_NAMA[self._uji_seq % len(self._UJI_NAMA)]} "
+                f"{self._uji_seq:02d} (uji)")
+        orders = self._uji_orders()
+        return self._spawn_or_pending(
+            nama, t, orders[0][0], orders=orders, uji=True,
+            takeaway=random.random() < .18)
+
+    def _uji_start(self, t):
+        if getattr(self, "uji_ramai", False):
+            self._uji_until = t + self.UJI_DURASI  # perpanjang saja
+            self.set_banner("level", "MODE UJI RAMAI diperpanjang 10 menit", t)
+            return
+        self.uji_ramai = True
+        self._uji_until = t + self.UJI_DURASI
+        self._uji_next_at = t
+        self._uji_fx_at = t + 3
+        # Langsung penuh: pelanggan uji duduk di kursi kosong dulu
+        # (jalan masuk ke meja), lalu antrean tampil, lalu daftar
+        # tunggu besar supaya HUD Antre terlihat sangat ramai.
+        for _ in range(10):
+            seat = self._choose_seat()
+            if seat is None or len(self.customers) >= MAX_CUSTOMERS:
+                break
+            self._uji_seq = getattr(self, "_uji_seq", 0) + 1
+            nama = (f"{self._UJI_NAMA[self._uji_seq % len(self._UJI_NAMA)]} "
+                    f"{self._uji_seq:02d} (uji)")
+            orders = self._uji_orders()
+            if not self._spawn(nama, t, orders[0][0], orders=orders,
+                               uji=True):
+                break
+            c = self.customers[-1]
+            if c in self.queue:
+                self.queue.remove(c)
+            sx, sy, ss, _f, _ti = SEATS[seat]
+            c["seat"] = seat; c["state"] = "to_seat"
+            c["delivered"] = True
+            c["eat_dur"] = random.uniform(14, 30)
+            self._move_to(c, t, (sx, sy, ss), next_state="seated",
+                          waypoint=(random.uniform(90, 630),
+                                    max(sy, c["pos"][1])
+                                    + random.uniform(10, 70)))
+        for _ in range(76):
+            self._uji_add_one(t)
+        self.set_banner(
+            "level",
+            "MODE UJI RAMAI: pelanggan contoh, data asli aman", t)
+        speak_text("Mode uji ramai dimulai. Ini pelanggan contoh untuk "
+                   "melihat warung saat sangat ramai. Uang, poin, dan "
+                   "data penonton asli tidak berubah.")
+        if audio:
+            audio.trigger("subscribe")
+        print(f"mode Uji Ramai HIDUP 10 menit: {len(self.customers)} "
+              f"pelanggan tampil, antre {self._waiting_count()} "
+              "(data asli tidak disentuh)", flush=True)
+
+    def _uji_stop(self, t, otomatis=False):
+        if not getattr(self, "uji_ramai", False):
+            return
+        self.uji_ramai = False
+        self._uji_until = 0
+        # Daftar tunggu uji dibuang; pelanggan uji tampil pulang
+        # berjalan keluar (tidak lenyap mendadak, tidak duduk lagi).
+        self.pending_orders = [pd for pd in
+                               getattr(self, "pending_orders", [])
+                               if not pd.get("uji")]
+        self.dirty_dishes = [dd for dd in
+                             getattr(self, "dirty_dishes", [])
+                             if not dd.get("uji")]
+        task = getattr(self, "helper_task", None)
+        if task and (task.get("customer") or {}).get("uji"):
+            task["customer"]["delivered"] = True
+            task.update({"phase": "return", "start": t,
+                         "from": task.get("to", (462, 756)),
+                         "to": (462, 756), "dur": 1.2})
+        for c in list(self.customers):
+            if not c.get("uji") or c["state"] in ("leaving", "gone"):
+                continue
+            if c in self.queue:
+                self.queue.remove(c)
+            c["server"] = None; c["seat"] = None
+            c["dirty_left"] = True; c["delivered"] = True
+            side = -1 if c["pos"][0] < W / 2 else 1
+            c["state"] = "leaving"; c["state_at"] = t
+            self._move_to(c, t, (-90 if side < 0 else W + 90,
+                                 max(946, min(1230, c["pos"][1]
+                                              + random.uniform(-24, 60))),
+                                 c["scale"]),
+                          next_state="gone",
+                          waypoint=(random.uniform(90, 630),
+                                    c["pos"][1] + random.uniform(16, 76)))
+        self.banner_queue = [b for b in self.banner_queue
+                             if "(uji)" not in b[1]]
+        self.set_banner(
+            "level",
+            "MODE UJI RAMAI selesai (otomatis), warung kembali normal"
+            if otomatis else
+            "MODE UJI RAMAI dimatikan, warung kembali normal", t)
+        speak_text("Mode uji ramai selesai. Warung kembali normal.")
+        print("mode Uji Ramai MATI"
+              + (" (otomatis 10 menit)" if otomatis else " (dari panel)")
+              + "; pelanggan uji pulang, data asli utuh", flush=True)
+
+    def _uji_tick(self, t):
+        if not getattr(self, "uji_ramai", False):
+            return
+        if t >= getattr(self, "_uji_until", 0):
+            self._uji_stop(t, otomatis=True)
+            return
+        if t >= getattr(self, "_uji_next_at", 0):
+            self._uji_next_at = t + 0.45
+            uji_tunggu = sum(1 for pd in
+                             getattr(self, "pending_orders", [])
+                             if pd.get("uji"))
+            if uji_tunggu < 70:  # jaga daftar tunggu tetap sangat ramai
+                self._uji_add_one(t)
+                self._uji_add_one(t)
+        if t >= getattr(self, "_uji_fx_at", 0):
+            # Efek like/subscribe/share hanya visual: penghitung
+            # like/sub/share dan poin penonton TIDAK berubah.
+            self._uji_fx_at = t + random.uniform(3.5, 6)
+            fx = random.choice(("steam", "hearts", "lamp", "share"))
+            if fx == "steam":
+                self.steam_until = t + 5
+            elif fx == "hearts":
+                self.hearts_until = t + 4
+            elif fx == "lamp":
+                self.lamp_until = max(self.lamp_until, t + 6)
+            else:
+                self.share_until = t + 5
+
+    def _uji_draw(self, d, t):
+        """Pil penanda jelas di layar selama mode uji hidup."""
+        if not getattr(self, "uji_ramai", False):
+            return
+        sisa = max(0, int(getattr(self, "_uji_until", t) - t))
+        txt = (f"MODE UJI RAMAI \u2022 pelanggan contoh \u2022 "
+               f"{sisa // 60}:{sisa % 60:02d}")
+        tw = text_w(d, txt, F_SMALL)
+        x0, x1 = 360 - tw / 2 - 22, 360 + tw / 2 + 22
+        d.rounded_rectangle([x0, 1062, x1, 1114], 26,
+                            fill=(120, 30, 90, 232),
+                            outline=(255, 220, 120), width=3)
+        d.text((360, 1088), txt, font=F_SMALL,
+               fill=(255, 244, 214), anchor="mm")
+
+
     def _update_customers(self, t):
+        self._uji_tick(t)
         if t >= getattr(self, "quiz_next_at", 75) and t >= self.banner_until:
             self.quiz_next_at = t + 120
             self.quiz_until = t + 30; self.quiz_done = False
@@ -4042,6 +4256,22 @@ class Scene:
             if ev.get("test"):
                 speak_text("Halo, selamat datang di Warung Bakso. "
                            "Baksonya masih hangat, silakan pesan.")
+            return
+        if kind == "uji_ramai" or (
+                name == "Panel"
+                and str(ev.get("text", "")).strip().lower()
+                in ("uji ramai on", "uji ramai off")
+                and not (ev.get("identity") or {}).get("channel_id")
+                and not (ev.get("identity") or {}).get("username")):
+            # Jalur teks Panel juga dikenali handler lama sebelum
+            # hot-reload, jadi tombol langsung bekerja sesudah update.
+            on = ev.get("on")
+            if on is None:
+                on = str(ev.get("text", "")).strip().lower().endswith(" on")
+            if on:
+                self._uji_start(t)
+            else:
+                self._uji_stop(t)
             return
         if kind in ("price", "prices"):
             sebelum = dict(MENU_PRICES)
@@ -5892,6 +6122,7 @@ class Scene:
         self.offer_draw(d, t)
         self._rotate_banner(t)
         self.banner_draw(img, d, t)
+        self._uji_draw(d, t)
         # petunjuk bawah bila banner tidak tampil: sprite statis di-cache
         if t >= self.banner_until:
             hint_key = ("hint", self.event["key"] if self.event else "")

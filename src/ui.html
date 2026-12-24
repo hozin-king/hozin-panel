@@ -480,6 +480,20 @@ function saweriaCopyUrl(){
   if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(u).then(()=>toast('URL webhook Saweria disalin'));
   else prompt('Salin URL webhook Saweria:',u);
 }
+async function baksoUji(btn){
+  const on=!(btn&&btn.dataset.on==='1');
+  if(btn)btn.disabled=true;
+  try{const j=await apiJ('POST','/api/bakso/uji-ramai',{on:on?'1':'0'});
+    if(btn)btn.dataset.on=j.uji_ramai?'1':'0';
+    alert(j.msg||(on?'Uji Ramai hidup. Lihat live-nya.':'Uji Ramai dimatikan.'));pollPasang();}
+  catch(e){alert(e.message)}
+  if(btn)btn.disabled=false;
+}
+function bkUjiLabel(bk){
+  if(bk&&bk.uji_ramai){const m=Math.floor((bk.uji_sisa_detik||0)/60),d=(bk.uji_sisa_detik||0)%60;
+    return '<span class="ok">● Uji Ramai HIDUP</span> <span class="muted">sisa '+m+':'+String(d).padStart(2,'0')+' — pelanggan contoh berlabel (uji), data asli aman</span>'}
+  return '<span class="muted">○ Uji Ramai mati</span>';
+}
 async function baksoTest(btn){
   if(btn)btn.disabled=true;
   try{const j=await apiJ('POST','/api/bakso/test',{});alert(j.msg||'Event contoh terkirim. Lihat live-nya.')}
@@ -558,9 +572,15 @@ async function pasang(){
         <button class="alt" onclick="baksoAct('start')">Start</button>
         <button class="alt" onclick="baksoAct('stop')">Stop</button>
         <button class="alt" onclick="baksoTest(this)">Tes/Coba</button>
+        <button class="alt" id="btn-uji" data-on="${bk.uji_ramai?'1':'0'}" onclick="baksoUji(this)">${bk.uji_ramai?'Matikan Uji Ramai':'Uji Ramai (10 menit)'}</button>
         <button class="alt" onclick="baksoLog()">Log</button>
         <button class="alt" onclick="installLog('bakso')">Log pasang</button>
       </div>
+      <p id="bk-uji-st">${bkUjiLabel(bk)}</p>
+      <p class="muted"><b>Uji Ramai</b> membuat live asli langsung sangat ramai sementara dengan pelanggan
+      contoh berlabel <b>(uji)</b> (pil MODE UJI RAMAI tampil di layar). Uang, terlayani, level, stok,
+      poin, dan database penonton asli <b>tidak berubah</b>; pesanan penonton asli didahulukan.
+      Mati otomatis 10 menit atau tekan tombolnya lagi.</p>
     </div>
     <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>1. YouTube</b>
       <p id="bk-yt-st">${bkSaved(bk.has_key,'Stream key YouTube tersimpan','Stream key YouTube belum diisi')}
@@ -690,7 +710,10 @@ async function pollPasang(){
           +(bk.tiktok_user?' · username tersimpan: <code>@'+esc(bk.tiktok_user)+'</code>':''));
         setSt('bk-sw-st',bkSaved(bk.has_saweria_token,'Token Saweria tersimpan — webhook aktif','Token Saweria belum diisi')
           +(bk.saweria_qr?' · QR tersimpan: <code>saweria.co/'+esc(bk.saweria_qr)+'</code>':' · QR donasi belum diisi'));
-        setSt('bk-voice-st',bkSaved(true,'Narator tersimpan: '+bkVoiceLabel(bk.tts_voice),''));}
+        setSt('bk-voice-st',bkSaved(true,'Narator tersimpan: '+bkVoiceLabel(bk.tts_voice),''));
+        setSt('bk-uji-st',bkUjiLabel(bk));
+        const bu=$('btn-uji');if(bu){bu.dataset.on=bk.uji_ramai?'1':'0';
+          bu.textContent=bk.uji_ramai?'Matikan Uji Ramai':'Uji Ramai (10 menit)';}}
     }
     if(wpRunning||$('wp-db-st')){
       const wp=await apiJ('GET','/api/wordpress').catch(()=>null);

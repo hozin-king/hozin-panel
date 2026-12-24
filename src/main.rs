@@ -91,6 +91,7 @@ struct State {
     otp: Mutex<Otp>,
     otp_pending: Mutex<HashMap<String, OtpPending>>,
     bakso: Mutex<Bakso>,
+    bakso_uji_until: Mutex<u64>, // mode Uji Ramai hidup sampai unix ini (0 = mati); tidak persisten
     preview_viewers: Mutex<usize>, // penonton pratinjau MJPEG aktif (panel+publik)
     web_viewers: Mutex<HashMap<String, Instant>>, // penonton HLS publik aktif (id -> terakhir minta playlist)
     web_downloads: Mutex<usize>, // unduhan segmen HLS bersamaan
@@ -4793,12 +4794,13 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let b = st.bakso.lock().unwrap().clone();
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\"}}",
+            let uji_sisa = (*st.bakso_uji_until.lock().unwrap()).saturating_sub(now());
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{}}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
                 !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_json(&b),
                 jesc(&b.tiktok_server), !b.tiktok_key.is_empty(), jesc(&b.tiktok_user),
-                bakso_tts_voice(&b.tts_voice)));
+                bakso_tts_voice(&b.tts_voice), uji_sisa > 0, uji_sisa));
         }
         ("GET", "/api/bakso/preview.mjpg") => {
             handle_bakso_preview(st, stream, 250); // panel ~4fps: MJPEG tidak merebut uplink RTMP
@@ -4981,6 +4983,37 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             if gagal.is_empty() {
                 json(stream, 200, "{\"ok\":true,\"msg\":\"Event contoh terkirim: pelanggan datang, like, subscribe, share. Lihat live-nya.\"}".into());
             } else { err(stream, 400, &gagal); }
+        }
+        ("POST", "/api/bakso/uji-ramai") => {
+            // Mode Uji Ramai: live asli langsung sangat ramai sementara
+            // dengan pelanggan contoh berlabel (uji). Game menjamin data
+            // asli tidak berubah (uang/terlayani/level/stok/poin/database
+            // penonton/state tersimpan tidak disentuh pelanggan uji) dan
+            // mati otomatis 10 menit. Payload juga membawa name/text
+            // Panel supaya handler game lama (sebelum hot-reload selesai)
+            // tetap meneruskannya sebagai event yang dikenali scene baru.
+            let on = f.get("on").map(|v| v == "1").unwrap_or(false);
+            if on && !proc_running(st, &format!("app:{}", BAKSO_APP)) {
+                err(stream, 400, "Warung Bakso belum jalan. Tekan Start dulu, baru Uji Ramai.");
+                return;
+            }
+            let event = if on {
+                "{\"kind\":\"uji_ramai\",\"on\":true,\"name\":\"Panel\",\"text\":\"uji ramai on\"}"
+            } else {
+                "{\"kind\":\"uji_ramai\",\"on\":false,\"name\":\"Panel\",\"text\":\"uji ramai off\"}"
+            };
+            if proc_running(st, &format!("app:{}", BAKSO_APP)) {
+                if let Err(e) = bakso_send_event(event) {
+                    err(stream, 400, &e); return;
+                }
+            }
+            *st.bakso_uji_until.lock().unwrap() = if on { now() + 600 } else { 0 };
+            elog(st, if on { "mode Uji Ramai Warung Bakso dihidupkan dari panel (10 menit, data asli aman)" }
+                     else { "mode Uji Ramai Warung Bakso dimatikan dari panel" });
+            json(stream, 200, format!("{{\"ok\":true,\"uji_ramai\":{},\"uji_sisa_detik\":{},\"msg\":\"{}\"}}",
+                on, if on { 600 } else { 0 },
+                if on { "Uji Ramai hidup: live langsung sangat ramai dengan pelanggan contoh berlabel (uji). Uang, poin, dan data penonton asli tidak berubah. Mati otomatis 10 menit, atau tekan tombolnya lagi untuk mematikan." }
+                else { "Uji Ramai dimatikan: pelanggan contoh pulang, warung kembali normal." }));
         }
         ("GET", "/api/wordpress") => {
             let w = st.wp.lock().unwrap().clone();
@@ -5627,6 +5660,7 @@ fn main() {
         otp: Mutex::new(Otp::default()),
         otp_pending: Mutex::new(HashMap::new()),
         bakso: Mutex::new(Bakso::default()),
+        bakso_uji_until: Mutex::new(0),
         preview_viewers: Mutex::new(0),
         web_viewers: Mutex::new(HashMap::new()),
         web_downloads: Mutex::new(0),
