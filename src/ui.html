@@ -433,13 +433,18 @@ function baksoStatus(bk){
   return '<span class="muted">○ Belum terpasang</span>';
 }
 async function installBakso(){
-  try{await apiJ('POST','/api/install',{id:'bakso',stream_key:$('baksokey').value,video_id:$('baksovid').value.trim(),handle:$('baksohandle').value.trim()})}
+  try{await apiJ('POST','/api/install',{id:'bakso',stream_key:$('baksokey').value,video_id:$('baksovid').value.trim(),handle:$('baksohandle').value.trim(),tiktok_server:$('ttserver').value.trim(),tiktok_key:$('ttkey').value.trim(),tiktok_user:$('ttuser').value.trim()})}
   catch(e){alert(e.message);return}
-  $('baksokey').value='';
+  $('baksokey').value='';$('ttkey').value='';
   const btn=$('btn-bakso');if(btn)btn.disabled=true;
   installLog('bakso');
 }
 async function baksoAct(a){try{await apiJ('POST','/api/bakso/action',{action:a})}catch(e){alert(e.message)}pollPasang()}
+async function tiktokSave(clear){
+  try{const j=await apiJ('POST','/api/bakso/tiktok',{tiktok_server:$('ttserver').value.trim(),tiktok_key:$('ttkey').value.trim(),tiktok_user:$('ttuser').value.trim(),tiktok_clear:clear?'1':''});
+    $('ttkey').value='';alert(j.msg||'TikTok tersimpan.');pollPasang();}
+  catch(e){alert(e.message)}
+}
 async function saweriaSave(){
   try{const j=await apiJ('POST','/api/bakso/saweria',{saweria_token:$('saweriatoken').value.trim(),saweria_qr:$('saweriaqr').value.trim()});
     $('saweriatoken').value='';alert(j.msg||'Token Saweria tersimpan.');pollPasang();}
@@ -528,12 +533,17 @@ async function pasang(){
     <div id="wpform" style="display:none">${wpFormHtml}</div></div>`
   :`<div class="card"><b>WordPress (sekali klik)</b>${wpFormHtml}</div>`;
 
-  const bkCard=`<div class="card"><b>Warung Bakso Live (YouTube Shorts)</b>
+  const bkCard=`<div class="card"><b>Warung Bakso Live (YouTube Shorts + TikTok)</b>
     <p class="muted">Live interaktif siap pakai: komentar penonton jadi pelanggan warung, kata LIKE bikin kuah ngebul,
     SUBSCRIBE menyalakan lampu, Super Chat hujan bakso. Ambil stream key di YouTube Studio &gt; Go Live &gt; Stream settings.
     Stream key tersimpan aman di panel dan tidak ditampilkan lagi; kosongkan untuk memakai yang tersimpan.
     URL/ID live opsional untuk membaca live chat; kosongkan untuk deteksi otomatis dari handle channel,
     penonton baru disambut klunting + suara "Selamat datang" (nama maks 2 kata).</p>
+    <p class="muted"><b>Live TikTok juga:</b> isi <b>server RTMP + stream key TikTok</b> dari TikTok LIVE Studio / Cast to PC
+    (key bisa berganti tiap sesi live, isi ulang tiap mau live TikTok) dan <b>username TikTok</b> untuk membaca chat/gift.
+    Satu render dikirim ke YouTube+TikTok sekaligus (CPU hampir sama, bandwidth upload dobel).
+    Chat TikTok jadi pelanggan/pesanan, gift jadi hujan bakso, follow menyalakan lampu.
+    ${bk.has_tiktok_key?'<span class="ok">● TikTok aktif (server+key tersimpan)</span>':'<span class="bad">○ TikTok belum diisi</span>'}</p>
     <p class="muted"><b>Donasi Saweria:</b> pasang URL webhook <code>${location.origin}/webhook/saweria</code>
     di Saweria &gt; Integrations &gt; Webhook, lalu isi token di bawah dengan <b>stream key Saweria</b> kamu
     (di halaman Integrations yang sama). Token tersimpan aman dan tidak ditampilkan lagi.
@@ -550,6 +560,10 @@ async function pasang(){
       <input id="saweriatoken" type="password" autocomplete="new-password"
         placeholder="${bk.has_saweria_token?'token Saweria (kosongkan bila tidak diganti)':'token Saweria (stream key dari Integrations)'}">
       <input id="saweriaqr" placeholder="username/link Saweria untuk QR donasi (opsional)" value="${esc(bk.saweria_qr||'')}">
+      <input id="ttserver" placeholder="server RTMP TikTok (rtmp://...)" value="${esc(bk.tiktok_server||'')}">
+      <input id="ttkey" type="password" autocomplete="new-password"
+        placeholder="${bk.has_tiktok_key?'stream key TikTok (kosongkan bila tidak diganti)':'stream key TikTok'}">
+      <input id="ttuser" placeholder="username TikTok untuk chat/gift (tanpa @)" value="${esc(bk.tiktok_user||'')}">
     </div>
     <div class="row">
       <button id="btn-bakso" ${bk.state==='running'?'disabled':''} onclick="installBakso()">${bk.installed?'Pasang ulang & Start':'Pasang & Start'}</button>
@@ -560,6 +574,8 @@ async function pasang(){
       <button class="alt" onclick="baksoPrice(1000)">Harga +1rb</button>
       <button class="alt" onclick="baksoPrice(0)">Simpan harga</button>
       <button class="alt" onclick="saweriaSave()">Simpan Saweria + QR</button>
+      <button class="alt" onclick="tiktokSave(false)">Simpan TikTok</button>
+      <button class="alt" onclick="tiktokSave(true)">Matikan TikTok</button>
       <button class="alt" onclick="saweriaCopyUrl()">Salin URL webhook</button>
       <button class="alt" onclick="saweriaTest(this)">Tes Donasi</button>
       <button class="alt" onclick="baksoLog()">Log</button>

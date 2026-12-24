@@ -118,7 +118,7 @@ struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)>, 
 impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enabled: false, devices: Vec::new(),
     smtp_host: String::new(), smtp_port: 587, smtp_user: String::new(), smtp_pass: String::new(), smtp_from: String::new() } } }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64 }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, tiktok_server: String, tiktok_key: String, tiktok_user: String }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -248,7 +248,7 @@ const RECIPES: &[Recipe] = &[
     Recipe { id:"mariadb", name:"MariaDB (MySQL)", check:&["mariadb","mysql","mariadbd","mysqld"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y mariadb-server && mkdir -p /run/mysqld && chown mysql:mysql /run/mysqld && (mysqld_safe --skip-grant-tables=0 >/var/log/mariadb.log 2>&1 &) && sleep 5 && echo 'MariaDB jalan di 127.0.0.1:3306'", note:"Database MySQL-compatible, jalan manual tanpa systemd" },
     Recipe { id:"postgres", name:"PostgreSQL", check:&["psql","postgres"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y postgresql && su postgres -c '/usr/lib/postgresql/*/bin/pg_ctl -D /etc/postgresql/*/main start' || service postgresql start || echo 'cek manual: pg_lsclusters'", note:"Database PostgreSQL" },
     Recipe { id:"wordpress", name:"WordPress (sekali klik)", check:&["wordpress-panel"], install:"", note:"PHP + WordPress resmi, database MariaDB lokal atau MySQL eksternal (mis. Altare), wp-config otomatis. Buka lewat HTTPS." },
-    Recipe { id:"bakso", name:"Warung Bakso Live (YouTube)", check:&["warung-bakso-panel"], install:"", note:"Live interaktif YouTube Shorts: komentar penonton jadi pelanggan. Isi stream key, Pasang & Start." },
+    Recipe { id:"bakso", name:"Warung Bakso Live (YouTube+TikTok)", check:&["warung-bakso-panel"], install:"", note:"Live interaktif YouTube Shorts + TikTok: komentar/gift jadi pelanggan. Isi stream key, Pasang & Start." },
     Recipe { id:"redis", name:"Redis", check:&["redis-server","redis-cli"], install:"apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y redis-server && (redis-server --daemonize yes --protected-mode no --bind 127.0.0.1) && echo 'Redis jalan di 127.0.0.1:6379'", note:"Cache/database in-memory" },
 ];
 /// PATH lengkap untuk deteksi & proses anak. Proses panel yang start dari
@@ -1164,7 +1164,7 @@ fn bakso_old_pids(st: &Arc<State>) -> Vec<u32> {
             if cmd.is_empty() { continue; }
             let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
             let is_bakso_py = cmd.contains("main.py") && (cmd.contains(&dir) || cmd.contains("apps/warung-bakso"));
-            let is_orphan_ffmpeg = cmd.contains("ffmpeg") && cmd.contains("a.rtmp.youtube.com") && {
+            let is_orphan_ffmpeg = cmd.contains("ffmpeg") && (cmd.contains("a.rtmp.youtube.com") || cmd.contains("tiktokcdn") || (cmd.contains("tee") && cmd.contains("flv"))) && {
                 // yatim: ppid 1 atau induknya bukan python warung-bakso hidup
                 let stat = fs::read_to_string(e.path().join("stat")).unwrap_or_default();
                 let ppid: u32 = stat.rsplit(") ").next().unwrap_or("")
@@ -1423,6 +1423,8 @@ fn bakso_load(st: &Arc<State>) {
             match k { "key" => b.key = v.into(), "video_id" => b.video_id = v.into(), "handle" => b.handle = v.into(),
                       "installed" => b.installed = v == "1",
                       "saweria_token" => b.saweria_token = v.into(), "saweria_qr" => b.saweria_qr = bakso_saweria_qr(v),
+                      "tiktok_server" => b.tiktok_server = v.into(), "tiktok_key" => b.tiktok_key = v.into(),
+                      "tiktok_user" => b.tiktok_user = v.trim_start_matches('@').into(),
                       "price" => b.price = v.parse().unwrap_or(10000), _ => {} }
         }
     }
@@ -1434,7 +1436,7 @@ fn bakso_load(st: &Arc<State>) {
 }
 fn bakso_save(st: &Arc<State>) {
     let b = st.bakso.lock().unwrap().clone();
-    let txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_clamp_price(b.price));
+    let txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_clamp_price(b.price), b.tiktok_server, b.tiktok_key, b.tiktok_user);
     let _ = fs::write(bakso_conf_path(st), txt);
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(bakso_conf_path(st), fs::Permissions::from_mode(0o600)); }
@@ -1450,6 +1452,16 @@ fn bakso_saweria_qr(v: &str) -> String {
     if u.len() >= 3 && u.len() <= 40 && !["widgets","admin","login","register","overlay","integrations"].contains(&u.as_str()) { u } else { String::new() }
 }
 fn bakso_clamp_price(v: i64) -> i64 { ((v + 250) / 500 * 500).clamp(1000, 100000) }
+fn bakso_tiktok_server_ok(v: &str) -> bool {
+    // Server RTMP TikTok saja (rtmp://.../app), TANPA key/query:
+    // key yang ikut di server akan tampil lagi di panel.
+    (v.starts_with("rtmp://") || v.starts_with("rtmps://"))
+        && v.len() > 12 && !v.contains(char::is_whitespace)
+        && !v.contains('?') && !v.contains('#')
+}
+fn bakso_tiktok_ready(b: &Bakso) -> bool {
+    bakso_tiktok_server_ok(&b.tiktok_server) && !b.tiktok_key.is_empty()
+}
 fn bakso_log(st: &Arc<State>, msg: &str) {
     let logdir = st.home.join("logs");
     let _ = fs::create_dir_all(&logdir);
@@ -1526,14 +1538,14 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     }
     bakso_cleanup_old(st);
     let b = st.bakso.lock().unwrap().clone();
-    if b.key.is_empty() { return Err("Stream key YouTube belum diisi".into()); }
+    if b.key.is_empty() && !bakso_tiktok_ready(&b) { return Err("Stream key YouTube atau server+key TikTok belum diisi".into()); }
     if !b.installed { return Err("Warung Bakso belum terpasang, tekan Pasang & Start".into()); }
     // Setiap Start (manual, restart, auto-start panel, selesai Pasang)
     // menulis ulang main.py dari salinan tertanam di binary panel ini,
     // supaya update panel benar-benar mengganti game lama tanpa Pasang ulang.
     bakso_write_main(st)?;
     let handle = if b.handle.is_empty() { "hozinwate".to_string() } else { b.handle };
-    let mut envs = vec![("BAKSO_PRICE".to_string(), bakso_clamp_price(b.price).to_string()),
+    let envs = vec![("BAKSO_PRICE".to_string(), bakso_clamp_price(b.price).to_string()),
                     ("YT_STREAM_KEY".to_string(), b.key),
                     ("YT_VIDEO_ID".to_string(), bakso_parse_video_id(&b.video_id)),
                     ("YT_HANDLE".to_string(), handle),
@@ -1541,7 +1553,12 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
                     // agar game bisa mencari username dari widget Saweria
                     // server-side, token tidak pernah masuk QR/log.
                     ("SAWERIA_QR_URL".to_string(), if b.saweria_qr.is_empty() { String::new() } else { format!("https://saweria.co/{}", b.saweria_qr) }),
-                    ("SAWERIA_TOKEN".to_string(), b.saweria_token.clone())];
+                    ("SAWERIA_TOKEN".to_string(), b.saweria_token.clone()),
+                    // TikTok: server+key RTMP (key rahasia, hanya env)
+                    // + username publik untuk chat/gift.
+                    ("TIKTOK_RTMP_SERVER".to_string(), b.tiktok_server.clone()),
+                    ("TIKTOK_STREAM_KEY".to_string(), b.tiktok_key.clone()),
+                    ("TIKTOK_USERNAME".to_string(), b.tiktok_user.clone())];
     start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
                    &bakso_dir(st).to_string_lossy(), &envs)
 }
@@ -1734,6 +1751,15 @@ fn bakso_install(st: Arc<State>) {
             bakso_run(&st, &format!("pip install {}", pip_missing.join(" ")),
                 &format!("python3 -m pip install --break-system-packages {0} || python3 -m pip install {0}", pip_missing.join(" ")))?;
         }
+        // TikTokLive untuk chat/gift TikTok: opsional, gagal pasang
+        // tidak menggagalkan live (game mencoba lagi di latar).
+        if !py_import_ok("TikTokLive") {
+            bakso_log(&st, "[bakso 65%] Memasang TikTokLive (chat/gift TikTok)...");
+            if bakso_run(&st, "pip install TikTokLive",
+                "python3 -m pip install --break-system-packages TikTokLive || python3 -m pip install TikTokLive").is_err() {
+                bakso_log(&st, "[bakso 65%] TikTokLive gagal dipasang; live tetap jalan, chat/gift TikTok menyusul otomatis.");
+            }
+        }
         bakso_log(&st, "[bakso 80%] Menulis aplikasi warung bakso...");
         let dir = bakso_dir(&st);
         bakso_write_main(&st)?;
@@ -1861,7 +1887,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
         flush_tick += 1;
         if flush_tick % 10 == 0 { saweria_flush_pending(&st); }
         let b = st.bakso.lock().unwrap().clone();
-        if b.key.is_empty() { was_running = false; started = None; continue; }
+        if b.key.is_empty() && !bakso_tiktok_ready(&b) { was_running = false; started = None; continue; }
         // Paksa entri aplikasi ada dan auto-start selalu aktif.
         {
             let mut apps = st.apps.lock().unwrap();
@@ -3890,7 +3916,17 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 let vid = bakso_parse_video_id(&vid_raw);
                 let handle = f.get("handle").cloned().unwrap_or_default().trim()
                     .trim_start_matches('@').to_string();
-                if key.contains(char::is_whitespace) { err(stream, 400, "Stream key tidak boleh mengandung spasi"); return; }
+                let tt_server = f.get("tiktok_server").cloned().unwrap_or_default().trim().to_string();
+                let tt_key = f.get("tiktok_key").cloned().unwrap_or_default().trim().to_string();
+                let tt_user = f.get("tiktok_user").cloned().unwrap_or_default().trim()
+                    .trim_start_matches('@').to_string();
+                if key.contains(char::is_whitespace) || tt_key.contains(char::is_whitespace) { err(stream, 400, "Stream key tidak boleh mengandung spasi"); return; }
+                if !tt_server.is_empty() && !bakso_tiktok_server_ok(&tt_server) {
+                    err(stream, 400, "Server TikTok harus rtmp://... tanpa key/query (key di kolom sebelahnya)"); return;
+                }
+                if !tt_user.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_') {
+                    err(stream, 400, "Username TikTok hanya boleh huruf, angka, titik, - dan _"); return;
+                }
                 // URL/ID invalid (bukan 11 karakter) diabaikan -> deteksi
                 // otomatis handle, bukan error yang menghalangi live.
                 let _ = &vid_raw;
@@ -3902,7 +3938,12 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                     if !key.is_empty() { b.key = key; } // kosong = pakai tersimpan
                     b.video_id = vid;
                     b.handle = handle;
-                    if b.key.is_empty() { err(stream, 400, "Isi stream key YouTube dulu (YouTube Studio > Go Live)"); return; }
+                    if !tt_server.is_empty() { b.tiktok_server = tt_server; }
+                    if !tt_key.is_empty() { b.tiktok_key = tt_key; }
+                    b.tiktok_user = tt_user;
+                    if b.key.is_empty() && !bakso_tiktok_ready(&b) {
+                        err(stream, 400, "Isi stream key YouTube (YouTube Studio > Go Live) atau server+key TikTok dulu"); return;
+                    }
                 }
                 bakso_save(&st);
                 {
@@ -3998,10 +4039,55 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let b = st.bakso.lock().unwrap().clone();
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\"}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
-                !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_clamp_price(b.price)));
+                !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_clamp_price(b.price),
+                jesc(&b.tiktok_server), !b.tiktok_key.is_empty(), jesc(&b.tiktok_user)));
+        }
+        ("POST", "/api/bakso/tiktok") => {
+            // Simpan server/key/username TikTok. Key kosong = pakai
+            // tersimpan; tiktok_clear=1 mematikan tujuan TikTok.
+            // Key tidak pernah ditampilkan lagi / masuk log. Bila
+            // game sedang jalan, restart sekali supaya tujuan baru
+            // langsung berlaku (key TikTok berganti tiap sesi live).
+            let clear = f.get("tiktok_clear").map(|v| v == "1").unwrap_or(false);
+            let server = f.get("tiktok_server").cloned().unwrap_or_default().trim().to_string();
+            let tt_key = f.get("tiktok_key").cloned().unwrap_or_default().trim().to_string();
+            let tt_user = f.get("tiktok_user").cloned().unwrap_or_default().trim()
+                .trim_start_matches('@').to_string();
+            if tt_key.contains(char::is_whitespace) { err(stream, 400, "Stream key TikTok tidak boleh mengandung spasi"); return; }
+            if !clear && !server.is_empty() && !bakso_tiktok_server_ok(&server) {
+                err(stream, 400, "Server TikTok harus rtmp://... tanpa key/query (key di kolom sebelahnya)"); return;
+            }
+            if !tt_user.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_') {
+                err(stream, 400, "Username TikTok hanya boleh huruf, angka, titik, - dan _"); return;
+            }
+            {
+                let mut b = st.bakso.lock().unwrap();
+                if clear {
+                    b.tiktok_server.clear(); b.tiktok_key.clear();
+                } else {
+                    if !server.is_empty() { b.tiktok_server = server; }
+                    if !tt_key.is_empty() { b.tiktok_key = tt_key; }
+                }
+                b.tiktok_user = tt_user;
+            }
+            bakso_save(st);
+            elog(st, if clear { "tujuan TikTok dimatikan dari panel" }
+                     else { "server/key/username TikTok diperbarui (key tidak ditampilkan)" });
+            let ready = bakso_tiktok_ready(&st.bakso.lock().unwrap().clone());
+            let mut restarted = false;
+            if proc_running(st, &format!("app:{}", BAKSO_APP)) {
+                let _ = bakso_stop(st);
+                restarted = bakso_start(st).is_ok();
+            }
+            json(stream, 200, format!("{{\"ok\":true,\"has_tiktok_key\":{},\"msg\":\"{}\"}}",
+                ready,
+                if clear { "TikTok dimatikan. Live lanjut ke YouTube saja." }
+                else if ready && restarted { "TikTok tersimpan dan live direstart sekali: sekarang kirim ke YouTube+TikTok." }
+                else if ready { "TikTok tersimpan. Tekan Start untuk live YouTube+TikTok." }
+                else { "Isi server + stream key TikTok dulu (TikTok LIVE Studio / Cast to PC)." }));
         }
         ("POST", "/api/bakso/saweria") => {
             // Simpan token webhook Saweria (stream key Saweria). Kosong =

@@ -11,7 +11,9 @@ RAM ditukar untuk CPU: siklus frame latar animasi, sprite pelanggan semua
 varian, teks, audio/TTS di-cache di RAM dengan budget dari kuota cgroup
 (target total pemakaian <=70% kuota, cadangan aman, eviksi otomatis bila
 pemakaian naik) supaya render per frame tinggal menyalin + menempel.
-- Ada YT_STREAM_KEY  -> live RTMP ke YouTube.
+- Ada YT_STREAM_KEY dan/atau server+key TikTok -> live RTMP. Bila
+  keduanya ada, SATU render + SATU encode dikirim ke YouTube+TikTok
+  sekaligus lewat tee muxer ffmpeg (bukan render/encode dua kali).
 - Tanpa key          -> mode demo, menghasilkan pratinjau.mp4 (15 detik).
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
@@ -24,10 +26,34 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 60  # 60fps mulus; CPU dijaga cache RAM + pacing deadline
-SESSION_VERSION = 2  # pacing/ffmpeg/QR: berubah = game wajib restart, hot-reload scene saja tidak cukup
+SESSION_VERSION = 3  # pacing/ffmpeg/QR/TikTok: berubah = game wajib restart, hot-reload scene saja tidak cukup
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
+# TikTok LIVE: server RTMP + stream key dari TikTok LIVE Studio /
+# Cast to PC (key bisa berganti tiap sesi live), username untuk
+# membaca chat/gift. Semua hanya dari env panel, tidak masuk log.
+TIKTOK_SERVER = os.environ.get("TIKTOK_RTMP_SERVER", "").strip()
+TIKTOK_KEY = os.environ.get("TIKTOK_STREAM_KEY", "").strip()
+TIKTOK_USER = os.environ.get("TIKTOK_USERNAME", "").strip().lstrip("@")
+def _rtmp_join(server, key):
+    server = (server or "").strip().rstrip("/")
+    key = (key or "").strip().lstrip("/")
+    if not server or not key:
+        return ""
+    if not re.match(r"rtmps?://[^\s]+$", server):
+        return ""
+    return f"{server}/{key}"
+def live_destinations():
+    """[(nama, url_rtmp)] tujuan live aktif. URL mengandung stream
+    key: hanya untuk argumen ffmpeg, tidak pernah dicatat ke log."""
+    out = []
+    if KEY:
+        out.append(("YouTube", f"rtmp://a.rtmp.youtube.com/live2/{KEY}"))
+    tt = _rtmp_join(TIKTOK_SERVER, TIKTOK_KEY)
+    if tt:
+        out.append(("TikTok", tt))
+    return out
 def extract_video_id(value):
     """Terima URL watch/youtu.be/live/shorts atau ID polos -> video ID.
 
@@ -269,7 +295,7 @@ def _img_bytes(img):
 # dihitung lalu jadi satu efek besar tiap ~2 detik. Komentar/pesanan
 # antre maks 200, sisanya dibuang (Super Chat selalu didahulukan).
 events = queue.Queue(maxsize=200)
-_COALESCE = ("like", "share", "subscribe", "unlike", "unsubscribe")
+_COALESCE = ("like", "share", "subscribe", "follow", "unlike", "unsubscribe")
 _agg_lock = threading.Lock()
 _agg = {k: {"count": 0, "names": [], "points": {}} for k in _COALESCE}
 _dropped = 0
@@ -278,7 +304,7 @@ def _identity_key(name, identity):
     identity = identity or {}
     cid = str(identity.get("channel_id") or "").strip()
     if cid:
-        return "yt:" + cid
+        return cid if ":" in cid else "yt:" + cid
     uname = str(identity.get("username") or name or "Penonton").strip().lstrip("@")
     return "name:" + re.sub(r"\s+", " ", uname).lower()
 
@@ -287,25 +313,27 @@ def push(kind, name="", text="", identity=None, extra=None):
     name = (name or "Penonton")[:24]
     identity = identity or {}
     if kind in _COALESCE:
-        pts = {"like": 1, "share": 3, "subscribe": 5, "unlike": -1, "unsubscribe": -5}[kind]
+        pts = {"like": 1, "share": 3, "subscribe": 5, "follow": 5, "unlike": -1, "unsubscribe": -5}[kind]
+        # TikTok LikeEvent membawa count sekaligus (tap beruntun).
+        n = max(1, min(1000, int((extra or {}).get("count", 1) or 1)))
         key = _identity_key(name, identity)
         with _agg_lock:
             a = _agg[kind]
-            a["count"] += 1
+            a["count"] += n
             if name not in a["names"] and len(a["names"]) < 3:
                 a["names"].append(name)
             if key in a["points"] or len(a["points"]) < 500:
                 e = a["points"].setdefault(key, {"name": name,
                         "identity": identity, "pts": 0, "count": 0})
                 e["name"] = name; e["identity"] = identity
-                e["pts"] += pts; e["count"] += 1
+                e["pts"] += pts * n; e["count"] += n
         return
     ev = {"kind": kind, "name": name, "text": text[:160], "identity": identity}
     if extra: ev.update(extra)
     try:
         events.put_nowait(ev)
     except queue.Full:
-        if kind in ("superchat", "saweria"):
+        if kind in ("superchat", "saweria", "gift"):
             try: events.get_nowait()  # buang yang paling lama demi Super Chat/Saweria
             except queue.Empty: pass
             try: events.put_nowait(ev); return
@@ -516,8 +544,10 @@ class AudioMixer:
         print(f"backsound berganti bertahap ke {key} (crossfade 8 detik)", flush=True)
     def trigger(self, kind):
         # Pemberitahuan penting ikut mengecilkan backsound sebentar.
-        duck = {"superchat": 0.20, "saweria": 0.15, "subscribe": 0.40,
+        duck = {"superchat": 0.20, "saweria": 0.15, "gift": 0.20,
+                "subscribe": 0.40, "follow": 0.40,
                 "welcome": 0.35}.get(kind)
+        kind = {"gift": "superchat", "follow": "subscribe"}.get(kind, kind)
         self.play_pcm(_SFX_PCM.get(kind) or _SFX_PCM["comment"], duck=duck)
     def play(self, samples, duck=None):
         self.play_pcm(_to_pcm(samples), duck=duck)
@@ -1231,6 +1261,125 @@ def yt_chat():
             stop.set()
         time.sleep(2)  # reconnect cepat: chat tidak boleh mati lama
 
+# ---------- chat/gift TikTok (ringan, opsional) ----------
+# TikTokLive (unofficial) membaca chat/gift/like/follow/share dari
+# username publik tanpa login. Jalan di thread sendiri, event masuk
+# antrean yang sama dengan YouTube: komentar jadi pelanggan/pesanan,
+# gift jadi hujan bakso. Bila modul belum ada dipasang sekali di
+# latar; live RTMP tidak pernah menunggu/mati karenanya.
+_TIKTOK_INSTALLING = False
+def _ensure_tiktoklive():
+    global _TIKTOK_INSTALLING
+    try:
+        import TikTokLive  # noqa: F401
+        return True
+    except Exception:
+        pass
+    if _TIKTOK_INSTALLING:
+        return False
+    _TIKTOK_INSTALLING = True
+    def pasang():
+        global _TIKTOK_INSTALLING
+        for cmd in ([sys.executable, "-m", "pip", "install", "-q",
+                     "--break-system-packages", "TikTokLive"],
+                    [sys.executable, "-m", "pip", "install", "-q",
+                     "TikTokLive"]):
+            try:
+                if subprocess.run(cmd, capture_output=True,
+                                  timeout=300).returncode == 0:
+                    print("TikTokLive terpasang; pembaca chat/gift "
+                          "TikTok aktif.", flush=True)
+                    break
+            except Exception:
+                pass
+        _TIKTOK_INSTALLING = False
+    threading.Thread(target=pasang, daemon=True).start()
+    print("TikTokLive belum terpasang; memasang di latar, live "
+          "tetap jalan.", flush=True)
+    return False
+
+def _tt_user(event):
+    u = getattr(event, "user", None)
+    name = str(getattr(u, "nickname", "") or getattr(u, "display_id", "")
+               or getattr(u, "unique_id", "") or "Penonton TikTok")
+    uname = str(getattr(u, "display_id", "") or getattr(u, "unique_id", "")
+                or name)
+    uid = str(getattr(u, "id", "") or getattr(u, "user_id", "") or uname)
+    return name[:24], {"channel_id": f"tiktok:{uid}", "username": uname}
+
+def tiktok_chat():
+    if not TIKTOK_USER:
+        return
+    while True:
+        if not _ensure_tiktoklive():
+            time.sleep(20)
+            continue
+        try:
+            from TikTokLive import TikTokLiveClient
+            from TikTokLive.events import (CommentEvent, ConnectEvent,
+                                           FollowEvent, GiftEvent,
+                                           LikeEvent, ShareEvent)
+        except Exception as e:
+            print(f"TikTokLive gagal dimuat ({e}); coba lagi 30 detik.",
+                  flush=True)
+            time.sleep(30)
+            continue
+        try:
+            client = TikTokLiveClient(unique_id=f"@{TIKTOK_USER}")
+            @client.on(ConnectEvent)
+            async def _tt_connect(event):
+                print(f"Pembaca chat/gift TikTok tersambung ke "
+                      f"@{TIKTOK_USER}.", flush=True)
+            @client.on(CommentEvent)
+            async def _tt_comment(event):
+                name, identity = _tt_user(event)
+                msg = str(getattr(event, "comment", "")
+                          or getattr(event, "content", "") or "")
+                if msg:
+                    print(f"chat TikTok masuk: {name}: {msg[:80]}",
+                          flush=True)
+                    classify(name, msg, identity)
+            @client.on(GiftEvent)
+            async def _tt_gift(event):
+                # Gift streak: hanya event final yang dihitung supaya
+                # tidak dobel (repeat_count final = total streak).
+                if getattr(event, "streaking", False):
+                    return
+                name, identity = _tt_user(event)
+                gift = getattr(event, "gift", None)
+                gname = str(getattr(gift, "name", "") or "Gift")
+                diamonds = int(getattr(gift, "diamond_count", 0) or 0)
+                count = max(1, int(getattr(event, "repeat_count", 1) or 1))
+                print(f"gift TikTok masuk: {name}: {gname} x{count} "
+                      f"({diamonds} diamond)", flush=True)
+                push("gift", name, gname, identity,
+                     extra={"gift_name": gname, "gift_count": count,
+                            "diamonds": diamonds})
+            @client.on(LikeEvent)
+            async def _tt_like(event):
+                name, identity = _tt_user(event)
+                push("like", name, "like", identity,
+                     extra={"count": int(getattr(event, "count", 1) or 1)})
+            @client.on(FollowEvent)
+            async def _tt_follow(event):
+                name, identity = _tt_user(event)
+                push("follow", name, "follow", identity)
+            @client.on(ShareEvent)
+            async def _tt_share(event):
+                name, identity = _tt_user(event)
+                push("share", name, "share", identity)
+            client.run()
+            print("Pembaca TikTok berakhir (live selesai?); coba lagi "
+                  "10 detik.", flush=True)
+        except Exception as e:
+            # Belum live / rate limit sign server / jaringan: jangan
+            # spam log, jangan ganggu live YouTube/TikTok RTMP.
+            print(f"Pembaca chat/gift TikTok belum tersambung ({e}); "
+                  "coba lagi 15 detik.", flush=True)
+            time.sleep(15)
+            continue
+        time.sleep(10)
+
 # ---------- render ----------
 try:
     from PIL import Image, ImageDraw, ImageFont, ImageFilter
@@ -1461,6 +1610,26 @@ MAX_QUEUE = 6
 NPC_NAMES = ["Warga", "Ibu Ani", "Pak Dedi", "Mbak Rina", "Mas Joko",
              "Bu Sari", "Pak Haji", "Dek Putri", "Bang Udin", "Mbak Tia"]
 
+# Trik salju Kas: SEMUA keping digabung jadi SATU layer, layer itu
+# disalin jadi 3, tiap salinan digerakkan turun dengan kecepatan,
+# fase, ayunan, dan skala berbeda (acak semu) supaya terasa lebat
+# dan acak tapi ringan. Layer disimpan sebagai daftar keping
+# (x, y, r, alpha), BUKAN gambar full-screen: menempel 3 gambar
+# transparan 720x1280 tiap frame terukur ~11ms (lebih lambat dari
+# menggambar kepingnya), sedangkan 3 salinan layer ini ~0,5ms.
+_snow_rng = random.Random(20261225)
+SNOW_LAYER = tuple(
+    (_snow_rng.randrange(W), _snow_rng.randrange(H),
+     _snow_rng.choice((2, 2, 3, 3, 4, 5)), _snow_rng.randrange(130, 256))
+    for _ in range(54))
+# (kecepatan px/detik, fase y, fase x, ayunan px, frekuensi ayunan,
+#  fase ayunan, skala keping, faktor alpha, cermin x)
+SNOW_COPIES = (
+    (28, 0, 0, 13, 0.70, 0.0, 0.75, 0.72, False),    # latar jauh, lambat
+    (42, 431, 197, 19, 0.95, 2.1, 1.00, 0.88, True),  # latar tengah
+    (60, 173, 389, 25, 1.20, 4.2, 1.35, 1.00, False),  # depan, cepat besar
+)
+
 class ViewerStore:
     """Identitas penonton persisten di database SQLite lokal panel
     (panel-data/bakso-viewers.db, mode 600, disembunyikan panel dari
@@ -1618,8 +1787,10 @@ class ViewerStore:
 
     def record_event(self, key, kind, pts=0, count=1):
         col = {"comment": "comments", "order": "comments", "like": "likes",
-               "subscribe": "subscribes", "share": "shares",
-               "superchat": "superchats", "unlike": "unlikes",
+               "subscribe": "subscribes", "follow": "subscribes",
+               "share": "shares",
+               "superchat": "superchats", "gift": "superchats",
+               "unlike": "unlikes",
                "unsubscribe": "unsubscribes"}.get(kind)
         now = int(time.time())
         with self.db:
@@ -2327,11 +2498,11 @@ class Scene:
             return
         key, rec, greeting = self.viewers.touch(name, ev.get("identity"))
         regular = greeting == "regular" or rec["visits"] >= 5 or rec["orders"] >= 5
-        if greeting and kind != "saweria":
+        if greeting and kind not in ("saweria", "gift"):
             # Tiap penonton masuk/komentar pertama: klunting + TTS
             # "Selamat datang {maks 2 kata}" lewat antrean terbatas.
             speak_welcome(name, greeting)
-        elif kind != "saweria" and audio and t - self._last_audio >= 0.4:
+        elif kind not in ("saweria", "gift") and audio and t - self._last_audio >= 0.4:
             self._last_audio = t
             audio.trigger(kind if kind != "comment" else "comment")
         greet_text = {"new": f"Selamat datang {short_name(name)}!",
@@ -2384,6 +2555,27 @@ class Scene:
             self._points(key, kind, 10); self.money += 20000
             self.rain_until = t + 6; self.lamp_until = max(self.lamp_until, t + 6)
             self.set_banner("superchat", f"SUPER CHAT {name}! Hujan bakso!", t)
+        elif kind == "gift":
+            # Gift TikTok: hujan bakso + uang, banner nama/gift, TTS
+            # terima kasih, pengirim jadi pelanggan. Diamond tidak
+            # dikonversi jadi rupiah karangan; poin mengikuti diamond.
+            gname = str(ev.get("gift_name") or ev.get("text") or "Gift")[:24]
+            count = max(1, int(ev.get("gift_count", 1) or 1))
+            diamonds = max(0, int(ev.get("diamonds", 0) or 0))
+            total_d = diamonds * count
+            pts = 10 + min(90, total_d // 10)
+            self._points(key, "gift", pts)
+            dur = min(15, 6 + total_d // 100)
+            self.rain_until = t + dur; self.money_until = t + dur
+            self.lamp_until = max(self.lamp_until, t + dur)
+            self._spawn(name, t, None, viewer_key=key, regular=regular)
+            speak_text(f"Terima kasih {short_name(name)} sudah kirim "
+                       f"{gname} {count} kali!")
+            self.set_banner("gift",
+                            f"GIFT {short_name(name)}: {gname} x{count} "
+                            f"Hujan bakso!", t)
+            print(f"gift TikTok tercatat: {short_name(name)} "
+                  f"{gname} x{count} ({total_d} diamond)", flush=True)
         elif kind == "saweria":
             amount = max(0, int(ev.get("amount", 0) or 0))
             msg = (ev.get("text") or "").strip()
@@ -2434,6 +2626,9 @@ class Scene:
         elif kind == "subscribe":
             self.subs += n; self.lamp_until = t + max(9, big)
             text = f"{n} SUBSCRIBE sekaligus! Lampu menyala semua!" if n > 1 else f"{who} SUBSCRIBE! Lampu nyala!"
+        elif kind == "follow":
+            self.subs += n; self.lamp_until = t + max(9, big)
+            text = f"{n} FOLLOW TikTok sekaligus! Lampu menyala semua!" if n > 1 else f"{who} FOLLOW TikTok! Lampu nyala!"
         else:
             self.shares += n; self.share_until = t + big
             text = f"{n} SHARE sekaligus! Terima kasih semua!" if n > 1 else f"{who} SHARE! Terima kasih!"
@@ -2446,7 +2641,7 @@ class Scene:
         if t < self.banner_until and self.banner:
             if any(b[1] == text for b in self.banner_queue):
                 return
-            if kind in ("level", "superchat", "saweria", "order"):
+            if kind in ("level", "superchat", "saweria", "gift", "order"):
                 # Donasi/level langsung tampil, banner lama antre sesudahnya.
                 self.banner_queue.insert(0, (self.banner_kind, self.banner))
                 self.banner_kind, self.banner = kind, text
@@ -3327,24 +3522,32 @@ class Scene:
                 d.ellipse([x-11,y-11,x+11,y+11],fill=(255,210,90),outline=(210,150,40),width=3)
                 d.rectangle([x-4,y-4,x+4,y+4],outline=(210,150,40),width=2)
 
+    def _snow_copy(self, d, t, copy):
+        """Satu salinan layer salju gabungan (SNOW_LAYER), digerakkan
+        turun berbasis waktu nyata dengan kecepatan/fase/ayunan
+        salinan ini. Wrap modulo layar: tidak meloncat, tidak
+        terlipat cache siklus."""
+        speed, phase_y, phase_x, sway, sway_f, sway_ph, scale, af, mirror = copy
+        dy = (t * speed + phase_y) % H
+        dx = phase_x + sway * math.sin(t * sway_f + sway_ph)
+        for x, y, r, a in SNOW_LAYER:
+            xx = ((W - x if mirror else x) + dx) % W
+            yy = (y + dy) % H
+            rr = r * scale
+            d.ellipse([xx - rr, yy - rr, xx + rr, yy + rr],
+                      fill=(255, 255, 255, int(a * af)))
+
     def snowfall(self, d, t):
-        """Salju latar turun berbasis waktu nyata (px/detik), digambar
-        tiap frame di atas layer: kecepatan wajar, tidak terlipat
-        cache siklus, tidak meloncat. 110 keping kecil murah."""
+        """Salju latar: salinan layer ke-1 dan ke-2 (lambat/sedang,
+        kecil) di belakang pelanggan."""
         if not (self.event and self.event["key"] == "natal"):
             return
-        for i in range(110):
-            sp = 26 + (i % 5) * 7          # 26-54 px/detik
-            x = (i * 67 + t * (4 + i % 4 * 3)
-                 + 16 * math.sin(t * 0.9 + i)) % W
-            y = (i * 89 + t * sp) % 1020
-            r = 2 + (i % 4)
-            d.ellipse([x - r, y - r, x + r, y + r],
-                      fill=(255, 255, 255, 150 + (i % 4) * 30))
+        self._snow_copy(d, t, SNOW_COPIES[0])
+        self._snow_copy(d, t, SNOW_COPIES[1])
 
     def snow_foreground(self, d, t):
-        """Salju latar depan (di depan pelanggan) + gundukan di meja/
-        tanah depan: salju terasa benar-benar turun dan menumpuk."""
+        """Salju depan: salinan layer ke-3 (cepat, besar) di depan
+        pelanggan + gundukan di meja/tanah depan."""
         if not (self.event and self.event["key"] == "natal"):
             return
         for tx, ty, s in TABLES[:self.open_tables]:
@@ -3353,13 +3556,7 @@ class Scene:
         for gx, gw, gy in ((60, 240, 1264), (660, 240, 1264)):
             d.ellipse([gx - gw // 2, gy - 18, gx + gw // 2, gy + 18],
                       fill=(246, 250, 255, 210))
-        for i in range(48):
-            sp = 40 + (i % 4) * 10         # 40-70 px/detik, wajar
-            x = (i * 97 + t * 8 + 22 * math.sin(t * 1.1 + i * 1.3)) % W
-            y = (i * 131 + t * sp) % H
-            r = 3 + (i % 3) * 2
-            d.ellipse([x - r, y - r, x + r, y + r],
-                      fill=(255, 255, 255, 170 + (i % 3) * 35))
+        self._snow_copy(d, t, SNOW_COPIES[2])
 
     _qr_sprite = None
     _qr_url_done = ""
@@ -3475,7 +3672,7 @@ class Scene:
         if spr is None:
             colors = {"comment": (66, 135, 245), "like": (245, 84, 128),
                       "subscribe": (245, 176, 65), "superchat": (168, 102, 230),
-                      "share": (64, 201, 201), "welcome": (72, 199, 116), "order": (255, 150, 60), "level": (255, 210, 70), "event": (255, 190, 60), "saweria": (46, 204, 113)}
+                      "share": (64, 201, 201), "welcome": (72, 199, 116), "order": (255, 150, 60), "level": (255, 210, 70), "event": (255, 190, 60), "saweria": (46, 204, 113), "gift": (254, 44, 85), "follow": (37, 244, 238)}
             col = colors.get(self.banner_kind, (66, 135, 245))
             with _ssaa():
                 spr = Image.new("RGBA", (int(610 * S), int(84 * S)), (0, 0, 0, 0))
@@ -3678,7 +3875,9 @@ def cleanup_orphans():
             continue
         if not cmd:
             continue
-        is_ffmpeg = "ffmpeg" in cmd and "a.rtmp.youtube.com" in cmd
+        is_ffmpeg = "ffmpeg" in cmd and (
+            "a.rtmp.youtube.com" in cmd or "tiktokcdn" in cmd
+            or ("tee" in cmd and "flv" in cmd))
         is_bakso_py = "main.py" in cmd and "python" in cmd
         if is_bakso_py:
             try:
@@ -3801,7 +4000,30 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=3500):
         cmd += ["-shortest"]
     cmd += ["-af", "aresample=async=1:first_pts=0", "-map", "0:v", "-map", "1:a"]
     if live:
-        cmd += ["-f", "flv", f"rtmp://a.rtmp.youtube.com/live2/{KEY}"]
+        dests = live_destinations()
+        if len(dests) <= 1:
+            cmd += ["-f", "flv", dests[0][1]]
+        else:
+            # YouTube+TikTok: SATU encode, tee muxer menyalin paket
+            # yang sama ke dua RTMP (CPU hampir sama dengan satu
+            # tujuan; bandwidth upload yang dobel). TikTok
+            # onfail=ignore + fifo drop: server TikTok menolak/
+            # macet tidak mematikan/membekukan YouTube, dan fifo
+            # mencoba sambung lagi sendiri. YouTube onfail=abort:
+            # tujuan utama gagal -> watchdog restart sesi.
+            def _esc(u):
+                return (u.replace("\\", "\\\\").replace(":", "\\:")
+                         .replace("|", "\\|").replace("[", "\\[")
+                         .replace("]", "\\]"))
+            slaves = "|".join(
+                f"[f=flv:onfail={'abort' if name == 'YouTube' else 'ignore'}]"
+                f"{_esc(url)}" for name, url in dests)
+            cmd += ["-use_fifo", "1",
+                    "-fifo_options",
+                    "queue_size=300:drop_pkts_on_overflow=1:"
+                    "attempt_recovery=1:recovery_wait_time=2:"
+                    "restart_with_keyframe=1",
+                    "-f", "tee", slaves]
     else:
         cmd += ["pratinjau.mp4"]
     return cmd
@@ -4000,8 +4222,12 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                     line = raw.decode("utf-8", "ignore").strip()
                     if not line:
                         continue
-                    if KEY:
-                        line = line.replace(KEY, "***")
+                    # Sensor SEMUA stream key + URL tujuan utuh:
+                    # log tee/fifo ffmpeg mencetak URL slave.
+                    for secret in (KEY, TIKTOK_KEY,
+                                   *[u for _n, u in live_destinations()]):
+                        if secret:
+                            line = line.replace(secret, "***")
                     stats = parse_ffmpeg_stats(line)
                     if stats:
                         _on_stats(stats)
@@ -4091,17 +4317,24 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
 def main():
     if Image is None:
         print("Pillow belum terpasang: pip install Pillow", file=sys.stderr); return 1
-    live = bool(KEY)
+    dests = live_destinations()
+    live = bool(dests)
     _ensure_edge_tts()
     _resolve_saweria_qr()
-    print("Mode LIVE YouTube 720x1280 60fps bitrate adaptif 500-4500k (mulai 3500k, stabil+tajam)" if live
+    tujuan = "+".join(n for n, _u in dests)
+    print(f"Mode LIVE {tujuan} 720x1280 60fps bitrate adaptif 500-4500k (mulai 3500k, stabil+tajam)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
             return 0
         _write_code_ack(_CODE_HASH)
         cleanup_orphans()
-        for fn in (file_watcher, http_server, yt_chat):
+        readers = [file_watcher, http_server]
+        if KEY:
+            readers.append(yt_chat)
+        if TIKTOK_USER:
+            readers.append(tiktok_chat)
+        for fn in readers:
             threading.Thread(target=fn, daemon=True).start()
     prewarm_sprites()
     scene, start, fired = Scene(), time.time(), set()
