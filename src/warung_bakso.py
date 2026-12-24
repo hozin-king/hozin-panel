@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Warung Bakso Live — live interaktif YouTube Shorts.
 
-Tajam stabil: render langsung keluaran 720x1280 60fps, bitrate adaptif
+Tajam stabil: render langsung keluaran 720x1280 30fps, bitrate adaptif
 500-2500k (mulai 2500k, TIDAK pernah naik di atas itu; turun bertingkat
 bila speed ffmpeg <0,9x tiga statistik berturut supaya tidak buffering),
 keyframe 2 detik, tune zerolatency, kunci file satu
@@ -22,6 +22,16 @@ pemakaian naik) supaya render per frame tinggal menyalin + menempel.
   kecil terlihat burik; 540p veryfast 850k terukur lebih tajam
   (SSIM 0,9696 vs 0,9686 pada lebar tampil 430px) dengan bitrate
   43% lebih kecil, jadi total RTMP+web muat di uplink.
+Audit CPU v1.0.55 (panel Kas 98,1% dari kuota 1,25 core, RAM baru
+648MB/4GB): render Python 60fps +-9ms/frame + encode RTMP superfast
+720p60 + encode web veryfast 540p30 menumpuk melewati kuota ->
+buffering/patah. Sekarang 30fps unik (animasi tetap waktu nyata,
+bitrate sama = tiap frame lebih tajam, SSIM main terukur 0,992),
+konversi warna ffmpeg sekali sebelum split RTMP/web (encode gabungan
+-23% CPU, SSIM sama), dan RAM dipakai penuh untuk cache sprite/teks/
+HUD/TTS (alokasi sprite dinaikkan, varian sprite dikuantisasi kasar
+supaya tidak resize berulang). Preset ultrafast ditolak: SSIM main
+turun 0,992->0,984 dan web 0,968->0,933 (burik).
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -32,8 +42,8 @@ import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-W, H, FPS = 720, 1280, 60  # 60fps mulus; CPU dijaga cache RAM + pacing deadline
-SESSION_VERSION = 6  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
+W, H, FPS = 720, 1280, 30  # 30fps unik mulus; 60fps membuat CPU sandbox penuh (98,1%) -> buffering
+SESSION_VERSION = 7  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -235,7 +245,8 @@ def seasonal_event(now=None):
 # total pemakaian container tetap <=~70% kuota. Budget dihitung dari
 # cgroup saat start (target 70% - pemakaian sekarang - cadangan 256 MB
 # untuk panel/WordPress/ffmpeg), dibatasi maks 2 GB. Tanpa kuota cgroup
-# terbaca, budget konservatif 384 MB. BAKSO_RAM_CACHE_MB menimpa manual.
+# terbaca, budget 1 GB (sandbox 4 GB, RAM longgar). BAKSO_RAM_CACHE_MB
+# menimpa manual. RAM ditukar untuk CPU: cache sebesar mungkin.
 def _cgroup_mem():
     """(kuota, terpakai) byte dari cgroup v2/v1, atau (0,0)."""
     for lim_p, cur_p in (("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
@@ -260,13 +271,15 @@ def _cache_budget():
     if quota:
         budget = int(quota * 0.70) - current - 256 * 1024 * 1024
         return max(128 * 1024 * 1024, min(budget, 2048 * 1024 * 1024))
-    return 384 * 1024 * 1024
+    return 1024 * 1024 * 1024
 
 CACHE_BUDGET = _cache_budget()
-LAYER_BUDGET = int(CACHE_BUDGET * 0.58)    # siklus frame latar animasi
-SPRITE_BUDGET = int(CACHE_BUDGET * 0.27)   # sprite pelanggan/glow/puff/sign/banner
-TEXT_BUDGET = int(CACHE_BUDGET * 0.07)     # sprite teks + label nama
-TTS_BUDGET = int(CACHE_BUDGET * 0.08)      # sapaan TTS per nama
+# Layer statis kini hanya 1 frame, jadi jatah RAM terbesar untuk sprite
+# pelanggan/sign/banner/HUD (yang dulu resize/render berulang = CPU).
+LAYER_BUDGET = int(CACHE_BUDGET * 0.20)    # layer statis + cadangan
+SPRITE_BUDGET = int(CACHE_BUDGET * 0.55)   # sprite pelanggan/glow/puff/sign/banner/HUD
+TEXT_BUDGET = int(CACHE_BUDGET * 0.15)     # sprite teks + label nama
+TTS_BUDGET = int(CACHE_BUDGET * 0.10)      # sapaan TTS per nama
 
 class ByteLRU:
     """Cache LRU dibatasi byte (bukan jumlah entri): entri besar tidak
@@ -2000,6 +2013,23 @@ class ScaledDraw:
                                        int((xy[1] - self.oy) * S + oy)))
     def __getattr__(self, name):
         fn = getattr(self.d, name)
+        if name == "rounded_rectangle":
+            # Guard crash Pillow: radius >= (tinggi-2)/2 membuat
+            # draw_rectangle internal y1<y0 pada posisi pecahan
+            # tertentu (label pembantu tinggi 26 radius 12 crash).
+            def wrap_rr(xy, radius=0, **kw):
+                try:
+                    w = abs(xy[2] - xy[0]); h = abs(xy[3] - xy[1])
+                    radius = max(0, min(radius, (min(w, h) - 2) / 2))
+                except Exception:
+                    pass
+                if self._fast:
+                    return fn(xy, radius, **kw)
+                return fn(self._c(xy), max(0, round(radius * S)),
+                          **{k: (max(1, int(v * S)) if k == "width" else v)
+                             for k, v in kw.items()})
+            self.__dict__[name] = wrap_rr
+            return wrap_rr
         if self._fast and name != "textlength":
             self.__dict__[name] = fn
             return fn
@@ -2064,18 +2094,21 @@ def sprites():
 
 _SPRITE_CACHE = ByteLRU(SPRITE_BUDGET)
 def paste_center(img, spr, x, y, scale=1.0, alpha=1.0):
-    # varian sprite di-cache LRU berbatas byte (skala/alpha dikuantisasi)
-    key = (id(spr), round(scale * S * 8), round(alpha * 8))
+    # Varian sprite di-cache LRU berbatas byte di RAM. Skala/alpha
+    # dikuantisasi kasar (/4): varian sedikit, hampir tidak pernah
+    # resize ulang (resize LANCZOS berulang = spike CPU), beda visual
+    # tidak terlihat pada glow/uap.
+    key = (id(spr), round(scale * S * 4), round(alpha * 4))
     var = _SPRITE_CACHE.get(key)
     if var is None:
         var = spr
-        if key[1] != 8:
-            var = var.resize((max(2, int(spr.width * key[1] / 8)),
-                              max(2, int(spr.height * key[1] / 8))),
+        if key[1] != 4:
+            var = var.resize((max(2, int(spr.width * key[1] / 4)),
+                              max(2, int(spr.height * key[1] / 4))),
                              Image.LANCZOS)  # bukan NEAREST: tepi tidak bergerigi
-        if key[2] < 8:
+        if key[2] < 4:
             var = var.copy()
-            var.putalpha(var.getchannel("A").point(lambda a: int(a * key[2] / 8)))
+            var.putalpha(var.getchannel("A").point(lambda a: int(a * key[2] / 4)))
         _SPRITE_CACHE.put(key, var, _img_bytes(var))
     # paste+mask 3x lebih cepat dari alpha_composite dan hasilnya sama
     # di atas latar opak (frame utama selalu opak).
@@ -2771,7 +2804,7 @@ class Scene:
         return self._static_img.copy()
 
     def _animated_layer(self, img, d, t):
-        """Semua animasi latar digambar tiap frame 60fps waktu nyata:
+        """Semua animasi latar digambar tiap frame 30fps waktu nyata:
         bintang berkelip, lampu gantung berayun, penjual mengaduk,
         uap, dekorasi upgrade/musiman. Tanpa siklus cache = tanpa
         lompatan putaran dan tanpa tersendat pengisian cache."""
@@ -4843,7 +4876,10 @@ class Scene:
         # sudah ada sebelum hot-reload (kostum tersimpan bisa kosong).
         costume = "natal" if (self.event and self.event["key"] == "natal") \
             else c.get("costume")
-        key = ("cust", round(s, 2), c["shirt"], c["skin"], c["hair"],
+        # Skala dikuantisasi 0,05: skala jalan kontinu dulu membuat
+        # sprite baru + resize SSAA hampir tiap frame (spike CPU).
+        s = round(s * 20) / 20
+        key = ("cust", s, c["shirt"], c["skin"], c["hair"],
                c["style"], costume, walking, seated, carrying, bag, bool(c.get("sad")), pose_q,
                menu[2] if menu else "", menu[0] if menu else "")
         spr = _SPRITE_CACHE.get(key)
@@ -5396,7 +5432,26 @@ class Scene:
                             outline=(255, 176, 65), width=3)
         d.text(((64 + x1) / 2, 577), txt, font=F_MENU,
                fill=(70, 44, 28), anchor="mm")
-    def stock_property_hud(self, d, t):
+    def stock_property_hud(self, img, d, t):
+        """Panel stok + progresi properti, di-cache jadi sprite RAM:
+        hanya dirender ulang bila stok/uang/level/progres berubah,
+        bukan digambar vektor+teks tiap frame (tukar RAM untuk CPU)."""
+        stock = getattr(self, "stock", STOCK_CAP)
+        tr = getattr(self, "property_transition", None)
+        key = ("hud", tuple(stock.get(k, 0) for k in STOCK_CAP),
+               getattr(self, "property_stage", 0),
+               (tr["to"], int(self._renov_frac(t) * 20)) if tr else None,
+               self.level, fmt_uang(self.money))
+        spr = _SPRITE_CACHE.get(key)
+        if spr is None:
+            with _ssaa():
+                spr = Image.new("RGBA", (int(560 * S), int(104 * S)), (0, 0, 0, 0))
+                self._hud_draw(make_draw(spr, ox=84, oy=784), t)
+            spr = _down(spr)
+            _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
+        img.paste(spr, (int(84 * S), int(784 * S)), spr)
+
+    def _hud_draw(self, d, t):
         """Panel kecil di depan gerobak/meja kasir: stok bahan +
         progresi properti berikutnya. Tidak menimpa menu/pembantu."""
         stock = getattr(self, "stock", STOCK_CAP)
@@ -5516,7 +5571,7 @@ class Scene:
                           fill=(255, 220, 90, 235))
         self.effects(img, d, t)
         self.sign(img, d, t)
-        self.stock_property_hud(d, t)
+        self.stock_property_hud(img, d, t)
         self.offer_draw(d, t)
         self._rotate_banner(t)
         self.banner_draw(img, d, t)
@@ -5573,7 +5628,7 @@ def _try_hot_reload(scene, t):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         if getattr(mod, "SESSION_VERSION", 1) != SESSION_VERSION:
-            raise RuntimeError("kode sesi/pacing berubah; restart game sekali supaya 60fps benar-benar aktif")
+            raise RuntimeError("kode sesi/pacing berubah; restart game sekali supaya sesi baru benar-benar aktif")
         if SAWERIA_QR_URL and not mod.SAWERIA_QR_URL:
             mod.SAWERIA_QR_URL = SAWERIA_QR_URL
         mod._resolve_saweria_qr()
@@ -5807,13 +5862,15 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2500):
     cmd += ["-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
     web = live and _prepare_web_live()
     if web:
-        # Satu render dipecah: RTMP tetap 720x1280 60fps, web publik
-        # 540x960 30fps veryfast maks 850k (audit v1.0.54 di atas:
-        # lebih tajam dari 720p ultrafast 1500k pada lebar tampil
-        # HP, bitrate 43% lebih kecil, CPU encode setara terukur).
-        cmd += ["-filter_complex",
-                "[0:v]split=2[mainv][webv];"
-                "[webv]fps=30,scale=540:960:flags=lanczos[web30]"]
+        # Satu render dipecah: RTMP 720x1280 30fps, web publik
+        # 540x960 30fps veryfast maks 850k. Konversi warna SEKALI
+        # (format=yuv420p) sebelum split: dulu scale+konversi RGB
+        # dikerjakan dua kali, encode gabungan terukur -23% CPU
+        # dengan SSIM sama (main 0,992, web 0,968).
+        cmd += ["-filter_threads", "1", "-filter_complex_threads", "1",
+                "-filter_complex",
+                "[0:v]format=yuv420p,split=2[mainv][webv];"
+                "[webv]scale=540:960:flags=lanczos[web30]"]
         main_video = "[mainv]"
     else:
         main_video = "0:v"
@@ -6190,7 +6247,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 60fps bitrate adaptif 500-2500k (mulai 2500k, stabil anti-buffering)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 30fps bitrate adaptif 500-2500k (mulai 2500k, stabil anti-buffering)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
