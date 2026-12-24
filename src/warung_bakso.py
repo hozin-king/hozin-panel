@@ -1131,6 +1131,14 @@ def _scan_menus(tokens):
         else:
             i += 1
     return found
+def wants_takeaway(msg):
+    """Minta dibungkus eksplisit: "dibungkus", "bungkus aja",
+    "bawa pulang", "take away". Bukan satuan jumlah "2 bungkus"."""
+    m = _norm_chat(msg)
+    return bool(re.search(
+        r"\bdi\s*bungkus\b|\bbungkus(?:in)?\s+(?:aja|saja|ya|dong)\b|"
+        r"\bbawa\s+pulang\b|\btake\s*away\b|\bbuat\s+dibawa\b", m))
+
 def parse_orders(msg):
     """[(menu_tuple, jumlah), ...] dari bahasa alami, termasuk
     'es teh 1 donk', 'aku pesan es teh1', 'aku mau bakso natal',
@@ -2125,7 +2133,7 @@ QUEUE_SPOTS = [(438, 958, 0.92), (348, 966, 0.94), (258, 974, 0.96),
 # Titik tunggu kursi (sudah dilayani, semua kursi penuh): di sisi kanan
 # gerobak supaya antrean tetap bisa maju.
 WAIT_SPOTS = [(622, 966, 0.94), (622, 1046, 1.00), (545, 1018, 0.96)]
-MAX_CUSTOMERS = 8   # tampil bersamaan (antre + duduk), CPU tetap aman
+MAX_CUSTOMERS = 11  # 10 kursi (5 meja) + 1 antre/bungkus saat penuh; sprite di-cache
 MAX_QUEUE = 6
 # Stok bahan: pesanan mengurangi stok; stok menipis -> pembantu
 # belanja ke pasar (pergi, menunggu, pulang membawa belanjaan).
@@ -2650,7 +2658,8 @@ class Scene:
                            orders=saved_orders or None,
                            npc=bool(cd.get("npc")),
                            viewer_key=cd.get("viewer_key"),
-                           regular=bool(cd.get("regular"))):
+                           regular=bool(cd.get("regular")),
+                           takeaway=bool(cd.get("takeaway"))):
                 c = self.customers[-1]
                 if cd.get("costume"): c["costume"] = cd["costume"]
                 seat = cd.get("seat")
@@ -2706,6 +2715,7 @@ class Scene:
                 "seat": c.get("seat"), "npc": c.get("npc"),
                 "viewer_key": c.get("viewer_key"), "regular": c.get("regular"),
                 "costume": c.get("costume"),
+                "takeaway": bool(c.get("takeaway")) and c["state"] != "seated",
             } for c in self.customers if c["state"] != "leaving"],
         })
     def cache_mb(self):
@@ -2843,10 +2853,11 @@ class Scene:
     def _points(self, key, kind, pts, count=1):
         self.viewers.record_event(key, kind, pts, count)
         self._lb_dirty = True
-    def _spawn(self, name, t, menu=None, npc=False, viewer_key=None, regular=False, orders=None):
+    def _spawn(self, name, t, menu=None, npc=False, viewer_key=None, regular=False, orders=None, takeaway=False):
         """Pelanggan datang -> masuk antrean depan gerobak (bukan
         langsung duduk). Alur: antre -> pesan -> dilayani bergilir ->
-        duduk acak -> selesai pergi, antrean maju."""
+        duduk acak -> selesai pergi, antrean maju. Meja/kursi penuh
+        (atau minta dibungkus) -> terima kantong bungkus lalu pulang."""
         if len(self.customers) >= MAX_CUSTOMERS: return False
         if len(self.queue) >= MAX_QUEUE: return False
         if any(c["name"] == name for c in self.customers): return False
@@ -2874,7 +2885,9 @@ class Scene:
                      spot[1] + random.uniform(-46, 78)),
              "scale": spot[2], "moving": False, "target_key": None,
              "order_dur": 0, "serve_dur": 0, "eat_dur": random.uniform(6, 10), "orders": orders,
-             "delivered": True}
+             "delivered": True, "takeaway": bool(takeaway),
+             "takeaway_reason": "diminta" if takeaway else None,
+             "bag": False}
         self.customers.append(c)
         self.queue.append(c)
         self._move_to(c, t, spot, next_state="queue",
@@ -2909,6 +2922,15 @@ class Scene:
             c["pos"] = c["to_pos"]; c["scale"] = c["to_scale"]
             c["moving"] = False; c["state"] = c["next_state"]
             c["state_at"] = t
+
+    def _free_seat_count(self):
+        """Kursi kosong di meja yang terbuka (kursi menuju/diduduki
+        pelanggan dihitung terisi)."""
+        taken = {c["seat"] for c in self.customers
+                 if c.get("seat") is not None
+                 and c["state"] in ("to_seat", "seated")}
+        return sum(1 for i, st in enumerate(SEATS)
+                   if i not in taken and st[4] < self.open_tables)
 
     def _choose_seat(self):
         """Kursi acak dari meja terbuka, tersebar: hindari kursi
@@ -3204,6 +3226,10 @@ class Scene:
         orders = c.get("orders") or [(c["menu"], 1)]
         orders = [(menu_by_label(m[0]), max(1, min(20, int(q)))) for m, q in orders]
         c["orders"] = orders; c["menu"] = orders[0][0]
+        # Meja & kursi sudah penuh saat pesan/bayar: langsung dibungkus,
+        # tidak menunggu kursi kosong sambil berdiri.
+        if not c.get("takeaway") and self._free_seat_count() == 0:
+            c["takeaway"] = True; c["takeaway_reason"] = "penuh"
         stock_ok = True
         for menu_item, qty in orders:
             for _ in range(qty):
@@ -3218,13 +3244,45 @@ class Scene:
                     self.viewers.record_order(c["viewer_key"], menu_item)
             self._lb_dirty = True
         label = " + ".join(m[0] + (f" x{q}" if q > 1 else "") for m, q in orders)
-        self.set_banner("order", f"{c['name']} pesan {label} {fmt_rb(total)}", t)
+        suffix = (" (bungkus, meja penuh)" if c.get("takeaway_reason") == "penuh"
+                  else " (dibungkus)" if c.get("takeaway") else "")
+        self.set_banner("order", f"{c['name']} pesan {label} {fmt_rb(total)}{suffix}", t)
         if audio and t - self._last_audio >= 0.4:
             self._last_audio = t; audio.trigger("comment")
 
+    def _leave_takeaway(self, c, t):
+        """Terima kantong bungkus lalu pulang: tidak duduk, tidak
+        diantar pembantu ke meja, tidak meninggalkan piring kotor."""
+        orders = c.get("orders") or [(c.get("menu"), 1)]
+        label = " + ".join(m[0] + (f" x{q}" if q > 1 else "")
+                           for m, q in orders if m)
+        c["takeaway"] = True; c["bag"] = True; c["seat"] = None
+        c["delivered"] = True; c["dirty_left"] = True; c["server"] = None
+        if c in self.queue:
+            self.queue.remove(c)
+        if c.get("takeaway_reason") == "penuh":
+            self.set_banner("order",
+                            f"Meja & kursi penuh, {short_name(c['name'])} "
+                            f"beli bungkus {label}", t)
+        else:
+            self.set_banner("order",
+                            f"{short_name(c['name'])} bawa pulang {label}", t)
+        print(f"bungkus: {short_name(c['name'])} -> {label} "
+              f"({c.get('takeaway_reason') or 'diminta'})", flush=True)
+        side = -1 if c["pos"][0] < W / 2 else 1  # pulang ke sisi terdekat
+        c["state"] = "leaving"; c["state_at"] = t
+        self._move_to(c, t, (-90 if side < 0 else W + 90,
+                             max(946, min(1230, c["pos"][1]
+                                          + random.uniform(-24, 60))),
+                             c["scale"]),
+                      next_state="gone",
+                      waypoint=(random.uniform(90, 630),
+                                c["pos"][1] + random.uniform(16, 76)))
+
     def _finish_serving(self, c, t):
         """Selesai dilayani: hitung terlayani/level, keluar antrean
-        (antrean maju), lalu duduk acak atau tunggu kursi."""
+        (antrean maju), lalu duduk acak. Meja/kursi penuh atau minta
+        dibungkus -> beli bungkus dan pulang membawa kantong."""
         self.served += 1
         targets = [2, 5, 9, 14, 20, 28, 38, 50, 65, 85, 110, 140]
         new_level = 1 + sum(1 for tg in targets if self.served >= tg)
@@ -3236,6 +3294,9 @@ class Scene:
         if c in self.queue:
             self.queue.remove(c)
         c["server"] = None
+        if c.get("takeaway"):
+            self._leave_takeaway(c, t)
+            return
         seat = self._choose_seat()
         # Pembagian tugas adaptif: antrean panjang -> pembantu fokus
         # membuat pesanan, pelanggan bawa sendiri. Antrean pendek tapi
@@ -3255,11 +3316,9 @@ class Scene:
             self.set_banner("order",
                             f"Pembantu antar {c['menu'][0]} ke {c['name']}", t)
         if seat is None:
-            c["state"] = "wait_seat"; c["state_at"] = t
-            spot = WAIT_SPOTS[min(sum(1 for o in self.customers
-                                      if o["state"] == "wait_seat"),
-                                  len(WAIT_SPOTS) - 1)]
-            self._move_to(c, t, spot, next_state="wait_seat")
+            # Kursi terakhir baru saja terisi selama pesanan dibuat.
+            c["takeaway_reason"] = "penuh"
+            self._leave_takeaway(c, t)
         else:
             c["seat"] = seat
             sx, sy, ss, _f, _ti = SEATS[seat]
@@ -3472,12 +3531,17 @@ class Scene:
             elif st == "serving" and t - c["state_at"] >= c["serve_dur"]:
                 self._finish_serving(c, t)
             elif st == "wait_seat" and not c["moving"]:
+                # Sisa state versi lama yang menunggu kursi: kursi ada
+                # -> duduk, masih penuh -> beli bungkus, tidak menunggu.
                 seat = self._choose_seat()
                 if seat is not None:
                     c["seat"] = seat
                     sx, sy, ss, _f, _ti = SEATS[seat]
                     c["state"] = "to_seat"
                     self._move_to(c, t, (sx, sy, ss), next_state="seated")
+                else:
+                    c["takeaway_reason"] = "penuh"
+                    self._leave_takeaway(c, t)
             elif st == "seated" and c.get("delivered", True) and t - c["state_at"] >= c["eat_dur"]:
                 self._leave_dirty_dishes(c, t)
                 side = random.choice((-1, 1))   # pergi ke sisi acak
@@ -3677,8 +3741,11 @@ class Scene:
             if over is None: return True
             if mine is not None and mine["state"] in ("to_queue", "queue"):
                 mine["menu"] = orders[0][0]; mine["orders"] = orders
+                if wants_takeaway(text):
+                    mine["takeaway"] = True; mine["takeaway_reason"] = "diminta"
             else:
-                self._spawn(name, t, orders[0][0], viewer_key=key, orders=orders)
+                self._spawn(name, t, orders[0][0], viewer_key=key, orders=orders,
+                            takeaway=wants_takeaway(text))
             self.viewers.set_last_orders(key, orders)
             self._points(key, "order", 3)
             if over:
@@ -3699,8 +3766,11 @@ class Scene:
             if over is None: return True
             if mine is not None and mine["state"] in ("to_queue", "queue"):
                 mine["menu"] = menu; mine["orders"] = orders
+                if wants_takeaway(text):
+                    mine["takeaway"] = True; mine["takeaway_reason"] = "diminta"
             else:
-                self._spawn(name, t, menu, viewer_key=key, orders=orders)
+                self._spawn(name, t, menu, viewer_key=key, orders=orders,
+                            takeaway=wants_takeaway(text))
             self._points(key, "order", 3)
             self.viewers.set_last_orders(key, orders)
             if over:
@@ -3769,11 +3839,15 @@ class Scene:
                     if (c.get("viewer_key") == key or c["name"] == name) \
                             and c["state"] in ("to_queue", "queue"):
                         c["menu"] = menu; c["orders"] = orders
+                        if wants_takeaway(ev["text"]):
+                            c["takeaway"] = True
+                            c["takeaway_reason"] = "diminta"
             self._points(key, kind, 3 if menu else 1)
             # Pelanggan antre dulu; uang + banner pesanan + catatan
             # pesanan di database muncul saat gilirannya pesan.
             self._spawn(name, t, menu, viewer_key=key, regular=regular,
-                        orders=orders or None)
+                        orders=orders or None,
+                        takeaway=bool(orders) and wants_takeaway(ev["text"]))
             if over:
                 self._mark_full(next((c for c in self.customers if c.get("viewer_key") == key or c["name"] == name), None), t)
             if orders:
@@ -3782,7 +3856,9 @@ class Scene:
                                     for m, q in orders)
                 self.set_banner("order",
                                 f"Pesanan {short_name(name)}: {label} "
-                                f"{fmt_rb(total)}" + (" • kebanyakan, kekenyangan!" if over else ""), t)
+                                f"{fmt_rb(total)}"
+                                + (" • dibungkus" if wants_takeaway(ev["text"]) else "")
+                                + (" • kebanyakan, kekenyangan!" if over else ""), t)
                 print(f"pesanan chat: {short_name(name)} -> {label}", flush=True)
             else:
                 self.set_banner("welcome" if greeting else "comment",
@@ -4747,6 +4823,7 @@ class Scene:
         seated = c["state"] == "seated"
         walking = c["moving"]
         carrying = c["state"] in ("wait_seat", "to_seat", "seated") and c.get("delivered", True)
+        bag = bool(c.get("bag"))  # kantong bungkus dibawa pulang
         if walking:
             pose_q = int(((t * 5.6 + c["phase"]) % 6.2832) / 6.2832 * 8) % 8
             ang = pose_q / 8 * 6.2832
@@ -4762,7 +4839,7 @@ class Scene:
         costume = "natal" if (self.event and self.event["key"] == "natal") \
             else c.get("costume")
         key = ("cust", round(s, 2), c["shirt"], c["skin"], c["hair"],
-               c["style"], costume, walking, seated, carrying, bool(c.get("sad")), pose_q,
+               c["style"], costume, walking, seated, carrying, bag, bool(c.get("sad")), pose_q,
                menu[2] if menu else "", menu[0] if menu else "")
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
@@ -4771,7 +4848,7 @@ class Scene:
                 self._customer_body(spr, make_draw(spr), c, 110, 110, 330, s,
                                     walking, step, bob, lift, age,
                                     seated=seated, carrying=carrying,
-                                    costume=costume)
+                                    costume=costume, bag=bag)
             spr = _down(spr)
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
         dx = dy = 0
@@ -4828,13 +4905,16 @@ class Scene:
         if c in self.queue:
             idx = self.queue.index(c)
             if c["state"] == "ordering":
-                status = "Pesan..."
+                status = "Pesan bungkus..." if c.get("takeaway") else "Pesan..."
             elif c["state"] == "serving":
-                status = "Dibuatkan..."
+                status = "Dibungkus..." if c.get("takeaway") else "Dibuatkan..."
             else:
                 status = None  # nomor antre sudah menyatu di label nama
         elif c["state"] == "wait_seat":
             status = "Cari kursi"
+        elif bag and t >= c.get("vomit_until", 0):
+            status = ("Beli bungkus" if c.get("takeaway_reason") == "penuh"
+                      else "Bawa pulang")
         elif t < c.get("vomit_until", 0):
             status = "Muntah! Tidak habis"
             for i in range(7):
@@ -4849,7 +4929,7 @@ class Scene:
         if status:
             self._text_label(img, d, status, (255, 176, 65), x, ly - 40)
 
-    def _customer_body(self, img, d, c, x, sx, ground, s, walking, step, bob, lift, age, seated=False, carrying=False, costume=None):
+    def _customer_body(self, img, d, c, x, sx, ground, s, walking, step, bob, lift, age, seated=False, carrying=False, costume=None, bag=False):
         natal = costume == "natal"
         hip = ground - 74 * s - bob
         # bayangan + bangku (bangku hanya saat benar-benar duduk;
@@ -4965,6 +5045,34 @@ class Scene:
         # mangkok dibawa setelah dilayani: jalan ke kursi + saat duduk
         if carrying:
             self.menu_item(d, x + 6 * s, top + 88 * s, .82 * s, c.get("menu"))
+        if bag:
+            # Kantong plastik bungkus tergantung di tangan kanan,
+            # berayun mengikuti langkah; isi bakso/minuman terlihat.
+            hx, hy2 = hands[1]
+            sway = 7 * s * step
+            bx, by = hx + 10 * s + sway, hy2 + 16 * s
+            d.line([(hx, hy2), (bx - 12 * s, by)], fill=(235, 240, 245),
+                   width=max(2, int(4 * s)))
+            d.line([(hx, hy2), (bx + 14 * s, by)], fill=(235, 240, 245),
+                   width=max(2, int(4 * s)))
+            d.ellipse([hx - 7 * s, hy2 - 6 * s, hx + 7 * s, hy2 + 8 * s],
+                      fill=(250, 252, 255))  # simpul pegangan kantong
+            d.polygon([(bx - 24 * s, by), (bx + 26 * s, by),
+                       (bx + 31 * s, by + 58 * s), (bx + 18 * s, by + 72 * s),
+                       (bx - 18 * s, by + 72 * s), (bx - 30 * s, by + 56 * s)],
+                      fill=(238, 246, 252, 215),
+                      outline=(190, 205, 220), width=max(2, int(3 * s)))
+            # wadah bakso + gelas minuman di dalam kantong
+            d.rounded_rectangle([bx - 18 * s, by + 26 * s, bx + 8 * s,
+                                 by + 58 * s], int(7 * s),
+                                fill=(255, 176, 65))
+            d.ellipse([bx - 16 * s, by + 20 * s, bx + 6 * s, by + 34 * s],
+                      fill=(146, 92, 52))
+            d.polygon([(bx + 10 * s, by + 18 * s), (bx + 24 * s, by + 18 * s),
+                       (bx + 21 * s, by + 58 * s), (bx + 13 * s, by + 58 * s)],
+                      fill=(120, 200, 235, 230))
+            d.line([(bx + 20 * s, by + 18 * s), (bx + 27 * s, by + 2 * s)],
+                   fill=(230, 80, 90), width=max(2, int(4 * s)))
 
     def costume_draw(self, d, costume, x, hy, s):
         """Aksesori kostum pelanggan sesuai event musiman."""
