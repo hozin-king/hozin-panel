@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Warung Bakso Live — live interaktif YouTube Shorts.
 
-Tajam stabil: render langsung keluaran 720x1280 20fps, bitrate adaptif
+Tajam stabil: render langsung keluaran 720x1280 60fps, bitrate adaptif
 500-4500k (mulai 3500k; turun bertingkat cepat bila speed ffmpeg <0,9x dua
 statistik berturut supaya tidak buffering, naik perlahan bila stabil),
 keyframe 2 detik, tune zerolatency, kunci file satu
@@ -23,7 +23,7 @@ import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-W, H, FPS = 720, 1280, 20  # 20fps: mulus, CPU masih dijaga cache RAM
+W, H, FPS = 720, 1280, 60  # 60fps mulus; CPU dijaga cache RAM + pacing deadline
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -43,6 +43,65 @@ if _RAW_VIDEO_ID and not VIDEO_ID:
     print("URL/ID live tidak valid (video ID harus 11 karakter); diabaikan, "
           "deteksi otomatis dari handle channel.", flush=True)
 HANDLE = os.environ.get("YT_HANDLE", "hozinwate").strip().lstrip("@") or "hozinwate"
+# QR donasi Saweria: HANYA link publik (saweria.co/<username>) yang
+# di-encode. Token/stream key tersimpan dipakai server-side untuk
+# mencari username dari widget Saweria; token tidak pernah masuk QR,
+# log, atau layar.
+SAWERIA_QR_URL = os.environ.get("SAWERIA_QR_URL", "").strip()
+_SAWERIA_TOKEN = os.environ.get("SAWERIA_TOKEN", "").strip()
+_SAWERIA_QR_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "saweria-qr.txt")
+def _saweria_username_from_text(txt):
+    for pat in (r'"username"\s*:\s*"([A-Za-z0-9._-]{3,40})"',
+                r'saweria\.co/([A-Za-z0-9._-]{3,40})'):
+        for m in re.finditer(pat, txt or ""):
+            u = m.group(1)
+            if u not in ("widgets", "admin", "login", "register",
+                         "overlay", "integrations", "tutorial", "faq"):
+                return u
+    return ""
+def _resolve_saweria_qr():
+    """Tentukan URL QR: dari panel, cache file, atau token tersimpan
+    (fetch halaman widget Saweria server-side, ambil username publik)."""
+    global SAWERIA_QR_URL
+    if SAWERIA_QR_URL:
+        return
+    try:
+        with open(_SAWERIA_QR_FILE) as f:
+            u = _saweria_username_from_text(f.read())
+        if u:
+            SAWERIA_QR_URL = f"https://saweria.co/{u}"
+            return
+    except OSError:
+        pass
+    if not _SAWERIA_TOKEN:
+        return
+    def cari():
+        global SAWERIA_QR_URL
+        import urllib.parse, urllib.request
+        url = ("https://saweria.co/widgets/alert?streamKey="
+               + urllib.parse.quote(_SAWERIA_TOKEN))
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                txt = r.read(600000).decode("utf-8", "ignore")
+            u = _saweria_username_from_text(txt)
+            if u:
+                SAWERIA_QR_URL = f"https://saweria.co/{u}"
+                try:
+                    with open(_SAWERIA_QR_FILE, "w") as f:
+                        f.write(u)
+                except OSError:
+                    pass
+                print("QR Saweria aktif dari token tersimpan.", flush=True)
+            else:
+                print("QR Saweria: username tidak ditemukan dari token; "
+                      "isi username/link Saweria di panel.", flush=True)
+        except Exception:
+            print("QR Saweria: gagal membaca widget Saweria; "
+                  "isi username/link Saweria di panel.", flush=True)
+    threading.Thread(target=cari, daemon=True).start()
 AUDIO = os.environ.get("BACKSOUND", "backsound.mp3")
 DEMO_SECONDS = int(os.environ.get("DEMO_SECONDS", "15"))
 
@@ -947,64 +1006,228 @@ def detect_live_id(handle):
         html = r.read(2_000_000).decode("utf-8", "ignore")
         return parse_live_page(r.geturl(), html)
 
+# Dedupe pesan chat antar pembaca (pytchat + fallback Innertube):
+# ID pesan yang sudah diproses disimpan persisten supaya restart tidak
+# memutar ulang chat lama, tapi pesan yang terlewat pytchat (terbukti:
+# "BAKSO NATAL" pemilik channel ada di halaman live_chat tapi tidak
+# pernah sampai) tetap terbaca sekali oleh fallback.
+_CHAT_SEEN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "chat-seen.txt")
+_chat_seen = []
+_chat_seen_set = set()
+_chat_lock = threading.Lock()
+try:
+    with open(_CHAT_SEEN_FILE) as _f:
+        _chat_seen = [ln.strip() for ln in _f if ln.strip()][-800:]
+    _chat_seen_set = set(_chat_seen)
+except OSError:
+    pass
+def _emit_chat(name, msg, identity=None, kind="", mid=""):
+    key = mid or f"{name}|{msg}"
+    with _chat_lock:
+        if key in _chat_seen_set:
+            return False
+        _chat_seen.append(key); _chat_seen_set.add(key)
+        if len(_chat_seen) > 800:
+            _chat_seen[:] = _chat_seen[-800:]
+            _chat_seen_set.intersection_update(_chat_seen)
+        try:
+            with open(_CHAT_SEEN_FILE, "w") as f:
+                f.write("\n".join(_chat_seen))
+        except OSError:
+            pass
+    print(f"chat masuk: {name}: {msg[:80]}", flush=True)
+    if kind == "superchat":
+        push("superchat", name, msg, identity)
+    else:
+        classify(name, msg, identity)
+    return True
+
+def _runs_text(obj):
+    if isinstance(obj, dict):
+        if "simpleText" in obj: return str(obj["simpleText"])
+        return "".join(str(r.get("text", "")) for r in obj.get("runs", [])
+                       if isinstance(r, dict))
+    return ""
+def parse_chat_actions(data):
+    """Ambil (id, nama, pesan, channel_id, jenis) dari struktur
+    liveChatTextMessageRenderer/liveChatPaidMessageRenderer di mana
+    pun di JSON Innertube (halaman awal maupun polling)."""
+    out = []
+    def walk(o):
+        if isinstance(o, dict):
+            for k in ("liveChatTextMessageRenderer",
+                      "liveChatPaidMessageRenderer"):
+                r = o.get(k)
+                if isinstance(r, dict):
+                    name = _runs_text(r.get("authorName", {}))
+                    msg = _runs_text(r.get("message", {}))
+                    if name and msg:
+                        out.append((str(r.get("id", "")), name, msg,
+                                    str(r.get("authorExternalChannelId", "")),
+                                    "superchat" if "Paid" in k else ""))
+            for v in o.values(): walk(v)
+        elif isinstance(o, list):
+            for v in o: walk(v)
+    walk(data)
+    return out
+def _initial_data(html):
+    i = (html or "").find("ytInitialData")
+    if i < 0: return None
+    j = html.find("{", i)
+    if j < 0: return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(html[j:])
+        return data
+    except Exception:
+        return None
+_YT_HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
+               "AppleWebKit/537.36 Chrome/120 Safari/537.36",
+               "Accept-Language": "id-ID,id;q=0.9",
+               "Cookie": "CONSENT=YES+cb"}
+def innertube_chat(vid, stop):
+    """Fallback ringan baca live chat langsung dari YouTube:
+    halaman live_chat popout (pesan awal ikut terbaca) lalu polling
+    youtubei get_live_chat dengan continuation. Jalan paralel dengan
+    pytchat; dedupe ID mencegah dobel."""
+    while not stop.is_set():
+        try:
+            req = urllib.request.Request(
+                f"https://www.youtube.com/live_chat?is_popout=1&v={vid}",
+                headers=_YT_HEADERS)
+            with urllib.request.urlopen(req, timeout=15) as r:
+                html = r.read(3_000_000).decode("utf-8", "ignore")
+            key_m = re.search(r'"INNERTUBE_API_KEY":"([^"]+)"', html)
+            cont_m = re.search(r'"continuation":"([^"]+)"', html)
+            if not key_m or not cont_m:
+                raise RuntimeError("continuation live chat tidak ditemukan")
+            awal = parse_chat_actions(_initial_data(html))
+            baru = sum(1 for mid, name, msg, cid, kind in awal
+                       if _emit_chat(name, msg,
+                                     {"channel_id": cid, "username": name},
+                                     kind, mid))
+            print(f"Pembaca chat fallback jalan untuk video {vid} "
+                  f"({len(awal)} pesan awal, {baru} baru).", flush=True)
+            key, cont = key_m.group(1), cont_m.group(1)
+            while not stop.is_set():
+                body = json.dumps({
+                    "context": {"client": {
+                        "clientName": "WEB",
+                        "clientVersion": "2.20240101.00.00",
+                        "hl": "id", "gl": "ID"}},
+                    "continuation": cont}).encode()
+                req = urllib.request.Request(
+                    "https://www.youtube.com/youtubei/v1/live_chat/"
+                    f"get_live_chat?key={key}", data=body,
+                    headers={**_YT_HEADERS,
+                             "Content-Type": "application/json"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    resp = json.loads(r.read().decode("utf-8", "ignore"))
+                for mid, name, msg, cid, kind in parse_chat_actions(resp):
+                    _emit_chat(name, msg,
+                               {"channel_id": cid, "username": name},
+                               kind, mid)
+                conts = ((resp.get("continuationContents") or {})
+                         .get("liveChatContinuation") or {}).get(
+                             "continuations") or []
+                nxt, wait = "", 2.0
+                for c in conts:
+                    for kk in ("invalidationContinuationData",
+                               "timedContinuationData",
+                               "reloadContinuationData"):
+                        d = c.get(kk) or {}
+                        if d.get("continuation"):
+                            nxt = d["continuation"]
+                            wait = max(1.0, min(5.0,
+                                       int(d.get("timeoutMs", 2000)) / 1000))
+                if not nxt:
+                    raise RuntimeError("continuation habis")
+                cont = nxt
+                stop.wait(wait)
+        except Exception as e:
+            if not stop.is_set():
+                print(f"Pembaca chat fallback terputus ({e}); "
+                      "coba lagi 5 detik.", flush=True)
+                stop.wait(5)
+
 def yt_chat():
     try:
         import pytchat
     except ImportError:
-        print("pytchat belum terpasang, live chat nonaktif (pip install pytchat)", flush=True)
-        return
+        pytchat = None
+        print("pytchat belum terpasang; pembaca chat fallback saja.",
+              flush=True)
     while True:
-        vid = VIDEO_ID
-        if not vid:
-            try:
-                vid = detect_live_id(HANDLE)
-            except Exception as e:
-                print(f"Deteksi live @{HANDLE} gagal ({e}); coba lagi 5 detik.", flush=True)
-            if not vid:
-                print(f"Belum ada live terdeteksi di @{HANDLE}; coba lagi 5 detik. "
-                      "Penonton akan disapa begitu live chat terbaca.", flush=True)
-                time.sleep(5); continue
-            print(f"Live terdeteksi otomatis dari @{HANDLE}: video {vid}", flush=True)
+        # Live aktif dari handle didahulukan atas video ID tersimpan
+        # (bisa basi/live lama), supaya chat yang sekarang terbaca.
+        vid, sumber = "", ""
         try:
-            # yt_chat jalan di thread non-utama: pytchat secara default
-            # memasang signal.signal(SIGINT) yang hanya boleh di main
-            # thread -> "signal only works in main thread". Matikan.
-            try:
-                chat = pytchat.create(video_id=vid, interruptable=False)
-            except TypeError:  # pytchat lama tanpa parameter interruptable
-                chat = pytchat.create(video_id=vid)
-            print(f"Pembaca live chat jalan untuk video {vid}; nama baru akan disambut.", flush=True)
-            last_check = time.monotonic()
-            while chat.is_alive():
-                # Video ID tersimpan bisa basi (live lama): tiap 60 detik
-                # cek live aktif dari handle; pindah bila beda, supaya
-                # chat live yang sekarang benar-benar terbaca.
-                if time.monotonic() - last_check > 60:
-                    last_check = time.monotonic()
+            vid = detect_live_id(HANDLE)
+            if vid: sumber = f"deteksi @{HANDLE}"
+        except Exception as e:
+            print(f"Deteksi live @{HANDLE} gagal ({e}).", flush=True)
+        if not vid and VIDEO_ID:
+            vid, sumber = VIDEO_ID, "tersimpan di panel"
+        if not vid:
+            print(f"Belum ada live terdeteksi di @{HANDLE}; coba lagi "
+                  "5 detik.", flush=True)
+            time.sleep(5); continue
+        print(f"Pembaca live chat untuk video {vid} ({sumber}).",
+              flush=True)
+        stop = threading.Event()
+        threading.Thread(target=innertube_chat, args=(vid, stop),
+                         daemon=True).start()
+        try:
+            if pytchat is None:
+                while not stop.is_set():
+                    time.sleep(20)
                     try:
                         now_vid = detect_live_id(HANDLE)
                     except Exception:
                         now_vid = ""
                     if now_vid and now_vid != vid:
-                        print(f"Live aktif pindah ke video {now_vid}; "
-                              "pembaca chat mengikuti.", flush=True)
                         break
-                for c in chat.get().sync_items():
-                    author = c.author
-                    identity = {
-                        "channel_id": str(getattr(author, "channelId", "")
-                                          or getattr(author, "channel_id", "")
-                                          or getattr(author, "id", "") or ""),
-                        "username": str(getattr(author, "name", "") or "")}
-                    msg = str(getattr(c, "message", "") or "")
-                    print(f"chat masuk: {author.name}: {msg[:80]}", flush=True)
-                    if getattr(c, "type", "") == "superChat":
-                        push("superchat", author.name, msg, identity)
-                    else:
-                        classify(author.name, msg, identity)
-            print("Live chat berakhir; deteksi ulang live berikutnya.", flush=True)
+            else:
+                # yt_chat jalan di thread non-utama: pytchat memasang
+                # signal SIGINT yang hanya boleh di main thread.
+                try:
+                    chat = pytchat.create(video_id=vid, interruptable=False)
+                except TypeError:
+                    chat = pytchat.create(video_id=vid)
+                print(f"pytchat jalan untuk video {vid}.", flush=True)
+                last_check = time.monotonic()
+                while chat.is_alive():
+                    if time.monotonic() - last_check > 20:
+                        last_check = time.monotonic()
+                        try:
+                            now_vid = detect_live_id(HANDLE)
+                        except Exception:
+                            now_vid = ""
+                        if now_vid and now_vid != vid:
+                            print(f"Live aktif pindah ke video {now_vid}; "
+                                  "pembaca chat mengikuti.", flush=True)
+                            break
+                    for c in chat.get().sync_items():
+                        author = c.author
+                        identity = {
+                            "channel_id": str(
+                                getattr(author, "channelId", "")
+                                or getattr(author, "channel_id", "")
+                                or getattr(author, "id", "") or ""),
+                            "username": str(getattr(author, "name", "") or "")}
+                        _emit_chat(author.name,
+                                   str(getattr(c, "message", "") or ""),
+                                   identity,
+                                   "superchat" if getattr(c, "type", "")
+                                   == "superChat" else "",
+                                   str(getattr(c, "id", "") or ""))
+                print("pytchat berakhir; deteksi ulang live berikutnya.",
+                      flush=True)
         except Exception as e:
-            print(f"Pembaca live chat terputus ({e}); coba lagi 2 detik.", flush=True)
+            print(f"Pembaca live chat terputus ({e}); coba lagi 2 detik.",
+                  flush=True)
+        finally:
+            stop.set()
         time.sleep(2)  # reconnect cepat: chat tidak boleh mati lama
 
 # ---------- render ----------
@@ -1573,14 +1796,14 @@ class Scene:
         # siklus yang sama tinggal disalin, tidak digambar ulang.
         # Panjang siklus dari budget RAM, maks 60 detik (900 frame).
         frame_bytes = CANVAS_W * CANVAS_H * 4  # layer RGBA supersampling
-        self._layer_cycle = max(60, min(FPS * 60, LAYER_BUDGET // frame_bytes))
+        self._layer_cycle = max(30, min(90, LAYER_BUDGET // frame_bytes))  # maks 3 dtk @30fps
         self._layer_cache = {}
         self._layer_bytes = 0
         self._layer_disabled_until = 0
         self._mem_check_at = 0
         print(f"cache RAM: budget {CACHE_BUDGET // 1048576}MB "
               f"(layer {LAYER_BUDGET // 1048576}MB siklus {self._layer_cycle} frame/"
-              f"{self._layer_cycle / FPS:.0f}dtk, sprite {SPRITE_BUDGET // 1048576}MB, "
+              f"{self._layer_cycle / (FPS/2):.0f}dtk, sprite {SPRITE_BUDGET // 1048576}MB, "
               f"teks {TEXT_BUDGET // 1048576}MB, TTS {TTS_BUDGET // 1048576}MB) "
               "target total <=70% kuota", flush=True)
 
@@ -1667,11 +1890,34 @@ class Scene:
     def _layer_frame(self, t):
         """Frame layer animasi dari cache siklus (salinan siap ditimpa
         pelanggan/efek), atau render + simpan bila belum ada."""
-        idx = int(t * FPS / 2) % self._layer_cycle  # layer 10fps, hemat render
+        # Dekorasi musiman/upgrade/meja ikut dibakar ke layer cache
+        # (30fps) supaya frame 60fps tinggal menyalin; kunci berubah
+        # -> cache dibuang dan layer digambar ulang.
+        fade_bucket = int(t - self._event_fade_at) \
+            if self.event_prev is not None else -1
+        layer_key = (self.event["key"] if self.event else "",
+                     self.event_prev["key"] if self.event_prev else "",
+                     fade_bucket, self.open_tables, self.upgrade_tier,
+                     self.level)
+        if getattr(self, "_layer_key", None) != layer_key:
+            self._layer_key = layer_key
+            if self._layer_cache:
+                self._layer_cache.clear(); self._layer_bytes = 0
+        idx = int(t * FPS / 2) % self._layer_cycle  # layer 30fps, hemat render
         if t >= self._layer_disabled_until:
             hit = self._layer_cache.get(idx)
             if hit is not None:
                 return hit.copy()
+            # Isi cache layer bertahap maks 2 frame baru/detik: render
+            # layer penuh itu mahal, mengisi 90 frame di 3 detik pertama
+            # membuat CPU melonjak dan live patah di awal. Selama belum
+            # terisi pakai frame layer terdekat yang sudah ada.
+            now = time.monotonic()
+            if self._layer_cache and now < getattr(self, "_layer_fill_at", 0):
+                near = min(self._layer_cache,
+                           key=lambda k: abs(k - idx))
+                return self._layer_cache[near].copy()
+            self._layer_fill_at = now + 0.5
         with _ssaa():
             img = self.background().resize((CANVAS_W, CANVAS_H), Image.LANCZOS)  # CANVAS sudah 2x di _ssaa
             d = make_draw(img)
@@ -1687,6 +1933,9 @@ class Scene:
                     d.ellipse([x - 9, y + 10, x + 9, y + 30], fill=col)
                     d.ellipse([x - 4, y + 14, x + 2, y + 21], fill=(255, 255, 255, 170))
             self.stall(img, d, t, neutral=True)
+            self.upgrades_draw(img, d, t)
+            self.seasonal_draw(img, d, t)
+            self.tables(img, d, t, open_only=True)
         img = _down(img)
         if t >= self._layer_disabled_until:
             size = _img_bytes(img)
@@ -1707,6 +1956,10 @@ class Scene:
                 paste_center(img, glow, x + sway, 596, 1.0, .9)
                 d.ellipse([x + sway - 13, 588, x + sway + 13, 614],
                           fill=(255, 226, 150))
+        if self.event and self.event["key"] == "natal":
+            # napas dingin penjual (layer penjual di-cache, uapnya overlay)
+            self._cold_breath(img, 356, 632 + 3 * math.sin(t * 2.2),
+                              1.0, t, 0.7)
         if t < self.steam_until:
             px, py = 428, 706
             for i in range(4):
@@ -1784,7 +2037,7 @@ class Scene:
         c = {"name": name, "seat": None, "born": t, "npc": npc,
              "viewer_key": viewer_key, "regular": regular,
              "shirt": random.choice(self.event["shirts"]) if getattr(self,"event",None) and random.random() < .75 else random.choice(SHIRTS),
-             "costume": self.event["key"] if getattr(self,"event",None) and random.random() < .8 else None,
+             "costume": self.event["key"] if getattr(self,"event",None) and (self.event["key"] == "natal" or random.random() < .8) else None,
              "skin": random.choice(SKINS),
              "hair": random.choice(HAIRS), "style": random.randrange(4),
              "menu": menu, "phase": random.uniform(0, 6.28),
@@ -2373,21 +2626,49 @@ class Scene:
     def seller(self, d, t):
         x, y = 340, 654
         bob = 3 * math.sin(t * 2.2)
-        # badan + celemek
-        d.rounded_rectangle([x - 42, y + 6 + bob, x + 42, y + 96], 16, fill=(64, 150, 170))
+        natal = bool(self.event and self.event["key"] == "natal")
+        # badan + celemek; Natal = jaket puffer tebal di balik celemek
+        if natal:
+            jacket = (214, 64, 52)
+            d.rounded_rectangle([x - 54, y + 2 + bob, x + 54, y + 100], 22, fill=jacket)
+            for i in range(3):
+                qy = y + 30 + i * 24 + bob
+                d.arc([x - 54, qy - 15, x + 54, qy + 15], 15, 165,
+                      fill=mix(jacket, (0, 0, 0), .22), width=4)
+            d.rounded_rectangle([x - 42, y - 8 + bob, x + 42, y + 16 + bob], 12,
+                                fill=(250, 246, 238))  # kerah bulu
+        else:
+            d.rounded_rectangle([x - 42, y + 6 + bob, x + 42, y + 96], 16, fill=(64, 150, 170))
         d.polygon([(x - 30, y + 34 + bob), (x + 30, y + 34 + bob), (x + 38, y + 96),
                    (x - 38, y + 96)], fill=(250, 246, 236))
         # lengan mengaduk ke panci
         stir = 14 * math.sin(t * 3.4)
-        d.line([(x + 36, y + 34 + bob), (x + 86, y + 52 + stir * .4)], fill=(245, 205, 170), width=17)
+        sleeve = (214, 64, 52) if natal else (245, 205, 170)
+        lw = 25 if natal else 17
+        d.line([(x + 36, y + 34 + bob), (x + 86, y + 52 + stir * .4)], fill=sleeve, width=lw)
         d.line([(x + 86, y + 52 + stir * .4), (x + 104 + stir, y + 16)], fill=(150, 110, 70), width=7)
-        d.line([(x - 36, y + 34 + bob), (x - 62, y + 74)], fill=(245, 205, 170), width=17)
+        d.line([(x - 36, y + 34 + bob), (x - 62, y + 74)], fill=sleeve, width=lw)
+        if natal:  # sarung tangan
+            for hx, hy2 in ((x + 86, y + 52 + stir * .4), (x - 62, y + 74)):
+                d.ellipse([hx - 15, hy2 - 15, hx + 15, hy2 + 15], fill=(46, 160, 90))
+                d.ellipse([hx - 15, hy2 - 17, hx + 15, hy2 - 5], fill=(250, 246, 238))
         # kepala + topi koki
         d.ellipse([x - 34, y - 62 + bob, x + 34, y + 8 + bob], fill=(245, 205, 170))
         d.ellipse([x - 30, y - 88 + bob, x + 30, y - 48 + bob], fill=(252, 252, 250))
         d.rectangle([x - 34, y - 62 + bob, x + 34, y - 44 + bob], fill=(240, 240, 238))
         self.face(d, x, y - 26 + bob, 1, happy=True)
         d.arc([x - 20, y - 6 + bob, x + 20, y + 18 + bob], 10, 170, fill=(90, 60, 40), width=5)
+        if natal:  # syal hijau + penutup telinga
+            d.rounded_rectangle([x - 40, y - 2 + bob, x + 40, y + 20 + bob], 11,
+                                fill=(46, 160, 90))
+            for sx2 in range(-30, 34, 14):
+                d.line([(x + sx2, y + bob), (x + sx2, y + 18 + bob)],
+                       fill=(150, 220, 170), width=4)
+            d.rounded_rectangle([x + 16, y + 16 + bob, x + 42, y + 62 + bob], 9,
+                                fill=(46, 160, 90))
+            for ex in (-36, 36):
+                d.ellipse([x + ex - 11, y - 44 + bob, x + ex + 11, y - 14 + bob],
+                          fill=(46, 160, 90))
         if self.event: self.costume_draw(d, self.event["key"], x, y - 34 + bob, .9)
 
     def face(self, d, x, y, s, happy=True):
@@ -2498,11 +2779,12 @@ class Scene:
             d.rounded_rectangle([x - tw / 2 - 9, y - 128 * s, x + tw / 2 + 9, y - 128 * s + 26],
                                 12, fill=(14, 16, 34, 205), outline=(255, 150, 60), width=2)
             d.text((x, y - 128 * s + 13), label, font=F_MENU, fill=(255, 235, 200), anchor="mm")
-    def tables(self, img, d, t):
+    def tables(self, img, d, t, open_only=False):
         """Meja+kursi yang terbuka (upgrade ramai/level) sebagai sprite
         cache per kombinasi meja; meja yang sedang diduduki tetap
         digambar walau keramaian turun."""
-        occupied = {SEATS[c["seat"]][4] for c in self.customers
+        occupied = set() if open_only else {SEATS[c["seat"]][4]
+                    for c in self.customers
                     if c["seat"] is not None
                     and c["state"] in ("to_seat", "seated")}
         open_set = tuple(sorted(set(range(self.open_tables)) | occupied))
@@ -2603,15 +2885,33 @@ class Scene:
         busy = any(c["server"] == "helper"
                    and c["state"] in ("ordering", "serving")
                    for c in self.queue)
-        d.rounded_rectangle([x - 36, y + 4 + bob, x + 36, y + 92], 15,
-                            fill=(245, 176, 65))
+        natal = bool(self.event and self.event["key"] == "natal")
+        if natal:  # jaket puffer kuning tebal + kerah bulu
+            d.rounded_rectangle([x - 46, y + bob, x + 46, y + 96], 20,
+                                fill=(245, 176, 65))
+            for i in range(3):
+                qy = y + 26 + i * 24 + bob
+                d.arc([x - 46, qy - 14, x + 46, qy + 14], 15, 165,
+                      fill=(196, 132, 40), width=4)
+            d.rounded_rectangle([x - 38, y - 10 + bob, x + 38, y + 12 + bob], 11,
+                                fill=(250, 246, 238))
+        else:
+            d.rounded_rectangle([x - 36, y + 4 + bob, x + 36, y + 92], 15,
+                                fill=(245, 176, 65))
         d.polygon([(x - 26, y + 30 + bob), (x + 26, y + 30 + bob),
                    (x + 32, y + 92), (x - 32, y + 92)], fill=(64, 150, 170))
         stir = 12 * math.sin(t * (4.2 if busy else 1.6))
+        sleeve = (245, 176, 65) if natal else (245, 205, 170)
+        lw = 23 if natal else 15
         d.line([(x - 32, y + 30 + bob), (x - 66, y + 58 + stir * .4)],
-               fill=(245, 205, 170), width=15)
+               fill=sleeve, width=lw)
         d.line([(x + 32, y + 30 + bob), (x + 58, y + 62 - stir * .4)],
-               fill=(245, 205, 170), width=15)
+               fill=sleeve, width=lw)
+        if natal:
+            for hx, hy2 in ((x - 66, y + 58 + stir * .4),
+                            (x + 58, y + 62 - stir * .4)):
+                d.ellipse([hx - 14, hy2 - 14, hx + 14, hy2 + 14], fill=(214, 64, 52))
+                d.ellipse([hx - 14, hy2 - 16, hx + 14, hy2 - 5], fill=(250, 246, 238))
         if busy:  # mangkok yang sedang disiapkan pembantu
             self.bowl(d, x - 74, y + 66 + stir * .4, .62, steam=False)
         d.ellipse([x - 30, y - 56 + bob, x + 30, y + 6 + bob],
@@ -2621,6 +2921,18 @@ class Scene:
         d.rectangle([x - 34, y - 34 + bob, x + 34, y - 24 + bob],
                     fill=(178, 44, 36))
         self.face(d, x, y - 22 + bob, .92, happy=True)
+        if natal:  # syal merah + napas dingin
+            d.rounded_rectangle([x - 36, y + 2 + bob, x + 36, y + 22 + bob], 10,
+                                fill=(214, 64, 52))
+            d.rounded_rectangle([x - 40, y + 18 + bob, x - 16, y + 58 + bob], 8,
+                                fill=(214, 64, 52))
+            ph = (t * 0.42 + 2.1) % 1
+            if ph <= 0.55:
+                k = ph / 0.55
+                r = 8 + 20 * k
+                d.ellipse([x + 18 + 40 * k - r, y - 12 + bob - r * .6,
+                           x + 18 + 40 * k + r, y - 12 + bob + r * .6],
+                          fill=(255, 255, 255, int(150 * (1 - k))))
         if self.event: self.costume_draw(d, self.event["key"], x, y - 30 + bob, .82)
 
     def _text_label(self, img, d, text, color, x, y):
@@ -2642,6 +2954,24 @@ class Scene:
         img.paste(spr, (int(lx * S - spr.width / 2),
                         int(y * S - spr.height / 2)), spr)
 
+    def _cold_breath(self, img, x, y, s, t, phase):
+        """Uap napas dingin: hembusan berkala dari mulut, membesar dan
+        memudar sambil melayang menyamping (event Natal)."""
+        ph = (t * 0.42 + phase) % 1
+        if ph > 0.55:
+            return
+        k = ph / 0.55
+        _, _, puff = sprites()
+        for i in range(3):
+            kk = max(0.0, k - i * 0.16)
+            if kk <= 0:
+                continue
+            paste_center(img, puff,
+                         x + (10 + 46 * kk) * s,
+                         y - 6 * kk * s + 3 * math.sin(kk * 6 + phase),
+                         (0.16 + 0.34 * kk) * s,
+                         0.75 * (1 - kk))
+
     def customer(self, img, d, c, t):
         x, ground = c["pos"]
         s = c["scale"]
@@ -2659,8 +2989,12 @@ class Scene:
             step = 0; bob = 2.5 * math.sin(ang)
             lift = 6 * s * max(0, math.sin(ang * 2.6 / 2.4)) if seated else 0
         menu = c.get("menu")
+        # Event Natal: semua pelanggan berjaket tebal, termasuk yang
+        # sudah ada sebelum hot-reload (kostum tersimpan bisa kosong).
+        costume = "natal" if (self.event and self.event["key"] == "natal") \
+            else c.get("costume")
         key = ("cust", round(s, 2), c["shirt"], c["skin"], c["hair"],
-               c["style"], c.get("costume"), walking, seated, carrying, bool(c.get("sad")), pose_q,
+               c["style"], costume, walking, seated, carrying, bool(c.get("sad")), pose_q,
                menu[2] if menu else "", menu[0] if menu else "")
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
@@ -2668,10 +3002,15 @@ class Scene:
                 spr = Image.new("RGBA", (int(220 * S), int(350 * S)), (0, 0, 0, 0))
                 self._customer_body(spr, make_draw(spr), c, 110, 110, 330, s,
                                     walking, step, bob, lift, age,
-                                    seated=seated, carrying=carrying)
+                                    seated=seated, carrying=carrying,
+                                    costume=costume)
             spr = _down(spr)
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
         img.paste(spr, (int((x - 110) * S), int((ground - 330) * S)), spr)
+        if costume == "natal":
+            self._cold_breath(img, x + 16 * s,
+                              ground - 74 * s - bob - 96 * s - 34 * s,
+                              s, t, c["phase"])
         if carrying:
             _, _, puff = sprites()
             top = ground - 74 * s - bob - 96 * s
@@ -2701,7 +3040,8 @@ class Scene:
         if status:
             self._text_label(img, d, status, (255, 176, 65), x, ly - 40)
 
-    def _customer_body(self, img, d, c, x, sx, ground, s, walking, step, bob, lift, age, seated=False, carrying=False):
+    def _customer_body(self, img, d, c, x, sx, ground, s, walking, step, bob, lift, age, seated=False, carrying=False, costume=None):
+        natal = costume == "natal"
         hip = ground - 74 * s - bob
         # bayangan + bangku (bangku hanya saat benar-benar duduk;
         # antre/berdiri tidak digambar bangku)
@@ -2718,28 +3058,63 @@ class Scene:
                width=int(17 * s))
         d.line([(x + 14 * s, hip), (x + 18 * s - leg, ground - 4)], fill=(62, 66, 96),
                width=int(17 * s))
-        for fx in (x - 18 * s + leg, x + 18 * s - leg):  # sepatu
-            d.ellipse([fx - 15 * s, ground - 13 * s, fx + 17 * s, ground - 1], fill=(248, 248, 250))
-        # badan baju + kerah + kantong
+        for fx in (x - 18 * s + leg, x + 18 * s - leg):  # sepatu / bot salju
+            if natal:
+                d.rounded_rectangle([fx - 16 * s, ground - 22 * s, fx + 18 * s, ground - 1],
+                                    int(7 * s), fill=(74, 52, 44))
+                d.rectangle([fx - 16 * s, ground - 24 * s, fx + 18 * s, ground - 17 * s],
+                            fill=(250, 250, 250))
+            else:
+                d.ellipse([fx - 15 * s, ground - 13 * s, fx + 17 * s, ground - 1], fill=(248, 248, 250))
+        # badan baju + kerah + kantong; Natal = jaket puffer tebal
         top = hip - 96 * s
-        d.rounded_rectangle([x - 42 * s, top, x + 42 * s, hip + 16 * s], int(20 * s),
-                            fill=c["shirt"])
-        d.polygon([(x - 16 * s, top), (x + 16 * s, top), (x, top + 22 * s)],
-                  fill=mix(c["shirt"], (255, 255, 255), .45))
-        d.rounded_rectangle([x + 12 * s, top + 52 * s, x + 34 * s, top + 76 * s], 5,
-                            fill=mix(c["shirt"], (0, 0, 0), .18))
+        if natal:
+            jacket = c["shirt"]
+            dark = mix(jacket, (0, 0, 0), .22)
+            light = mix(jacket, (255, 255, 255), .30)
+            d.rounded_rectangle([x - 52 * s, top - 4 * s, x + 52 * s, hip + 22 * s],
+                                int(26 * s), fill=jacket)
+            for i in range(4):  # jahitan quilt horizontal jaket puffer
+                qy = top + (24 + i * 24) * s
+                d.arc([x - 52 * s, qy - 16 * s, x + 52 * s, qy + 16 * s],
+                      15, 165, fill=dark, width=max(2, int(4 * s)))
+                d.arc([x - 52 * s, qy - 20 * s, x + 52 * s, qy + 12 * s],
+                      15, 165, fill=light, width=max(2, int(3 * s)))
+            d.line([(x, top + 8 * s), (x, hip + 18 * s)], fill=dark,
+                   width=max(2, int(5 * s)))  # ritsleting
+            for px in (-34, 16):  # kantong jaket
+                d.rounded_rectangle([x + px * s, hip - 16 * s,
+                                     x + (px + 18) * s, hip + 6 * s], 5, fill=dark)
+            # kerah bulu tebal
+            d.rounded_rectangle([x - 40 * s, top - 16 * s, x + 40 * s, top + 12 * s],
+                                int(14 * s), fill=(250, 246, 238))
+            for fx2 in range(-34, 40, 12):
+                d.ellipse([x + (fx2 - 8) * s, top - 20 * s,
+                           x + (fx2 + 8) * s, top - 2 * s], fill=(252, 250, 244))
+        else:
+            d.rounded_rectangle([x - 42 * s, top, x + 42 * s, hip + 16 * s], int(20 * s),
+                                fill=c["shirt"])
+            d.polygon([(x - 16 * s, top), (x + 16 * s, top), (x, top + 22 * s)],
+                      fill=mix(c["shirt"], (255, 255, 255), .45))
+            d.rounded_rectangle([x + 12 * s, top + 52 * s, x + 34 * s, top + 76 * s], 5,
+                                fill=mix(c["shirt"], (0, 0, 0), .18))
         # lengan: jalan berayun / duduk pegang mangkok
         if walking:
             swing = 30 * s * step
-            d.line([(x - 38 * s, top + 18 * s), (x - 52 * s - swing, top + 78 * s)],
-                   fill=c["skin"], width=int(15 * s))
-            d.line([(x + 38 * s, top + 18 * s), (x + 52 * s + swing, top + 78 * s)],
-                   fill=c["skin"], width=int(15 * s))
+            hands = [(x - 52 * s - swing, top + 78 * s),
+                     (x + 52 * s + swing, top + 78 * s)]
         else:
-            d.line([(x - 38 * s, top + 18 * s), (x - 30 * s, top + 74 * s)],
-                   fill=c["skin"], width=int(15 * s))
-            d.line([(x + 38 * s, top + 18 * s), (x + 34 * s, top + 66 * s - lift)],
-                   fill=c["skin"], width=int(15 * s))
+            hands = [(x - 30 * s, top + 74 * s),
+                     (x + 34 * s, top + 66 * s - lift)]
+        sleeve = mix(c["shirt"], (0, 0, 0), .12) if natal else c["skin"]
+        for (hx, hy2), sgn in zip(hands, (-1, 1)):
+            d.line([(x + sgn * (44 if natal else 38) * s, top + 18 * s), (hx, hy2)],
+                   fill=sleeve, width=int((24 if natal else 15) * s))
+            if natal:  # sarung tangan tebal + manset bulu
+                d.ellipse([hx - 15 * s, hy2 - 15 * s, hx + 15 * s, hy2 + 15 * s],
+                          fill=(214, 64, 52))
+                d.ellipse([hx - 15 * s, hy2 - 17 * s, hx + 15 * s, hy2 - 5 * s],
+                          fill=(250, 246, 238))
         # kepala
         hy = top - 40 * s
         d.ellipse([x - 38 * s, hy - 38 * s, x + 38 * s, hy + 38 * s], fill=c["skin"])
@@ -2760,7 +3135,24 @@ class Scene:
             d.ellipse([x + 30 * s, hy - 34 * s, x + 54 * s, hy + 26 * s], fill=c["hair"])
             d.ellipse([x + 32 * s, hy - 38 * s, x + 46 * s, hy - 24 * s], fill=(245, 114, 182))
         self.face(d, x, hy + 6 * s, s, happy=not c.get("sad"))
-        self.costume_draw(d, c.get("costume"), x, hy, s)
+        if natal:  # syal tebal melilit leher + ujung menjuntai
+            scarf = (214, 64, 52) if c["shirt"] != (214, 64, 52) else (46, 160, 90)
+            d.rounded_rectangle([x - 38 * s, hy + 26 * s, x + 38 * s, hy + 50 * s],
+                                int(12 * s), fill=scarf)
+            for sx2 in range(-30, 34, 14):
+                d.line([(x + sx2 * s, hy + 28 * s), (x + sx2 * s, hy + 48 * s)],
+                       fill=mix(scarf, (255, 255, 255), .45), width=max(2, int(4 * s)))
+            d.rounded_rectangle([x + 14 * s, hy + 44 * s, x + 40 * s, hy + 96 * s],
+                                int(9 * s), fill=scarf)
+            for fy in range(0, 3):
+                d.line([(x + (18 + fy * 7) * s, hy + 96 * s),
+                        (x + (18 + fy * 7) * s, hy + 108 * s)],
+                       fill=scarf, width=max(2, int(4 * s)))
+            # penutup telinga
+            for ex in (-40, 40):
+                d.ellipse([x + (ex - 11) * s, hy - 14 * s,
+                           x + (ex + 11) * s, hy + 16 * s], fill=scarf)
+        self.costume_draw(d, costume, x, hy, s)
         # mangkok dibawa setelah dilayani: jalan ke kursi + saat duduk
         if carrying:
             self.menu_item(d, x + 6 * s, top + 88 * s, .82 * s, c.get("menu"))
@@ -2832,9 +3224,31 @@ class Scene:
             d.ellipse([322,452,398,528],outline=(46,160,90),width=14)  # karangan daun
             for i in range(8):
                 a=i*.785; d.ellipse([360+34*math.cos(a)-7,490+34*math.sin(a)-7,360+34*math.cos(a)+7,490+34*math.sin(a)+7],fill=(240,70,60))
-            for i in range(26):  # salju
-                x=(i*83+int(t*18*(1+i%3)))%W; y=(i*97+int(t*(42+i%5*9)))%760
-                d.ellipse([x-3,y-3,x+3,y+3],fill=(255,255,255,190))
+            # salju menumpuk: atap tenda, papan nama, gerobak, tanah
+            for i in range(14):
+                x = 36 + i * 50
+                y = 412 - 24 * math.sin(math.pi * x / W)
+                d.ellipse([x - 30, y - 10, x + 30, y + 6], fill=(248, 250, 255, 235))
+            d.rounded_rectangle([76, 142, 644, 158], 8, fill=(248, 250, 255, 235))
+            d.rounded_rectangle([90, 728, 630, 742], 7, fill=(244, 248, 255, 220))
+            for tx in (44, W - 44):  # salju di dahan pohon
+                for yy in (700, 772, 844):
+                    d.ellipse([tx - 34, yy - 10, tx + 34, yy + 8],
+                              fill=(248, 250, 255, 235))
+            for gx, gw, gy in ((90, 220, 986), (590, 230, 986),
+                               (180, 240, 1136), (540, 260, 1146)):
+                d.ellipse([gx - gw // 2, gy - 14, gx + gw // 2, gy + 14],
+                          fill=(242, 247, 255, 175))
+                d.ellipse([gx - gw // 3, gy - 20, gx + gw // 3, gy + 4],
+                          fill=(252, 253, 255, 200))
+            for i in range(110):  # salju turun lebat, ukuran/kecepatan beda
+                sp = 46 + (i % 5) * 13
+                x = (i * 67 + int(t * (10 + i % 4 * 6))
+                     + 18 * math.sin(t * 1.7 + i)) % W
+                y = (i * 89 + int(t * sp)) % 1020
+                r = 2 + (i % 4)
+                d.ellipse([x - r, y - r, x + r, y + r],
+                          fill=(255, 255, 255, 150 + (i % 4) * 30))
         elif k=="tahunbaru":
             now=_now_wib()
             if now.month==12 and now.day==31:
@@ -2907,6 +3321,88 @@ class Scene:
                 x=(i*61+30)%W; y=(i*113+int(t*34))%620+120
                 d.ellipse([x-11,y-11,x+11,y+11],fill=(255,210,90),outline=(210,150,40),width=3)
                 d.rectangle([x-4,y-4,x+4,y+4],outline=(210,150,40),width=2)
+
+    def snow_foreground(self, d, t):
+        """Salju latar depan (di depan pelanggan) + gundukan di meja/
+        tanah depan: salju terasa benar-benar turun dan menumpuk."""
+        if not (self.event and self.event["key"] == "natal"):
+            return
+        for tx, ty, s in TABLES[:self.open_tables]:
+            d.ellipse([tx - 50 * s, ty - 22 * s, tx + 50 * s, ty - 8 * s],
+                      fill=(250, 252, 255, 215))
+        for gx, gw, gy in ((60, 240, 1264), (660, 240, 1264)):
+            d.ellipse([gx - gw // 2, gy - 18, gx + gw // 2, gy + 18],
+                      fill=(246, 250, 255, 210))
+        for i in range(48):
+            sp = 70 + (i % 4) * 18
+            x = (i * 97 + int(t * 16) + 24 * math.sin(t * 2.1 + i * 1.3)) % W
+            y = (i * 131 + int(t * sp)) % H
+            r = 3 + (i % 3) * 2
+            d.ellipse([x - r, y - r, x + r, y + r],
+                      fill=(255, 255, 255, 170 + (i % 3) * 35))
+
+    _qr_sprite = None
+    _qr_url_done = ""
+    _qr_installing = False
+    def saweria_qr_draw(self, img, d, t):
+        """QR donasi Saweria kecil di pojok kiri bawah, tidak menutupi
+        game. Sprite dibuat sekali dari link publik; bila modul qrcode
+        belum ada dipasang di latar (pengguna lama auto-update)."""
+        url = SAWERIA_QR_URL
+        if not url:
+            return
+        if self._qr_url_done != url:
+            try:
+                import qrcode
+            except Exception:
+                if not Scene._qr_installing:
+                    Scene._qr_installing = True
+                    def pasang():
+                        for cmd in ([sys.executable, "-m", "pip", "install",
+                                     "-q", "--break-system-packages",
+                                     "qrcode"],
+                                    [sys.executable, "-m", "pip", "install",
+                                     "-q", "qrcode"]):
+                            try:
+                                if subprocess.run(cmd, capture_output=True,
+                                                  timeout=180).returncode == 0:
+                                    break
+                            except Exception:
+                                pass
+                        Scene._qr_installing = False
+                    threading.Thread(target=pasang, daemon=True).start()
+                return
+            qr = qrcode.QRCode(border=2,
+                               error_correction=qrcode.constants.ERROR_CORRECT_M)
+            qr.add_data(url)
+            qr.make(fit=True)
+            m = qr.get_matrix()
+            n = len(m)
+            size = 104
+            cell = size / n
+            with _ssaa():
+                spr = Image.new("RGBA", (int(124 * S), int(156 * S)), (0, 0, 0, 0))
+                sd = make_draw(spr)
+                sd.rounded_rectangle([0, 0, 124, 156], 14,
+                                     fill=(250, 250, 252, 242),
+                                     outline=(46, 204, 113), width=3)
+                for yy, row in enumerate(m):
+                    for xx, v in enumerate(row):
+                        if v:
+                            sd.rectangle([10 + xx * cell, 8 + yy * cell,
+                                          10 + (xx + 1) * cell,
+                                          8 + (yy + 1) * cell],
+                                         fill=(16, 20, 28))
+                sd.text((62, 126), "SAWERIA", font=F_TINY,
+                        fill=(22, 140, 74), anchor="mm")
+                sd.text((62, 145), "scan donasi", font=F_MENU,
+                        fill=(70, 80, 90), anchor="mm")
+            Scene._qr_sprite = _down(spr)
+            Scene._qr_url_done = url
+            print("QR Saweria tampil di live.", flush=True)
+        if Scene._qr_sprite is not None:
+            img.paste(Scene._qr_sprite, (int(12 * S), int(964 * S)),
+                      Scene._qr_sprite)
 
     def effects(self, img, d, t):
         glow, pink, _ = sprites()
@@ -2988,13 +3484,12 @@ class Scene:
         img = self._layer_frame(t)
         d = make_draw(img)
         self._active_overlay(img, d, t)
-        self.upgrades_draw(img, d, t)
-        self.seasonal_draw(img, d, t)
         self.helper_draw(d, t)
-        self.tables(img, d, t)
         # pelanggan (yang di belakang dulu menurut posisi lantainya)
         for c in sorted(self.customers, key=lambda c: c["pos"][1]):
             self.customer(img, d, c, t)
+        self.snow_foreground(d, t)
+        self.saweria_qr_draw(img, d, t)
         if t < self.levelup_until:  # bintang level up
             for i in range(14):
                 x = 80 + (i * 43) % 560; y = 320 + (i * 67 + int(t * 60)) % 260
@@ -3493,6 +3988,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
         threading.Thread(target=pacer.run, daemon=True).start()
     frame = 0
     reason = ""
+    render_deadline = time.monotonic()
     last_agg_flush = time.monotonic() if live else 0
     try:
         while True:
@@ -3533,9 +4029,16 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             frame += 1
             if pacer:
                 pacer.update(frame_bytes)
-                # Render dibatasi ~FPS agar CPU tidak terbakar mengejar frame
-                # yang toh diduplikasi pacer; pacing kirim tetap wallclock.
-                time.sleep(1.0 / FPS)
+                # Pacing render berbasis deadline: periode frame tepat
+                # 1/FPS termasuk waktu render (bukan render + sleep,
+                # yang membuat frame unik cuma ~15fps dan gerakan patah).
+                # Bila render molor, deadline digeser, tidak burst.
+                render_deadline += 1.0 / FPS
+                delay = render_deadline - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                elif delay < -0.25:
+                    render_deadline = time.monotonic()
             else:
                 proc.stdin.write(frame_bytes)
                 delay = start + frame / FPS - time.time()
@@ -3562,7 +4065,8 @@ def main():
         print("Pillow belum terpasang: pip install Pillow", file=sys.stderr); return 1
     live = bool(KEY)
     _ensure_edge_tts()
-    print("Mode LIVE YouTube 720x1280 20fps bitrate adaptif 500-4500k (mulai 3500k, stabil+tajam)" if live
+    _resolve_saweria_qr()
+    print("Mode LIVE YouTube 720x1280 60fps bitrate adaptif 500-4500k (mulai 3500k, stabil+tajam)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
