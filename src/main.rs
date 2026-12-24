@@ -91,6 +91,7 @@ struct State {
     otp: Mutex<Otp>,
     otp_pending: Mutex<HashMap<String, OtpPending>>,
     bakso: Mutex<Bakso>,
+    preview_viewers: Mutex<usize>, // penonton pratinjau MJPEG aktif (panel+publik)
     stats_cache: Mutex<Option<(Instant, SysStats)>>,
     supervisor_off: Mutex<HashSet<String>>, // dihentikan manual: supervisor umum tidak menghidupkan lagi (Warung Bakso brutal tetap paksa)
     net: Mutex<NetState>,
@@ -118,7 +119,7 @@ struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)>, 
 impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enabled: false, devices: Vec::new(),
     smtp_host: String::new(), smtp_port: 587, smtp_user: String::new(), smtp_pass: String::new(), smtp_from: String::new() } } }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -1413,6 +1414,24 @@ const BAKSO_MAIN_PY: &str = include_str!("warung_bakso.py");
 const BAKSO_SONG: &[u8] = include_bytes!("backsound-kas.ogg");
 const BAKSO_SONG_NATAL: &[u8] = include_bytes!("backsound-natal.ogg");
 const BAKSO_APP: &str = "warung-bakso";
+const BAKSO_MENU: &[(&str, &str, i64)] = &[("bakso-biasa", "Bakso Biasa", 10000), ("bakso-urat", "Bakso Urat", 15000), ("bakso-halus", "Bakso Halus", 12000), ("bakso-telur", "Bakso Telur", 14000), ("bakso-beranak", "Bakso Beranak", 20000), ("bakso-mercon", "Bakso Mercon", 18000), ("bakso-jumbo", "Bakso Jumbo", 20000), ("bakso-keju", "Bakso Keju", 17000), ("bakso-campur", "Bakso Campur", 18000), ("bakso-tetelan", "Bakso Tetelan", 18000), ("bakso-iga", "Bakso Iga", 25000), ("bakso-bakar", "Bakso Bakar", 12000), ("bakso-tusuk", "Bakso Tusuk", 8000), ("bakso-goreng", "Bakso Goreng", 10000), ("tahu-bakso", "Tahu Bakso", 10000), ("siomay-bakso", "Siomay Bakso", 12000), ("bakso-aci", "Bakso Aci", 10000), ("mie-ayam", "Mie Ayam", 12000), ("mie-ayam-bakso", "Mie Ayam Bakso", 17000), ("mie-bakso", "Mie Bakso", 15000), ("mie", "Mie", 8000), ("pangsit-bakso", "Pangsit Bakso", 14000), ("pangsit-kuah", "Pangsit Kuah", 12000), ("es-teh", "Es Teh", 5000), ("es-teh-manis", "Es Teh Manis", 5000), ("kopi", "Kopi", 5000), ("kopi-susu", "Kopi Susu", 7000), ("es-kopi", "Es Kopi", 7000), ("es-kopi-susu", "Es Kopi Susu", 8000), ("susu-hangat", "Susu Hangat", 7000), ("es-susu", "Es Susu", 7000), ("es-kelapa-muda", "Es Kelapa Muda", 10000), ("es-buah", "Es Buah", 10000), ("soda-gembira", "Soda Gembira", 10000), ("es-jeruk", "Es Jeruk", 6000), ("es-campur", "Es Campur", 8000), ("teh-hangat", "Teh Hangat", 4000), ("jeruk-hangat", "Jeruk Hangat", 5000), ("air-mineral", "Air Mineral", 4000), ("kerupuk", "Kerupuk", 3000), ("bakso-natal", "Bakso Natal", 18000), ("bakso-tahun-baru", "Bakso Tahun Baru", 20000), ("kolak-takjil", "Kolak Takjil", 8000), ("bakso-ketupat", "Bakso Ketupat", 20000), ("bakso-merah-putih", "Bakso Merah Putih", 17000), ("bakso-labu", "Bakso Labu", 16000), ("bakso-hoki", "Bakso Hoki", 19000)];
+fn bakso_menu_prices(b: &Bakso) -> std::collections::BTreeMap<String, i64> {
+    BAKSO_MENU.iter().map(|(slug, _label, def)| {
+        let v = b.menu_prices.get(*slug).copied()
+            .unwrap_or(if *slug == "bakso-biasa" { b.price } else { *def });
+        (slug.to_string(), bakso_clamp_price(v))
+    }).collect()
+}
+fn bakso_menu_prices_text(b: &Bakso) -> String {
+    bakso_menu_prices(b).iter().map(|(k, v)| format!("{}:{}", k, v)).collect::<Vec<_>>().join(",")
+}
+fn bakso_menu_prices_json(b: &Bakso) -> String {
+    let prices = bakso_menu_prices(b);
+    let items: Vec<String> = BAKSO_MENU.iter().map(|(slug, label, def)| format!(
+        "{{\"slug\":\"{}\",\"label\":\"{}\",\"price\":{},\"default\":{}}}",
+        slug, jesc(label), prices[*slug], def)).collect();
+    format!("[{}]", items.join(","))
+}
 fn bakso_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("bakso.conf") }
 fn bakso_dir(st: &Arc<State>) -> PathBuf { st.home.join("apps").join(BAKSO_APP) }
 fn bakso_load(st: &Arc<State>) {
@@ -1426,19 +1445,26 @@ fn bakso_load(st: &Arc<State>) {
                       "tiktok_server" => b.tiktok_server = v.into(), "tiktok_key" => b.tiktok_key = v.into(),
                       "tiktok_user" => b.tiktok_user = v.trim_start_matches('@').into(),
                       "tts_voice" => b.tts_voice = bakso_tts_voice(v),
-                      "price" => b.price = v.parse().unwrap_or(10000), _ => {} }
+                      "price" => b.price = v.parse().unwrap_or(10000),
+                      "menu_prices" => { for part in v.split(',') { if let Some((slug, price)) = part.split_once(':') {
+                          if BAKSO_MENU.iter().any(|(s, _, _)| *s == slug) {
+                              if let Ok(price) = price.parse::<i64>() { b.menu_prices.insert(slug.into(), bakso_clamp_price(price)); }
+                          } } } },
+                      _ => {} }
         }
     }
     if b.tts_voice.is_empty() { b.tts_voice = "ardi".into(); }
     if b.price <= 0 { b.price = 10000; }
     b.price = bakso_clamp_price(b.price);
+    b.menu_prices = bakso_menu_prices(&b);
+    b.price = b.menu_prices["bakso-biasa"];
     b.video_id = bakso_parse_video_id(&b.video_id); // ID lama invalid dibuang
     if b.installed && !bakso_dir(st).join("main.py").exists() { b.installed = false; }
     *st.bakso.lock().unwrap() = b;
 }
 fn bakso_save(st: &Arc<State>) {
     let b = st.bakso.lock().unwrap().clone();
-    let txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\ntts_voice={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_clamp_price(b.price), b.tiktok_server, b.tiktok_key, b.tiktok_user, bakso_tts_voice(&b.tts_voice));
+    let txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\nmenu_prices={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\ntts_voice={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_text(&b), b.tiktok_server, b.tiktok_key, b.tiktok_user, bakso_tts_voice(&b.tts_voice));
     let _ = fs::write(bakso_conf_path(st), txt);
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(bakso_conf_path(st), fs::Permissions::from_mode(0o600)); }
@@ -1458,7 +1484,7 @@ fn bakso_tts_voice(v: &str) -> String {
     match v.trim() { "gadis" | "ardi-pelan" | "gadis-pelan" => v.trim().into(),
                      _ => "ardi".into() }
 }
-fn bakso_clamp_price(v: i64) -> i64 { ((v + 250) / 500 * 500).clamp(1000, 100000) }
+fn bakso_clamp_price(v: i64) -> i64 { ((v + 250) / 500 * 500).clamp(500, 100000) }
 fn bakso_tiktok_server_ok(v: &str) -> bool {
     // Server RTMP TikTok saja (rtmp://.../app), TANPA key/query:
     // key yang ikut di server akan tampil lagi di panel.
@@ -1551,8 +1577,9 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     // menulis ulang main.py dari salinan tertanam di binary panel ini,
     // supaya update panel benar-benar mengganti game lama tanpa Pasang ulang.
     bakso_write_main(st)?;
-    let handle = if b.handle.is_empty() { "hozinwate".to_string() } else { b.handle };
-    let envs = vec![("BAKSO_PRICE".to_string(), bakso_clamp_price(b.price).to_string()),
+    let handle = if b.handle.is_empty() { "hozinwate".to_string() } else { b.handle.clone() };
+    let envs = vec![("BAKSO_PRICE".to_string(), bakso_menu_prices(&b)["bakso-biasa"].to_string()),
+                    ("BAKSO_MENU_PRICES".to_string(), bakso_menu_prices_text(&b)),
                     ("YT_STREAM_KEY".to_string(), b.key),
                     ("YT_VIDEO_ID".to_string(), bakso_parse_video_id(&b.video_id)),
                     ("YT_HANDLE".to_string(), handle),
@@ -1648,6 +1675,140 @@ fn bakso_send_event(body: &str) -> Result<(), String> {
     let _ = c.read_to_string(&mut resp);
     if resp.contains("\"ok\":true") { Ok(()) }
     else { Err("aplikasi tidak menjawab event".into()) }
+}
+
+// ---------- Pratinjau stream langsung (panel + publik /live) ----------
+// Game menyediakan JPEG kecil 288x512 di 127.0.0.1:8765/preview.jpg
+// (hanya localhost). Panel meneruskannya sebagai MJPEG ~4fps:
+// - /api/bakso/preview.mjpg  (login panel)
+// - /live + /live/stream.mjpg (publik tanpa login, hanya gambar)
+// Aman: tidak ada kontrol/API di halaman publik, stream key tidak
+// pernah keluar, penonton dibatasi supaya bandwidth sandbox tidak
+// habis dan live YouTube/TikTok tidak ikut buffering.
+const PREVIEW_MAX_VIEWERS: usize = 6;
+fn bakso_preview_frame() -> Option<Vec<u8>> {
+    let addr = "127.0.0.1:8765".parse().unwrap();
+    let mut c = TcpStream::connect_timeout(&addr, Duration::from_millis(900)).ok()?;
+    let _ = c.set_read_timeout(Some(Duration::from_millis(900)));
+    let _ = c.set_write_timeout(Some(Duration::from_millis(900)));
+    c.write_all(b"GET /preview.jpg HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").ok()?;
+    let mut raw = Vec::new();
+    let mut tmp = [0u8; 16384];
+    loop {
+        match c.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&tmp[..n]);
+                if raw.len() > 600_000 { return None; }
+            }
+            Err(_) => break,
+        }
+    }
+    let pos = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    let head = String::from_utf8_lossy(&raw[..pos]).to_lowercase();
+    if !head.contains(" 200") || !head.contains("image/jpeg") { return None; }
+    let body = raw[pos..].to_vec();
+    // Validasi JPEG (SOI/EOI) supaya respons aneh tidak diteruskan.
+    if body.len() < 100 || body[0] != 0xFF || body[1] != 0xD8 { return None; }
+    Some(body)
+}
+struct PreviewGuard(Arc<State>);
+impl Drop for PreviewGuard {
+    fn drop(&mut self) {
+        let mut v = self.0.preview_viewers.lock().unwrap();
+        *v = v.saturating_sub(1);
+    }
+}
+fn handle_bakso_preview(st: &Arc<State>, stream: &mut TcpStream, interval_ms: u64) {
+    // Batas penonton bersamaan: pratinjau tidak boleh menghabiskan
+    // bandwidth/CPU sandbox sampai live utama buffering.
+    {
+        let mut v = st.preview_viewers.lock().unwrap();
+        if *v >= PREVIEW_MAX_VIEWERS {
+            respond(stream, 503, "text/plain; charset=utf-8",
+                "Pratinjau sedang penuh, coba lagi sebentar lagi.".as_bytes(),
+                "Cache-Control: no-store\r\nRetry-After: 10\r\n");
+            return;
+        }
+        *v += 1;
+    }
+    let _guard = PreviewGuard(st.clone());
+    let first = match bakso_preview_frame() {
+        Some(f) => f,
+        None => {
+            respond(stream, 503, "text/plain; charset=utf-8",
+                "Warung Bakso belum jalan / pratinjau belum siap.".as_bytes(),
+                "Cache-Control: no-store\r\nRetry-After: 5\r\n");
+            return;
+        }
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_nodelay(true); // frame langsung terkirim, tanpa Nagle
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=baksoframe\r\nCache-Control: no-store, no-cache, must-revalidate\r\nPragma: no-cache\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() { return; }
+    let mut frame = first;
+    let mut misses = 0;
+    loop {
+        let part_head = format!("--baksoframe\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n", frame.len());
+        if stream.write_all(part_head.as_bytes()).is_err()
+            || stream.write_all(&frame).is_err()
+            || stream.write_all(b"\r\n").is_err()
+            || stream.flush().is_err() {
+            return; // penonton pergi
+        }
+        std::thread::sleep(Duration::from_millis(interval_ms));
+        match bakso_preview_frame() {
+            Some(f) => { frame = f; misses = 0; }
+            None => {
+                misses += 1;
+                if misses > (10000 / interval_ms.max(50)) as u32 { return; } // game mati >10 dtk
+                std::thread::sleep(Duration::from_millis(interval_ms));
+            }
+        }
+    }
+}
+fn public_handle(v: &str) -> String {
+    // Handle publik saja untuk tautan; karakter lain dibuang.
+    v.trim().trim_start_matches('@').chars()
+        .filter(|c| c.is_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .take(40).collect()
+}
+fn handle_public_live(st: &Arc<State>, stream: &mut TcpStream) {
+    let b = st.bakso.lock().unwrap().clone();
+    let handle = public_handle(if b.handle.is_empty() { "hozinwate" } else { &b.handle });
+    let tt = public_handle(&b.tiktok_user);
+    let mut links = String::new();
+    if !handle.is_empty() {
+        links.push_str(&format!("<a href=\"https://www.youtube.com/@{}/live\" target=\"_blank\" rel=\"noopener\">YouTube</a>", handle));
+    }
+    if !tt.is_empty() {
+        links.push_str(&format!("<a href=\"https://www.tiktok.com/@{}/live\" target=\"_blank\" rel=\"noopener\">TikTok</a>", tt));
+    }
+    let html = format!(r#"<!doctype html><html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Warung Bakso Live</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;background:#0b1020;color:#f5f0e6;font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;min-height:100vh;padding:14px}}
+h1{{font-size:22px;margin:4px 0 2px}}.live{{color:#ff5a5a;font-weight:700;letter-spacing:1px}}
+p{{color:#b9c0d8;margin:4px 0 12px;text-align:center;font-size:14px}}
+.frame{{width:min(92vw,405px);aspect-ratio:9/16;background:#141a30;border:2px solid #2c3a66;border-radius:18px;overflow:hidden;display:grid;place-items:center}}
+.frame img{{width:100%;height:100%;object-fit:cover;display:block}}
+.links{{display:flex;gap:10px;margin-top:14px;flex-wrap:wrap;justify-content:center}}
+.links a{{background:#1d2a52;color:#fff;text-decoration:none;padding:10px 18px;border-radius:999px;font-weight:600}}
+small{{color:#7f89ab;margin-top:12px;text-align:center}}
+</style></head><body>
+<div class="live">● LIVE</div><h1>Warung Bakso Live</h1>
+<p>Komentar di live jadi pelanggan warung. Pratinjau langsung tanpa suara.</p>
+<div class="frame"><img id="v" src="/live/stream.mjpg" alt="Warung Bakso Live"></div>
+<div class="links">{links}</div>
+<small id="st">Menghubungkan pratinjau…</small>
+<script>
+const img=document.getElementById('v'),st=document.getElementById('st');
+img.onload=()=>st.textContent='Pratinjau langsung aktif.';
+img.onerror=()=>{{st.textContent='Pratinjau belum siap / penuh, mencoba lagi…';setTimeout(()=>{{img.src='/live/stream.mjpg?t='+Date.now()}},4000)}};
+</script></body></html>"#);
+    respond(stream, 200, "text/html; charset=utf-8", html.as_bytes(),
+        "Cache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\r\n");
 }
 fn saweria_pending_path(st: &Arc<State>) -> PathBuf { st.home.join("saweria-pending.jsonl") }
 fn saweria_deliver(st: &Arc<State>, event_json: &str) {
@@ -4047,12 +4208,15 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let b = st.bakso.lock().unwrap().clone();
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\"}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\"}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
-                !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_clamp_price(b.price),
+                !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_json(&b),
                 jesc(&b.tiktok_server), !b.tiktok_key.is_empty(), jesc(&b.tiktok_user),
                 bakso_tts_voice(&b.tts_voice)));
+        }
+        ("GET", "/api/bakso/preview.mjpg") => {
+            handle_bakso_preview(st, stream, 125); // panel ~8fps, delay kecil
         }
         ("POST", "/api/bakso/tiktok") => {
             // Simpan server/key/username TikTok. Key kosong = pakai
@@ -4153,20 +4317,45 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 else { "Suara narator tersimpan, berlaku saat live start." }));
         }
         ("POST", "/api/bakso/price") => {
-            // Naik/turun harga bakso dari panel: tersimpan di bakso.conf,
-            // diteruskan live ke game (papan/menu/uang mengikuti).
-            let raw: i64 = f.get("price").cloned().unwrap_or_default().trim().parse().unwrap_or(0);
-            if raw <= 0 { err(stream, 400, "Harga harus angka rupiah, contoh 15000"); return; }
-            let price = bakso_clamp_price(raw);
-            st.bakso.lock().unwrap().price = price;
+            // Harga TIAP menu terpisah: form mengirim price_<slug>
+            // untuk tiap menu (atau price lama = Bakso Biasa saja).
+            // Reset mengembalikan semua harga bawaan.
+            let reset = f.get("reset").map(|v| v == "1").unwrap_or(false);
+            {
+                let mut b = st.bakso.lock().unwrap();
+                let mut prices = bakso_menu_prices(&b);
+                if reset {
+                    prices = BAKSO_MENU.iter().map(|(slug, _l, def)| (slug.to_string(), *def)).collect();
+                } else {
+                    let mut any = false;
+                    for (slug, _label, _def) in BAKSO_MENU {
+                        if let Some(raw) = f.get(&format!("price_{}", slug)) {
+                            let raw: i64 = raw.trim().parse().unwrap_or(0);
+                            if raw <= 0 { err(stream, 400, "Semua harga harus angka rupiah, contoh 15000"); return; }
+                            prices.insert(slug.to_string(), bakso_clamp_price(raw)); any = true;
+                        }
+                    }
+                    if !any {
+                        let raw: i64 = f.get("price").cloned().unwrap_or_default().trim().parse().unwrap_or(0);
+                        if raw <= 0 { err(stream, 400, "Harga harus angka rupiah, contoh 15000"); return; }
+                        prices.insert("bakso-biasa".into(), bakso_clamp_price(raw));
+                    }
+                }
+                b.price = prices["bakso-biasa"];
+                b.menu_prices = prices;
+            }
             bakso_save(st);
+            let b = st.bakso.lock().unwrap().clone();
+            let prices = bakso_menu_prices(&b);
             let live = proc_running(st, &format!("app:{}", BAKSO_APP));
             if live {
-                let _ = bakso_send_event(&format!("{{\"kind\":\"price\",\"price\":{}}}", price));
+                let obj: Vec<String> = prices.iter().map(|(k, v)| format!("\"{}\":{}", k, v)).collect();
+                let _ = bakso_send_event(&format!("{{\"kind\":\"prices\",\"prices\":{{{}}}}}", obj.join(",")));
             }
-            elog(st, &format!("harga bakso diubah dari panel: Rp{}", price));
-            json(stream, 200, format!("{{\"ok\":true,\"price\":{},\"msg\":\"Harga bakso Rp{} tersimpan{}.\"}}",
-                price, price, if live { " dan langsung berlaku di live" } else { ", berlaku saat live start" }));
+            elog(st, "harga tiap menu diubah dari panel");
+            json(stream, 200, format!("{{\"ok\":true,\"price\":{},\"menu_prices\":{},\"msg\":\"Harga tiap menu tersimpan{}.\"}}",
+                prices["bakso-biasa"], bakso_menu_prices_json(&b),
+                if live { " dan langsung berlaku di live" } else { ", berlaku saat live start" }));
         }
         ("POST", "/api/bakso/action") => {
             let action = f.get("action").cloned().unwrap_or_default();
@@ -4603,6 +4792,28 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         return;
     }
     if req.path == "/webhook/saweria" { handle_saweria_webhook(st, stream, req); return; }
+    // Halaman tontonan publik tanpa login: hanya gambar stream,
+    // tanpa kontrol/API. /live/stream.mjpg dibatasi penontonnya.
+    if req.method == "GET" && (req.path == "/live" || req.path == "/live/"
+            || req.path == "/tonton" || req.path == "/tonton/") {
+        handle_public_live(st, stream); return;
+    }
+    if req.method == "GET" && req.path == "/live/stream.mjpg" {
+        handle_bakso_preview(st, stream, 200); return; // publik ~5fps, tetap ringan
+    }
+    if req.method == "GET" && req.path == "/live/frame.jpg" {
+        match bakso_preview_frame() {
+            Some(f) => respond(stream, 200, "image/jpeg", &f,
+                "Cache-Control: no-store
+"),
+            None => respond(stream, 503, "text/plain; charset=utf-8",
+                "Pratinjau belum siap.".as_bytes(),
+                "Cache-Control: no-store
+Retry-After: 5
+"),
+        }
+        return;
+    }
     if req.path.starts_with("/api/agent/") { handle_agent(st, stream, req); return; }
     if req.path.starts_with("/api/") { handle_api(st, stream, req); return; }
     if let Some(rest) = req.path.strip_prefix("/s/") {
@@ -4773,6 +4984,7 @@ fn main() {
         otp: Mutex::new(Otp::default()),
         otp_pending: Mutex::new(HashMap::new()),
         bakso: Mutex::new(Bakso::default()),
+        preview_viewers: Mutex::new(0),
         stats_cache: Mutex::new(None),
         supervisor_off: Mutex::new(HashSet::new()),
     });

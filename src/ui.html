@@ -432,6 +432,8 @@ function baksoStatus(bk){
   if(bk.state==='error')return '<span class="bad">● Gagal dipasang — lihat Log pasang</span>';
   return '<span class="muted">○ Belum terpasang</span>';
 }
+function bkSaved(ok,yes,no){return ok?'<span class="ok">● '+yes+'</span>':'<span class="bad">○ '+no+'</span>'}
+function bkVoiceLabel(v){return {'ardi':'Ardi (pria natural)','gadis':'Gadis (wanita natural)','ardi-pelan':'Ardi pelan & dalam','gadis-pelan':'Gadis pelan'}[v]||'Ardi (pria natural)'}
 async function installBakso(){
   try{await apiJ('POST','/api/install',{id:'bakso',stream_key:$('baksokey').value,video_id:$('baksovid').value.trim(),handle:$('baksohandle').value.trim(),tiktok_server:$('ttserver').value.trim(),tiktok_key:$('ttkey').value.trim(),tiktok_user:$('ttuser').value.trim()})}
   catch(e){alert(e.message);return}
@@ -463,11 +465,15 @@ async function baksoTts(test,btn){
   catch(e){alert(e.message)}
   if(btn)btn.disabled=false;
 }
-async function baksoPrice(delta){
-  const inp=$('baksoprice');let v=parseInt(inp.value||'10000',10)||10000;
-  if(delta){v=Math.max(1000,Math.min(100000,v+delta));inp.value=v;}
-  try{const j=await apiJ('POST','/api/bakso/price',{price:v});inp.value=j.price;toast(j.msg||'Harga tersimpan.');}
+async function baksoPrices(reset,btn){
+  if(btn)btn.disabled=true;
+  const body={reset:reset?'1':''};
+  if(!reset)document.querySelectorAll('[data-menu-price]').forEach(inp=>{body['price_'+inp.dataset.menuPrice]=inp.value});
+  try{const j=await apiJ('POST','/api/bakso/price',body);
+    if(Array.isArray(j.menu_prices))j.menu_prices.forEach(m=>{const inp=document.querySelector('[data-menu-price="'+m.slug+'"]');if(inp)inp.value=m.price});
+    toast(j.msg||'Harga tiap menu tersimpan.');}
   catch(e){alert(e.message)}
+  if(btn)btn.disabled=false;
 }
 function saweriaCopyUrl(){
   const u=location.origin+'/webhook/saweria';
@@ -541,61 +547,115 @@ async function pasang(){
   :`<div class="card"><b>WordPress (sekali klik)</b>${wpFormHtml}</div>`;
 
   const bkCard=`<div class="card"><b>Warung Bakso Live (YouTube Shorts + TikTok)</b>
-    <p class="muted">Live interaktif siap pakai: komentar penonton jadi pelanggan warung, kata LIKE bikin kuah ngebul,
-    SUBSCRIBE menyalakan lampu, Super Chat hujan bakso. Ambil stream key di YouTube Studio &gt; Go Live &gt; Stream settings.
-    Stream key tersimpan aman di panel dan tidak ditampilkan lagi; kosongkan untuk memakai yang tersimpan.
-    URL/ID live opsional untuk membaca live chat; kosongkan untuk deteksi otomatis dari handle channel,
-    penonton baru disambut klunting + suara "Selamat datang" (nama maks 2 kata).</p>
-    <p class="muted"><b>Live TikTok juga:</b> isi <b>server RTMP + stream key TikTok</b> dari TikTok LIVE Studio / Cast to PC
-    (key bisa berganti tiap sesi live, isi ulang tiap mau live TikTok) dan <b>username TikTok</b> untuk membaca chat/gift.
-    Satu render dikirim ke YouTube+TikTok sekaligus (CPU hampir sama, bandwidth upload dobel).
-    Chat TikTok jadi pelanggan/pesanan, gift jadi hujan bakso, follow menyalakan lampu.
-    ${bk.has_tiktok_key?'<span class="ok">● TikTok aktif (server+key tersimpan)</span>':'<span class="bad">○ TikTok belum diisi</span>'}</p>
-    <p class="muted"><b>Donasi Saweria:</b> pasang URL webhook <code>${location.origin}/webhook/saweria</code>
-    di Saweria &gt; Integrations &gt; Webhook, lalu isi token di bawah dengan <b>stream key Saweria</b> kamu
-    (di halaman Integrations yang sama). Token tersimpan aman dan tidak ditampilkan lagi.
-    Donasi masuk = hujan bakso + uang, banner nama/nominal/pesan, klunting/TTS, tercatat di database pelanggan. QR donasi kecil tampil di live dari username/link publik Saweria (token rahasia tidak pernah masuk QR).
-    ${bk.has_saweria_token?'<span class="ok">● Webhook Saweria aktif</span>':'<span class="bad">○ Token Saweria belum diisi</span>'}</p>
-    <p id="bakso-st">${baksoStatus(bk)}</p>
-    <div class="grid" style="margin-top:10px">
-      <input id="baksokey" type="password" autocomplete="new-password"
-        placeholder="${bk.has_key?'stream key YouTube (kosongkan bila tidak diganti)':'stream key YouTube'}">
-      <input id="baksovid" placeholder="URL/ID live (opsional; kosong = deteksi otomatis)" value="${esc(bk.video_id||'')}">
-      <input id="baksohandle" placeholder="handle channel (opsional, default hozinwate)" value="${esc(bk.handle||'')}">
-      <input id="baksoprice" type="number" min="1000" max="100000" step="500" value="${bk.price||10000}"
-        placeholder="harga bakso biasa (Rp)">
-      <input id="saweriatoken" type="password" autocomplete="new-password"
-        placeholder="${bk.has_saweria_token?'token Saweria (kosongkan bila tidak diganti)':'token Saweria (stream key dari Integrations)'}">
-      <input id="saweriaqr" placeholder="username/link Saweria untuk QR donasi (opsional)" value="${esc(bk.saweria_qr||'')}">
-      <input id="ttserver" placeholder="server RTMP TikTok (rtmp://...)" value="${esc(bk.tiktok_server||'')}">
-      <input id="ttkey" type="password" autocomplete="new-password"
-        placeholder="${bk.has_tiktok_key?'stream key TikTok (kosongkan bila tidak diganti)':'stream key TikTok'}">
-      <input id="ttuser" placeholder="username TikTok untuk chat/gift (tanpa @)" value="${esc(bk.tiktok_user||'')}">
-      <select id="ttsvoice" title="Suara narator manusia Indonesia">
-        <option value="ardi" ${bk.tts_voice==='ardi'||!bk.tts_voice?'selected':''}>Narator: Ardi (pria natural)</option>
-        <option value="gadis" ${bk.tts_voice==='gadis'?'selected':''}>Narator: Gadis (wanita natural)</option>
-        <option value="ardi-pelan" ${bk.tts_voice==='ardi-pelan'?'selected':''}>Narator: Ardi pelan &amp; dalam</option>
-        <option value="gadis-pelan" ${bk.tts_voice==='gadis-pelan'?'selected':''}>Narator: Gadis pelan</option>
-      </select>
+    <p class="muted">Live interaktif siap pakai: komentar penonton jadi pelanggan warung, LIKE bikin kuah ngebul,
+    SUBSCRIBE menyalakan lampu, Super Chat hujan bakso. Pengaturan dipisah per bagian di bawah;
+    tiap bagian menampilkan status yang sudah tersimpan. Kunci/token tersimpan aman dan tidak ditampilkan lagi —
+    kosongkan kolom kunci bila tidak diganti.</p>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>Status &amp; kontrol live</b>
+      <p id="bakso-st">${baksoStatus(bk)}</p>
+      <div class="row">
+        <button id="btn-bakso" ${bk.state==='running'?'disabled':''} onclick="installBakso()">${bk.installed?'Pasang ulang & Start':'Pasang & Start'}</button>
+        <button class="alt" onclick="baksoAct('start')">Start</button>
+        <button class="alt" onclick="baksoAct('stop')">Stop</button>
+        <button class="alt" onclick="baksoTest(this)">Tes/Coba</button>
+        <button class="alt" onclick="baksoLog()">Log</button>
+        <button class="alt" onclick="installLog('bakso')">Log pasang</button>
+      </div>
     </div>
-    <div class="row">
-      <button id="btn-bakso" ${bk.state==='running'?'disabled':''} onclick="installBakso()">${bk.installed?'Pasang ulang & Start':'Pasang & Start'}</button>
-      <button class="alt" onclick="baksoAct('start')">Start</button>
-      <button class="alt" onclick="baksoAct('stop')">Stop</button>
-      <button class="alt" onclick="baksoTest(this)">Tes/Coba</button>
-      <button class="alt" onclick="baksoPrice(-1000)">Harga -1rb</button>
-      <button class="alt" onclick="baksoPrice(1000)">Harga +1rb</button>
-      <button class="alt" onclick="baksoPrice(0)">Simpan harga</button>
-      <button class="alt" onclick="saweriaSave()">Simpan Saweria + QR</button>
-      <button class="alt" onclick="tiktokSave(false)">Simpan TikTok</button>
-      <button class="alt" onclick="tiktokSave(true)">Matikan TikTok</button>
-      <button class="alt" onclick="saweriaCopyUrl()">Salin URL webhook</button>
-      <button class="alt" onclick="saweriaTest(this)">Tes Donasi</button>
-      <button class="alt" onclick="baksoTts(false,this)">Simpan suara</button>
-      <button class="alt" onclick="baksoTts(true,this)">Tes suara</button>
-      <button class="alt" onclick="baksoLog()">Log</button>
-      <button class="alt" onclick="installLog('bakso')">Log pasang</button>
-    </div></div>`;
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>1. YouTube</b>
+      <p id="bk-yt-st">${bkSaved(bk.has_key,'Stream key YouTube tersimpan','Stream key YouTube belum diisi')}
+      ${bk.video_id?' · video tersimpan: <code>'+esc(bk.video_id)+'</code>':' · video: deteksi otomatis'}
+      ${bk.handle?' · handle tersimpan: <code>@'+esc(bk.handle)+'</code>':' · handle: default hozinwate'}</p>
+      <p class="muted">Ambil stream key di YouTube Studio &gt; Go Live &gt; Stream settings. URL/ID live opsional untuk
+      membaca live chat; kosongkan untuk deteksi otomatis dari handle channel.
+      <b>Delay paling kecil:</b> di YouTube Studio pilih <b>Latensi ultra-rendah</b> saat membuat live
+      (pengaturan itu hanya ada di YouTube, panel sudah menekan delay dari sisi pengiriman).</p>
+      <div class="grid">
+        <input id="baksokey" type="password" autocomplete="new-password"
+          placeholder="${bk.has_key?'stream key YouTube (kosongkan bila tidak diganti)':'stream key YouTube'}">
+        <input id="baksovid" placeholder="URL/ID live (opsional; kosong = deteksi otomatis)" value="${esc(bk.video_id||'')}">
+        <input id="baksohandle" placeholder="handle channel (opsional, default hozinwate)" value="${esc(bk.handle||'')}">
+      </div>
+      <p class="muted">Simpan bagian ini dengan tombol <b>Pasang ulang &amp; Start</b> di Status &amp; kontrol.</p>
+    </div>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>2. Harga tiap menu</b>
+      <p id="bk-price-st">${bkSaved(true,'Harga tersimpan terpisah untuk tiap menu','')}</p>
+      <p class="muted">Atur sendiri-sendiri: Mie Ayam, Es Teh, dan menu lain tidak ikut harga Bakso Biasa. Satuan rupiah, kelipatan Rp500.</p>
+      <div class="grid">${(bk.menu_prices||[]).map(m=>`<label>${esc(m.label)}<input data-menu-price="${esc(m.slug)}" type="number" min="500" max="100000" step="500" value="${m.price}" aria-label="Harga ${esc(m.label)}"></label>`).join('')}</div>
+      <div class="row">
+        <button class="alt" onclick="baksoPrices(false,this)">Simpan semua harga</button>
+        <button class="alt" onclick="baksoPrices(true,this)">Reset harga bawaan</button>
+      </div>
+    </div>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>3. TikTok</b>
+      <p id="bk-tt-st">${bkSaved(bk.has_tiktok_key,'TikTok aktif (server+key tersimpan)','TikTok belum diisi')}
+      ${bk.tiktok_server?' · server tersimpan: <code>'+esc(bk.tiktok_server)+'</code>':''}
+      ${bk.tiktok_user?' · username tersimpan: <code>@'+esc(bk.tiktok_user)+'</code>':''}</p>
+      <p class="muted">Isi <b>server RTMP + stream key TikTok</b> dari TikTok LIVE Studio / Cast to PC
+      (key bisa berganti tiap sesi live) dan <b>username TikTok</b> untuk membaca chat/gift.
+      Satu render dikirim ke YouTube+TikTok sekaligus; chat jadi pelanggan/pesanan, gift hujan bakso, follow menyalakan lampu.</p>
+      <div class="grid">
+        <input id="ttserver" placeholder="server RTMP TikTok (rtmp://...)" value="${esc(bk.tiktok_server||'')}">
+        <input id="ttkey" type="password" autocomplete="new-password"
+          placeholder="${bk.has_tiktok_key?'stream key TikTok (kosongkan bila tidak diganti)':'stream key TikTok'}">
+        <input id="ttuser" placeholder="username TikTok untuk chat/gift (tanpa @)" value="${esc(bk.tiktok_user||'')}">
+      </div>
+      <div class="row">
+        <button class="alt" onclick="tiktokSave(false)">Simpan TikTok</button>
+        <button class="alt" onclick="tiktokSave(true)">Matikan TikTok</button>
+      </div>
+    </div>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>4. Donasi Saweria</b>
+      <p id="bk-sw-st">${bkSaved(bk.has_saweria_token,'Token Saweria tersimpan — webhook aktif','Token Saweria belum diisi')}
+      ${bk.saweria_qr?' · QR tersimpan: <code>saweria.co/'+esc(bk.saweria_qr)+'</code>':' · QR donasi belum diisi'}</p>
+      <p class="muted">Pasang URL webhook <code>${location.origin}/webhook/saweria</code> di Saweria &gt; Integrations &gt; Webhook,
+      lalu isi token dengan <b>stream key Saweria</b> dari halaman yang sama.
+      Donasi masuk = hujan bakso + uang, banner nama/nominal/pesan, klunting/TTS, tercatat di database pelanggan.
+      QR donasi tampil di live dari username/link publik (token rahasia tidak pernah masuk QR).</p>
+      <div class="grid">
+        <input id="saweriatoken" type="password" autocomplete="new-password"
+          placeholder="${bk.has_saweria_token?'token Saweria (kosongkan bila tidak diganti)':'token Saweria (stream key dari Integrations)'}">
+        <input id="saweriaqr" placeholder="username/link Saweria untuk QR donasi (opsional)" value="${esc(bk.saweria_qr||'')}">
+      </div>
+      <div class="row">
+        <button class="alt" onclick="saweriaSave()">Simpan Saweria + QR</button>
+        <button class="alt" onclick="saweriaCopyUrl()">Salin URL webhook</button>
+        <button class="alt" onclick="saweriaTest(this)">Tes Donasi</button>
+      </div>
+    </div>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>5. Suara narator</b>
+      <p id="bk-voice-st">${bkSaved(true,'Narator tersimpan: '+bkVoiceLabel(bk.tts_voice),'')}</p>
+      <div class="grid">
+        <select id="ttsvoice" title="Suara narator manusia Indonesia">
+          <option value="ardi" ${bk.tts_voice==='ardi'||!bk.tts_voice?'selected':''}>Narator: Ardi (pria natural)</option>
+          <option value="gadis" ${bk.tts_voice==='gadis'?'selected':''}>Narator: Gadis (wanita natural)</option>
+          <option value="ardi-pelan" ${bk.tts_voice==='ardi-pelan'?'selected':''}>Narator: Ardi pelan &amp; dalam</option>
+          <option value="gadis-pelan" ${bk.tts_voice==='gadis-pelan'?'selected':''}>Narator: Gadis pelan</option>
+        </select>
+      </div>
+      <div class="row">
+        <button class="alt" onclick="baksoTts(false,this)">Simpan suara</button>
+        <button class="alt" onclick="baksoTts(true,this)">Tes suara</button>
+      </div>
+    </div>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>6. Pratinjau &amp; halaman publik</b>
+      <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-start;margin:10px 0">
+        <div style="width:min(72vw,270px);aspect-ratio:9/16;background:#141a30;border:2px solid #2c3a66;border-radius:16px;overflow:hidden">
+          <img src="/api/bakso/preview.mjpg" alt="Pratinjau langsung Warung Bakso" style="width:100%;height:100%;object-fit:cover;display:block"
+            onerror="setTimeout(()=>{this.src='/api/bakso/preview.mjpg?t='+Date.now()},4000)">
+        </div>
+        <div style="flex:1;min-width:220px">
+          <p><b>Pratinjau stream langsung</b> <span class="muted">(tanpa suara, ringan, delay kecil)</span></p>
+          <p class="muted">Halaman tontonan publik tanpa login, aman hanya gambar stream:
+          <code>${location.origin}/live</code></p>
+          <div class="row">
+            <button class="alt" onclick="window.open('/live','_blank')">Buka halaman publik</button>
+            <button class="alt" onclick="navigator.clipboard&&navigator.clipboard.writeText(location.origin+'/live');toast('Link halaman publik disalin.')">Salin link publik</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`
   $('main').innerHTML=bkCard+wpCard+`<div class="grid">${j.items.filter(r=>r.id!=='wordpress'&&r.id!=='bakso').map(r=>`<div class="card"><b>${esc(r.name)}</b>
     <p class="muted">${esc(r.note)}</p>
     <p id="st-${r.id}">${recipeStatus(r)}</p>
@@ -619,7 +679,18 @@ async function pollPasang(){
     if($('bakso-st')){
       const bk=await apiJ('GET','/api/bakso').catch(()=>null);
       if(bk){$('bakso-st').innerHTML=baksoStatus(bk);
-        const bb=$('btn-bakso');if(bb)bb.disabled=bk.state==='running';}
+        const bb=$('btn-bakso');if(bb)bb.disabled=bk.state==='running';
+        const setSt=(id,html)=>{const e=$(id);if(e)e.innerHTML=html};
+        setSt('bk-yt-st',bkSaved(bk.has_key,'Stream key YouTube tersimpan','Stream key YouTube belum diisi')
+          +(bk.video_id?' · video tersimpan: <code>'+esc(bk.video_id)+'</code>':' · video: deteksi otomatis')
+          +(bk.handle?' · handle tersimpan: <code>@'+esc(bk.handle)+'</code>':' · handle: default hozinwate'));
+        setSt('bk-price-st',bkSaved(true,'Harga tersimpan terpisah untuk '+(bk.menu_prices||[]).length+' menu',''));
+        setSt('bk-tt-st',bkSaved(bk.has_tiktok_key,'TikTok aktif (server+key tersimpan)','TikTok belum diisi')
+          +(bk.tiktok_server?' · server tersimpan: <code>'+esc(bk.tiktok_server)+'</code>':'')
+          +(bk.tiktok_user?' · username tersimpan: <code>@'+esc(bk.tiktok_user)+'</code>':''));
+        setSt('bk-sw-st',bkSaved(bk.has_saweria_token,'Token Saweria tersimpan — webhook aktif','Token Saweria belum diisi')
+          +(bk.saweria_qr?' · QR tersimpan: <code>saweria.co/'+esc(bk.saweria_qr)+'</code>':' · QR donasi belum diisi'));
+        setSt('bk-voice-st',bkSaved(true,'Narator tersimpan: '+bkVoiceLabel(bk.tts_voice),''));}
     }
     if(wpRunning||$('wp-db-st')){
       const wp=await apiJ('GET','/api/wordpress').catch(()=>null);

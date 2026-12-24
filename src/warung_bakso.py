@@ -559,7 +559,7 @@ class AudioMixer:
         # Tulis PCM tepat realtime wallclock. Tanpa pacing, audio lari mendahului
         # video (timestamp sampel >> waktu nyata), muxer menumpuk lalu membuang/
         # menggeser audio -> di YouTube terdengar hilang dan A/V tidak sinkron.
-        chunk = 1024; nbytes = chunk * 2
+        chunk = 512; nbytes = chunk * 2
         deadline = time.monotonic()
         try:
             while True:
@@ -948,29 +948,76 @@ MENU = [("bakso natal", "Bakso Natal", 18000, "natal"),
         ("merah putih", "Bakso Merah Putih", 17000, "merahputih"),
         ("bakso labu", "Bakso Labu", 16000, "labu"), ("labu", "Bakso Labu", 16000, "labu"),
         ("bakso hoki", "Bakso Hoki", 19000, "hoki"), ("hoki", "Bakso Hoki", 19000, "hoki"),
+        ("mie ayam bakso", "Mie Ayam Bakso", 17000, "miebakso"),
+        ("mie bakso", "Mie Bakso", 15000, "miebakso"),
+        ("pangsit bakso", "Pangsit Bakso", 14000, "pangsit"),
+        ("bakso tusuk", "Bakso Tusuk", 8000, "tusuk"),
+        ("bakso halus", "Bakso Halus", 12000, "bakso"),
+        ("bakso iga", "Bakso Iga", 25000, "tetelan"), ("iga", "Bakso Iga", 25000, "tetelan"),
+        ("bakso goreng", "Bakso Goreng", 10000, "bakar"),
+        ("tahu bakso", "Tahu Bakso", 10000, "pangsit"),
+        ("siomay bakso", "Siomay Bakso", 12000, "pangsit"), ("siomay", "Siomay Bakso", 12000, "pangsit"),
+        ("bakso aci", "Bakso Aci", 10000, "bakso"), ("aci", "Bakso Aci", 10000, "bakso"),
+        ("bakso bakar", "Bakso Bakar", 12000, "bakar"),
+        ("bakso jumbo", "Bakso Jumbo", 20000, "jumbo"),
+        ("bakso keju", "Bakso Keju", 17000, "keju"),
+        ("bakso campur", "Bakso Campur", 18000, "campur"),
+        ("bakso tetelan", "Bakso Tetelan", 18000, "tetelan"),
+        ("tetelan", "Bakso Tetelan", 18000, "tetelan"),
+        ("pangsit", "Pangsit Kuah", 12000, "pangsit"),
+        ("es campur", "Es Campur", 8000, "escampur"),
         ("urat", "Bakso Urat", 15000, "urat"), ("mercon", "Bakso Mercon", 18000, "mercon"),
         ("beranak", "Bakso Beranak", 20000, "beranak"), ("telur", "Bakso Telur", 14000, "telur"),
         ("mie ayam", "Mie Ayam", 12000, "mie"), ("mie", "Mie", 8000, "mie"),
+        ("es teh manis", "Es Teh Manis", 5000, "esteh"), ("esteh manis", "Es Teh Manis", 5000, "esteh"),
+        ("es kopi susu", "Es Kopi Susu", 8000, "esteh"), ("kopi susu", "Kopi Susu", 7000, "esteh"),
+        ("es kopi", "Es Kopi", 7000, "esteh"), ("kopi", "Kopi", 5000, "esteh"),
+        ("susu hangat", "Susu Hangat", 7000, "esteh"), ("susu panas", "Susu Hangat", 7000, "esteh"),
+        ("es susu", "Es Susu", 7000, "esteh"),
+        ("es kelapa muda", "Es Kelapa Muda", 10000, "escampur"), ("kelapa muda", "Es Kelapa Muda", 10000, "escampur"),
+        ("es buah", "Es Buah", 10000, "escampur"), ("soda gembira", "Soda Gembira", 10000, "escampur"),
         ("es teh", "Es Teh", 5000, "esteh"), ("esteh", "Es Teh", 5000, "esteh"),
-        ("es jeruk", "Es Jeruk", 6000, "esjeruk"), ("kerupuk", "Kerupuk", 3000, "kerupuk"),
+        ("es jeruk", "Es Jeruk", 6000, "esjeruk"),
+        ("teh hangat", "Teh Hangat", 4000, "esteh"), ("teh panas", "Teh Hangat", 4000, "esteh"),
+        ("jeruk hangat", "Jeruk Hangat", 5000, "esjeruk"), ("jeruk panas", "Jeruk Hangat", 5000, "esjeruk"),
+        ("air mineral", "Air Mineral", 4000, "esteh"), ("air putih", "Air Mineral", 4000, "esteh"),
+        ("kerupuk", "Kerupuk", 3000, "kerupuk"),
         ("bakso", "Bakso Biasa", 10000, "bakso")]
-# Harga bakso biasa (dasar) bisa dinaikkan/diturunkan dari panel,
-# tersimpan di bakso.conf + database game, berlaku live tanpa restart.
-# Semua harga menu lain mengikuti sebanding (dibulatkan Rp500).
-def _clamp_price(v):
+# Harga TIAP menu terpisah dan bisa diatur sendiri-sendiri di panel
+# (Mie Ayam, Es Teh, dst. tidak ikut harga Bakso Biasa). Tersimpan di
+# bakso.conf, diteruskan env BAKSO_MENU_PRICES + event live "prices".
+def _clamp_price(v, default=10000):
     try: v = int(v)
-    except (TypeError, ValueError): v = 10000
-    return max(1000, min(100000, round(v / 500) * 500))
+    except (TypeError, ValueError): v = default
+    return max(500, min(100000, round(v / 500) * 500))
+MENU_ITEMS = [('bakso-biasa', 'Bakso Biasa', 10000), ('bakso-urat', 'Bakso Urat', 15000), ('bakso-halus', 'Bakso Halus', 12000), ('bakso-telur', 'Bakso Telur', 14000), ('bakso-beranak', 'Bakso Beranak', 20000), ('bakso-mercon', 'Bakso Mercon', 18000), ('bakso-jumbo', 'Bakso Jumbo', 20000), ('bakso-keju', 'Bakso Keju', 17000), ('bakso-campur', 'Bakso Campur', 18000), ('bakso-tetelan', 'Bakso Tetelan', 18000), ('bakso-iga', 'Bakso Iga', 25000), ('bakso-bakar', 'Bakso Bakar', 12000), ('bakso-tusuk', 'Bakso Tusuk', 8000), ('bakso-goreng', 'Bakso Goreng', 10000), ('tahu-bakso', 'Tahu Bakso', 10000), ('siomay-bakso', 'Siomay Bakso', 12000), ('bakso-aci', 'Bakso Aci', 10000), ('mie-ayam', 'Mie Ayam', 12000), ('mie-ayam-bakso', 'Mie Ayam Bakso', 17000), ('mie-bakso', 'Mie Bakso', 15000), ('mie', 'Mie', 8000), ('pangsit-bakso', 'Pangsit Bakso', 14000), ('pangsit-kuah', 'Pangsit Kuah', 12000), ('es-teh', 'Es Teh', 5000), ('es-teh-manis', 'Es Teh Manis', 5000), ('kopi', 'Kopi', 5000), ('kopi-susu', 'Kopi Susu', 7000), ('es-kopi', 'Es Kopi', 7000), ('es-kopi-susu', 'Es Kopi Susu', 8000), ('susu-hangat', 'Susu Hangat', 7000), ('es-susu', 'Es Susu', 7000), ('es-kelapa-muda', 'Es Kelapa Muda', 10000), ('es-buah', 'Es Buah', 10000), ('soda-gembira', 'Soda Gembira', 10000), ('es-jeruk', 'Es Jeruk', 6000), ('es-campur', 'Es Campur', 8000), ('teh-hangat', 'Teh Hangat', 4000), ('jeruk-hangat', 'Jeruk Hangat', 5000), ('air-mineral', 'Air Mineral', 4000), ('kerupuk', 'Kerupuk', 3000), ('bakso-natal', 'Bakso Natal', 18000), ('bakso-tahun-baru', 'Bakso Tahun Baru', 20000), ('kolak-takjil', 'Kolak Takjil', 8000), ('bakso-ketupat', 'Bakso Ketupat', 20000), ('bakso-merah-putih', 'Bakso Merah Putih', 17000), ('bakso-labu', 'Bakso Labu', 16000), ('bakso-hoki', 'Bakso Hoki', 19000)]
+MENU_DEFAULT_PRICES = {slug: price for slug, _label, price in MENU_ITEMS}
+MENU_LABEL_SLUG = {label: slug for slug, label, _price in MENU_ITEMS}
+MENU_PRICES = dict(MENU_DEFAULT_PRICES)
+def apply_menu_prices(raw):
+    """Terima dict slug->harga atau teks slug:harga,slug:harga."""
+    global BAKSO_PRICE
+    if isinstance(raw, str):
+        raw = dict(part.split(":", 1) for part in raw.split(",") if ":" in part)
+    if isinstance(raw, dict):
+        for slug, price in raw.items():
+            if slug in MENU_PRICES:
+                MENU_PRICES[slug] = _clamp_price(price, MENU_DEFAULT_PRICES[slug])
+    BAKSO_PRICE = MENU_PRICES["bakso-biasa"]
+    return dict(MENU_PRICES)
 BAKSO_PRICE = _clamp_price(os.environ.get("BAKSO_PRICE", "10000"))
-def scaled_price(base):
-    return max(500, round(base * BAKSO_PRICE / 10000 / 500) * 500)
+MENU_PRICES["bakso-biasa"] = BAKSO_PRICE
+apply_menu_prices(os.environ.get("BAKSO_MENU_PRICES", ""))
+def menu_price(label, base=None):
+    slug = MENU_LABEL_SLUG.get(label)
+    return MENU_PRICES[slug] if slug else _clamp_price(base or BAKSO_PRICE)
 def fmt_rb(v):
     return f"Rp{v // 1000}rb" if v % 1000 == 0 else f"Rp{v / 1000:.1f}rb".replace(".", ",")
 def fmt_k(v):
     return f"{v // 1000}k" if v % 1000 == 0 else f"{v / 1000:.1f}k".replace(".", ",")
 def menu_by_label(label):
     for _kw, lab, price, kind in MENU:
-        if lab == label: return lab, scaled_price(price), kind
+        if lab == label: return lab, menu_price(lab, price), kind
     return "Bakso Biasa", BAKSO_PRICE, "bakso"
 def _norm_chat(msg):
     """Normalisasi pesan chat: huruf kecil, emoji/tanda baca jadi spasi,
@@ -978,13 +1025,164 @@ def _norm_chat(msg):
     semua jadi "bakso natal"."""
     m = re.sub(r"[^0-9a-z]+", " ", (msg or "").lower())
     return " ".join(m.split())
-def find_menu(msg):
+def _norm_order(msg):
+    """Bahasa alami chat: pisahkan huruf-angka (esteh1, 2bakso),
+    rapikan ejaan umum (mi ayam, baksoo, esteh, donk)."""
     m = _norm_chat(msg)
+    m = re.sub(r"([a-z])(\d)", r"\1 \2", m)
+    m = re.sub(r"(\d)([a-z])", r"\1 \2", m)
+    alias = {"mi": "mie", "baksoo": "bakso", "esteh": "es teh",
+             "esjeruk": "es jeruk", "mieayam": "mie ayam",
+             "donk": "dong", "plis": "tolong", "please": "tolong",
+             "pengen": "mau", "pingin": "mau", "ingin": "mau",
+             "order": "pesan", "mesan": "pesan", "pesen": "pesan"}
+    return " ".join(alias.get(w, w) for w in m.split())
+_QTY_WORDS = {"satu": 1, "se": 1, "dua": 2, "tiga": 3, "empat": 4,
+              "lima": 5, "enam": 6, "tujuh": 7, "delapan": 8,
+              "sembilan": 9, "sepuluh": 10}
+def _order_qty(text):
+    m = _norm_order(text)
+    mm = re.search(r"\bx\s*(\d{1,2})\b|\b(\d{1,2})\s*x\b", m)
+    if mm: return max(1, min(20, int(mm.group(1) or mm.group(2))))
+    mm = re.search(r"\b(\d{1,2})\s*(?:porsi|gelas|bungkus|biji|buah|mangkok|mangkuk)?\b", m)
+    if mm: return max(1, min(20, int(mm.group(1))))
+    for w, n in _QTY_WORDS.items():
+        if re.search(rf"\b{w}\s*(?:porsi|gelas|bungkus|biji|buah|mangkok|mangkuk)?\b", m):
+            return n
+    if re.search(r"\bse(?:porsi|gelas|bungkus|biji|buah|mangkok|mangkuk)\b", m):
+        return 1
+    return 1
+def find_menu(msg):
+    m = _norm_order(msg)
     squashed = m.replace(" ", "")
     for kw, label, price, kind in MENU:
         if kw in m or kw.replace(" ", "") in squashed:
-            return label, scaled_price(price), kind
+            return label, menu_price(label, price), kind
     return None
+def parse_orders(msg):
+    """[(menu_tuple, jumlah), ...] dari bahasa alami, termasuk
+    'es teh 1 donk', 'aku pesan es teh1', 'aku mau bakso natal',
+    'dua mie ayam sama es teh x2'. Menu sama digabung jumlahnya."""
+    m = _norm_order(msg)
+    parts = re.split(r"\b(?:sama|dan|plus|tambah)\b|\+", m)
+    found = {}
+    for part in parts:
+        menu = find_menu(part)
+        if menu:
+            qty = _order_qty(part)
+            if menu[0] in found:
+                found[menu[0]] = (found[menu[0]][0], min(20, found[menu[0]][1] + qty))
+            else:
+                found[menu[0]] = (menu, qty)
+    if not found:
+        menu = find_menu(m)
+        if menu: found[menu[0]] = (menu, _order_qty(m))
+    return list(found.values())
+# Menu baru dari pesanan penonton yang belum ada: otomatis ditambahkan
+# dengan harga wajar menurut jenisnya, tersimpan di state game, lalu
+# bisa dipesan lagi seperti menu biasa.
+DYNAMIC_MENUS = {}
+def _dynamic_price(label):
+    m = _norm_order(label)
+    if any(w in m for w in ("lobster", "wagyu", "steak", "sushi", "salmon")): return 30000
+    if any(w in m for w in ("pizza", "burger", "seafood", "udang", "cumi", "kepiting", "rendang", "sate")): return 22000
+    if any(w in m for w in ("nasi", "ayam", "bebek", "ikan", "soto", "rawon", "bakso", "mie", "ramen", "pasta")): return 18000
+    if m.startswith("es ") or any(w in m for w in ("jus", "kopi", "susu", "soda", "boba", "matcha", "coklat", "teh")): return 8000
+    if any(w in m for w in ("gorengan", "martabak", "donat", "roti", "kue", "tempe", "tahu", "kerupuk")): return 8000
+    return 15000
+def register_dynamic_menu(label, price=None, kind=None):
+    label = " ".join(str(label or "").split()).title()[:32]
+    if not label: return None
+    existing = menu_by_label(label)
+    if existing[0] == label: return existing
+    price = _clamp_price(price or _dynamic_price(label), _dynamic_price(label))
+    kind = kind or ("esteh" if _norm_order(label).startswith("es ") or
+                    any(w in _norm_order(label) for w in ("jus", "kopi", "susu", "soda", "boba")) else "bakso")
+    DYNAMIC_MENUS[label] = {"price": price, "kind": kind}
+    MENU.insert(0, (_norm_order(label), label, price, kind))
+    return label, price, kind
+def restore_dynamic_menus(raw):
+    if isinstance(raw, dict):
+        for label, data in list(raw.items())[:100]:
+            if isinstance(data, dict):
+                register_dynamic_menu(label, data.get("price"), data.get("kind"))
+def requested_new_menu(msg):
+    """Nama makanan/minuman yang diminta tapi belum ada, atau None.
+    Hanya pola pesanan jelas supaya komentar biasa tidak jadi menu."""
+    m = _norm_order(msg)
+    if parse_orders(m) and not detect_unavailable_menu(m): return None
+    mm = re.search(r"\b(?:aku\s+)?(?:mau|pesan|beli|minta|tolong|boleh|ada|jual)\s+(.+)$", m)
+    if not mm: return None
+    phrase = mm.group(1)
+    phrase = re.split(r"\b(?:dong|ya|kak|bang|mas|mbak|tolong|please)\b", phrase)[0]
+    words = [w for w in phrase.split() if w not in _QTY_WORDS and not w.isdigit()
+             and w not in ("porsi", "gelas", "bungkus", "biji", "buah", "mangkok", "mangkuk", "x", "menu", "yang", "ini", "itu", "aja", "saja")]
+    if not words or len(words) > 4: return None
+    if words[0] in ("joget", "lompat", "halo", "hai", "like", "subscribe", "share", "pulang", "pergi", "lihat", "nonton", "main", "tidur", "duduk", "berdiri", "traktir", "harga", "level", "antre", "stok", "ruko"): return None
+    label = " ".join(words).title()
+    known_food = detect_unavailable_menu(m) or any(w in words for w in ("bakso", "mie", "nasi", "ayam", "bebek", "ikan", "sate", "es", "jus", "kopi", "susu", "soda", "boba", "gorengan", "martabak", "soto", "pizza", "burger", "sushi", "ramen", "seafood", "udang", "cumi", "rendang", "bubur", "lontong", "siomay", "batagor", "pempek", "kebab", "donat", "roti", "kue"))
+    return label if known_food else None
+# Makanan/minuman yang TIDAK dijual warung: penonton memintanya ->
+# penjual menyodorkan menu yang tersedia (bukan diam / salah pesan).
+UNAVAILABLE_FOODS = [
+    "nasi goreng", "nasi padang", "nasi ayam", "nasi bebek", "nasi",
+    "sate", "rendang", "ayam goreng", "ayam bakar", "bebek goreng",
+    "pizza", "burger", "sushi", "ramen", "pasta", "spaghetti",
+    "steak", "seafood", "soto", "rawon", "gado gado", "pecel",
+    "bubur ayam", "bubur", "lontong", "ketoprak", "batagor",
+    "pempek", "martabak", "gorengan", "tempe", "tahu goreng",
+    "ikan bakar", "udang", "cumi", "kepiting", "kebab", "hotdog",
+    "kentang goreng", "roti bakar", "donat", "kue", "es krim",
+    "jus", "boba", "matcha", "coklat",
+    "mie goreng", "mie kuah", "kwetiau", "bihun", "capcay",
+    "bakso cumi", "bakso lobster",
+    "bakso wagyu", "bakso salmon", "es coklat",
+]
+_BAKSO_VARIANTS = {"natal", "tahun", "ketupat", "merah", "labu", "hoki",
+                   "urat", "mercon", "beranak", "telur", "biasa", "sapi",
+                   "tusuk", "bakar", "jumbo", "keju", "campur", "tetelan", "halus", "iga", "goreng", "aci",
+                   "asli", "satu", "dua", "tiga", "pedas", "enak"}
+def detect_unavailable_menu(msg):
+    """Label menu yang diminta tapi tidak dijual, atau None.
+    Menangkap makanan dikenal, varian bakso asing (bakso keju), dan
+    pola permintaan umum (mau/pesan/ada X) yang bukan menu warung."""
+    m = _norm_chat(msg)
+    if not m:
+        return None
+    # Varian bakso yang tidak ada: find_menu akan salah menangkapnya
+    # sebagai Bakso Biasa, jadi cek lebih dulu.
+    words = m.split()
+    for i, w in enumerate(words[:-1]):
+        if w == "bakso" and words[i + 1] not in _BAKSO_VARIANTS \
+                and words[i + 1].isalpha():
+            return f"Bakso {words[i + 1].title()}"
+    for food in UNAVAILABLE_FOODS:
+        if re.search(rf"\b{re.escape(food)}\b", m):
+            return food.title()
+    if find_menu(msg):
+        return None
+    # Pola umum: mau/pesan/order/beli/minta/pengen/ada/jual + frasa.
+    mm = re.search(
+        r"\b(?:mau|pesan|order|beli|minta|pengen|ingin|ada|jual)\s+"
+        r"(?:menu\s+)?([a-z]+(?:\s+[a-z]+){0,2})", m)
+    if not mm:
+        return None
+    stop = {"dong", "ya", "kak", "bang", "satu", "dua", "tiga", "1",
+            "joget", "lompat", "halo", "hai", "like", "subscribe",
+            "share", "traktir", "menu", "harga", "level", "antre",
+            "stok", "ruko", "yang", "ini", "itu", "aja", "saja",
+            "tolong", "please", "kakak", "abang", "mas", "mbak",
+            "apa", "aja", "saja", "dong", "nih", "deh", "sih"}
+    phrase = [w for w in mm.group(1).split() if w not in stop]
+    # Buang kata ekor permintaan.
+    while phrase and phrase[-1] in stop:
+        phrase.pop()
+    if not phrase or phrase[0] in stop:
+        return None
+    if any(w in ("bakso", "mie", "es", "kerupuk", "kolak", "takjil",
+                 "ketupat") for w in phrase):
+        return None  # menu warung, biar find_menu yang menangani
+    return " ".join(phrase).title()[:28]
 
 # ---------- sumber event ----------
 def file_watcher():
@@ -1018,6 +1216,23 @@ def classify(name, msg, identity=None):
     else:                                      push("comment", name, msg, identity)
 
 class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        # Hanya pratinjau JPEG untuk panel (localhost saja, server ini
+        # memang bind 127.0.0.1). Publik mengakses lewat panel /live.
+        if self.path.split("?")[0] != "/preview.jpg":
+            self.send_response(404); self.end_headers(); return
+        body = _preview_jpeg()
+        if not body:
+            self.send_response(503); self.end_headers(); return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, OSError):
+            pass
     def do_POST(self):
         try:
             data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
@@ -1027,6 +1242,9 @@ class Handler(BaseHTTPRequestHandler):
                             "test": bool(data.get("test"))})
             elif data.get("kind") == "price":
                 push("price", "Panel", "", {}, extra={"price": int(data.get("price", 0) or 0)})
+            elif data.get("kind") == "prices":
+                push("prices", "Panel", "", {},
+                     extra={"prices": data.get("prices") if isinstance(data.get("prices"), dict) else {}})
             elif data.get("kind") == "saweria":
                 push("saweria", str(data.get("name", "Anonim"))[:40],
                      str(data.get("message", ""))[:160],
@@ -1096,6 +1314,23 @@ try:
     _chat_seen_set = set(_chat_seen)
 except OSError:
     pass
+_chat_seen_dirty = [False]
+def _chat_seen_writer():
+    # Menulis chat-seen.txt tiap pesan memblokir event chat di disk;
+    # sekarang digabung: tulis maks 1x/detik di thread latar.
+    while True:
+        time.sleep(1)
+        if not _chat_seen_dirty[0]:
+            continue
+        _chat_seen_dirty[0] = False
+        with _chat_lock:
+            data = "\n".join(_chat_seen)
+        try:
+            with open(_CHAT_SEEN_FILE, "w") as f:
+                f.write(data)
+        except OSError:
+            pass
+threading.Thread(target=_chat_seen_writer, daemon=True).start()
 def _emit_chat(name, msg, identity=None, kind="", mid=""):
     key = mid or f"{name}|{msg}"
     with _chat_lock:
@@ -1105,11 +1340,7 @@ def _emit_chat(name, msg, identity=None, kind="", mid=""):
         if len(_chat_seen) > 800:
             _chat_seen[:] = _chat_seen[-800:]
             _chat_seen_set.intersection_update(_chat_seen)
-        try:
-            with open(_CHAT_SEEN_FILE, "w") as f:
-                f.write("\n".join(_chat_seen))
-        except OSError:
-            pass
+        _chat_seen_dirty[0] = True  # ditulis thread latar (debounce)
     print(f"chat masuk: {name}: {msg[:80]}", flush=True)
     if kind == "superchat":
         push("superchat", name, msg, identity)
@@ -1204,7 +1435,7 @@ def innertube_chat(vid, stop):
                 conts = ((resp.get("continuationContents") or {})
                          .get("liveChatContinuation") or {}).get(
                              "continuations") or []
-                nxt, wait = "", 2.0
+                nxt, wait = "", 1.0
                 for c in conts:
                     for kk in ("invalidationContinuationData",
                                "timedContinuationData",
@@ -1212,8 +1443,11 @@ def innertube_chat(vid, stop):
                         d = c.get(kk) or {}
                         if d.get("continuation"):
                             nxt = d["continuation"]
-                            wait = max(1.0, min(5.0,
-                                       int(d.get("timeoutMs", 2000)) / 1000))
+                            # Delay chat serendah mungkin: ikuti
+                            # timeoutMs YouTube, lantai 0,3 dtk
+                            # (bukan 1 dtk), langit-langit 2 dtk.
+                            wait = max(0.3, min(2.0,
+                                       int(d.get("timeoutMs", 1000)) / 1000))
                 if not nxt:
                     raise RuntimeError("continuation habis")
                 cont = nxt
@@ -1654,6 +1888,45 @@ QUEUE_SPOTS = [(438, 958, 0.92), (348, 966, 0.94), (258, 974, 0.96),
 WAIT_SPOTS = [(622, 966, 0.94), (622, 1046, 1.00), (545, 1018, 0.96)]
 MAX_CUSTOMERS = 8   # tampil bersamaan (antre + duduk), CPU tetap aman
 MAX_QUEUE = 6
+# Stok bahan: pesanan mengurangi stok; stok menipis -> pembantu
+# belanja ke pasar (pergi, menunggu, pulang membawa belanjaan).
+STOCK_CAP = {"bakso": 40, "mie": 28, "minuman": 28}
+STOCK_LOW = {"bakso": 8, "mie": 6, "minuman": 6}
+STOCK_LABEL = {"bakso": "Bakso", "mie": "Mie", "minuman": "Minum"}
+# Progresi properti warung: (nama, level minimal, uang minimal).
+# Naik kelas permanen, visual gerobak/ruko berubah.
+PROPERTY_STAGES = [
+    ("Gerobak Kaki Lima", 1, 0),
+    ("Gerobak Premium", 3, 300_000),
+    ("Sewa Ruko", 6, 1_500_000),
+    ("Ruko Sendiri", 9, 5_000_000),
+]
+# Pratinjau langsung untuk panel + halaman publik /live: frame
+# terakhir disimpan di memori, JPEG kecil dibuat hanya saat diminta
+# (dan di-cache 80ms untuk dibagi penonton), jadi tidak membebani
+# live bila tidak ada yang menonton pratinjau.
+_PREVIEW = {"frame": None, "jpeg": b"", "jpeg_at": 0.0,
+            "lock": threading.Lock()}
+def _set_preview_frame(img):
+    with _PREVIEW["lock"]:
+        _PREVIEW["frame"] = img
+def _preview_jpeg():
+    now = time.monotonic()
+    with _PREVIEW["lock"]:
+        if _PREVIEW["jpeg"] and now - _PREVIEW["jpeg_at"] < 0.08:
+            return _PREVIEW["jpeg"]
+        frame = _PREVIEW["frame"]
+        if frame is None:
+            return b""
+        try:
+            buf = io.BytesIO()
+            frame.resize((288, 512), Image.BILINEAR).save(
+                buf, "JPEG", quality=58, optimize=False)
+            _PREVIEW["jpeg"] = buf.getvalue()
+            _PREVIEW["jpeg_at"] = now
+            return _PREVIEW["jpeg"]
+        except Exception:
+            return b""
 NPC_NAMES = ["Warga", "Ibu Ani", "Pak Dedi", "Mbak Rina", "Mas Joko",
              "Bu Sari", "Pak Haji", "Dek Putri", "Bang Udin", "Mbak Tia"]
 
@@ -1731,6 +2004,8 @@ class ViewerStore:
             if col not in cols:
                 self.db.execute(f"ALTER TABLE viewers ADD COLUMN {col} "
                                 "INTEGER DEFAULT 0")
+        if "last_orders" not in cols:
+            self.db.execute("ALTER TABLE viewers ADD COLUMN last_orders TEXT")
         self.db.commit()
         self.retention_days = int(os.environ.get(
             "BAKSO_VIEWER_RETENTION_DAYS", "180"))
@@ -1883,6 +2158,27 @@ class ViewerStore:
                             "created_at) VALUES(?,?,?,?)",
                             (key, label, price, now))
 
+    def set_last_orders(self, key, orders):
+        if not key or not orders: return
+        data = json.dumps([[m[0], int(q)] for m, q in orders])
+        with self.db:
+            self.db.execute("UPDATE viewers SET last_orders=?, last_seen=? WHERE key=?",
+                            (data, int(time.time()), key))
+    def last_orders(self, key):
+        if not key: return []
+        row = self.db.execute("SELECT last_orders FROM viewers WHERE key=?",
+                              (key,)).fetchone()
+        if row and row["last_orders"]:
+            try:
+                return [(menu_by_label(label), max(1, min(20, int(qty))))
+                        for label, qty in json.loads(row["last_orders"])]
+            except (ValueError, TypeError):
+                pass
+        # Cadangan database lama: item pesanan terakhir yang tercatat.
+        row = self.db.execute(
+            "SELECT label FROM orders WHERE viewer_key=? ORDER BY id DESC LIMIT 1",
+            (key,)).fetchone()
+        return [(menu_by_label(row["label"]), 1)] if row else []
     def top(self, limit=3):
         return [(r["name"], r["points"]) for r in self.db.execute(
             "SELECT name, points FROM viewers WHERE points>0 "
@@ -1972,7 +2268,11 @@ class Scene:
         self.crowd_ema = 0.0
         self.upgrade_tier = 0    # 0..4 dari level + keramaian
         self.helper_active = False
-        self.helper_task = None  # tugas antar pesanan pembantu
+        self.helper_task = None  # tugas pembantu: antar pesanan / belanja pasar
+        self.stock = dict(STOCK_CAP)  # stok bahan bakso/mie/minuman
+        self.property_stage = 0       # indeks PROPERTY_STAGES
+        self._market_cooldown_until = 0
+        self.offer_until = 0; self.offer_text = ""; self.offer_menu = None
         self.votes = {}          # vote menu penonton: viewer -> label
         self.quiz_until = 0; self.quiz_next_at = 75; self.quiz_done = False
         self.open_tables = 3
@@ -2033,16 +2333,31 @@ class Scene:
         st = self.viewers.load_game_state()
         if not st:
             return
-        global BAKSO_PRICE
-        if not os.environ.get("BAKSO_PRICE") and st.get("price"):
-            BAKSO_PRICE = _clamp_price(st["price"])
+        restore_dynamic_menus(st.get("dynamic_menus") or {})
+        if not os.environ.get("BAKSO_MENU_PRICES") and st.get("menu_prices"):
+            apply_menu_prices(st["menu_prices"])
+        elif not os.environ.get("BAKSO_PRICE") and st.get("price"):
+            apply_menu_prices({"bakso-biasa": st["price"]})
         self.served = int(st.get("served", 0)); self.money = int(st.get("money", 0))
         self.level = max(1, int(st.get("level", 1)))
         self.likes = int(st.get("likes", 0)); self.subs = int(st.get("subs", 0))
         self.shares = int(st.get("shares", 0))
+        saved_stock = st.get("stock") or {}
+        for k, cap in STOCK_CAP.items():
+            try:
+                self.stock[k] = max(0, min(cap, int(saved_stock.get(k, cap))))
+            except (TypeError, ValueError):
+                self.stock[k] = cap
+        try:
+            self.property_stage = max(0, min(len(PROPERTY_STAGES) - 1,
+                                             int(st.get("property_stage", 0))))
+        except (TypeError, ValueError):
+            self.property_stage = 0
         for cd in sorted(st.get("customers", []), key=lambda c: c.get("state") != "seated")[:MAX_CUSTOMERS]:
             menu = menu_by_label((cd.get("menu") or ["Bakso Biasa"])[0])
+            saved_orders = [(tuple(m), q) for m, q in cd.get("orders", []) if m]
             if self._spawn(cd.get("name", "Penonton"), 0, menu,
+                           orders=saved_orders or None,
                            npc=bool(cd.get("npc")),
                            viewer_key=cd.get("viewer_key"),
                            regular=bool(cd.get("regular"))):
@@ -2069,10 +2384,14 @@ class Scene:
         self._state_save_at = t + 1
         self.viewers.save_game_state({
             "served": self.served, "money": self.money, "level": self.level,
-            "price": BAKSO_PRICE,
+            "price": BAKSO_PRICE, "menu_prices": dict(MENU_PRICES),
+            "dynamic_menus": dict(DYNAMIC_MENUS),
             "likes": self.likes, "subs": self.subs, "shares": self.shares,
+            "stock": dict(getattr(self, "stock", STOCK_CAP)),
+            "property_stage": getattr(self, "property_stage", 0),
             "customers": [{
                 "name": c["name"], "menu": list(c["menu"]) if c.get("menu") else None,
+                "orders": [[list(m), q] for m, q in c.get("orders", [])],
                 "state": "seated" if c["state"] in ("seated", "to_seat") else "queue",
                 "seat": c.get("seat"), "npc": c.get("npc"),
                 "viewer_key": c.get("viewer_key"), "regular": c.get("regular"),
@@ -2106,7 +2425,7 @@ class Scene:
         key = (self.event["key"] if self.event else "",
                self.event_prev["key"] if self.event_prev else "",
                fade_bucket, self.open_tables, self.level, BAKSO_PRICE,
-               self.upgrade_tier)
+               self.upgrade_tier, getattr(self, "property_stage", 0))
         if getattr(self, "_static_img", None) is None or \
                 getattr(self, "_static_key", None) != key:
             self._static_key = key
@@ -2214,18 +2533,23 @@ class Scene:
     def _points(self, key, kind, pts, count=1):
         self.viewers.record_event(key, kind, pts, count)
         self._lb_dirty = True
-    def _spawn(self, name, t, menu=None, npc=False, viewer_key=None, regular=False):
+    def _spawn(self, name, t, menu=None, npc=False, viewer_key=None, regular=False, orders=None):
         """Pelanggan datang -> masuk antrean depan gerobak (bukan
         langsung duduk). Alur: antre -> pesan -> dilayani bergilir ->
         duduk acak -> selesai pergi, antrean maju."""
         if len(self.customers) >= MAX_CUSTOMERS: return False
         if len(self.queue) >= MAX_QUEUE: return False
         if any(c["name"] == name for c in self.customers): return False
-        if menu is not None:
+        if orders:
+            orders = [(menu_by_label(m[0]), max(1, min(20, int(q)))) for m, q in orders]
+            menu = orders[0][0]
+        elif menu is not None:
             menu = menu_by_label(menu[0])  # harga selalu mengikuti panel
+            orders = [(menu, 1)]
         if menu is None:
-            menu = (self.event["menu"] if getattr(self,"event",None) and random.random() < .3
+            menu = (menu_by_label(self.event["menu"][0]) if getattr(self,"event",None) and random.random() < .3
                     else ("Bakso Biasa", BAKSO_PRICE, "bakso"))
+            orders = [(menu, 1)]
         side = random.choice((-1, 1))          # masuk dari kiri/kanan acak
         spot = QUEUE_SPOTS[min(len(self.queue), len(QUEUE_SPOTS) - 1)]
         c = {"name": name, "seat": None, "born": t, "npc": npc,
@@ -2239,7 +2563,7 @@ class Scene:
              "pos": (-90 if side < 0 else W + 90,
                      spot[1] + random.uniform(-46, 78)),
              "scale": spot[2], "moving": False, "target_key": None,
-             "order_dur": 0, "serve_dur": 0, "eat_dur": random.uniform(6, 10),
+             "order_dur": 0, "serve_dur": 0, "eat_dur": random.uniform(6, 10), "orders": orders,
              "delivered": True}
         self.customers.append(c)
         self.queue.append(c)
@@ -2301,17 +2625,103 @@ class Scene:
         self.last_seat = seat
         return seat
 
+    def _stock_key(self, menu):
+        kind = menu[2]
+        if kind in ("esteh", "esjeruk", "takjil", "escampur"):
+            return "minuman"
+        if kind == "mie":
+            return "mie"
+        return "bakso"
+    def _consume_stock(self, menu):
+        if not hasattr(self, "stock"):
+            self.stock = dict(STOCK_CAP)
+        keys = [self._stock_key(menu)]
+        if menu[2] in ("miebakso", "pangsit", "campur"):
+            keys = ["bakso", "mie"]  # menu gabungan: dua bahan berkurang
+        ok = True
+        for key in keys:
+            if self.stock.get(key, 0) > 0:
+                self.stock[key] -= 1
+            else:
+                ok = False
+        return ok  # stok habis: tetap dilayani, tapi lebih lambat
+    def _property_eligible(self):
+        stage = 0
+        for i, (_name, lv, money) in enumerate(PROPERTY_STAGES):
+            if self.level >= lv and self.money >= money:
+                stage = i
+        return stage
+    def _update_property(self, t):
+        """Naik kelas warung permanen sesuai level+uang: gerobak ->
+        gerobak premium -> sewa ruko -> ruko sendiri. Visual berubah
+        (latar digambar ulang sekali), banner + lampu merayakan."""
+        if not hasattr(self, "property_stage"):
+            self.property_stage = 0
+        eligible = self._property_eligible()
+        if eligible <= self.property_stage:
+            return
+        self.property_stage = eligible
+        name = PROPERTY_STAGES[eligible][0]
+        self.bg = None; self._static_img = None; self._static_key = None
+        self.levelup_until = t + 6
+        self.lamp_until = max(self.lamp_until, t + 6)
+        self.set_banner("level", f"WARUNG NAIK KELAS: {name.upper()}!", t)
+        if audio: audio.trigger("subscribe")
+        print(f"properti warung naik kelas: {name} "
+              f"(level {self.level}, uang Rp{self.money})", flush=True)
+        self._save_state(t, force=True)
+    def _maybe_market(self, t):
+        """Stok menipis -> pembantu belanja ke pasar. Tidak berangkat
+        bila sedang mengantar/membuat pesanan; stok kritis tetap
+        berangkat walau antrean panjang (sesudah pesanan berjalan)."""
+        if getattr(self, "helper_task", None):
+            return
+        if t < getattr(self, "_market_cooldown_until", 0):
+            return
+        if not (self.helper_active or self.level >= 2):
+            return
+        if not hasattr(self, "stock"):
+            self.stock = dict(STOCK_CAP)
+        low = [k for k in STOCK_CAP if self.stock.get(k, 0) <= STOCK_LOW[k]]
+        if not low:
+            return
+        critical = any(self.stock.get(k, 0) <= 3 for k in low)
+        if not critical and len(self.queue) > 3:
+            return  # ramai: tunggu antrean reda dulu
+        if any(c["server"] == "helper" and c["state"] in ("ordering", "serving")
+               for c in self.queue):
+            return  # selesaikan pesanan yang sedang dibuat
+        names = ", ".join(STOCK_LABEL[k].lower() for k in low)
+        self.helper_task = {
+            "kind": "market", "phase": "market_out", "start": t,
+            "from": (462, 756), "to": (806, 918), "dur": 4.2,
+            "low": low}
+        self.set_banner("order",
+                        f"Stok {names} menipis, pembantu belanja ke pasar", t)
+        print(f"pembantu belanja ke pasar: stok {self.stock}", flush=True)
     def _start_order(self, c, t, server):
         c["state"] = "ordering"; c["state_at"] = t; c["server"] = server
         speed = 0.68 if server == "helper" else 1.0
         c["order_dur"] = random.uniform(1.5, 2.3) * speed
         c["serve_dur"] = random.uniform(1.8, 2.8) * speed
-        label, price, _k = c["menu"]
-        self.money += price
+        orders = c.get("orders") or [(c["menu"], 1)]
+        orders = [(menu_by_label(m[0]), max(1, min(20, int(q)))) for m, q in orders]
+        c["orders"] = orders; c["menu"] = orders[0][0]
+        stock_ok = True
+        for menu_item, qty in orders:
+            for _ in range(qty):
+                stock_ok = self._consume_stock(menu_item) and stock_ok
+        if not stock_ok:
+            c["serve_dur"] *= 1.8  # stok habis, pembantu sedang belanja
+        total = sum(m[1] * q for m, q in orders)
+        self.money += total
         if c.get("viewer_key"):
-            self.viewers.record_order(c["viewer_key"], c["menu"])
+            for menu_item, qty in orders:
+                for _ in range(qty):
+                    self.viewers.record_order(c["viewer_key"], menu_item)
             self._lb_dirty = True
-        self.set_banner("order", f"{c['name']} pesan {label} {fmt_rb(price)}", t)
+        label = " + ".join(m[0] + (f" x{q}" if q > 1 else "") for m, q in orders)
+        self.set_banner("order", f"{c['name']} pesan {label} {fmt_rb(total)}", t)
         if audio and t - self._last_audio >= 0.4:
             self._last_audio = t; audio.trigger("comment")
 
@@ -2319,7 +2729,7 @@ class Scene:
         """Selesai dilayani: hitung terlayani/level, keluar antrean
         (antrean maju), lalu duduk acak atau tunggu kursi."""
         self.served += 1
-        targets = [2, 5, 9, 14, 20, 28, 38, 50]
+        targets = [2, 5, 9, 14, 20, 28, 38, 50, 65, 85, 110, 140]
         new_level = 1 + sum(1 for tg in targets if self.served >= tg)
         if new_level > self.level:
             self.level = new_level; self.levelup_until = t + 6
@@ -2380,7 +2790,8 @@ class Scene:
         self.open_tables = (3 + (1 if self.level >= 2 or n >= 4 else 0)
                             + (1 if self.level >= 4 or n >= 6 else 0))
         self.helper_active = (self.level >= 3 or len(self.queue) >= 3
-                              or n >= 6)
+                              or n >= 6
+                              or bool(getattr(self, "helper_task", None)))
 
     def _npc_maybe(self, t):
         """Sepi tetap hidup: penonton lama tidak komentar -> pelanggan
@@ -2390,10 +2801,7 @@ class Scene:
         if (t - self.last_real_at > 18 and not self.queue
                 and len(self.customers) <= 1
                 and not any(c["npc"] for c in self.customers)):
-            menu = self.event["menu"] if self.event and random.random() < .45 else random.choice([("Bakso Biasa", 10000, "bakso"),
-                                  ("Bakso Urat", scaled_price(15000), "urat"),
-                                  ("Mie Ayam", 12000, "mie"),
-                                  ("Es Teh", 5000, "esteh")])
+            menu = self.event["menu"] if self.event and random.random() < .45 else menu_by_label(random.choice(["Bakso Biasa", "Bakso Urat", "Mie Ayam", "Mie Ayam Bakso", "Bakso Tusuk", "Es Teh"]))
             if self._spawn(random.choice(NPC_NAMES), t, menu, npc=True):
                 self.next_npc_at = t + random.uniform(26, 42)
                 return
@@ -2444,16 +2852,39 @@ class Scene:
         task = getattr(self, "helper_task", None)
         if not task:
             return
+        if t - task["start"] < task["dur"]:
+            return
+        phase = task["phase"]
+        if phase == "market_out":
+            # Sampai pasar (di luar layar kanan): belanja sebentar.
+            task.update({"phase": "market_buy", "start": t,
+                         "from": task["to"], "to": task["to"], "dur": 3.5})
+            return
+        if phase == "market_buy":
+            task.update({"phase": "market_return", "start": t,
+                         "from": (806, 918), "to": (462, 756), "dur": 4.2})
+            return
+        if phase == "market_return":
+            # Pulang membawa belanjaan: stok penuh lagi.
+            if not hasattr(self, "stock"):
+                self.stock = dict(STOCK_CAP)
+            for k, cap in STOCK_CAP.items():
+                self.stock[k] = cap
+            self._market_cooldown_until = t + 20
+            self.helper_task = None
+            self.set_banner("order",
+                            "Pembantu pulang belanja, stok penuh lagi!", t)
+            print(f"pembantu pulang belanja: stok {self.stock}", flush=True)
+            self._save_state(t, force=True)
+            return
         c = task["customer"]
-        if task["phase"] == "to_table" and c not in self.customers:
+        if phase == "to_table" and c not in self.customers:
             task.update({"phase": "return", "start": t,
                          "from": task["to"], "to": (462, 756),
                          "dur": max(1.0, math.hypot(task["to"][0] - 462,
                                                     task["to"][1] - 756) / 115)})
             return
-        if t - task["start"] < task["dur"]:
-            return
-        if task["phase"] == "to_table":
+        if phase == "to_table":
             c["delivered"] = True
             if c["state"] == "seated":
                 c["state_at"] = t  # mulai makan saat pesanan tiba
@@ -2471,9 +2902,11 @@ class Scene:
             self.set_banner("level",
                             "KUIS: berapa ribu harga Bakso Biasa? Ketik angkanya!", t)
         self._update_helper(t)
+        self._update_property(t)
         self._save_state(t)
         self._refresh_event(t)
         self._upgrade_state(t)
+        self._maybe_market(t)
         self._npc_maybe(t)
         for c in list(self.customers):
             self._pos_at(c, t)
@@ -2495,7 +2928,7 @@ class Scene:
         for i, c in enumerate(self.queue):
             if c["state"] != "queue" or c["moving"]:
                 continue
-            drink = c["menu"][2] in ("esteh", "esjeruk", "takjil")
+            drink = c["menu"][2] in ("esteh", "esjeruk", "takjil", "escampur")
             # Adaptif: minuman dibuat pembantu (cepat), bakso penjual;
             # antrean panjang semua tangan membuat pesanan bergilir.
             if drink and self.helper_active and "helper" not in busy and i <= 2:
@@ -2505,6 +2938,10 @@ class Scene:
             elif i <= 1 and self.helper_active and "helper" not in busy:
                 self._start_order(c, t, "helper"); busy.add("helper")
         for c in list(self.customers):
+            if c.get("full") and not c.get("vomit_done") and t >= c.get("vomit_at", 0):
+                c["vomit_done"] = True; c["vomit_until"] = t + 3
+                self.set_banner("order", f"{short_name(c['name'])} kekenyangan sampai muntah, pesanannya tidak habis! Jeda pesan 1 menit", t)
+                speak_text(f"Aduh, {short_name(c['name'])} kekenyangan. Istirahat dulu satu menit ya.")
             st = c["state"]
             if st == "ordering" and t - c["state_at"] >= c["order_dur"]:
                 c["state"] = "serving"; c["state_at"] = t
@@ -2550,6 +2987,31 @@ class Scene:
                               next_state="gone")
                 return
 
+    def _order_gate(self, key, name, orders, t):
+        """Jeda pesan 1 menit sesudah kekenyangan. Pesanan kebanyakan
+        (>=5 item sekali pesan, atau >=8 item dalam 1 menit) tetap
+        dilayani, tapi pelanggan kekenyangan/muntah, tidak habis,
+        lalu tidak bisa pesan lagi selama 60 detik."""
+        if not hasattr(self, "order_cooldown"): self.order_cooldown = {}
+        if not hasattr(self, "recent_order_qty"): self.recent_order_qty = {}
+        until = self.order_cooldown.get(key or name, 0)
+        if t < until:
+            sisa = max(1, int(until - t + .999))
+            self.set_banner("order", f"{short_name(name)} masih kekenyangan, jeda pesan {sisa} detik lagi", t)
+            print(f"pesanan ditahan jeda kekenyangan: {short_name(name)} sisa {sisa} detik", flush=True)
+            return None
+        qty = sum(q for _m, q in orders)
+        recent = [(at, q) for at, q in self.recent_order_qty.get(key or name, []) if t - at < 60]
+        recent.append((t, qty)); self.recent_order_qty[key or name] = recent
+        over = qty >= 5 or sum(q for _at, q in recent) >= 8
+        if over:
+            self.order_cooldown[key or name] = t + 60
+        return over
+    def _mark_full(self, c, t):
+        if c is None: return
+        c["full"] = True; c["unfinished"] = True
+        c["vomit_at"] = t + 7; c["vomit_done"] = False
+        c["eat_dur"] = max(c.get("eat_dur", 8), 13)
     def _interactive(self, name, text, key, t):
         """Perintah/reaksi chat penonton. True bila ditangani (bukan
         pesanan biasa). Pelanggan milik penonton ikut beraksi."""
@@ -2559,16 +3021,37 @@ class Scene:
                      or c["name"] == name), None)
         def banner(txt):
             self.set_banner("order", txt, t)  # interaktif langsung tampil
-        if cmd in ("menu", "daftar menu"):
+        if cmd in ("menu", "daftar menu", "menu apa", "ada menu apa"):
+            labels = []
+            if self.event:
+                labels.append(self.event["menu"][0])
+            labels += list(DYNAMIC_MENUS)[:2]
+            labels += ["Bakso Biasa", "Bakso Urat", "Mie Ayam",
+                       "Mie Ayam Bakso", "Bakso Tusuk", "Es Teh"]
             banner("Menu: " + " • ".join(
-                f"{lab} {fmt_rb(pr)}" for _k, lab, pr, _t in
-                [(k, l, scaled_price(p), ty) for k, l, p, ty in MENU[:4]]))
+                f"{lab} {fmt_rb(menu_by_label(lab)[1])}" for lab in labels))
             return True
         if cmd in ("harga", "harga bakso"):
-            banner(f"Bakso Biasa {fmt_rb(BAKSO_PRICE)} • ketik BAKSO untuk pesan")
+            banner(" • ".join(f"{lab} {fmt_rb(menu_price(lab))}" for lab in ("Bakso Biasa", "Mie Ayam", "Es Teh")))
             return True
         if cmd in ("level", "warung"):
             banner(f"Warung Lv{self.level} • Terlayani {self.served} • Antre {len(self.queue)}")
+            return True
+        if cmd in ("stok", "stock", "bahan"):
+            st = getattr(self, "stock", STOCK_CAP)
+            banner("Stok: " + " • ".join(
+                f"{STOCK_LABEL[k]} {st.get(k, 0)}" for k in STOCK_CAP))
+            return True
+        if cmd in ("ruko", "properti", "warungku"):
+            stage = getattr(self, "property_stage", 0)
+            name = PROPERTY_STAGES[stage][0]
+            if stage + 1 < len(PROPERTY_STAGES):
+                nname, nlv, nmoney = PROPERTY_STAGES[stage + 1]
+                banner(f"{name} • berikutnya {nname}: "
+                       f"Lv{self.level}/{nlv} • Rp{self.money // 1000}rb/"
+                       f"Rp{nmoney // 1000}rb")
+            else:
+                banner(f"{name} • warung sudah milik sendiri!")
             return True
         if cmd in ("antre", "antrian", "queue"):
             banner(f"Antrean sekarang {len(self.queue)} orang" +
@@ -2606,22 +3089,52 @@ class Scene:
                 banner(f"Benar! {short_name(name)} dapat 10 poin kuis")
                 speak_text(f"Selamat {short_name(name)}, jawaban kuisnya benar")
                 return True
-        actions = {"joget": ("dance_until", "joget"), "dance": ("dance_until", "joget"),
-                   "lompat": ("jump_until", "lompat"), "jump": ("jump_until", "lompat"),
-                   "halo": ("wave_until", "melambai"), "hai": ("wave_until", "melambai"),
-                   "lambai": ("wave_until", "melambai"),
-                   "pedas": ("spicy_until", "kepedasan"),
-                   "enak": ("love_until", "bilang enak"),
-                   "mantap": ("love_until", "bilang mantap")}
-        if cmd in actions and mine is not None:
-            flag, verb = actions[cmd]
-            mine[flag] = t + 4
-            if flag == "spicy_until":
-                self.steam_until = max(self.steam_until, t + 3)
-            if flag == "love_until":
-                self.hearts_until = max(self.hearts_until, t + 3)
-                self._points(key, "like", 1)
-            banner(f"{short_name(name)} {verb}!")
+        # "Pesan lagi satu" = ulangi pesanan terakhir penonton ini.
+        if re.search(r"\b(?:pesan|order|mau|tambah)?\s*lagi\b|\bulangi\b|\bsama\s+(?:kayak|seperti)\s+tadi\b|\byang\s+tadi\b|\brepeat\b", cmd):
+            last = self.viewers.last_orders(key)
+            if not last:
+                banner(f"{short_name(name)}, belum ada pesanan terakhir. Ketik nama menunya dulu ya")
+                return True
+            mult = _order_qty(cmd)
+            orders = [(menu_by_label(m[0]), min(20, q * mult)) for m, q in last]
+            over = self._order_gate(key, name, orders, t)
+            if over is None: return True
+            if mine is not None and mine["state"] in ("to_queue", "queue"):
+                mine["menu"] = orders[0][0]; mine["orders"] = orders
+            else:
+                self._spawn(name, t, orders[0][0], viewer_key=key, orders=orders)
+            self.viewers.set_last_orders(key, orders)
+            self._points(key, "order", 3)
+            if over:
+                self._mark_full(mine or next((c for c in self.customers if c.get("viewer_key") == key or c["name"] == name), None), t)
+            total = sum(m[1] * q for m, q in orders)
+            label = " + ".join(m[0] + (f" x{q}" if q > 1 else "") for m, q in orders)
+            banner(f"Pesanan lagi {short_name(name)}: {label} {fmt_rb(total)}" + (" • kebanyakan, kekenyangan!" if over else ""))
+            print(f"pesanan ulang chat: {short_name(name)} -> {label}", flush=True)
+            return True
+        # Menu yang diminta belum ada: otomatis ditambahkan sebagai
+        # menu baru berharga wajar, tersimpan, lalu langsung dilayani.
+        new_label = requested_new_menu(text)
+        if new_label:
+            menu = register_dynamic_menu(new_label)
+            qty = _order_qty(text)
+            orders = [(menu, qty)]
+            over = self._order_gate(key, name, orders, t)
+            if over is None: return True
+            if mine is not None and mine["state"] in ("to_queue", "queue"):
+                mine["menu"] = menu; mine["orders"] = orders
+            else:
+                self._spawn(name, t, menu, viewer_key=key, orders=orders)
+            self._points(key, "order", 3)
+            self.viewers.set_last_orders(key, orders)
+            if over:
+                self._mark_full(mine or next((c for c in self.customers if c.get("viewer_key") == key or c["name"] == name), None), t)
+            self._save_state(t, force=True)
+            total = menu[1] * qty
+            banner(f"Menu baru: {menu[0]} {fmt_rb(menu[1])} • pesanan {short_name(name)}"
+                   + (f" x{qty}" if qty > 1 else "") + f" {fmt_rb(total)}")
+            speak_text(f"Menu baru {menu[0]} ditambahkan. Pesanan {short_name(name)} siap dibuat.")
+            print(f"menu baru otomatis: {menu[0]} Rp{menu[1]} untuk {short_name(name)} x{qty}", flush=True)
             return True
         return False
 
@@ -2634,19 +3147,21 @@ class Scene:
                 speak_text("Halo, selamat datang di Warung Bakso. "
                            "Baksonya masih hangat, silakan pesan.")
             return
-        if kind == "price":
-            global BAKSO_PRICE
-            baru = _clamp_price(ev.get("price", BAKSO_PRICE))
-            if baru != BAKSO_PRICE:
-                BAKSO_PRICE = baru
+        if kind in ("price", "prices"):
+            sebelum = dict(MENU_PRICES)
+            if kind == "prices":
+                apply_menu_prices(ev.get("prices") or {})
+            else:
+                apply_menu_prices({"bakso-biasa": ev.get("price", BAKSO_PRICE)})
+            if MENU_PRICES != sebelum:
                 # Papan/menu ada di layer cache: buang supaya harga baru
                 # langsung tampil; pesanan berikutnya memakai harga baru.
                 self._static_img = None; self.bg = None
                 for c in self.customers:
                     if c.get("menu"): c["menu"] = menu_by_label(c["menu"][0])
                 self._save_state(t, force=True)
-                self.set_banner("order", f"Harga bakso sekarang {fmt_rb(baru)}", t)
-                print(f"harga bakso diubah dari panel: Rp{baru}", flush=True)
+                self.set_banner("order", f"Harga menu diperbarui • Bakso {fmt_rb(BAKSO_PRICE)}", t)
+                print("harga menu diubah dari panel", flush=True)
             return
         key, rec, greeting = self.viewers.touch(name, ev.get("identity"))
         regular = greeting == "regular" or rec["visits"] >= 5 or rec["orders"] >= 5
@@ -2667,18 +3182,31 @@ class Scene:
                 self._spawn(name, t, None, viewer_key=key, regular=regular)
             if self._interactive(name, ev["text"], key, t):
                 return
-            menu = find_menu(ev["text"])
+            orders = parse_orders(ev["text"])
+            menu = orders[0][0] if orders else None
+            over = self._order_gate(key, name, orders, t) if orders else False
+            if orders and over is None: return
+            if orders: self.viewers.set_last_orders(key, orders)
+            if orders:
+                for c in self.customers:
+                    if (c.get("viewer_key") == key or c["name"] == name) \
+                            and c["state"] in ("to_queue", "queue"):
+                        c["menu"] = menu; c["orders"] = orders
             self._points(key, kind, 3 if menu else 1)
             # Pelanggan antre dulu; uang + banner pesanan + catatan
             # pesanan di database muncul saat gilirannya pesan.
-            self._spawn(name, t, menu, viewer_key=key, regular=regular)
-            if menu:
-                # Pesanan menu (mis. ketik BAKSO NATAL) langsung terlihat:
-                # banner order menimpa antrean banner, bukan menunggu.
+            self._spawn(name, t, menu, viewer_key=key, regular=regular,
+                        orders=orders or None)
+            if over:
+                self._mark_full(next((c for c in self.customers if c.get("viewer_key") == key or c["name"] == name), None), t)
+            if orders:
+                total = sum(m[1] * q for m, q in orders)
+                label = " + ".join(m[0] + (f" x{q}" if q > 1 else "")
+                                    for m, q in orders)
                 self.set_banner("order",
-                                f"Pesanan {short_name(name)}: {menu[0]} "
-                                f"{fmt_rb(menu[1])}", t)
-                print(f"pesanan chat: {short_name(name)} -> {menu[0]}", flush=True)
+                                f"Pesanan {short_name(name)}: {label} "
+                                f"{fmt_rb(total)}" + (" • kebanyakan, kekenyangan!" if over else ""), t)
+                print(f"pesanan chat: {short_name(name)} -> {label}", flush=True)
             else:
                 self.set_banner("welcome" if greeting else "comment",
                                 greet_text[greeting] if greeting
@@ -2886,7 +3414,44 @@ class Scene:
         d.ellipse([x + 11, y + 14, x + 25, y + 28], fill=color)
         d.text((x + 33, y + 21), txt, font=F_SMALL, fill=(255, 255, 255), anchor="lm")
 
+    def _property_facade(self, d):
+        """Fasad mengikuti progresi: gerobak (tanpa fasad) ->
+        premium (lis emas) -> sewa ruko (dinding + rolling door) ->
+        ruko sendiri (bata + pilar + papan permanen). Digambar di
+        latar statis, di belakang gerobak/penjual/pembantu/menu."""
+        stage = getattr(self, "property_stage", 0)
+        if stage < 2:
+            return
+        own = stage >= 3
+        wall = (196, 120, 92) if own else (172, 176, 188)
+        d.rectangle([30, 372, W - 30, 930], fill=wall)
+        if own:  # bata
+            for y in range(386, 930, 34):
+                d.line([(30, y), (W - 30, y)], fill=(168, 96, 72), width=3)
+                off = 34 if (y // 34) % 2 else 0
+                for x in range(30 + off, W - 30, 68):
+                    d.line([(x, y), (x, y + 34)], fill=(168, 96, 72), width=3)
+        else:  # dinding ruko sewa polos + garis panel
+            for x in range(90, W - 30, 90):
+                d.line([(x, 372), (x, 930)], fill=(150, 156, 170), width=3)
+        # jendela lantai atas kiri/kanan (tidak menutup papan nama)
+        for x in (58, W - 118):
+            d.rounded_rectangle([x, 392, x + 60, 462], 8,
+                                fill=(150, 205, 230), outline=(90, 70, 60),
+                                width=5)
+            d.line([(x + 30, 392), (x + 30, 462)], fill=(90, 70, 60), width=4)
+            d.line([(x, 427), (x + 60, 427)], fill=(90, 70, 60), width=4)
+        # pilar depan
+        for x in (30, W - 58):
+            d.rectangle([x, 372, x + 28, 930],
+                        fill=(150, 84, 62) if own else (128, 134, 150))
+            d.rectangle([x, 372, x + 28, 398],
+                        fill=(255, 205, 90) if own else (190, 196, 210))
+        if not own:  # rolling door setengah terbuka di sisi kiri
+            for y in range(560, 730, 18):
+                d.line([(58, y), (92, y)], fill=(120, 128, 144), width=5)
     def _stall_static(self, d):
+        self._property_facade(d)
         # tiang + atap tenda bergaris scallop
         for x in (64, W - 64):
             d.rectangle([x - 7, 486, x + 7, 900], fill=(96, 66, 44))
@@ -2910,16 +3475,34 @@ class Scene:
                             outline=(190, 60, 48), width=3)
         d.text((W // 2, 522), f"BAKSO ASLI • {BAKSO_PRICE // 1000} RIBU" if BAKSO_PRICE % 1000 == 0 else f"BAKSO SAPI ASLI • {fmt_rb(BAKSO_PRICE)}", font=F_SMALL,
                fill=(178, 44, 36), anchor="mm")
-        # badan gerobak kayu
-        d.rounded_rectangle([78, 734, W - 78, 922], 14, fill=(146, 96, 58))
+        # badan gerobak / meja kasir ruko mengikuti progresi
+        stage = getattr(self, "property_stage", 0)
+        if stage >= 3:      # ruko sendiri: meja kasir kayu gelap + lis emas
+            body, plank, top, bottom = (122, 74, 44), (96, 54, 32), (160, 104, 58), (84, 48, 28)
+        elif stage == 2:    # sewa ruko: meja kasir abu-biru
+            body, plank, top, bottom = (92, 112, 132), (72, 90, 110), (124, 144, 164), (64, 80, 100)
+        elif stage == 1:    # gerobak premium: hijau tosca + emas
+            body, plank, top, bottom = (46, 128, 118), (34, 102, 94), (72, 160, 148), (30, 88, 80)
+        else:               # gerobak kaki lima: kayu biasa
+            body, plank, top, bottom = (146, 96, 58), (122, 78, 46), (176, 122, 74), (110, 72, 42)
+        d.rounded_rectangle([78, 734, W - 78, 922], 14, fill=body)
         for x in range(104, W - 90, 52):
-            d.line([(x, 742), (x, 914)], fill=(122, 78, 46), width=4)
-        d.rectangle([78, 734, W - 78, 762], fill=(176, 122, 74))
-        d.rectangle([78, 886, W - 78, 922], fill=(110, 72, 42))
-        # roda gerobak
-        for x in (150, W - 150):
-            d.ellipse([x - 34, 894, x + 34, 962], fill=(52, 42, 40), outline=(150, 110, 70), width=6)
-            d.ellipse([x - 9, 919, x + 9, 937], fill=(190, 150, 100))
+            d.line([(x, 742), (x, 914)], fill=plank, width=4)
+        d.rectangle([78, 734, W - 78, 762], fill=top)
+        d.rectangle([78, 886, W - 78, 922], fill=bottom)
+        if stage == 1:  # lis emas gerobak premium
+            d.rectangle([78, 762, W - 78, 770], fill=(255, 205, 90))
+        if stage < 2:
+            # roda gerobak (ruko tidak beroda)
+            for x in (150, W - 150):
+                d.ellipse([x - 34, 894, x + 34, 962], fill=(52, 42, 40),
+                          outline=(255, 205, 90) if stage == 1 else (150, 110, 70),
+                          width=6)
+                d.ellipse([x - 9, 919, x + 9, 937], fill=(190, 150, 100))
+        else:
+            # lantai ruko + keset depan kasir
+            d.rectangle([58, 922, W - 58, 940], fill=(96, 88, 92))
+            d.rounded_rectangle([286, 924, 434, 938], 7, fill=(178, 44, 36))
         # etalase kaca kiri: tumpukan bakso + mangkok
         d.rounded_rectangle([96, 594, 300, 740], 10, fill=(196, 226, 238, 120),
                             outline=(120, 90, 60), width=6)
@@ -2935,7 +3518,7 @@ class Scene:
         d.rounded_rectangle([528, 600, 668, 742], 10, fill=(38, 44, 52),
                             outline=(150, 110, 70), width=5)
         d.text((598, 624), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
-        for i, (nm, pr) in enumerate([("Urat", fmt_k(scaled_price(15000))), ("Mie", fmt_k(scaled_price(8000))), ("EsTeh", fmt_k(scaled_price(5000)))]):
+        for i, (nm, pr) in enumerate([("Urat", fmt_k(menu_price("Bakso Urat"))), ("MieAyam", fmt_k(menu_price("Mie Ayam"))), ("EsTeh", fmt_k(menu_price("Es Teh")))]):
             d.text((540, 656 + i * 30), nm, font=F_MENU, fill=(235, 240, 245), anchor="lm")
             d.text((656, 656 + i * 30), pr, font=F_MENU, fill=(255, 214, 120), anchor="rm")
     def stall(self, img, d, t, neutral=False):
@@ -3008,7 +3591,16 @@ class Scene:
         lw = 25 if natal else 17
         d.line([(x + 36, y + 34 + bob), (x + 86, y + 52 + stir * .4)], fill=sleeve, width=lw)
         d.line([(x + 86, y + 52 + stir * .4), (x + 104 + stir, y + 16)], fill=(150, 110, 70), width=7)
-        d.line([(x - 36, y + 34 + bob), (x - 62, y + 74)], fill=sleeve, width=lw)
+        if t < getattr(self, "offer_until", 0):
+            # Lengan kiri terulur menyodorkan menu yang tersedia.
+            reach = 18 * math.sin(min(1.0, (getattr(self, "offer_until", 0) - t) / 6) * math.pi)
+            d.line([(x - 36, y + 34 + bob), (x - 104 - reach, y + 66 + bob)],
+                   fill=sleeve, width=lw)
+            if getattr(self, "offer_menu", None):
+                self.menu_item(d, x - 122 - reach, y + 78 + bob, .72,
+                               self.offer_menu)
+        else:
+            d.line([(x - 36, y + 34 + bob), (x - 62, y + 74)], fill=sleeve, width=lw)
         if natal:  # sarung tangan
             for hx, hy2 in ((x + 86, y + 52 + stir * .4), (x - 62, y + 74)):
                 d.ellipse([hx - 15, hy2 - 15, hx + 15, hy2 + 15], fill=(46, 160, 90))
@@ -3099,6 +3691,60 @@ class Scene:
             for i in range(4):  # mie menjuntai
                 d.arc([x - 34 * s + i * 16 * s, y - 62 * s, x - 4 * s + i * 16 * s, y - 24 * s],
                       180, 360, fill=(252, 220, 130), width=max(3, int(5 * s)))
+        elif kind == "miebakso":  # mie ayam + bakso besar di mangkok
+            self.bowl(d, x, y, s)
+            for i in range(4):
+                d.arc([x - 36 * s + i * 16 * s, y - 64 * s, x - 6 * s + i * 16 * s, y - 26 * s],
+                      180, 360, fill=(252, 220, 130), width=max(3, int(5 * s)))
+            d.ellipse([x + 2 * s, y - 66 * s, x + 42 * s, y - 26 * s],
+                      fill=(154, 108, 72))
+            d.ellipse([x + 12 * s, y - 58 * s, x + 30 * s, y - 42 * s],
+                      fill=(198, 154, 110))
+            for ox in (-30, -16):  # potongan ayam
+                d.rounded_rectangle([x + ox * s, y - 52 * s,
+                                     x + (ox + 16) * s, y - 38 * s],
+                                    4, fill=(226, 190, 140))
+        elif kind in ("tusuk", "bakar"):  # bakso ditusuk / dibakar
+            d.line([(x - 8 * s, y + 26 * s), (x + 34 * s, y - 104 * s)],
+                   fill=(196, 150, 92), width=max(3, int(6 * s)))
+            for i in range(4):
+                bx = x + (2 + i * 9) * s; by = y + (-18 - i * 24) * s
+                r = 19 * s
+                col = (140, 82, 52) if kind == "bakar" else (166, 118, 80)
+                d.ellipse([bx - r, by - r, bx + r, by + r], fill=col)
+                d.ellipse([bx - r * .45, by - r * .6, bx + r * .2, by - r * .1],
+                          fill=(214, 164, 112))
+                if kind == "bakar":  # gosong + saus
+                    d.arc([bx - r, by - r, bx + r, by + r], 200, 330,
+                          fill=(70, 42, 30), width=max(2, int(4 * s)))
+                    d.line([(bx - r * .7, by), (bx + r * .7, by - r * .3)],
+                           fill=(220, 60, 40), width=max(2, int(4 * s)))
+            d.ellipse([x - 44 * s, y + 8 * s, x + 30 * s, y + 30 * s],
+                      fill=(248, 248, 252), outline=(200, 90, 70),
+                      width=max(2, int(3 * s)))
+        elif kind == "pangsit":  # pangsit kuah + bakso
+            self.bowl(d, x, y, s)
+            for ox in (-30, -4, 22):
+                d.polygon([(x + ox * s, y - 62 * s),
+                           (x + (ox + 18) * s, y - 40 * s),
+                           (x + (ox + 4) * s, y - 28 * s),
+                           (x + (ox - 12) * s, y - 42 * s)],
+                          fill=(250, 224, 170), outline=(214, 170, 100))
+            d.ellipse([x - 4 * s, y - 58 * s, x + 30 * s, y - 26 * s],
+                      fill=(154, 108, 72))
+        elif kind == "escampur":  # gelas es campur warna-warni
+            d.polygon([(x - 28 * s, y - 62 * s), (x + 28 * s, y - 62 * s),
+                       (x + 20 * s, y + 10 * s), (x - 20 * s, y + 10 * s)],
+                      fill=(250, 240, 230, 235))
+            for ox, oy, col in ((-14, -46, (240, 90, 120)),
+                                (8, -50, (90, 200, 120)),
+                                (-4, -30, (250, 190, 70)),
+                                (14, -26, (120, 170, 250)),
+                                (-16, -22, (250, 140, 90))):
+                d.ellipse([x + (ox - 10) * s, y + (oy - 10) * s,
+                           x + (ox + 10) * s, y + (oy + 10) * s], fill=col)
+            d.line([(x + 10 * s, y - 62 * s), (x + 34 * s, y - 100 * s)],
+                   fill=(240, 90, 120), width=max(3, int(6 * s)))
         else:
             self.bowl(d, x, y, s)
             if kind == "mercon":  # cabai merah
@@ -3112,6 +3758,34 @@ class Scene:
                 r = 24 if kind == "beranak" else 19
                 d.ellipse([x - r * s, y + (-40 - r) * s, x + r * s, y + (-40 + r) * s], fill=(140, 94, 60))
                 d.ellipse([x - r * .4 * s, y - 58 * s, x + r * .3 * s, y - 42 * s], fill=(190, 142, 98))
+            elif kind == "jumbo":  # satu bakso raksasa
+                d.ellipse([x - 34 * s, y - 84 * s, x + 34 * s, y - 16 * s],
+                          fill=(146, 100, 66))
+                d.ellipse([x - 18 * s, y - 74 * s, x + 8 * s, y - 48 * s],
+                          fill=(200, 156, 112))
+            elif kind == "keju":  # lelehan keju di atas bakso
+                d.ellipse([x - 24 * s, y - 64 * s, x + 24 * s, y - 18 * s],
+                          fill=(154, 108, 72))
+                d.polygon([(x - 26 * s, y - 56 * s), (x + 26 * s, y - 56 * s),
+                           (x + 18 * s, y - 34 * s), (x + 8 * s, y - 46 * s),
+                           (x - 2 * s, y - 30 * s), (x - 12 * s, y - 44 * s),
+                           (x - 20 * s, y - 36 * s)], fill=(255, 205, 70))
+            elif kind in ("campur", "tetelan"):
+                for ox, oy, r in ((-24, -42, 16), (8, -52, 19), (30, -34, 14)):
+                    d.ellipse([x + (ox - r) * s, y + (oy - r) * s,
+                               x + (ox + r) * s, y + (oy + r) * s],
+                              fill=(154, 108, 72))
+                if kind == "tetelan":  # potongan tetelan berlemak
+                    for ox in (-34, -8, 20):
+                        d.rounded_rectangle([x + ox * s, y - 44 * s,
+                                             x + (ox + 20) * s, y - 28 * s],
+                                            5, fill=(226, 180, 150))
+                else:  # siomay + pangsit campur
+                    d.polygon([(x - 44 * s, y - 58 * s), (x - 22 * s, y - 38 * s),
+                               (x - 38 * s, y - 26 * s)],
+                              fill=(250, 224, 170))
+                    d.ellipse([x + 18 * s, y - 66 * s, x + 46 * s, y - 42 * s],
+                              fill=(240, 214, 170))
         if kind == "natal":
             d.polygon([(x,y-104*s),(x+34*s,y-58*s),(x-34*s,y-58*s)],fill=(46,160,90))
             d.polygon([(x,y-84*s),(x+42*s,y-34*s),(x-42*s,y-34*s)],fill=(38,140,78))
@@ -3289,6 +3963,26 @@ class Scene:
                             (x + 58, y + 62 - stir * .4)):
                 d.ellipse([hx - 14, hy2 - 14, hx + 14, hy2 + 14], fill=(214, 64, 52))
                 d.ellipse([hx - 14, hy2 - 16, hx + 14, hy2 - 5], fill=(250, 246, 238))
+        if task and task["phase"] == "market_out":
+            # keranjang kosong berangkat belanja
+            d.polygon([(x + 48, y + 62 + bob), (x + 92, y + 62 + bob),
+                       (x + 84, y + 104 + bob), (x + 56, y + 104 + bob)],
+                      fill=(196, 150, 92), outline=(150, 110, 70))
+            d.arc([x + 52, y + 34 + bob, x + 88, y + 74 + bob], 180, 360,
+                  fill=(150, 110, 70), width=5)
+        elif task and task["phase"] in ("market_buy", "market_return"):
+            # kantong belanjaan penuh: sayur + daging/bakso mencuat
+            for dx, col in ((-72, (240, 200, 90)), (52, (120, 200, 220))):
+                d.polygon([(x + dx, y + 58 + bob), (x + dx + 44, y + 58 + bob),
+                           (x + dx + 38, y + 112 + bob),
+                           (x + dx + 6, y + 112 + bob)], fill=col,
+                          outline=(120, 90, 60))
+                for gx in (10, 22, 34):
+                    d.ellipse([x + dx + gx - 9, y + 38 + bob,
+                               x + dx + gx + 9, y + 62 + bob],
+                              fill=(72, 180, 92))
+                d.ellipse([x + dx + 12, y + 44 + bob, x + dx + 34, y + 64 + bob],
+                          fill=(196, 110, 92))
         if task and task["phase"] == "to_table":
             self.menu_item(d, x + 62, y + 78 + bob, .62, task["menu"])
         elif busy:  # yang sedang dibuat pembantu: bakso / minuman
@@ -3315,17 +4009,24 @@ class Scene:
                           fill=(255, 255, 255, int(150 * (1 - k))))
         if self.event: self.costume_draw(d, self.event["key"], x, y - 30 + bob, .82)
         label = None
-        if task and task["phase"] == "to_table":
+        if task and task["phase"] == "market_out":
+            label = "Belanja ke pasar"
+        elif task and task["phase"] == "market_buy":
+            label = "Belanja di pasar"
+        elif task and task["phase"] == "market_return":
+            label = "Pulang belanja"
+        elif task and task["phase"] == "to_table":
             label = f"Antar {task['menu'][0]}"
         elif making is not None:
             label = f"Buat {making['menu'][0]}"
         if label:
             tw = text_w(d, label, F_MENU)
-            d.rounded_rectangle([x - tw / 2 - 9, y - 108 + bob,
-                                 x + tw / 2 + 9, y - 82 + bob], 12,
+            lx = max(tw / 2 + 12, min(W - tw / 2 - 12, x))
+            d.rounded_rectangle([lx - tw / 2 - 9, y - 108 + bob,
+                                 lx + tw / 2 + 9, y - 82 + bob], 12,
                                 fill=(14, 16, 34, 205),
                                 outline=(255, 176, 65), width=2)
-            d.text((x, y - 95 + bob), label, font=F_MENU,
+            d.text((lx, y - 95 + bob), label, font=F_MENU,
                    fill=(255, 235, 200), anchor="mm")
 
     def _text_label(self, img, d, text, color, x, y):
@@ -3462,6 +4163,15 @@ class Scene:
                 status = None  # nomor antre sudah menyatu di label nama
         elif c["state"] == "wait_seat":
             status = "Cari kursi"
+        elif t < c.get("vomit_until", 0):
+            status = "Muntah! Tidak habis"
+            for i in range(7):
+                vx = x + dx + 34 * s + i * 7
+                vy = top_y + 150 + ((t * 90 + i * 13) % 58)
+                d.ellipse([vx - 6, vy - 4, vx + 6, vy + 4], fill=(120, 190, 70, 225))
+            d.ellipse([x + 18 * s, ground - 4, x + 92 * s, ground + 12], fill=(105, 175, 65, 180))
+        elif c.get("full"):
+            status = "Kekenyangan..."
         elif c.get("sad"):
             status = "Sedih..."
         if status:
@@ -3887,6 +4597,68 @@ class Scene:
                     d.text((x, y), "Rp", font=F_TINY, fill=(146, 96, 16),
                            anchor="mm")
 
+    def offer_draw(self, d, t):
+        """Gelembung kata penjual saat menawarkan menu pengganti."""
+        if t >= getattr(self, "offer_until", 0) or not getattr(self, "offer_text", ""):
+            return
+        txt = self.offer_text
+        tw = text_w(d, txt, F_MENU)
+        x1 = min(W - 24, 108 + tw + 36)
+        d.polygon([(300, 612), (336, 612), (322, 646)],
+                  fill=(255, 252, 244))
+        d.rounded_rectangle([64, 540, x1, 614], 20,
+                            fill=(255, 252, 244),
+                            outline=(255, 176, 65), width=3)
+        d.text(((64 + x1) / 2, 577), txt, font=F_MENU,
+               fill=(70, 44, 28), anchor="mm")
+    def stock_property_hud(self, d, t):
+        """Panel kecil di depan gerobak/meja kasir: stok bahan +
+        progresi properti berikutnya. Tidak menimpa menu/pembantu."""
+        stock = getattr(self, "stock", STOCK_CAP)
+        d.rounded_rectangle([92, 792, 330, 880], 14,
+                            fill=(14, 16, 34, 205),
+                            outline=(255, 205, 90), width=2)
+        d.text((106, 806), "STOK BAHAN", font=F_MENU,
+               fill=(255, 220, 130), anchor="lm")
+        cols = {"bakso": (255, 176, 65), "mie": (255, 220, 120),
+                "minuman": (110, 210, 240)}
+        for i, k in enumerate(STOCK_CAP):
+            y = 830 + i * 17
+            val, cap = stock.get(k, 0), STOCK_CAP[k]
+            d.text((106, y), STOCK_LABEL[k], font=F_MENU,
+                   fill=(255, 255, 255), anchor="lm")
+            d.rounded_rectangle([176, y - 6, 282, y + 6], 6,
+                                fill=(52, 56, 76))
+            frac = max(0.0, min(1.0, val / cap)) if cap else 0
+            if frac > 0:
+                col = (240, 84, 84) if val <= STOCK_LOW[k] else cols[k]
+                d.rounded_rectangle([176, y - 6, 176 + 106 * frac, y + 6],
+                                    6, fill=col)
+            d.text((318, y), str(val), font=F_MENU,
+                   fill=(255, 235, 200), anchor="rm")
+        stage = getattr(self, "property_stage", 0)
+        name = PROPERTY_STAGES[stage][0]
+        d.rounded_rectangle([390, 792, 628, 880], 14,
+                            fill=(14, 16, 34, 205),
+                            outline=(120, 220, 160), width=2)
+        d.text((509, 808), name.upper(), font=F_MENU,
+               fill=(170, 245, 200), anchor="mm")
+        if stage + 1 < len(PROPERTY_STAGES):
+            nname, nlv, nmoney = PROPERTY_STAGES[stage + 1]
+            d.text((509, 832), f"→ {nname}", font=F_MENU,
+                   fill=(255, 255, 255), anchor="mm")
+            frac = min(1.0, self.money / nmoney) if nmoney else 1
+            d.rounded_rectangle([414, 846, 604, 858], 6, fill=(52, 56, 76))
+            if frac > 0:
+                d.rounded_rectangle([414, 846, 414 + 190 * frac, 858], 6,
+                                    fill=(120, 220, 160))
+            d.text((509, 870),
+                   f"Lv{self.level}/{nlv} • Rp{self.money // 1000}/"
+                   f"{nmoney // 1000}rb",
+                   font=F_MENU, fill=(255, 235, 200), anchor="mm")
+        else:
+            d.text((509, 840), "Milik sendiri!", font=F_MENU,
+                   fill=(255, 235, 200), anchor="mm")
     def banner_draw(self, img, d, t):
         if t >= self.banner_until or not self.banner:
             return
@@ -3945,6 +4717,8 @@ class Scene:
                           fill=(255, 220, 90, 235))
         self.effects(img, d, t)
         self.sign(img, d, t)
+        self.stock_property_hud(d, t)
+        self.offer_draw(d, t)
         self._rotate_banner(t)
         self.banner_draw(img, d, t)
         # petunjuk bawah bila banner tidak tampil: sprite statis di-cache
@@ -4007,6 +4781,7 @@ def _try_hot_reload(scene, t):
         # Infrastruktur hidup diteruskan: audio/ffmpeg, antrean event dari
         # thread chat+HTTP lama, agregat, dan worker TTS tunggal.
         mod.audio = audio; mod.events = events
+        mod._PREVIEW = _PREVIEW  # handler pratinjau lama tetap dapat frame baru
         mod._agg = _agg; mod._agg_lock = _agg_lock
         mod._TTS_QUEUE = _TTS_QUEUE; mod._TTS_PENDING = _TTS_PENDING
         mod._TTS_LOCK = _TTS_LOCK; mod._TTS_OVERFLOW = _TTS_OVERFLOW
@@ -4212,15 +4987,19 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=3500):
             "-pix_fmt", "yuv420p", "-profile:v", "main",
             "-b:v", f"{bitrate_kbps}k", "-minrate", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
-            "-bufsize", f"{max(175, bitrate_kbps // 2)}k", "-threads", "1",
-            "-g", str(FPS * 2), "-keyint_min", str(FPS * 2), "-sc_threshold", "0",
-            "-x264-params", f"nal-hrd=cbr:force-cfr=1:keyint={FPS * 2}:min-keyint={FPS * 2}",
+            "-bufsize", f"{max(125, bitrate_kbps // 4)}k", "-threads", "1",
+            "-g", str(FPS), "-keyint_min", str(FPS), "-sc_threshold", "0",
+            "-x264-params", f"nal-hrd=cbr:force-cfr=1:keyint={FPS}:min-keyint={FPS}",
+            # Delay serendah mungkin: paket langsung di-flush, muxer
+            # tidak menahan; buffer RTMP bawaan ffmpeg 3000ms
+            # diturunkan ke 100ms + TCP_NODELAY (tanpa Nagle).
+            "-flush_packets", "1", "-max_delay", "0",
             # Statistik lewat -progress pipe:1 (key=value, newline, flush
             # berkala). Statistik stderr lama (-stats) memakai \r tanpa
             # newline, jadi iterasi baris Python tidak pernah membacanya
             # sampai ffmpeg mati -> watchdog mengira stall dan me-restart
             # tiap 15 detik padahal frame maju speed 1,01x.
-            "-nostats", "-progress", "pipe:1", "-stats_period", "2",
+            "-nostats", "-progress", "pipe:1", "-stats_period", "1",
             _fps_mode_opt(), "cfr", "-r", str(FPS),
             # Keluaran audio standar YouTube: AAC 44,1 kHz stereo.
             # Sebelumnya mono 22050 Hz; sebagian pemutar/ingest membisukannya.
@@ -4231,7 +5010,8 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=3500):
     if live:
         dests = live_destinations()
         if len(dests) <= 1:
-            cmd += ["-f", "flv", dests[0][1]]
+            cmd += ["-rtmp_buffer", "100", "-tcp_nodelay", "1",
+                    "-f", "flv", dests[0][1]]
         else:
             # YouTube+TikTok: SATU encode, tee muxer menyalin paket
             # yang sama ke dua RTMP (CPU hampir sama dengan satu
@@ -4245,11 +5025,12 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=3500):
                          .replace("|", "\\|").replace("[", "\\[")
                          .replace("]", "\\]"))
             slaves = "|".join(
-                f"[f=flv:onfail={'abort' if name == 'YouTube' else 'ignore'}]"
+                f"[f=flv:rtmp_buffer=100:tcp_nodelay=1:flush_packets=1:"
+                f"onfail={'abort' if name == 'YouTube' else 'ignore'}]"
                 f"{_esc(url)}" for name, url in dests)
             cmd += ["-use_fifo", "1",
                     "-fifo_options",
-                    "queue_size=300:drop_pkts_on_overflow=1:"
+                    "queue_size=90:drop_pkts_on_overflow=1:"
                     "attempt_recovery=1:recovery_wait_time=2:"
                     "restart_with_keyframe=1",
                     "-f", "tee", slaves]
@@ -4501,14 +5282,16 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                     scene.handle(events.get_nowait(), t)
                 except queue.Empty:
                     break
-            if (live and time.monotonic() - last_agg_flush >= 2) or \
-                    (not live and t - last_agg_flush >= 2):
+            if (live and time.monotonic() - last_agg_flush >= 0.5) or \
+                    (not live and t - last_agg_flush >= 0.5):
                 last_agg_flush = time.monotonic() if live else 0 if live else t
                 for agg_kind, agg in drain_aggregates().items():
                     scene.handle_aggregate(agg_kind, agg, t)
             if live and frame % FPS == 0:
                 scene = _try_hot_reload(scene, t)
-            frame_bytes = scene.draw(t).tobytes()
+            _frame_img = scene.draw(t)
+            _set_preview_frame(_frame_img)
+            frame_bytes = _frame_img.tobytes()
             frame += 1
             if pacer:
                 pacer.update(frame_bytes)
