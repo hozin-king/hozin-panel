@@ -114,7 +114,7 @@ struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)>, 
 impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enabled: false, devices: Vec::new(),
     smtp_host: String::new(), smtp_port: 587, smtp_user: String::new(), smtp_pass: String::new(), smtp_from: String::new() } } }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, installed: bool }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -885,7 +885,7 @@ fn bakso_load(st: &Arc<State>) {
     let mut b = Bakso::default();
     for line in t.lines() {
         if let Some((k, v)) = line.split_once('=') {
-            match k { "key" => b.key = v.into(), "video_id" => b.video_id = v.into(),
+            match k { "key" => b.key = v.into(), "video_id" => b.video_id = v.into(), "handle" => b.handle = v.into(),
                       "installed" => b.installed = v == "1", _ => {} }
         }
     }
@@ -894,7 +894,7 @@ fn bakso_load(st: &Arc<State>) {
 }
 fn bakso_save(st: &Arc<State>) {
     let b = st.bakso.lock().unwrap().clone();
-    let txt = format!("key={}\nvideo_id={}\ninstalled={}\n", b.key, b.video_id, if b.installed {1} else {0});
+    let txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0});
     let _ = fs::write(bakso_conf_path(st), txt);
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(bakso_conf_path(st), fs::Permissions::from_mode(0o600)); }
@@ -929,6 +929,21 @@ fn bakso_write_main(st: &Arc<State>) -> Result<(), String> {
     if r.is_err() { let _ = fs::remove_file(&tmp); }
     r.map_err(|e| format!("gagal menulis ulang main.py Warung Bakso: {}", e))
 }
+fn bakso_parse_video_id(v: &str) -> String {
+    // Terima URL watch/youtu.be/live/shorts/embed atau ID polos.
+    let v = v.trim();
+    for mark in ["v=", "youtu.be/", "/live/", "/shorts/", "/embed/"] {
+        if let Some(pos) = v.find(mark) {
+            let id: String = v[pos + mark.len()..].chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
+            if id.len() >= 6 { return id; }
+        }
+    }
+    if v.len() >= 6 && v.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+        return v.to_string();
+    }
+    String::new()
+}
 fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     let b = st.bakso.lock().unwrap().clone();
     if b.key.is_empty() { return Err("Stream key YouTube belum diisi".into()); }
@@ -937,7 +952,9 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     // menulis ulang main.py dari salinan tertanam di binary panel ini,
     // supaya update panel benar-benar mengganti game lama tanpa Pasang ulang.
     bakso_write_main(st)?;
-    let envs = vec![("YT_STREAM_KEY".to_string(), b.key), ("YT_VIDEO_ID".to_string(), b.video_id)];
+    let handle = if b.handle.is_empty() { "hozinwate".to_string() } else { b.handle };
+    let envs = vec![("YT_STREAM_KEY".to_string(), b.key), ("YT_VIDEO_ID".to_string(), b.video_id),
+                    ("YT_HANDLE".to_string(), handle)];
     start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
                    &bakso_dir(st).to_string_lossy(), &envs)
 }
@@ -2762,15 +2779,22 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let id = f.get("id").cloned().unwrap_or_default();
             if id == "bakso" {
                 let key = f.get("stream_key").cloned().unwrap_or_default().trim().to_string();
-                let vid = f.get("video_id").cloned().unwrap_or_default().trim().to_string();
+                let vid_raw = f.get("video_id").cloned().unwrap_or_default().trim().to_string();
+                let vid = bakso_parse_video_id(&vid_raw);
+                let handle = f.get("handle").cloned().unwrap_or_default().trim()
+                    .trim_start_matches('@').to_string();
                 if key.contains(char::is_whitespace) { err(stream, 400, "Stream key tidak boleh mengandung spasi"); return; }
-                if !vid.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
-                    err(stream, 400, "Video ID hanya boleh huruf, angka, - dan _"); return;
+                if !vid_raw.is_empty() && vid.is_empty() {
+                    err(stream, 400, "URL/ID live tidak dikenali. Tempel URL youtube.com/watch, youtu.be, youtube.com/live, atau ID polos; kosongkan untuk deteksi otomatis handle."); return;
+                }
+                if !handle.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_') {
+                    err(stream, 400, "Handle channel hanya boleh huruf, angka, titik, - dan _"); return;
                 }
                 {
                     let mut b = st.bakso.lock().unwrap();
                     if !key.is_empty() { b.key = key; } // kosong = pakai tersimpan
                     b.video_id = vid;
+                    b.handle = handle;
                     if b.key.is_empty() { err(stream, 400, "Isi stream key YouTube dulu (YouTube Studio > Go Live)"); return; }
                 }
                 bakso_save(&st);
@@ -2867,8 +2891,8 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let b = st.bakso.lock().unwrap().clone();
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\"}}",
-                b.installed, !b.key.is_empty(), jesc(&b.video_id),
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\"}}",
+                b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage)));
         }
         ("POST", "/api/bakso/action") => {

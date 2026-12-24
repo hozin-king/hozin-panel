@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """Warung Bakso Live — live interaktif YouTube Shorts.
 
-Render internal 720x1280, diturunkan ke 540x960 20fps sebelum ffmpeg (ringan CPU).
+Render 720x1280 24fps, latar statis di-pre-render dan sprite/teks di-cache (ringan CPU).
 - Ada YT_STREAM_KEY  -> live RTMP ke YouTube.
 - Tanpa key          -> mode demo, menghasilkan pratinjau.mp4 (15 detik).
 Stream key hanya dari env, tidak pernah ditulis ke log.
 """
-import array, json, math, os, queue, random, struct, subprocess, sys, threading, time
+import array, json, math, os, queue, random, re, struct, subprocess, sys, threading, time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-W, H, FPS = 720, 1280, 20
-OUT_W, OUT_H = 540, 960  # keluaran ke ffmpeg/YouTube
+W, H, FPS = 720, 1280, 24
+OUT_W, OUT_H = 720, 1280  # keluaran ke ffmpeg/YouTube
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
-VIDEO_ID = os.environ.get("YT_VIDEO_ID", "").strip()
+def extract_video_id(value):
+    """Terima URL watch/youtu.be/live/shorts atau ID polos -> video ID."""
+    v = (value or "").strip()
+    m = re.search(r"(?:[?&]v=|youtu\.be/|/live/|/shorts/|/embed/)([A-Za-z0-9_-]{6,64})", v)
+    if m: return m.group(1)
+    return v if re.fullmatch(r"[A-Za-z0-9_-]{6,64}", v) else ""
+VIDEO_ID = extract_video_id(os.environ.get("YT_VIDEO_ID", ""))
+HANDLE = os.environ.get("YT_HANDLE", "hozinwate").strip().lstrip("@") or "hozinwate"
 AUDIO = os.environ.get("BACKSOUND", "backsound.mp3")
 DEMO_SECONDS = int(os.environ.get("DEMO_SECONDS", "15"))
 
@@ -166,21 +174,59 @@ def http_server():
     print("Port event 8765 tetap bentrok; tombol Tes/Coba tidak aktif, "
           "live tetap jalan. Stop proses lama lalu Start lagi.", flush=True)
 
+def parse_live_page(final_url, html):
+    """Ambil video ID live dari URL akhir redirect / canonical / og:url."""
+    vid = extract_video_id(final_url)
+    if vid: return vid
+    for pat in (r'rel="canonical" href="https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{6,64})"',
+                r'property="og:url" content="https://www\.youtube\.com/watch\?v=([A-Za-z0-9_-]{6,64})"',
+                r'"canonicalBaseUrl":"/watch\?v=([A-Za-z0-9_-]{6,64})"'):
+        m = re.search(pat, html or "")
+        if m: return m.group(1)
+    return ""
+
+def detect_live_id(handle):
+    url = f"https://www.youtube.com/@{handle}/live"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+                                               "Accept-Language": "id-ID,id;q=0.9"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        html = r.read(2_000_000).decode("utf-8", "ignore")
+        return parse_live_page(r.geturl(), html)
+
 def yt_chat():
-    if not VIDEO_ID:
-        return
     try:
         import pytchat
     except ImportError:
         print("pytchat belum terpasang, live chat nonaktif (pip install pytchat)", flush=True)
         return
-    chat = pytchat.create(video_id=VIDEO_ID)
-    while chat.is_alive():
-        for c in chat.get().sync_items():
-            if getattr(c, "type", "") == "superChat":
-                push("superchat", c.author.name, c.message)
-            else:
-                classify(c.author.name, c.message)
+    while True:
+        vid = VIDEO_ID
+        if not vid:
+            try:
+                vid = detect_live_id(HANDLE)
+            except Exception as e:
+                print(f"Deteksi live @{HANDLE} gagal ({e}); coba lagi 30 detik.", flush=True)
+            if not vid:
+                print(f"Belum ada live terdeteksi di @{HANDLE}; coba lagi 30 detik. "
+                      "Penonton akan disapa begitu live chat terbaca.", flush=True)
+                time.sleep(30); continue
+            print(f"Live terdeteksi otomatis dari @{HANDLE}: video {vid}", flush=True)
+        try:
+            chat = pytchat.create(video_id=vid)
+            print(f"Pembaca live chat jalan untuk video {vid}; nama baru akan disambut.", flush=True)
+            while chat.is_alive():
+                for c in chat.get().sync_items():
+                    if getattr(c, "type", "") == "superChat":
+                        push("superchat", c.author.name, c.message)
+                    else:
+                        classify(c.author.name, c.message)
+            print("Live chat berakhir; deteksi ulang live berikutnya.", flush=True)
+        except Exception as e:
+            print(f"Pembaca live chat terputus ({e}); coba lagi 15 detik.", flush=True)
+        if VIDEO_ID:
+            time.sleep(15)
+        else:
+            time.sleep(10)
 
 # ---------- render ----------
 try:
@@ -198,7 +244,7 @@ except ImportError:
     Image = None
 
 
-S = OUT_W / W  # 0.75 skala render internal
+S = OUT_W / W  # 1.0: render langsung ukuran keluaran
 _FONT_CACHE = {}
 def _scaled_font(f):
     if f not in _FONT_CACHE:
@@ -223,6 +269,20 @@ class ScaledDraw:
             r = fn(*args, **kw)
             return r / S if name == "textlength" else r
         return wrap
+
+def make_draw(img):
+    # S=1: ImageDraw langsung, tanpa overhead transformasi koordinat per panggilan.
+    return ImageDraw.Draw(img, "RGBA") if S == 1 else ScaledDraw(img)
+
+_TEXT_W = {}
+_BANNER_TXT = {}
+def text_w(d, txt, font):
+    key = (txt, id(font))
+    w = _TEXT_W.get(key)
+    if w is None:
+        if len(_TEXT_W) > 512: _TEXT_W.clear()
+        w = _TEXT_W[key] = d.textlength(txt, font=font)
+    return w
 
 SHIRTS = [(232, 90, 70), (66, 135, 245), (72, 199, 116), (245, 176, 65),
           (168, 102, 230), (245, 114, 182), (64, 201, 201), (250, 128, 64)]
@@ -277,6 +337,15 @@ def paste_center(img, spr, x, y, scale=1.0, alpha=1.0):
     img.alpha_composite(var, (int(x * S - var.width / 2), int(y * S - var.height / 2)))
 
 # kursi pelanggan: (x, y_lantai, skala, hadap)  hadap 1=kanan -1=kiri
+_rng = random.Random(23)
+TWINKLES = [(_rng.randint(0, W), _rng.randint(0, 300)) for _ in range(12)]
+STRING_LIGHTS = []
+for _y0, _sag in [(352, 40), (380, 30)]:
+    _pts = [(x, _y0 + _sag * math.sin(math.pi * x / W)) for x in range(0, W + 1, 24)]
+    _bulbs = [(x, _y0 + _sag * math.sin(math.pi * x / W)) for x in range(64, W - 80, 64)]
+    STRING_LIGHTS.append((_pts, _bulbs))
+SIGN_BULBS = [(x, 148) for x in range(104, W - 120, 64)] + [(x, 282) for x in range(104, W - 120, 64)]
+
 SEATS = [(110, 1028, 1.0, 1), (268, 1054, 1.07, -1), (426, 1028, 1.0, -1),
          (556, 1054, 1.07, -1), (190, 1136, 1.13, 1), (470, 1136, 1.13, 1)]
 
@@ -302,7 +371,7 @@ class Scene:
     def background(self):
         if self.bg: return self.bg
         img = Image.new("RGBA", (OUT_W, OUT_H))
-        d = ScaledDraw(img)
+        d = make_draw(img)
         # langit gradasi malam
         for y in range(0, 820, 4):
             d.rectangle([0, y, W, y + 4], fill=mix((13, 18, 48), (86, 58, 96), min(1, y / 620)))
@@ -363,16 +432,16 @@ class Scene:
                             f"Selamat datang {name}!" if first else f"{name}: {ev['text']}", t)
         elif kind == "like":
             self.likes += 1; self.steam_until = t + 5; self.hearts_until = t + 4
-            self.set_banner("like", f"{name} kasih LIKE! Kuah ngebul!", t)
+            self.set_banner("like", f"{name} LIKE! Kuah ngebul!", t)
         elif kind == "subscribe":
             self.subs += 1; self.lamp_until = t + 9
-            self.set_banner("subscribe", f"{name} SUBSCRIBE! Lampu menyala!", t)
+            self.set_banner("subscribe", f"{name} SUBSCRIBE! Lampu nyala!", t)
         elif kind == "share":
             self.share_until = t + 5
-            self.set_banner("share", f"{name} SHARE live ini! Terima kasih!", t)
+            self.set_banner("share", f"{name} SHARE! Terima kasih!", t)
         elif kind == "superchat":
             self.rain_until = t + 6; self.lamp_until = max(self.lamp_until, t + 6)
-            self.set_banner("superchat", f"SUPER CHAT dari {name}! Hujan bakso!", t)
+            self.set_banner("superchat", f"SUPER CHAT {name}! Hujan bakso!", t)
 
     def set_banner(self, kind, text, t):
         self.banner_kind, self.banner = kind, text
@@ -393,19 +462,18 @@ class Scene:
 
     def sign(self, img, d, t):
         # bohlam keliling papan berkedip bergantian
-        pts = [(x, 148) for x in range(104, W - 120, 64)] + [(x, 282) for x in range(104, W - 120, 64)]
-        for i, (x, y) in enumerate(pts):
+        for i, (x, y) in enumerate(SIGN_BULBS):
             on = (int(t * 2.4) + i) % 2 == 0
             d.ellipse([x - 7, y - 7, x + 7, y + 7],
                       fill=(255, 224, 140) if on else (170, 110, 70))
         # skor pil kiri/kanan
         self.pill(d, 48, 300, f"Terlayani {self.served}", (46, 160, 90))
         txt = f"Antre {len(self.customers)}"
-        tw = d.textlength(txt, font=F_SMALL)
+        tw = text_w(d, txt, F_SMALL)
         self.pill(d, 640 - 30 - tw, 300, txt, (210, 120, 40))
 
     def pill(self, d, x, y, txt, color):
-        tw = d.textlength(txt, font=F_SMALL)
+        tw = text_w(d, txt, F_SMALL)
         d.rounded_rectangle([x, y, x + tw + 30, y + 42], 21, fill=(16, 18, 34, 205),
                             outline=color, width=3)
         d.ellipse([x + 11, y + 14, x + 25, y + 28], fill=color)
@@ -470,7 +538,7 @@ class Scene:
             sway = 10 * math.sin(t * 1.7 + i * 1.3)
             d.line([(x, 492), (x + sway, 572)], fill=(40, 36, 40), width=3)
             if lamp_on:
-                paste_center(img, glow, x + sway, 596, 1.7, 1.0)
+                paste_center(img, glow, x + sway, 596, 1.0, .9)
             d.polygon([(x + sway - 30, 594), (x + sway + 30, 594), (x + sway + 14, 566),
                        (x + sway - 14, 566)], fill=(52, 110, 96))
             d.ellipse([x + sway - 13, 588, x + sway + 13, 614],
@@ -500,7 +568,7 @@ class Scene:
             ph = (t * 0.42 + i / 6) % 1
             x = px + 58 * math.sin(i * 2.4) + 26 * math.sin(ph * 8 + i)
             y = py - 46 - ph * 215
-            paste_center(img, puff, x, y, .75 + ph * 1.6, steam * (1 - ph))
+            paste_center(img, puff, x, y, .6 + ph * 1.0, steam * (1 - ph))
         # mangkok siap saji di meja gerobak
         for i, bx in enumerate((150, 222)):
             self.bowl(d, bx, 726, .8, steam=False)
@@ -653,7 +721,7 @@ class Scene:
                              top + 52 * s - ph * 46 * s, .32 + ph * .3, (1 - ph) * .7)
         # label nama
         label = c["name"][:12]
-        tw = d.textlength(label, font=F_TINY)
+        tw = text_w(d, label, F_TINY)
         ly = hy - 78 * s
         x = max(76, min(612, x))
         d.rounded_rectangle([x - tw / 2 - 12, ly - 17, x + tw / 2 + 12, ly + 17], 16,
@@ -669,7 +737,7 @@ class Scene:
                 hx = x + 26 * math.sin(ph * 9 + off * 20)
                 hy = 900 - ph * 620
                 a = int(235 * math.sin(math.pi * ph))
-                paste_center(img, pink, hx, hy, .8, .5 * math.sin(math.pi * ph))
+                paste_center(img, pink, hx, hy, .45, .5 * math.sin(math.pi * ph))
                 s = r * (0.7 + .3 * math.sin(t * 6 + off * 30))
                 d.ellipse([hx - s, hy - s * .8, hx - s * .05, hy + s * .25], fill=(245, 84, 128, a))
                 d.ellipse([hx + s * .05, hy - s * .8, hx + s, hy + s * .25], fill=(245, 84, 128, a))
@@ -713,27 +781,27 @@ class Scene:
                             outline=col, width=4)
         d.ellipse([64, y - 19, 102, y + 19], fill=col)
         d.text((83, y), "!", font=F_MED, fill=(255, 255, 255), anchor="mm")
-        txt = self.banner
-        while d.textlength(txt, font=F_SMALL) > 500 and len(txt) > 4:
-            txt = txt[:-2]
+        txt = _BANNER_TXT.get(self.banner)
+        if txt is None:
+            txt = self.banner
+            while text_w(d, txt, F_SMALL) > 500 and len(txt) > 4:
+                txt = txt[:-2]
+            if len(_BANNER_TXT) > 64: _BANNER_TXT.clear()
+            _BANNER_TXT[self.banner] = txt
         d.text((116, y), txt, font=F_SMALL, fill=(255, 244, 214), anchor="lm")
 
     def draw(self, t):
         img = self.background().copy()
-        d = ScaledDraw(img)
+        d = make_draw(img)
         # bintang berkelip
-        rng = random.Random(23)
-        for _ in range(12):
-            x, y = rng.randint(0, W), rng.randint(0, 300)
+        for x, y in TWINKLES:
             a = int(120 + 110 * math.sin(t * 3 + x))
             d.line([(x - 7, y), (x + 7, y)], fill=(255, 250, 220, a), width=2)
             d.line([(x, y - 7), (x, y + 7)], fill=(255, 250, 220, a), width=2)
         # lampu tali melengkung di atas warung
-        for (y0, sag) in [(352, 40), (380, 30)]:
-            pts = [(x, y0 + sag * math.sin(math.pi * x / W)) for x in range(0, W + 1, 24)]
+        for pts, bulbs in STRING_LIGHTS:
             d.line(pts, fill=(30, 30, 44), width=3)
-            for i, x in enumerate(range(64, W - 80, 64)):
-                y = y0 + sag * math.sin(math.pi * x / W)
+            for i, (x, y) in enumerate(bulbs):
                 col = SHIRTS[i % len(SHIRTS)]
                 d.line([(x, y), (x, y + 12)], fill=(30, 30, 44), width=3)
                 d.ellipse([x - 9, y + 10, x + 9, y + 30], fill=col)
@@ -774,9 +842,9 @@ def _fps_mode_opt():
 
 def ffmpeg_cmd(live, audio_fd):
     # Pacing realtime dilakukan penulis frame di Python (lihat main):
-    # frame terakhir dikirim tepat 20x/detik wallclock, diduplikasi bila
+    # frame terakhir dikirim tepat 24x/detik wallclock, diduplikasi bila
     # render lambat. Rawvideo "-r 20" memberi timestamp frame/20, yang
-    # hanya sama dengan waktu nyata bila pengiriman benar-benar 20fps;
+    # hanya sama dengan waktu nyata bila pengiriman benar-benar 24fps;
     # render yang tertinggal membuat video terkompres waktu (buffering
     # lalu ngebut). -use_wallclock_as_timestamps TIDAK dipakai: teruji
     # menghasilkan timestamp FLV raksasa (durasi 37.583 dtk) dan celah
@@ -788,7 +856,7 @@ def ffmpeg_cmd(live, audio_fd):
         cmd += ["-re", "-stream_loop", "-1", "-i", AUDIO] if live else ["-stream_loop", "-1", "-i", AUDIO]
     cmd += ["-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
     cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-            "-b:v", "1000k", "-maxrate", "1000k", "-bufsize", "1000k", "-threads", "1",
+            "-b:v", "1800k", "-maxrate", "1800k", "-bufsize", "1800k", "-threads", "2",
             "-g", str(FPS * 2), "-keyint_min", str(FPS * 2), "-sc_threshold", "0",
             "-x264-params", "nal-hrd=cbr:force-cfr=1",
             _fps_mode_opt(), "cfr", "-r", str(FPS),
@@ -907,7 +975,7 @@ def main():
             frame_bytes = scene.draw(t).tobytes()
             frame += 1
             if pacer:
-                # Live: pacer mengirim tepat 20fps wallclock (duplikasi
+                # Live: pacer mengirim tepat 24fps wallclock (duplikasi
                 # frame terakhir bila render lambat). Loop render bebas
                 # secepat CPU mampu; t adegan selalu waktu nyata.
                 pacer.update(frame_bytes)

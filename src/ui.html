@@ -293,7 +293,7 @@ function baksoStatus(bk){
   return '<span class="muted">○ Belum terpasang</span>';
 }
 async function installBakso(){
-  try{await apiJ('POST','/api/install',{id:'bakso',stream_key:$('baksokey').value,video_id:$('baksovid').value.trim()})}
+  try{await apiJ('POST','/api/install',{id:'bakso',stream_key:$('baksokey').value,video_id:$('baksovid').value.trim(),handle:$('baksohandle').value.trim()})}
   catch(e){alert(e.message);return}
   $('baksokey').value='';
   const btn=$('btn-bakso');if(btn)btn.disabled=true;
@@ -370,12 +370,13 @@ async function pasang(){
     <p class="muted">Live interaktif siap pakai: komentar penonton jadi pelanggan warung, kata LIKE bikin kuah ngebul,
     SUBSCRIBE menyalakan lampu, Super Chat hujan bakso. Ambil stream key di YouTube Studio &gt; Go Live &gt; Stream settings.
     Stream key tersimpan aman di panel dan tidak ditampilkan lagi; kosongkan untuk memakai yang tersimpan.
-    Video ID opsional untuk membaca live chat (isi setelah live dibuat).</p>
+    URL/ID live opsional untuk membaca live chat; kosongkan untuk deteksi otomatis dari handle channel, penonton baru langsung disapa.</p>
     <p id="bakso-st">${baksoStatus(bk)}</p>
     <div class="grid" style="margin-top:10px">
       <input id="baksokey" type="password" autocomplete="new-password"
         placeholder="${bk.has_key?'stream key YouTube (kosongkan bila tidak diganti)':'stream key YouTube'}">
-      <input id="baksovid" placeholder="video ID live (opsional, untuk live chat)" value="${esc(bk.video_id||'')}">
+      <input id="baksovid" placeholder="URL/ID live (opsional; kosong = deteksi otomatis)" value="${esc(bk.video_id||'')}">
+      <input id="baksohandle" placeholder="handle channel (opsional, default hozinwate)" value="${esc(bk.handle||'')}">
     </div>
     <div class="row">
       <button id="btn-bakso" ${bk.state==='running'?'disabled':''} onclick="installBakso()">${bk.installed?'Pasang ulang & Start':'Pasang & Start'}</button>
