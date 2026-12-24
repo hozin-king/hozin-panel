@@ -917,10 +917,26 @@ fn bakso_run(st: &Arc<State>, label: &str, cmd: &str) -> Result<(), String> {
         .status().map_err(|e| e.to_string())?;
     if status.success() { Ok(()) } else { Err(format!("{} gagal (cek Log Warung Bakso)", label)) }
 }
+fn bakso_write_main(st: &Arc<State>) -> Result<(), String> {
+    let dir = bakso_dir(st);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    // Tulis atomik lewat berkas sementara lalu rename: main.py lama tidak
+    // pernah terbaca setengah tertulis. Hanya main.py yang diganti;
+    // backsound.mp3, events.txt, dan berkas lain di folder tidak disentuh.
+    let tmp = dir.join(format!(".main.py.tmp-{}", std::process::id()));
+    let r = fs::write(&tmp, BAKSO_MAIN_PY)
+        .and_then(|_| fs::rename(&tmp, dir.join("main.py")));
+    if r.is_err() { let _ = fs::remove_file(&tmp); }
+    r.map_err(|e| format!("gagal menulis ulang main.py Warung Bakso: {}", e))
+}
 fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     let b = st.bakso.lock().unwrap().clone();
     if b.key.is_empty() { return Err("Stream key YouTube belum diisi".into()); }
-    if !bakso_dir(st).join("main.py").exists() { return Err("Warung Bakso belum terpasang, tekan Pasang & Start".into()); }
+    if !b.installed { return Err("Warung Bakso belum terpasang, tekan Pasang & Start".into()); }
+    // Setiap Start (manual, restart, auto-start panel, selesai Pasang)
+    // menulis ulang main.py dari salinan tertanam di binary panel ini,
+    // supaya update panel benar-benar mengganti game lama tanpa Pasang ulang.
+    bakso_write_main(st)?;
     let envs = vec![("YT_STREAM_KEY".to_string(), b.key), ("YT_VIDEO_ID".to_string(), b.video_id)];
     start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
                    &bakso_dir(st).to_string_lossy(), &envs)
@@ -942,8 +958,7 @@ fn bakso_install(st: Arc<State>) {
             "python3 -m pip install --break-system-packages Pillow pytchat || python3 -m pip install Pillow pytchat")?;
         bakso_log(&st, "[bakso 80%] Menulis aplikasi warung bakso...");
         let dir = bakso_dir(&st);
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        fs::write(dir.join("main.py"), BAKSO_MAIN_PY).map_err(|e| e.to_string())?;
+        bakso_write_main(&st)?;
         {
             let mut apps = st.apps.lock().unwrap();
             apps.retain(|a| a.name != BAKSO_APP);
@@ -3125,8 +3140,10 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 Some((cmd, cwd)) => {
                     let key = format!("app:{}", name);
                     let r = match action.as_str() {
+                        "start" if name == BAKSO_APP => bakso_start(st),
                         "start" => start_proc(st, &key, &cmd, &cwd),
                         "stop" => stop_proc(st, &key),
+                        "restart" if name == BAKSO_APP => { let _ = stop_proc(st, &key); bakso_start(st) }
                         "restart" => { let _ = stop_proc(st, &key); start_proc(st, &key, &cmd, &cwd) }
                         _ => Err("Aksi tidak dikenal".into()),
                     };
