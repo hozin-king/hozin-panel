@@ -568,7 +568,7 @@ const HOOK_BEGIN: &str = "# >>> hozin-panel autostart >>>";
 const HOOK_END: &str = "# <<< hozin-panel autostart <<<";
 fn hook_block(exe: &Path, home: &Path) -> String {
     let log = exe.parent().map(|d| d.join("panel.log")).unwrap_or_else(|| home.join("panel.log"));
-    format!("{begin}\n# Ditulis Hozin Panel: jalankan panel saat sandbox/server start (Altare: ./.sandbox/start.sh).\n# Port & kuota dibaca panel dari panel.conf. Blok ini diperbarui otomatis, jangan edit manual.\nif [ -x {exe} ] && ! pgrep -x hozin-panel >/dev/null 2>&1; then\n  PANEL_HOME={home} nohup {exe} >> {log} 2>&1 &\nfi\n{end}\n",
+    format!("{begin}\n# Ditulis Hozin Panel: watchdog menjaga panel tetap hidup (Altare: ./.sandbox/start.sh).\n# Port & kuota dibaca panel dari panel.conf. Blok ini diperbarui otomatis, jangan edit manual.\nif [ -x {exe} ]; then\n  ( while :; do\n      if ! pgrep -x hozin-panel >/dev/null 2>&1; then\n        PANEL_HOME={home} nohup {exe} >> {log} 2>&1 &\n      fi\n      sleep 5\n    done ) >/dev/null 2>&1 &\nfi\n{end}\n",
         begin = HOOK_BEGIN, end = HOOK_END,
         exe = shell_quote(&exe.to_string_lossy()),
         home = shell_quote(&home.to_string_lossy()),
