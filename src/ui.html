@@ -338,6 +338,12 @@ function fillStatus(s){
   set('st-srvup',fmtUp(s.server_uptime));
   set('st-srvup-note','Sejak pertama dibuat/dinyalakan, tersimpan persisten (termasuk waktu mati saat restart). Sesi sandbox sekarang: '+fmtUp(s.sandbox_uptime??s.server_uptime)+(s.sandbox_restart_count?' · restart terdeteksi '+s.sandbox_restart_count+'x':'')+'.');
   set('st-up',fmtUp(s.panel_uptime??s.uptime));
+  const ka=s.keepalive,ke=$('st-keepalive');
+  if(ke){ if(ka&&ka.results){const up=ka.results.filter(r=>r.status>=200&&r.status<400).length;
+      ke.innerHTML='<b>'+(ka.ok?'● Semua hidup':'● Ada yang mati')+'</b> '+up+'/'+ka.results.length+' target · ping Cloudflare tiap 1 menit<br>'
+        +ka.results.map(r=>esc(r.label)+': '+(r.status||'gagal')+' · '+r.ms+' ms').join('<br>')
+        +'<br><span class="muted">Terakhir dicek '+esc(new Date(ka.at).toLocaleTimeString('id-ID'))+' WIB</span>';
+    } else ke.textContent='Ping keepalive belum terbaca.'; }
   fillNet(s);
 }
 
@@ -374,6 +380,8 @@ async function beranda(){
       <p class="muted" id="st-srvup-note"></p></div>`
     +`<div class="card"><div class="muted">Uptime panel</div><h2 id="st-up"></h2>
       <p class="muted">Statistik diperbarui otomatis real-time (500 ms).</p></div>`
+    +`<div class="card"><div class="muted">Ping keepalive & uptime luar</div>
+      <p id="st-keepalive" style="margin:6px 0">Memuat…</p></div>`
     +`</div><div class="card"><div class="muted">Jaringan (real-time)</div>
       <div class="net-legend"><b class="net-rx" id="st-net-rx"></b><b class="net-tx" id="st-net-tx"></b></div>
       <canvas id="net-chart" height="120"></canvas>
