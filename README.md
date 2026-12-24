@@ -26,7 +26,7 @@ UI bahasa Indonesia.
   dst. — proses panel dari start.sh sering ber-PATH sempit) dan diperbarui
   real-time tanpa refresh; setelah pasang, binary diverifikasi benar-benar
   ketemu, kalau tidak statusnya gagal, bukan "belum terpasang" diam-diam.
-- **Warung Bakso Live (YouTube Shorts + TikTok)** — 720x1280 60fps, bitrate adaptif 500-4500k mulai 3500k (titik tengah stabil+tajam, turun cepat bila speed ffmpeg <0,9x supaya tidak buffering); dari menu Pasang Aplikasi: isi
+- **Warung Bakso Live (YouTube Shorts + TikTok)** — 720x1280 60fps, bitrate adaptif 500-2500k mulai 2500k (stabil anti-buffering, tidak pernah naik di atas 2500k, turun bila speed ffmpeg <0,9x); dari menu Pasang Aplikasi: isi
   stream key YouTube (tersimpan mode 600 di `bakso.conf`, tidak ditampilkan
   lagi, tidak masuk log/file manager/API agen) + video ID opsional untuk
   live chat, tekan **Pasang & Start**. Panel memasang Python/FFmpeg/
@@ -44,10 +44,11 @@ UI bahasa Indonesia.
   auto-start dimatikan (dipaksa aktif lagi). **Update panel tidak
   mematikan aplikasi yang jalan**: hanya binary panel yang diganti,
   panel baru mengambil alih pemantauan proses lama lewat catatan pid,
-  dan game Warung Bakso versi baru ditulis ke disk tanpa memutus live
-  (berlaku mulai restart alami berikutnya). Naik bitrate adaptif tidak
-  pernah me-restart ffmpeg; bitrate lebih tinggi hanya dicatat untuk sesi
-  berikutnya. Komentar penonton jadi pelanggan,
+  dan game Warung Bakso versi baru langsung diterapkan: hot-reload
+  tanpa memutus live, atau restart game sekali otomatis bila kode
+  sesi/ffmpeg/pembaca chat berubah. Cek update tiap 15 detik dan
+  versi baru langsung dipasang (auto-update aktif). Bitrate tidak
+  pernah naik di atas 2500k. Komentar penonton jadi pelanggan,
   LIKE = kuah ngebul, SUBSCRIBE = lampu nyala, Super Chat = hujan bakso.
   **TikTok juga:** isi server RTMP + stream key TikTok (dari TikTok LIVE
   Studio / Cast to PC, key bisa berganti tiap sesi) + username TikTok di
