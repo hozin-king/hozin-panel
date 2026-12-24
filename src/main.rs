@@ -2377,15 +2377,41 @@ fn bakso_install(st: Arc<State>) {
 /// binary lama.
 fn ensure_panel_watchdog(st: &Arc<State>) {
     let exe = match std::env::current_exe() { Ok(e) => e, Err(_) => return };
+    // Watchdog lama (versi sebelumnya) memegang flock dan tidak akan
+    // digantikan script baru. Bunuh watchdog beda versi supaya aturan
+    // kesehatan terbaru yang berlaku, bukan aturan lama selamanya.
+    if let Ok(txt) = fs::read_to_string(st.home.join("watchdog.pid")) {
+        let mut it = txt.split_whitespace();
+        if let (Some(pid), Some(ver)) = (it.next().and_then(|v| v.parse::<u32>().ok()), it.next()) {
+            if ver != VERSION {
+                let cmdline = fs::read(format!("/proc/{}/cmdline", pid)).unwrap_or_default();
+                if String::from_utf8_lossy(&cmdline).contains("watchdog-fast.lock") {
+                    kill_group(pid, "TERM");
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+        }
+    }
+    // Selain proses hidup, panel harus MENJAWAB HTTP. Proses yang hidup
+    // tapi macet/tidak listen membuat gateway membalas HTML 502 dan
+    // login terlihat rusak; watchdog lama hanya mengecek pgrep.
+    // Cek /api/version tiap ~5 detik, 3x gagal berturut-turut -> restart.
     let script = format!(
         "exec 9>{home}/watchdog-fast.lock; if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi; \
+         echo \"$$ {ver}\" > {home}/watchdog.pid; _fail=0; _tick=0; \
          while :; do \
            if [ -f {home}/update-in-progress ]; then _now=$(date +%s); _mt=$(stat -c %Y {home}/update-in-progress 2>/dev/null || echo 0); \
              if [ $((_now-_mt)) -lt 180 ]; then sleep 0.5; continue; fi; fi; \
-           if ! pgrep -x hozin-panel >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & sleep 1 ); fi; \
+           if ! pgrep -x hozin-panel >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & sleep 1 ); _fail=0; \
+           elif command -v curl >/dev/null 2>&1; then _tick=$((_tick+1)); \
+             if [ $((_tick % 10)) -eq 0 ]; then \
+               if curl -fsS -m 2 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then _fail=0; else _fail=$((_fail+1)); fi; \
+               if [ $_fail -ge 3 ]; then echo \"[watchdog] panel hidup tapi tidak menjawab HTTP, restart\" >> {home}/panel.log; pkill -x hozin-panel 2>/dev/null; sleep 1; pkill -9 -x hozin-panel 2>/dev/null; _fail=0; fi; \
+             fi; fi; \
            sleep 0.5; done",
         home = shell_quote(&st.home.to_string_lossy()),
-        exe = shell_quote(&exe.to_string_lossy()));
+        exe = shell_quote(&exe.to_string_lossy()),
+        ver = VERSION, port = st.port);
     let _ = Command::new("sh").arg("-c").arg(format!("nohup sh -c {} >/dev/null 2>&1 &", shell_quote(&script)))
         .stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
@@ -3346,9 +3372,15 @@ fn sessions_save(st: &Arc<State>) {
     map.retain(|_, (exp, _)| *exp > now());
     let txt: Vec<String> = map.iter().map(|(h, (exp, _))| format!("{} {}", h, exp)).collect();
     drop(map);
-    let _ = fs::write(sessions_conf_path(st), txt.join("\n"));
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(sessions_conf_path(st), fs::Permissions::from_mode(0o600)); }
+    // Tulis atomik (tmp + rename): panel mati di tengah tulis tidak boleh
+    // mengosongkan sessions.conf dan memaksa login ulang.
+    let path = sessions_conf_path(st);
+    let tmp = path.with_extension("conf.tmp");
+    if fs::write(&tmp, txt.join("\n")).is_ok() {
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)); }
+        let _ = fs::rename(&tmp, &path);
+    }
 }
 fn sessions_load(st: &Arc<State>) {
     let t = fs::read_to_string(sessions_conf_path(st)).unwrap_or_default();
@@ -3370,11 +3402,11 @@ fn make_session(st: &Arc<State>, req: &Req) -> (String, String) {
 }
 fn session_cookie_header(req: &Req, tok: &str) -> String {
     let secure = if forwarded_proto(req) == "https" { "; Secure" } else { "" };
-    format!("Set-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}\r\n", tok, SESSION_TTL, secure)
+    format!("Set-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}\r\n", tok, SESSION_TTL, secure)
 }
 fn session_cookies(req: &Req, tok: &str, dev: &str) -> String {
     let secure = if forwarded_proto(req) == "https" { "; Secure" } else { "" };
-    format!("{}Set-Cookie: panel_device={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7776000{}\r\n",
+    format!("{}Set-Cookie: panel_device={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=7776000{}\r\n",
         session_cookie_header(req, tok), dev, secure)
 }
 
@@ -4564,7 +4596,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let dev = register_device(st, req);
             elog(st, &format!("pengaturan OTP diubah: {}", if enabled {"aktif"} else {"mati"}));
             respond(stream, 200, "application/json", b"{\"ok\":true}",
-                &format!("Set-Cookie: panel_device={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7776000{}\r\n",
+                &format!("Set-Cookie: panel_device={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=7776000{}\r\n",
                     dev, if forwarded_proto(req) == "https" { "; Secure" } else { "" }));
         }
         ("POST", "/api/otp-test") => {
@@ -4581,7 +4613,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             sessions_save(st);
             let secure = if forwarded_proto(req) == "https" { "; Secure" } else { "" };
             respond(stream, 200, "application/json", b"{\"ok\":true}",
-                &format!("Set-Cookie: panel_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}\r\n", secure));
+                &format!("Set-Cookie: panel_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}\r\n", secure));
         }
         ("GET", "/api/status") => {
             let ss = stats_cached(st);

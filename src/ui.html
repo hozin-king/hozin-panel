@@ -103,22 +103,49 @@ async function copyLog(btn){const pre=btn.closest('.card').querySelector('pre');
 const copyBtn='<button class="alt" onclick="copyLog(this)">Salin log</button>';
 const fmt=n=>{if(!n)return'0 B';const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(1)+' '+u[i]};
 async function api(method,path,body,raw){
-  const o={method,headers:{},cache:'no-store'};
+  const o={method,headers:{},cache:'no-store',credentials:'same-origin'};
   if(body!==undefined){if(raw){o.body=body}else{o.headers['Content-Type']='application/x-www-form-urlencoded';o.body=new URLSearchParams(body)}}
   const r=await fetch(path,o);
-  if(r.status===401&&path!=='/api/login'){showLogin();throw new Error('belum login')}
+  // 401 HTML dari gateway (panel mati/restart) BUKAN berarti sesi habis:
+  // jangan lempar ke form login. Hanya 401 JSON dari panel yang berarti itu.
+  if(r.status===401&&path!=='/api/login'&&(r.headers.get('content-type')||'').includes('json')){showLogin();const e=new Error('belum login');e.auth=true;throw e}
   return r;
 }
-async function apiJ(m,p,b){const r=await api(m,p,b);const j=await r.json();if(!j.ok)throw new Error(j.error||'gagal');return j}
+// Balasan non-JSON (halaman HTML gateway Altare saat panel restart/mati,
+// mis. 502 "<!doctype html>...") tidak boleh meledak jadi
+// "Unexpected token '<' ... is not valid JSON" di layar pemilik.
+// Tandai sebagai gangguan sementara supaya pemanggil bisa mencoba lagi.
+async function parseJ(r){
+  const t=await r.text();
+  try{return JSON.parse(t)}catch(_){
+    const e=new Error('Panel belum merespons (HTTP '+r.status+'). Mungkin panel sedang restart/update.');
+    e.transient=true;e.status=r.status;throw e;
+  }
+}
+async function apiJ(m,p,b){const r=await api(m,p,b);const j=await parseJ(r);if(!j.ok){const e=new Error(j.error||'gagal');if(r.status===401)e.auth=true;throw e}return j}
+const tidur=ms=>new Promise(res=>setTimeout(res,ms));
 function showLogin(){$('login').style.display='block';$('app').style.display='none'}
 function loginSubmit(e){e.preventDefault();login();return false}
 let otpChallenge='';
 async function login(){
-  try{const r=await api('POST','/api/login',{password:$('pw').value});const j=await r.json();
-    if(j.otp_required){otpChallenge=j.challenge;$('otpbox').style.display='block';$('otpmsg').textContent=j.msg;$('lerr').textContent='';return}
-    if(!j.ok)throw new Error(j.error||'gagal');
-    $('login').style.display='none';$('app').style.display='block';tab(restoredTab());startPoll()}
-  catch(e){$('lerr').textContent=e.message}
+  // Panel bisa sedang restart/update sehingga gateway membalas HTML 502.
+  // Coba lagi otomatis sampai panel menjawab JSON, jangan tampilkan
+  // error mentah dan jangan paksa pemilik menekan Masuk berkali-kali.
+  for(let i=0;i<45;i++){
+    try{const r=await api('POST','/api/login',{password:$('pw').value});const j=await parseJ(r);
+      if(j.otp_required){otpChallenge=j.challenge;$('otpbox').style.display='block';$('otpmsg').textContent=j.msg;$('lerr').textContent='';return}
+      if(!j.ok)throw new Error(j.error||'gagal');
+      $('lerr').textContent='';
+      $('login').style.display='none';$('app').style.display='block';tab(restoredTab());startPoll();return}
+    catch(e){
+      if(e.transient||e.name==='TypeError'){
+        $('lerr').textContent='Panel belum merespons (mungkin sedang restart/update). Mencoba lagi otomatis… ('+(i+1)+')';
+        await tidur(2000);continue;
+      }
+      $('lerr').textContent=e.message;return;
+    }
+  }
+  $('lerr').textContent='Panel tidak merespons cukup lama. Cek status sandbox di console Altare, lalu tekan Masuk lagi.';
 }
 async function loginOtp(){
   try{await apiJ('POST','/api/login/otp',{challenge:otpChallenge,code:$('otpcode').value});
@@ -391,7 +418,7 @@ async function unzip_(p){try{const j=await apiJ('POST','/api/unzip',{path:p});al
 async function upload(inp){for(const f of inp.files){await api('POST','/api/upload?path='+encodeURIComponent(cwd)+'&name='+encodeURIComponent(f.name),f,true)}file()}
 async function edit(p){
   const r=await api('GET','/api/file?path='+encodeURIComponent(p));
-  if(!r.ok){const j=await r.json();alert(j.error);return}
+  if(!r.ok){try{const j=await parseJ(r);alert(j.error)}catch(e){alert(e.message)}return}
   const txt=await r.text();
   $('editor').innerHTML=`<div class="card"><b>${esc(p)}</b>
   <textarea id="ed" rows="22" style="font-family:monospace;margin:10px 0">${esc(txt)}</textarea>
@@ -1061,5 +1088,18 @@ if(fxFine&&!fxReduced){
   (function loop(){cx+=(tx-cx)*.18;cy+=(ty-cy)*.18;ring.style.left=cx+'px';ring.style.top=cy+'px';requestAnimationFrame(loop)})();
 }
 // ---- mulai ----
-(async()=>{const er=new URLSearchParams(location.search).get('err');if(er)$('lerr').textContent=er==='kunci'?'Terlalu banyak gagal login. Coba lagi dalam beberapa menit.':'Password salah';try{await apiJ('GET','/api/status');$('login').style.display='none';$('app').style.display='block';tab(restoredTab());startPoll()}catch(e){showLogin()}})();
+(async()=>{const er=new URLSearchParams(location.search).get('err');if(er)$('lerr').textContent=er==='kunci'?'Terlalu banyak gagal login. Coba lagi dalam beberapa menit.':'Password salah';
+  // Sesi tersimpan dicek berulang: gangguan sementara (gateway HTML 502
+  // saat panel restart) tidak boleh menampilkan form login seolah sesi
+  // hilang. Form hanya tampil bila panel sendiri menjawab 401 JSON.
+  for(let i=0;i<60;i++){
+    try{await apiJ('GET','/api/status');$('lerr').textContent='';$('login').style.display='none';$('app').style.display='block';tab(restoredTab());startPoll();return}
+    catch(e){
+      if(e.auth){showLogin();return}
+      if(!er)$('lerr').textContent='Menyambung ke panel… sesi login kamu dicek otomatis ('+(i+1)+')';
+      showLogin();await tidur(2000);
+    }
+  }
+  $('lerr').textContent='Panel tidak merespons cukup lama. Cek status sandbox di console Altare.';
+})();
 </script></body></html>
