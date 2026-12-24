@@ -42,6 +42,14 @@ membunuh live (panel tidak restart selama pratinjau segar), dan
 halaman web menampilkan gambar terakhir di atas video selama
 menyambung ulang. SESSION_VERSION tetap 7 supaya update dari
 v1.0.56 hot-reload tanpa restart game/live.
+v1.0.58: running LED nama channel (@handle panel) di bawah papan
+Ruko Sendiri dengan lampu kelap-kelip, dan transisi animasi saat
+update game hot-reload (crossfade frame lama -> scene baru + sapuan
+cahaya + pil "Warung diperbarui") supaya pergantian versi terlihat
+mulus, bukan lompat mendadak. HUD atas: tiga pil diukur lebar
+aslinya dan disusun dengan celah (font turun bila angka membesar),
+nama leaderboard dipotong menurut lebar teks terukur -- tidak ada
+lagi teks bertumpuk. SESSION_VERSION tetap 7.
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -4079,15 +4087,27 @@ class Scene:
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
             with _ssaa():
-                spr = Image.new("RGBA", (int(620 * S), int(218 * S)), (0, 0, 0, 0))
+                spr = Image.new("RGBA", (int(640 * S), int(218 * S)), (0, 0, 0, 0))
                 sd = make_draw(spr, ox=40, oy=292)
-                self.pill(sd, 48, 300, f"Terlayani {self.served}", (46, 160, 90))
-                txt = f"Antre {len(self.queue)}"
-                tw = text_w(sd, txt, F_SMALL)
-                self.pill(sd, 640 - 30 - tw, 300, txt, (210, 120, 40))
-                mid = f"Lv{self.level}  {fmt_uang(self.money)}"
-                mw = text_w(sd, mid, F_SMALL)
-                self.pill(sd, 360 - (mw + 30) / 2, 300, mid, (255, 210, 70))
+                # Tiga pil diukur lebar aslinya lalu disusun sebaris
+                # 44..676 dengan celah >=8px; angka membesar (Terlayani
+                # ratusan, uang jt/M, antre belasan) -> font turun
+                # satu tingkat, pil tidak pernah saling menimpa.
+                labels = [(f"Terlayani {self.served}", (46, 160, 90)),
+                          (f"Lv{self.level}  {fmt_uang(self.money)}",
+                           (255, 210, 70)),
+                          (f"Antre {len(self.queue)}", (210, 120, 40))]
+                font = F_SMALL
+                widths = [33 + text_w(sd, tx, font) + 14 for tx, _ in labels]
+                if sum(widths) + 16 > 632:
+                    font = F_MENU
+                    widths = [33 + text_w(sd, tx, font) + 14
+                              for tx, _ in labels]
+                xs = [44, 360 - widths[1] / 2, 676 - widths[2]]
+                xs[1] = max(xs[0] + widths[0] + 8,
+                            min(xs[1], xs[2] - widths[1] - 8))
+                for (tx, col), x in zip(labels, xs):
+                    self.pill(sd, x, 300, tx, col, font)
                 self.leaderboard_draw(sd, t)
             spr = _down(spr)
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
@@ -4101,7 +4121,7 @@ class Scene:
         top = self._lb_top
         if not top: return
         # Zona kiri bawah pill, kompak: tidak menimpa pill/spanduk.
-        d.rounded_rectangle([40, 350, 236, 350 + 30 + 24 * len(top)], 14,
+        d.rounded_rectangle([40, 350, 258, 350 + 30 + 24 * len(top)], 14,
                             fill=(14, 16, 34, 200), outline=(255, 210, 70), width=2)
         d.text((54, 365), "Pelanggan Setia", font=F_MENU, fill=(255, 220, 130), anchor="lm")
         medals = [(255, 210, 70), (210, 215, 225), (220, 150, 90)]
@@ -4109,14 +4129,26 @@ class Scene:
             y = 392 + i * 24
             d.ellipse([54, y - 9, 72, y + 9], fill=medals[i])
             d.text((63, y), str(i + 1), font=F_MENU, fill=(40, 30, 10), anchor="mm")
-            d.text((80, y), nm[:8], font=F_MENU, fill=(255, 255, 255), anchor="lm")
-            d.text((224, y), f"{pts}pt", font=F_MENU, fill=(255, 230, 170), anchor="rm")
-    def pill(self, d, x, y, txt, color):
-        tw = text_w(d, txt, F_SMALL)
-        d.rounded_rectangle([x, y, x + tw + 30, y + 42], 21, fill=(16, 18, 34, 205),
-                            outline=color, width=3)
+            pts_txt = f"{pts}pt" if pts < 10000 else f"{pts / 1000:.0f}rbpt"
+            # Nama dipotong menurut LEBAR teks terukur (bukan jumlah
+            # karakter): "Penonton" + "135pt" dulu bertabrakan.
+            avail = 246 - text_w(d, pts_txt, F_MENU) - 8 - 80
+            name = nm
+            if text_w(d, name, F_MENU) > avail:
+                while name and text_w(d, name + "\u2026", F_MENU) > avail:
+                    name = name[:-1]
+                name += "\u2026"
+            d.text((80, y), name, font=F_MENU, fill=(255, 255, 255), anchor="lm")
+            d.text((246, y), pts_txt, font=F_MENU, fill=(255, 230, 170), anchor="rm")
+    def pill(self, d, x, y, txt, color, font=None):
+        font = font or F_SMALL
+        tw = text_w(d, txt, font)
+        d.rounded_rectangle([x, y, x + 33 + tw + 14, y + 42], 21,
+                            fill=(16, 18, 34, 205), outline=color, width=3)
         d.ellipse([x + 11, y + 14, x + 25, y + 28], fill=color)
-        d.text((x + 33, y + 21), txt, font=F_SMALL, fill=(255, 255, 255), anchor="lm")
+        d.text((x + 33, y + 21), txt, font=font, fill=(255, 255, 255),
+               anchor="lm")
+        return 33 + tw + 14
 
     def _property_facade(self, d):
         """Fasad mengikuti progresi: gerobak (tanpa fasad) ->
@@ -4219,12 +4251,12 @@ class Scene:
         d.line([(196, 734), (262, 634)], fill=(255, 255, 255, 45), width=5)
         # papan menu kanan
         # Papan menu di kanan jauh: pembantu (x=462) tidak menutupinya.
-        d.rounded_rectangle([528, 600, 668, 742], 10, fill=(38, 44, 52),
+        d.rounded_rectangle([520, 600, 668, 742], 10, fill=(38, 44, 52),
                             outline=(150, 110, 70), width=5)
         d.text((598, 624), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
         for i, (nm, pr) in enumerate([("Urat", fmt_k(menu_price("Bakso Urat"))), ("MieAyam", fmt_k(menu_price("Mie Ayam"))), ("EsTeh", fmt_k(menu_price("Es Teh")))]):
-            d.text((540, 656 + i * 30), nm, font=F_MENU, fill=(235, 240, 245), anchor="lm")
-            d.text((656, 656 + i * 30), pr, font=F_MENU, fill=(255, 214, 120), anchor="rm")
+            d.text((532, 656 + i * 30), nm, font=F_MENU, fill=(235, 240, 245), anchor="lm")
+            d.text((660, 656 + i * 30), pr, font=F_MENU, fill=(255, 214, 120), anchor="rm")
     def stall(self, img, d, t, neutral=False):
         glow, _, puff = sprites()
         # neutral=True untuk frame layer yang di-cache: lampu mati + uap
@@ -5526,6 +5558,53 @@ class Scene:
         else:
             d.text((509, 814), "Milik sendiri!", font=F_MENU,
                    fill=(255, 235, 200), anchor="mm")
+
+    def led_draw(self, img, d, t):
+        """Running LED nama channel di bawah papan Ruko Sendiri
+        (x390-628, y858-888): teks @handle berjalan terus dengan
+        lampu kelap-kelip di tepinya. Sprite teks di-cache di RAM,
+        per frame hanya crop+paste (CPU kecil). Digambar sebelum
+        pelanggan, sama seperti papan stok/ruko."""
+        x0, y0, x1, y1 = 390, 858, 628, 888
+        d.rounded_rectangle([x0, y0, x1, y1], 9, fill=(10, 8, 18, 235),
+                            outline=(255, 120, 60), width=2)
+        txt = f"@{HANDLE} \u2605 WARUNG BAKSO \u2605 "
+        key = ("led", txt)
+        spr = _SPRITE_CACHE.get(key)
+        if spr is None:
+            # Render kecil lalu perbesar NEAREST: titik-titik LED.
+            tw = int(text_w(d, txt, F_MENU)) + 8
+            small = Image.new("RGBA", (max(2, tw // 2), 12), (0, 0, 0, 0))
+            sd = ImageDraw.Draw(small)
+            sd.text((2, 6), txt, font=F_TINY, fill=(255, 176, 65, 255),
+                    anchor="lm")
+            spr = small.resize((tw, 24), Image.NEAREST)
+            if S > 1.0:
+                spr = spr.resize((int(tw * S), int(24 * S)), Image.NEAREST)
+            _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
+        # Gulir kiri 55 px/detik, dua salinan supaya tidak ada celah:
+        # potong hanya irisan salinan dengan jendela LED.
+        period = spr.width / S
+        off = (t * 55) % period
+        for k in range(2):
+            cx = x0 + 6 - off + k * period
+            ix0, ix1 = max(cx, x0 + 6), min(cx + period, x1 - 6)
+            if ix1 <= ix0:
+                continue
+            seg = spr.crop((int((ix0 - cx) * S), 0,
+                            int((ix1 - cx) * S), spr.height))
+            if seg.width > 0:
+                img.paste(seg, (int(ix0 * S), int((y0 + 3) * S)), seg)
+        # Lampu kelap-kelip tepi atas/bawah, bergantian dua warna.
+        phase = int(t * 2.5) % 2
+        for i in range(12):
+            bx = x0 + 12 + i * 19
+            on = (i % 2 == phase)
+            col = (255, 220, 90) if on else (120, 70, 30)
+            d.ellipse([bx - 3, y0 + 1, bx + 3, y0 + 7], fill=col)
+            col2 = (255, 120, 160) if not on else (110, 50, 70)
+            d.ellipse([bx - 3, y1 - 7, bx + 3, y1 - 1], fill=col2)
+
     def banner_draw(self, img, d, t):
         if t >= self.banner_until or not self.banner:
             return
@@ -5571,6 +5650,7 @@ class Scene:
         # Papan stok/ruko di fasad gerobak: digambar sebelum
         # pelanggan & pembantu supaya tidak pernah menutupi mereka.
         self.stock_property_hud(img, d, t)
+        self.led_draw(img, d, t)
         self.dirty_dishes_draw(d, t)
         if not getattr(self, "helper_task", None):
             self.helper_draw(d, t)
@@ -5650,6 +5730,7 @@ def _safe_draw(scene, t):
             img = img.convert("RGB")
         if _frame_is_black(img):
             raise RuntimeError("frame render hitam")
+        img = _apply_update_transition(img, t)
         _LAST_GOOD_FRAME = img
         _LAST_GOOD_BYTES = img.tobytes()
         return img
@@ -5680,6 +5761,46 @@ def _safe_handle(scene, ev, t):
             print(f"anti-black: event chat gagal ({type(e).__name__}: {e}); "
                   "event dilewati, live tetap jalan.", flush=True)
 
+
+# ---------- transisi animasi saat update game ----------
+# Hot-reload mengganti scene di antara dua frame: tanpa transisi
+# penonton melihat gambar lompat mendadak. Frame bagus terakhir
+# (scene lama) di-crossfade ke scene baru selama 1,4 detik dengan
+# sapuan cahaya + pil "Warung diperbarui", state/pelanggan lanjut.
+_UPDATE_TRANSITION = None  # (frame_lama, t_mulai)
+def _apply_update_transition(img, t):
+    global _UPDATE_TRANSITION
+    if _UPDATE_TRANSITION is None:
+        return img
+    old, t0 = _UPDATE_TRANSITION
+    frac = (t - t0) / 1.4
+    if frac >= 1.0 or old is None or old.size != img.size:
+        _UPDATE_TRANSITION = None
+        return img
+    k = ease(frac)
+    out = Image.blend(old, img, k)
+    d = ImageDraw.Draw(out, "RGBA")
+    # Sapuan cahaya emas melintasi layar mengikuti progres.
+    sx = lerp(-160, OUT_W + 160, k)
+    for i in range(5):
+        a = int(45 * (1 - i / 5) * math.sin(math.pi * clamp01(frac)))
+        d.polygon([(sx - i * 26, 0), (sx + 60 - i * 26, 0),
+                   (sx - 140 - i * 26, OUT_H), (sx - 200 - i * 26, OUT_H)],
+                  fill=(255, 220, 120, a))
+    # Pil pemberitahuan meluncur turun lalu memudar di akhir.
+    slide = ease(min(1.0, frac / 0.25))
+    fade = 1.0 - ease(max(0.0, (frac - 0.75) / 0.25))
+    py = lerp(556, 600, slide)
+    alpha = int(235 * fade)
+    if alpha > 8:
+        d.rounded_rectangle([OUT_W // 2 - 190, py - 30,
+                             OUT_W // 2 + 190, py + 30], 30,
+                            fill=(14, 16, 34, alpha),
+                            outline=(255, 205, 90, alpha), width=3)
+        d.text((OUT_W // 2, py), "\u2605 Warung diperbarui \u2605",
+               font=F_MED, fill=(255, 238, 200, alpha), anchor="mm")
+    return out
+
 # ---------- hot-reload kode game (full auto sesudah update panel) ----------
 # Panel auto-update menulis main.py baru atomik. Game yang sedang live
 # mendeteksinya, memuat kode baru di proses yang sama, memindahkan state
@@ -5702,7 +5823,7 @@ def _write_code_ack(h):
         pass
 def _try_hot_reload(scene, t):
     """Return scene baru bila main.py berubah dan lulus render uji."""
-    global _CODE_HASH, _CODE_FAILED
+    global _CODE_HASH, _CODE_FAILED, _UPDATE_TRANSITION
     h = _code_hash()
     if not h or h == _CODE_HASH or h == _CODE_FAILED:
         return scene
@@ -5753,6 +5874,8 @@ def _try_hot_reload(scene, t):
         return scene
     _CODE_HASH = h; _CODE_FAILED = ""
     _write_code_ack(h)
+    if _LAST_GOOD_FRAME is not None:
+        _UPDATE_TRANSITION = (_LAST_GOOD_FRAME.copy(), t)
     print("hot-reload: game versi baru tampil di live tanpa restart, "
           "state dilanjutkan.", flush=True)
     return new

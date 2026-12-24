@@ -3512,11 +3512,81 @@ fn curl_get_etag(url: &str, etag: &str) -> Result<(Option<String>, String), Stri
     }
     if status != 200 {
         let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if status == 403 || status == 429 {
+            return Err("GitHub membatasi permintaan API sementara (batas 60/jam tanpa token); cek berikutnya ditunda otomatis dan update tetap terdeteksi lewat halaman rilis".into());
+        }
         return Err(format!("gagal menghubungi GitHub (HTTP {}): {}", status, msg));
     }
     Ok((Some(body), new_etag))
 }
+/// Tag rilis terbaru TANPA API GitHub: HEAD halaman
+/// github.com/<repo>/releases/latest menjawab redirect 302 ke
+/// /releases/tag/vX.Y.Z. Jalur ini tidak memakan kuota API
+/// (60/jam/IP tanpa token). Audit v1.0.58: cek API tiap 15 detik
+/// = 240/jam; anggapan "304 ETag tidak memakan kuota" hanya benar
+/// untuk permintaan BERTOKEN, tanpa token tetap dihitung ->
+/// GitHub menjawab HTTP 403 dan cek update terlihat gagal di panel
+/// Kas padahal rilisnya ada. Sekarang API hanya dipanggil SEKALI
+/// saat tag baru benar-benar terdeteksi (untuk catatan rilis).
+fn latest_tag_via_redirect(repo: &str) -> Result<String, String> {
+    if !which("curl") { return Err("curl belum terpasang (apt install curl)".into()); }
+    let url = format!("https://github.com/{}/releases/latest", repo);
+    let out = Command::new("curl").args(["-sS", "-I", "--max-time", "20",
+        "-H", &format!("User-Agent: hozin-panel/{}", VERSION), &url])
+        .output().map_err(|e| e.to_string())?;
+    let head = String::from_utf8_lossy(&out.stdout).into_owned();
+    for line in head.lines() {
+        if line.to_lowercase().starts_with("location:") {
+            if let Some(tag) = line.split("/releases/tag/").nth(1) {
+                let tag = tag.trim().trim_end_matches('/').to_string();
+                if !tag.is_empty() { return Ok(tag); }
+            }
+        }
+    }
+    Err("halaman rilis GitHub tidak memberi tag terbaru (mungkin belum ada rilis)".into())
+}
 fn check_update(st: &Arc<State>) -> Result<UpdateInfo, String> {
+    {
+        let cur = st.update.lock().unwrap().clone();
+        if cur.state == "running" { return Ok(cur); }
+    }
+    // Jalur uji/lokal: API URL eksplisit tetap memakai API seperti dulu.
+    if std::env::var("PANEL_UPDATE_API_URL").is_ok() {
+        return check_update_api(st);
+    }
+    let repo = std::env::var("PANEL_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
+    let tag = latest_tag_via_redirect(&repo)?;
+    let latest = tag.trim_start_matches('v').to_string();
+    let prev = st.update.lock().unwrap().clone();
+    if prev.latest == latest && !prev.url.is_empty() {
+        // Tag sama seperti cek sebelumnya: tidak ada panggilan API.
+        let mut info = prev.clone();
+        info.checked = now();
+        info.available = ver_newer(&latest, VERSION);
+        info.error = String::new();
+        *st.update.lock().unwrap() = info.clone();
+        return Ok(info);
+    }
+    if ver_newer(&latest, VERSION) {
+        // Versi baru: satu panggilan API untuk catatan + URL aset.
+        // Bila API sedang dibatasi (403), update TIDAK ikut gagal:
+        // URL aset pola tetap rilis ini, checksum tetap diverifikasi.
+        match check_update_api(st) {
+            Ok(info) if info.latest == latest => return Ok(info),
+            Ok(_) => {}
+            Err(e) => elog(st, &format!("catatan rilis v{} tidak terbaca ({}); update tetap lanjut dari halaman rilis", latest, e)),
+        }
+    }
+    let url = format!("https://github.com/{}/releases/download/{}/hozin-panel-linux-x86_64", repo, tag);
+    let info = UpdateInfo { checked: now(), available: ver_newer(&latest, VERSION),
+        latest: latest.clone(), notes: String::new(), checksum_url: format!("{}.sha256", url),
+        url, state: "idle".into(), error: String::new(), progress: 0,
+        stage: String::new(), etag: prev.etag.clone() };
+    *st.update.lock().unwrap() = info.clone();
+    if info.available { elog(st, &format!("update tersedia: v{} (sekarang v{})", info.latest, VERSION)); }
+    Ok(info)
+}
+fn check_update_api(st: &Arc<State>) -> Result<UpdateInfo, String> {
     {
         let cur = st.update.lock().unwrap().clone();
         if cur.state == "running" { return Ok(cur); }
@@ -3525,9 +3595,8 @@ fn check_update(st: &Arc<State>) -> Result<UpdateInfo, String> {
         let repo = std::env::var("PANEL_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
         format!("https://api.github.com/repos/{}/releases/latest", repo)
     });
-    // Cek tiap 15 detik: pakai ETag (If-None-Match). Respons 304 tidak
-    // memakan kuota API GitHub (60/jam tanpa token) dan berarti belum
-    // ada rilis baru; info terakhir tetap dipakai.
+    // API hanya dipanggil saat tag baru terdeteksi (atau jalur uji):
+    // ETag tetap dipakai supaya panggilan berulang murah.
     let prev = st.update.lock().unwrap().clone();
     let (body_opt, etag) = curl_get_etag(&api, &prev.etag)?;
     let body = match body_opt {
@@ -3718,38 +3787,41 @@ fi
 }
 /// Satu putaran cek + (bila auto-update aktif) langsung pasang versi baru.
 /// Dipakai scheduler dan saat saklar auto-update baru dinyalakan.
-fn maybe_auto_update(st: &Arc<State>) {
+fn maybe_auto_update(st: &Arc<State>) -> bool {
     match check_update(st) {
         Ok(info) => {
-            if !info.available { return; }
+            if !info.available { return true; }
             if !auto_update_enabled(&st.home) {
                 elog(st, &format!("update v{} tersedia, auto-update MATI: menunggu Update sekarang di menu Sistem", info.latest));
-                return;
+                return true;
             }
             if update_attempt_recent(st, &info.latest) {
                 elog(st, &format!("auto-update v{} dilewati: percobaan terakhir belum 10 menit (gagal/rollback sebelumnya); Update sekarang tetap bisa manual", info.latest));
-                return;
+                return true;
             }
             elog(st, &format!("auto-update: memasang v{} sekarang (panel + aplikasi restart otomatis)", info.latest));
             if let Err(e) = apply_update(st) {
                 elog(st, &format!("PERINGATAN auto-update v{} gagal: {}", info.latest, e));
             }
+            true
         }
-        Err(e) => elog(st, &format!("cek update gagal: {}", e)),
+        Err(e) => { elog(st, &format!("cek update gagal: {}; cek berikutnya ditunda (backoff)", e)); false }
     }
 }
-/// Cek update otomatis: langsung saat panel start, lalu tiap 15 detik
-/// (ETag/304 supaya tidak kena batas API GitHub), versi baru langsung
-/// dipasang real-time bila auto-update aktif.
+/// Cek update otomatis: langsung saat panel start, lalu tiap 60 detik
+/// lewat redirect halaman rilis (tanpa kuota API GitHub; cek API
+/// tiap 15 detik dulu membuat HTTP 403, lihat latest_tag_via_redirect).
+/// Gagal cek -> backoff 5 menit, tidak menghantam GitHub beruntun.
+/// Versi baru langsung dipasang real-time bila auto-update aktif.
 /// Auto-update default AKTIF (menu Sistem): versi baru langsung diunduh,
 /// diverifikasi SHA-256, dipasang, panel restart, aplikasi auto-start
 /// (termasuk Warung Bakso dengan game terbaru) jalan lagi sendiri.
 fn update_scheduler(st: Arc<State>) {
     let interval: u64 = std::env::var("PANEL_UPDATE_INTERVAL_SECS").ok()
-        .and_then(|v| v.parse().ok()).filter(|v| *v >= 1).unwrap_or(15);
+        .and_then(|v| v.parse().ok()).filter(|v| *v >= 30).unwrap_or(60);
     loop {
-        maybe_auto_update(&st);
-        std::thread::sleep(Duration::from_secs(interval));
+        let ok = maybe_auto_update(&st);
+        std::thread::sleep(Duration::from_secs(if ok { interval } else { interval.max(300) }));
     }
 }
 
