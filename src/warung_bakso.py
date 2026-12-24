@@ -6,7 +6,7 @@ Render vertikal 720x1280 di server (Pillow), frame dipipe ke ffmpeg.
 - Tanpa key          -> mode demo, menghasilkan pratinjau.mp4 (15 detik).
 Stream key hanya dari env, tidak pernah ditulis ke log.
 """
-import json, math, os, queue, random, subprocess, sys, threading, time
+import array, json, math, os, queue, random, struct, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 24
@@ -19,6 +19,86 @@ events = queue.Queue()
 
 def push(kind, name="", text=""):
     events.put({"kind": kind, "name": name[:24], "text": text[:80]})
+
+# ---------- audio: musik sintesis sendiri + efek (tanpa copyright) ----------
+SR = 44100
+def _note(freq, dur, vol, kind="tri"):
+    n = int(SR * dur); out = array.array("f", bytes(4 * n))
+    for i in range(n):
+        t = i / SR; ph = freq * t
+        v = (2 * abs(2 * (ph - math.floor(ph + .5))) - 1) if kind == "tri" else math.sin(2 * math.pi * ph)
+        env = min(1, i / (SR * .01)) * (1 - i / n) ** 1.4
+        out[i] = v * vol * env
+    return out
+
+def _music_loop():
+    # melodi pentatonik ceria + bass, progresi C-G-Am-F, 112 bpm, 8 bar
+    beat = 60 / 112; bar = beat * 4
+    chords = [(261.63, 329.63, 392.00), (196.00, 246.94, 293.66),
+              (220.00, 261.63, 329.63), (174.61, 220.00, 261.63)] * 2
+    mel = [523.25, 587.33, 659.25, 783.99, 659.25, 587.33, 523.25, 587.33,
+           493.88, 587.33, 783.99, 659.25, 587.33, 493.88, 440.00, 493.88,
+           523.25, 659.25, 880.00, 783.99, 659.25, 587.33, 659.25, 523.25,
+           587.33, 698.46, 880.00, 783.99, 659.25, 587.33, 523.25, 0]
+    total = int(SR * bar * 8); buf = array.array("f", bytes(4 * total))
+    def add(samples, at):
+        s = int(at * SR)
+        for i, v in enumerate(samples):
+            if s + i < total: buf[s + i] += v
+    for b, chord in enumerate(chords):
+        for beat_i in range(4):  # bass + akor petik
+            add(_note(chord[0] / 2, beat * .95, .30, "sine"), b * bar + beat_i * beat)
+            add(_note(chord[beat_i % 3], beat * .5, .10), b * bar + beat_i * beat + beat / 2)
+    step = bar * 8 / len(mel)
+    for i, f in enumerate(mel):
+        if f: add(_note(f, step * 1.15, .20), i * step)
+    return buf
+
+def _sfx(kind):
+    seqs = {"comment": [(880, .12), (1174.66, .18)],
+            "welcome": [(659.25, .12), (783.99, .12), (1046.5, .22)],
+            "like": [(1046.5, .10), (1318.5, .16)],
+            "subscribe": [(523.25, .12), (659.25, .12), (783.99, .12), (1046.5, .3)],
+            "share": [(587.33, .09), (880, .09), (1174.66, .09), (1567.98, .24)],
+            "superchat": [(783.99, .1), (1046.5, .1), (1318.5, .1), (1567.98, .35)]}
+    out = array.array("f")
+    for f, d in seqs.get(kind, seqs["comment"]):
+        out.extend(_note(f, d, .34, "sine"))
+    return out
+
+class AudioMixer:
+    """Menulis PCM s16le stereo ke pipe ffmpeg: musik loop + efek event."""
+    def __init__(self, music=True):
+        self.music = _music_loop() if music else None
+        self.pos = 0; self.voices = []; self.lock = threading.Lock()
+        self.rfd, self.wfd = os.pipe()
+    def trigger(self, kind):
+        with self.lock:
+            self.voices.append([_sfx(kind), 0])
+    def run(self):
+        chunk = 2048
+        try:
+            while True:
+                mix = array.array("f", bytes(4 * chunk))
+                if self.music:
+                    for i in range(chunk):
+                        mix[i] += self.music[(self.pos + i) % len(self.music)] * .8
+                    self.pos = (self.pos + chunk) % len(self.music)
+                with self.lock:
+                    alive = []
+                    for samples, at in self.voices:
+                        for i in range(chunk):
+                            if at + i < len(samples): mix[i] += samples[at + i]
+                        if at + chunk < len(samples): alive.append([samples, at + chunk])
+                    self.voices = alive
+                pcm = array.array("h", bytes(4 * chunk))
+                for i, v in enumerate(mix):
+                    s = int(max(-1, min(1, v)) * 26000)
+                    pcm[2 * i] = s; pcm[2 * i + 1] = s
+                os.write(self.wfd, pcm.tobytes())
+        except (BrokenPipeError, OSError):
+            pass
+audio = None
 
 # ---------- sumber event ----------
 def file_watcher():
@@ -41,6 +121,7 @@ def classify(name, msg):
     m = msg.lower()
     if "superchat" in m or "super chat" in m: push("superchat", name, msg)
     elif "subscribe" in m or "subs" in m:      push("subscribe", name, msg)
+    elif "share" in m or "bagikan" in m:       push("share", name, msg)
     elif "like" in m:                          push("like", name, msg)
     else:                                      push("comment", name, msg)
 
@@ -86,7 +167,7 @@ try:
             if os.path.exists(p):
                 return ImageFont.truetype(p, size)
         return ImageFont.load_default()
-    F_TITLE, F_SUB = font(54), font(25)
+    F_TITLE, F_SUB = font(50), font(24)
     F_MED, F_SMALL, F_TINY, F_MENU = font(32), font(25), font(21), font(18)
 except ImportError:
     Image = None
@@ -144,21 +225,24 @@ def paste_center(img, spr, x, y, scale=1.0, alpha=1.0):
     img.alpha_composite(var, (int(x - var.width / 2), int(y - var.height / 2)))
 
 # kursi pelanggan: (x, y_lantai, skala, hadap)  hadap 1=kanan -1=kiri
-SEATS = [(118, 1042, 1.0, 1), (292, 1068, 1.07, -1), (466, 1042, 1.0, -1),
-         (624, 1068, 1.07, -1), (200, 1152, 1.13, 1), (524, 1152, 1.13, 1)]
+SEATS = [(110, 1028, 1.0, 1), (268, 1054, 1.07, -1), (426, 1028, 1.0, -1),
+         (556, 1054, 1.07, -1), (190, 1136, 1.13, 1), (470, 1136, 1.13, 1)]
 
 class Scene:
     def __init__(self):
         self.customers = []
-        self.steam_until = self.lamp_until = self.rain_until = self.hearts_until = 0
+        self.steam_until = self.lamp_until = self.rain_until = self.hearts_until = self.share_until = 0
+        self.seen = set()
         self.banner = ""; self.banner_kind = ""; self.banner_at = -9; self.banner_until = 0
         self.served = 0; self.likes = 0; self.subs = 0
         self.rain = [(random.randint(0, W), random.uniform(0, H), random.randint(10, 21),
                       random.uniform(330, 560)) for _ in range(42)]
-        self.hearts = [(random.randint(40, W - 40), random.uniform(0, 1),
+        self.hearts = [(random.randint(70, 610), random.uniform(0, 1),
                         random.uniform(11, 20)) for _ in range(18)]
         self.confetti = [(random.randint(0, W), random.uniform(0, 1),
                           random.choice(SHIRTS), random.uniform(0, 6.28)) for _ in range(70)]
+        self.papers = [(random.randint(60, 620), random.uniform(0, 1),
+                        random.choice(SHIRTS), random.uniform(0, 6.28)) for _ in range(46)]
         self.bg = None
         self.seed = random.randint(0, 999)
 
@@ -175,9 +259,9 @@ class Scene:
             x, y, r = rng.randint(0, W), rng.randint(0, 330), rng.choice([1, 1, 2, 2, 3])
             d.ellipse([x - r, y - r, x + r, y + r], fill=(255, 250, 220, rng.randint(90, 230)))
         # bulan sabit + halo
-        paste_center(img, glow_sprite(80, (240, 235, 200), 60), 628, 92)
-        d.ellipse([592, 56, 664, 128], fill=(248, 240, 205))
-        d.ellipse([614, 48, 682, 120], fill=(20, 24, 58))
+        paste_center(img, glow_sprite(80, (240, 235, 200), 60), 596, 196)
+        d.ellipse([560, 160, 632, 232], fill=(248, 240, 205))
+        d.ellipse([582, 152, 650, 224], fill=(20, 24, 58))
         # gedung jauh
         rng = random.Random(11)
         x = -10
@@ -212,7 +296,9 @@ class Scene:
     def handle(self, ev, t):
         name = ev["name"] or "Penonton"
         kind = ev["kind"]
+        if audio: audio.trigger("welcome" if kind == "comment" and name not in self.seen else kind)
         if kind == "comment":
+            first = name not in self.seen; self.seen.add(name)
             taken = {c["seat"] for c in self.customers}
             free = [i for i in range(len(SEATS)) if i not in taken]
             if free:
@@ -221,13 +307,17 @@ class Scene:
                     "shirt": SHIRTS[(free[0] + self.seed) % len(SHIRTS)], "skin": random.choice(SKINS),
                     "hair": HAIRS[(free[0] + self.seed) % len(HAIRS)], "style": (free[0] + self.seed) % 4,
                     "bowl": "bakso" in ev["text"].lower(), "phase": random.uniform(0, 6.28)})
-            self.set_banner("comment", f"{name}: {ev['text']}", t)
+            self.set_banner("welcome" if first else "comment",
+                            f"Selamat datang {name}!" if first else f"{name}: {ev['text']}", t)
         elif kind == "like":
             self.likes += 1; self.steam_until = t + 5; self.hearts_until = t + 4
             self.set_banner("like", f"{name} kasih LIKE! Kuah ngebul!", t)
         elif kind == "subscribe":
             self.subs += 1; self.lamp_until = t + 9
             self.set_banner("subscribe", f"{name} SUBSCRIBE! Lampu menyala!", t)
+        elif kind == "share":
+            self.share_until = t + 5
+            self.set_banner("share", f"{name} SHARE live ini! Terima kasih!", t)
         elif kind == "superchat":
             self.rain_until = t + 6; self.lamp_until = max(self.lamp_until, t + 6)
             self.set_banner("superchat", f"SUPER CHAT dari {name}! Hujan bakso!", t)
@@ -239,28 +329,28 @@ class Scene:
     # ---------- komponen ----------
     def _sign_board(self, img, d):
         glow, _, _ = sprites()
-        paste_center(img, glow, W // 2, 128, 2.3, .55)
+        paste_center(img, glow, W // 2, 214, 2.3, .55)
         # papan nama
-        d.rounded_rectangle([86, 58, W - 86, 196], 26, fill=(94, 34, 28),
+        d.rounded_rectangle([76, 148, W - 96, 282], 26, fill=(94, 34, 28),
                             outline=(255, 196, 92), width=5)
-        d.rounded_rectangle([98, 70, W - 98, 184], 20, outline=(255, 150, 90, 160), width=2)
-        d.text((W // 2, 116), "WARUNG BAKSO", font=F_TITLE, fill=(255, 222, 130),
+        d.rounded_rectangle([88, 160, W - 108, 270], 20, outline=(255, 150, 90, 160), width=2)
+        d.text((W // 2 - 10, 204), "WARUNG BAKSO", font=F_TITLE, fill=(255, 222, 130),
                anchor="mm", stroke_width=3, stroke_fill=(90, 30, 8))
-        d.text((W // 2, 164), "Komentar = pelanggan datang!", font=F_SUB,
+        d.text((W // 2 - 10, 250), "Komentar = pelanggan datang!", font=F_SUB,
                fill=(255, 238, 214), anchor="mm")
 
     def sign(self, img, d, t):
         # bohlam keliling papan berkedip bergantian
-        pts = [(x, 58) for x in range(110, W - 100, 42)] + [(x, 196) for x in range(110, W - 100, 42)]
+        pts = [(x, 148) for x in range(104, W - 120, 42)] + [(x, 282) for x in range(104, W - 120, 42)]
         for i, (x, y) in enumerate(pts):
             on = (int(t * 2.4) + i) % 2 == 0
             d.ellipse([x - 7, y - 7, x + 7, y + 7],
                       fill=(255, 224, 140) if on else (170, 110, 70))
         # skor pil kiri/kanan
-        self.pill(d, 16, 216, f"Terlayani {self.served}", (46, 160, 90))
+        self.pill(d, 48, 300, f"Terlayani {self.served}", (46, 160, 90))
         txt = f"Antre {len(self.customers)}"
         tw = d.textlength(txt, font=F_SMALL)
-        self.pill(d, W - 52 - tw, 216, txt, (210, 120, 40))
+        self.pill(d, 640 - 30 - tw, 300, txt, (210, 120, 40))
 
     def pill(self, d, x, y, txt, color):
         tw = d.textlength(txt, font=F_SMALL)
@@ -272,71 +362,71 @@ class Scene:
     def _stall_static(self, d):
         # tiang + atap tenda bergaris scallop
         for x in (64, W - 64):
-            d.rectangle([x - 7, 392, x + 7, 818], fill=(96, 66, 44))
-            d.rectangle([x - 7, 392, x - 1, 818], fill=(130, 94, 62))
-        roof_y = 296
+            d.rectangle([x - 7, 486, x + 7, 900], fill=(96, 66, 44))
+            d.rectangle([x - 7, 486, x - 1, 900], fill=(130, 94, 62))
+        roof_y = 390
         for i in range(11):  # garis tenda miring mengikuti trapesium
             k0, k1 = i / 11, (i + 1) / 11
             col = (214, 64, 52) if i % 2 == 0 else (250, 240, 224)
             top0, top1 = lerp(118, W - 118, k0), lerp(118, W - 118, k1)
-            bot0, bot1 = lerp(24, W - 24, k0), lerp(24, W - 24, k1)
+            bot0, bot1 = lerp(44, W - 64, k0), lerp(44, W - 64, k1)
             d.polygon([(top0, roof_y), (top1, roof_y), (bot1, roof_y + 96), (bot0, roof_y + 96)], fill=col)
             cx = (bot0 + bot1) / 2  # scallop tepi bawah
             d.pieslice([cx - 31, roof_y + 72, cx + 31, roof_y + 128], 0, 180, fill=col)
         d.line([(118, roof_y), (W - 118, roof_y)], fill=(150, 44, 38), width=7)
-        d.line([(24, roof_y + 96), (W - 24, roof_y + 96)], fill=(150, 44, 38), width=4)
+        d.line([(44, roof_y + 96), (W - 64, roof_y + 96)], fill=(150, 44, 38), width=4)
         d.polygon([(W // 2 - 34, roof_y), (W // 2 + 34, roof_y), (W // 2, roof_y - 34)],
                   fill=(214, 64, 52))
         d.ellipse([W // 2 - 11, roof_y - 50, W // 2 + 11, roof_y - 28], fill=(255, 205, 90))
         # spanduk kain di bawah atap
-        d.rounded_rectangle([150, 404, W - 150, 452], 10, fill=(250, 244, 226),
+        d.rounded_rectangle([150, 498, W - 150, 546], 10, fill=(250, 244, 226),
                             outline=(190, 60, 48), width=3)
-        d.text((W // 2, 428), "BAKSO SAPI ASLI • 10 RIBU", font=F_SMALL,
+        d.text((W // 2, 522), "BAKSO SAPI ASLI • 10 RIBU", font=F_SMALL,
                fill=(178, 44, 36), anchor="mm")
         # badan gerobak kayu
-        d.rounded_rectangle([78, 640, W - 78, 828], 14, fill=(146, 96, 58))
+        d.rounded_rectangle([78, 734, W - 78, 922], 14, fill=(146, 96, 58))
         for x in range(104, W - 90, 52):
-            d.line([(x, 648), (x, 820)], fill=(122, 78, 46), width=4)
-        d.rectangle([78, 640, W - 78, 668], fill=(176, 122, 74))
-        d.rectangle([78, 792, W - 78, 828], fill=(110, 72, 42))
+            d.line([(x, 742), (x, 914)], fill=(122, 78, 46), width=4)
+        d.rectangle([78, 734, W - 78, 762], fill=(176, 122, 74))
+        d.rectangle([78, 886, W - 78, 922], fill=(110, 72, 42))
         # roda gerobak
         for x in (150, W - 150):
-            d.ellipse([x - 34, 800, x + 34, 868], fill=(52, 42, 40), outline=(150, 110, 70), width=6)
-            d.ellipse([x - 9, 825, x + 9, 843], fill=(190, 150, 100))
+            d.ellipse([x - 34, 894, x + 34, 962], fill=(52, 42, 40), outline=(150, 110, 70), width=6)
+            d.ellipse([x - 9, 919, x + 9, 937], fill=(190, 150, 100))
         # etalase kaca kiri: tumpukan bakso + mangkok
-        d.rounded_rectangle([96, 500, 300, 646], 10, fill=(196, 226, 238, 120),
+        d.rounded_rectangle([96, 594, 300, 740], 10, fill=(196, 226, 238, 120),
                             outline=(120, 90, 60), width=6)
         for r in range(3):
             for c in range(4):
-                bx, by = 132 + c * 46, 612 - r * 34 + (8 if c % 2 else 0)
+                bx, by = 132 + c * 46, 706 - r * 34 + (8 if c % 2 else 0)
                 d.ellipse([bx - 19, by - 19, bx + 19, by + 19], fill=(158, 112, 76))
                 d.ellipse([bx - 8, by - 13, bx + 4, by - 4], fill=(196, 152, 108))
-        d.line([(112, 640), (196, 512)], fill=(255, 255, 255, 70), width=7)
-        d.line([(196, 640), (262, 540)], fill=(255, 255, 255, 45), width=5)
+        d.line([(112, 734), (196, 606)], fill=(255, 255, 255, 70), width=7)
+        d.line([(196, 734), (262, 634)], fill=(255, 255, 255, 45), width=5)
         # papan menu kanan
-        d.rounded_rectangle([536, 492, 660, 646], 10, fill=(38, 44, 52),
+        d.rounded_rectangle([506, 586, 636, 740], 10, fill=(38, 44, 52),
                             outline=(150, 110, 70), width=5)
-        d.text((598, 518), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
+        d.text((571, 612), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
         for i, (nm, pr) in enumerate([("Bakso", "10k"), ("Mie", "8k"), ("EsTeh", "5k")]):
-            d.text((548, 552 + i * 32), nm, font=F_MENU, fill=(235, 240, 245), anchor="lm")
-            d.text((650, 552 + i * 32), pr, font=F_MENU, fill=(255, 214, 120), anchor="rm")
+            d.text((516, 646 + i * 32), nm, font=F_MENU, fill=(235, 240, 245), anchor="lm")
+            d.text((626, 646 + i * 32), pr, font=F_MENU, fill=(255, 214, 120), anchor="rm")
     def stall(self, img, d, t):
         glow, _, puff = sprites()
         lamp_on = t < self.lamp_until
         # lampu gantung
         for i, x in enumerate((128, 288, 448, 600)):
             sway = 10 * math.sin(t * 1.7 + i * 1.3)
-            d.line([(x, 398), (x + sway, 478)], fill=(40, 36, 40), width=3)
+            d.line([(x, 492), (x + sway, 572)], fill=(40, 36, 40), width=3)
             if lamp_on:
-                paste_center(img, glow, x + sway, 502, 1.7, 1.0)
-            d.polygon([(x + sway - 30, 500), (x + sway + 30, 500), (x + sway + 14, 472),
-                       (x + sway - 14, 472)], fill=(52, 110, 96))
-            d.ellipse([x + sway - 13, 494, x + sway + 13, 520],
+                paste_center(img, glow, x + sway, 596, 1.7, 1.0)
+            d.polygon([(x + sway - 30, 594), (x + sway + 30, 594), (x + sway + 14, 566),
+                       (x + sway - 14, 566)], fill=(52, 110, 96))
+            d.ellipse([x + sway - 13, 588, x + sway + 13, 614],
                       fill=(255, 226, 150) if lamp_on else (196, 188, 170))
         # penjual di belakang gerobak, mengaduk panci
         self.seller(d, t)
         # panci besar + kuah + bakso mengapung
-        px, py = 428, 612
+        px, py = 428, 706
         d.ellipse([px - 108, py + 52, px + 108, py + 84], fill=(0, 0, 0, 70))  # bayangan
         d.rounded_rectangle([px - 104, py - 8, px + 104, py + 66], 18, fill=(168, 176, 188))
         d.rounded_rectangle([px - 104, py - 8, px - 58, py + 66], 18, fill=(205, 212, 222))
@@ -361,11 +451,11 @@ class Scene:
             paste_center(img, puff, x, y, .75 + ph * 1.6, steam * (1 - ph))
         # mangkok siap saji di meja gerobak
         for i, bx in enumerate((150, 222)):
-            self.bowl(d, bx, 632, .8, steam=False)
+            self.bowl(d, bx, 726, .8, steam=False)
 
 
     def seller(self, d, t):
-        x, y = 340, 560
+        x, y = 340, 654
         bob = 3 * math.sin(t * 2.2)
         # badan + celemek
         d.rounded_rectangle([x - 42, y + 6 + bob, x + 42, y + 96], 16, fill=(64, 150, 170))
@@ -416,7 +506,7 @@ class Scene:
     def tables(self, d, t):
         for (sx, sy, s, _f) in SEATS:
             tx, ty = sx + 76 * s, sy - 66 * s
-            if tx > W - 46: tx = sx - 76 * s
+            if tx > 592: tx = sx - 76 * s
             d.ellipse([tx - 54 * s, ty + 52 * s, tx + 54 * s, ty + 70 * s], fill=(0, 0, 0, 70))
             d.rectangle([tx - 6 * s, ty + 4 * s, tx + 6 * s, ty + 58 * s], fill=(90, 64, 48))
             d.ellipse([tx - 58 * s, ty - 16 * s, tx + 58 * s, ty + 14 * s], fill=(172, 116, 72))
@@ -513,6 +603,7 @@ class Scene:
         label = c["name"][:12]
         tw = d.textlength(label, font=F_TINY)
         ly = hy - 78 * s
+        x = max(76, min(612, x))
         d.rounded_rectangle([x - tw / 2 - 12, ly - 17, x + tw / 2 + 12, ly + 17], 16,
                             fill=(14, 16, 32, 200), outline=c["shirt"], width=2)
         d.text((x, ly), label, font=F_TINY, fill=(255, 255, 255), anchor="mm")
@@ -539,6 +630,15 @@ class Scene:
                 cy = 210 + ph * 780
                 wob = abs(math.cos(t * 7 + rot)) * 9 + 2
                 d.rectangle([cx - wob, cy - 5, cx + wob, cy + 5], fill=col + (235,))
+        if t < self.share_until:  # kertas/roket beterbangan saat SHARE
+            for (x, off, col, rot) in self.papers:
+                ph = (t * .5 + off) % 1
+                cx = x + 60 * math.sin(ph * 7 + rot); cy = 980 - ph * 700
+                wob = abs(math.cos(t * 9 + rot)) * 16 + 4
+                d.polygon([(cx - wob, cy), (cx, cy - 22), (cx + wob, cy), (cx, cy + 14)],
+                          fill=col + (240,))
+                d.line([(cx, cy + 14), (cx - 8 * math.sin(rot), cy + 40)],
+                       fill=(255, 220, 150, 200), width=4)
         if t < self.rain_until:  # hujan bakso SUPER CHAT
             for (x, y0, r, spd) in self.rain:
                 y = (y0 + t * spd) % (H + 90) - 45
@@ -552,18 +652,19 @@ class Scene:
         if t >= self.banner_until or not self.banner:
             return
         slide = ease((t - self.banner_at) / .35)
-        y = lerp(H + 40, 1168, slide)
+        y = lerp(H + 40, 972, slide)
         colors = {"comment": (66, 135, 245), "like": (245, 84, 128),
-                  "subscribe": (245, 176, 65), "superchat": (168, 102, 230)}
+                  "subscribe": (245, 176, 65), "superchat": (168, 102, 230),
+                  "share": (64, 201, 201), "welcome": (72, 199, 116)}
         col = colors.get(self.banner_kind, (66, 135, 245))
-        d.rounded_rectangle([26, y - 34, W - 26, y + 34], 22, fill=(14, 16, 34, 228),
+        d.rounded_rectangle([48, y - 34, 640, y + 34], 22, fill=(14, 16, 34, 228),
                             outline=col, width=4)
-        d.ellipse([44, y - 19, 82, y + 19], fill=col)
-        d.text((63, y), "!", font=F_MED, fill=(255, 255, 255), anchor="mm")
+        d.ellipse([64, y - 19, 102, y + 19], fill=col)
+        d.text((83, y), "!", font=F_MED, fill=(255, 255, 255), anchor="mm")
         txt = self.banner
-        while d.textlength(txt, font=F_SMALL) > W - 150 and len(txt) > 4:
+        while d.textlength(txt, font=F_SMALL) > 500 and len(txt) > 4:
             txt = txt[:-2]
-        d.text((96, y), txt, font=F_SMALL, fill=(255, 244, 214), anchor="lm")
+        d.text((116, y), txt, font=F_SMALL, fill=(255, 244, 214), anchor="lm")
 
     def draw(self, t):
         img = self.background().copy()
@@ -576,10 +677,10 @@ class Scene:
             d.line([(x - 7, y), (x + 7, y)], fill=(255, 250, 220, a), width=2)
             d.line([(x, y - 7), (x, y + 7)], fill=(255, 250, 220, a), width=2)
         # lampu tali melengkung di atas warung
-        for (y0, sag) in [(262, 46), (292, 34)]:
+        for (y0, sag) in [(352, 40), (380, 30)]:
             pts = [(x, y0 + sag * math.sin(math.pi * x / W)) for x in range(0, W + 1, 24)]
             d.line(pts, fill=(30, 30, 44), width=3)
-            for i, x in enumerate(range(36, W, 64)):
+            for i, x in enumerate(range(64, W - 80, 64)):
                 y = y0 + sag * math.sin(math.pi * x / W)
                 col = SHIRTS[i % len(SHIRTS)]
                 d.line([(x, y), (x, y + 12)], fill=(30, 30, 44), width=3)
@@ -599,24 +700,30 @@ class Scene:
         self.banner_draw(d, t)
         # petunjuk bawah bila banner tidak tampil
         if t >= self.banner_until:
-            d.rounded_rectangle([96, 1148, W - 96, 1204], 24, fill=(14, 16, 34, 190))
-            d.text((W // 2, 1176), "Ketik BAKSO • LIKE • SUBSCRIBE", font=F_SMALL,
+            d.rounded_rectangle([90, 946, 630, 1002], 24, fill=(14, 16, 34, 190))
+            d.text((360, 974), "Ketik BAKSO • LIKE • SHARE", font=F_SMALL,
                    fill=(255, 238, 200), anchor="mm")
         return img.convert("RGB")
 
 # ---------- ffmpeg ----------
-def ffmpeg_cmd(live):
+def ffmpeg_cmd(live, audio_fd):
     cmd = ["ffmpeg", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-"]
-    if os.path.exists(AUDIO):
+    has_mp3 = os.path.exists(AUDIO)
+    if has_mp3:  # backsound.mp3 tetap dipakai, efek dicampur di atasnya
         cmd += ["-stream_loop", "-1", "-i", AUDIO]
-    else:
-        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+    cmd += ["-f", "s16le", "-ar", str(SR), "-ac", "2", "-i", f"/dev/fd/{audio_fd}"]
     cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
             "-b:v", "1500k", "-maxrate", "1500k", "-bufsize", "1500k",
             "-g", str(FPS * 2), "-keyint_min", str(FPS * 2), "-sc_threshold", "0",
-            "-x264-params", "nal-hrd=cbr:force-cfr=1", "-c:a", "aac", "-b:a", "64k", "-ar", "44100",
+            "-x264-params", "nal-hrd=cbr:force-cfr=1", "-c:a", "aac", "-b:a", "96k", "-ar", "44100",
             "-shortest"]
+    if has_mp3:
+        cmd += ["-filter_complex",
+                "[1:a]volume=0.55[bg];[2:a]volume=1.0[fx];[bg][fx]amix=inputs=2:duration=first:dropout_transition=0[a]",
+                "-map", "0:v", "-map", "[a]"]
+    else:
+        cmd += ["-map", "0:v", "-map", "1:a"]
     if live:
         cmd += ["-f", "flv", f"rtmp://a.rtmp.youtube.com/live2/{KEY}"]
     else:
@@ -626,7 +733,8 @@ def ffmpeg_cmd(live):
 DEMO_SCRIPT = [(0.6, "comment", "Budi", "bakso satu bang!"), (2.2, "comment", "Sari", "aku juga bakso"),
                (4.0, "like", "Andi", "like"), (5.6, "comment", "Rina", "bakso pedas ya"),
                (7.4, "comment", "Joko", "bakso urat dong"), (9.0, "subscribe", "Dodi", "subscribe"),
-               (10.8, "superchat", "Maya", "superchat"), (12.4, "comment", "Eko", "bakso!")]
+               (10.8, "superchat", "Maya", "superchat"), (12.4, "share", "Eko", "share"),
+               (13.6, "comment", "Eko", "bakso!")]
 
 def main():
     if Image is None:
@@ -637,8 +745,12 @@ def main():
     if live:
         for fn in (file_watcher, http_server, yt_chat):
             threading.Thread(target=fn, daemon=True).start()
-    proc = subprocess.Popen(ffmpeg_cmd(live), stdin=subprocess.PIPE,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0)
+    global audio
+    audio = AudioMixer(music=not os.path.exists(AUDIO))
+    threading.Thread(target=audio.run, daemon=True).start()
+    proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd), stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0,
+                            pass_fds=(audio.rfd,))
     scene, start, frame, fired = Scene(), time.time(), 0, set()
     try:
         while True:

@@ -297,6 +297,12 @@ async function installBakso(){
   installLog('bakso');
 }
 async function baksoAct(a){try{await apiJ('POST','/api/bakso/action',{action:a})}catch(e){alert(e.message)}pollPasang()}
+async function baksoTest(btn){
+  if(btn)btn.disabled=true;
+  try{const j=await apiJ('POST','/api/bakso/test',{});alert(j.msg||'Event contoh terkirim. Lihat live-nya.')}
+  catch(e){alert(e.message)}
+  if(btn)btn.disabled=false;
+}
 async function baksoLog(){
   const j=await apiJ('GET','/api/apps/log?name=warung-bakso').catch(e=>({log:'error: '+e.message}));
   const box=$('ilog');if(box)box.innerHTML='<div class="card"><b>Log Warung Bakso Live</b><pre>'+esc(j.log||'(kosong)')+'</pre></div>';
@@ -372,6 +378,7 @@ async function pasang(){
       <button id="btn-bakso" ${bk.state==='running'?'disabled':''} onclick="installBakso()">${bk.installed?'Pasang ulang & Start':'Pasang & Start'}</button>
       <button class="alt" onclick="baksoAct('start')">Start</button>
       <button class="alt" onclick="baksoAct('stop')">Stop</button>
+      <button class="alt" onclick="baksoTest(this)">Tes/Coba</button>
       <button class="alt" onclick="baksoLog()">Log</button>
       <button class="alt" onclick="installLog('bakso')">Log pasang</button>
     </div></div>`;

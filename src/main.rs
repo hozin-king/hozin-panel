@@ -2867,6 +2867,36 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             };
             match r { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e) }
         }
+        ("POST", "/api/bakso/test") => {
+            // Kirim event contoh ke aplikasi warung bakso yang sedang jalan
+            if !proc_running(st, &format!("app:{}", BAKSO_APP)) {
+                err(stream, 400, "Warung Bakso belum jalan. Tekan Start dulu, baru Tes/Coba.");
+                return;
+            }
+            let contoh = [("Penonton Tes", "bakso satu bang!"), ("Penonton Tes", "like"),
+                          ("Penonton Tes", "subscribe"), ("Penonton Tes", "share")];
+            let mut gagal = String::new();
+            for (nama, teks) in contoh {
+                let body = format!("{{\"name\":\"{}\",\"text\":\"{}\"}}", nama, teks);
+                let req = format!("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                  body.len(), body);
+                let addr = "127.0.0.1:8765".parse().unwrap();
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(3)) {
+                    Ok(mut c) => {
+                        let _ = c.set_read_timeout(Some(Duration::from_secs(3)));
+                        if c.write_all(req.as_bytes()).is_err() { gagal = "gagal mengirim event tes".into(); break; }
+                        let mut resp = String::new();
+                        let _ = c.read_to_string(&mut resp);
+                        if !resp.contains("\"ok\":true") { gagal = "aplikasi tidak menjawab event tes".into(); break; }
+                    }
+                    Err(_) => { gagal = "aplikasi belum siap menerima event (port 8765 tidak menjawab), tunggu sebentar lalu coba lagi".into(); break; }
+                }
+                std::thread::sleep(Duration::from_millis(700));
+            }
+            if gagal.is_empty() {
+                json(stream, 200, "{\"ok\":true,\"msg\":\"Event contoh terkirim: pelanggan datang, like, subscribe, share. Lihat live-nya.\"}".into());
+            } else { err(stream, 400, &gagal); }
+        }
         ("GET", "/api/wordpress") => {
             let w = st.wp.lock().unwrap().clone();
             let state = st.install_state.lock().unwrap().get("wordpress").cloned().unwrap_or_default();
