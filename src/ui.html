@@ -173,7 +173,7 @@ function startPoll(){if(!pollTimer){poll();pollTimer=setInterval(poll,2000)}}
 function fillBanners(w,u){
   const box=$('banners');if(!box)return;
   const updHtml=u&&u.available?`<div class="card" style="border-color:#2f6fed"><b>⬆ Update panel v${esc(u.latest)} tersedia</b>
-    <p class="muted">Versi sekarang v${esc(u.version)}. Update berisi perbaikan bug/keamanan.</p>
+    <p class="muted">Versi sekarang v${esc(u.version)}.${u.auto_update?' Auto-update aktif: versi baru dipasang sendiri, panel + aplikasi restart otomatis.':' Auto-update mati.'}</p>
     <button onclick="tab('sistem')">Lihat &amp; update</button></div>`:'';
   const warnHtml=w.items.length?`<div class="card" style="border-color:#b3352c"><b>⚠ Peringatan</b>${w.items.map(x=>`<p class="bad">${esc(x)}</p>`).join('')}</div>`:'';
   const html=updHtml+warnHtml;
@@ -591,7 +591,8 @@ async function sistem(){
     ${u.available?'<button onclick="updateNow()">Update sekarang</button>':''}
     <span id="umsg"></span>
   </div>
-  <p class="muted">Panel mengecek update otomatis saat start dan tiap 10 menit; bila ada versi baru, badge ● baru muncul di tombol menu Sistem dan banner di Beranda. Update tidak dipasang sendiri — tetap menunggu kamu menekan Update sekarang.</p>
+  <label style="display:block;margin:10px 0"><input type="checkbox" style="width:auto" ${u.auto_update?'checked':''} onchange="saveAutoUpdate(this.checked)"> <b>Auto-update panel</b> (default aktif)</label>
+  <p class="muted">Panel mengecek update saat start dan tiap 10 menit. Bila auto-update aktif dan ada versi baru, panel langsung mengunduh, memverifikasi SHA-256, memasang, dan restart sendiri — aplikasi auto-start termasuk Warung Bakso (game ditulis ulang versi terbaru) jalan lagi otomatis, tanpa langkah manual. Bila dimatikan, update hanya ditandai badge ● baru dan menunggu kamu menekan Update sekarang.</p>
   <p class="muted">Update mengunduh binary baru dari GitHub Releases, memverifikasi checksum SHA-256,
   membackup binary lama, lalu restart panel sendiri. Kalau binary baru gagal jalan, panel otomatis
   rollback ke versi lama. Password, situs, dan pengaturan tidak berubah.</p>
@@ -629,9 +630,10 @@ async function sistem(){
 }
 async function saveOtp(){try{await apiJ('POST','/api/otp-settings',{email:$('otpemail').value,enabled:$('otpenabled').checked?'1':'0',smtp_host:$('smtphost').value,smtp_port:$('smtpport').value,smtp_user:$('smtpuser').value,smtp_pass:$('smtppass').value,smtp_from:$('smtpfrom').value});$('smtppass').value='';$('otpmsg2').textContent='Tersimpan ✓'}catch(e){$('otpmsg2').textContent=e.message;throw e}}
 async function testOtp(){await saveOtp();$('otpmsg2').textContent='Mengirim…';try{const j=await apiJ('POST','/api/otp-test');$('otpmsg2').textContent=j.msg}catch(e){$('otpmsg2').textContent=e.message}}
+async function saveAutoUpdate(on){try{await apiJ('POST','/api/update/auto',{enabled:on?'1':'0'});$('umsg').textContent=on?'Auto-update aktif ✓':'Auto-update mati';if(on)setTimeout(sistem,1500)}catch(e){$('umsg').textContent=e.message}}
 async function cekUpdate(){$('umsg').textContent='Mengecek GitHub…';try{await apiJ('POST','/api/update/check');sistem()}catch(e){$('umsg').textContent=e.message}}
 async function updateNow(){
-  if(!confirm('Update panel sekarang? Panel restart sebentar, situs/app yang jalan dari panel ikut berhenti dan perlu distart lagi.'))return;
+  if(!confirm('Update panel sekarang? Panel restart sebentar, aplikasi yang jalan dihentikan lalu dijalankan lagi otomatis dengan versi baru.'))return;
   $('umsg').textContent='Mengunduh & memverifikasi…';
   try{await apiJ('POST','/api/update/apply');
     const bar=document.createElement('div');

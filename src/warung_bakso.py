@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Warung Bakso Live — live interaktif YouTube Shorts.
 
-Mode anti-buffering agresif: render logis 720x1280 diskalakan tajam ke 480x854 20fps,
-800k CBR keyframe 1 detik, tune zerolatency, watchdog restart ffmpeg bila mati/stall.
+Mode anti-buffering ketat: render logis 720x1280 diskalakan tajam ke 480x854 15fps,
+bitrate adaptif 350-1000k (mulai 800k, turun otomatis bila speed ffmpeg <0,9x,
+naik perlahan bila stabil), keyframe 1 detik, tune zerolatency, kunci file satu
+instance, proses yatim dibersihkan sebelum start, watchdog restart ffmpeg dengan
+backoff (tidak beruntun) bila mati/stall.
 - Ada YT_STREAM_KEY  -> live RTMP ke YouTube.
 - Tanpa key          -> mode demo, menghasilkan pratinjau.mp4 (15 detik).
 Stream key hanya dari env, tidak pernah ditulis ke log.
 """
-import array, io, json, math, os, queue, random, re, shutil, struct, subprocess, sys, threading, time, wave
+import array, fcntl, io, json, math, os, queue, random, re, shutil, signal, struct, subprocess, sys, threading, time, wave
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-W, H, FPS = 720, 1280, 20
+W, H, FPS = 720, 1280, 15  # 15fps: CPU ditekan, gerakan tetap cukup mulus
 OUT_W, OUT_H = 480, 854  # anti-buffering: keluaran kecil, render diskalakan tajam
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "15"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -34,10 +37,52 @@ HANDLE = os.environ.get("YT_HANDLE", "hozinwate").strip().lstrip("@") or "hozinw
 AUDIO = os.environ.get("BACKSOUND", "backsound.mp3")
 DEMO_SECONDS = int(os.environ.get("DEMO_SECONDS", "15"))
 
-events = queue.Queue()
+# Antrean chat dibatasi + digabung supaya banjir penonton tidak menaikkan
+# CPU: like/share/subscribe massal tidak antre satu-satu, melainkan
+# dihitung lalu jadi satu efek besar tiap ~2 detik. Komentar/pesanan
+# antre maks 200, sisanya dibuang (Super Chat selalu didahulukan).
+events = queue.Queue(maxsize=200)
+_COALESCE = ("like", "share", "subscribe")
+_agg_lock = threading.Lock()
+_agg = {k: {"count": 0, "names": [], "points": {}} for k in _COALESCE}
+_dropped = 0
 
 def push(kind, name="", text=""):
-    events.put({"kind": kind, "name": name[:24], "text": text[:80]})
+    global _dropped
+    name = (name or "Penonton")[:24]
+    if kind in _COALESCE:
+        pts = {"like": 1, "share": 3, "subscribe": 5}[kind]
+        with _agg_lock:
+            a = _agg[kind]
+            a["count"] += 1
+            if name not in a["names"] and len(a["names"]) < 3:
+                a["names"].append(name)
+            if name in a["points"] or len(a["points"]) < 500:
+                a["points"][name] = a["points"].get(name, 0) + pts
+        return
+    ev = {"kind": kind, "name": name, "text": text[:80]}
+    try:
+        events.put_nowait(ev)
+    except queue.Full:
+        if kind == "superchat":
+            try: events.get_nowait()  # buang yang paling lama demi Super Chat
+            except queue.Empty: pass
+            try: events.put_nowait(ev); return
+            except queue.Full: pass
+        _dropped += 1
+        if _dropped % 100 == 1:
+            print(f"chat banjir: antrean penuh, {_dropped} event dibuang "
+                  "(efek massal tetap digabung)", flush=True)
+
+def drain_aggregates():
+    """Ambil gabungan like/share/subscribe yang terkumpul (reset)."""
+    out = {}
+    with _agg_lock:
+        for k, a in _agg.items():
+            if a["count"]:
+                out[k] = a
+                _agg[k] = {"count": 0, "names": [], "points": {}}
+    return out
 
 # ---------- audio: musik sintesis sendiri + efek (tanpa copyright) ----------
 SR = 22050
@@ -326,14 +371,46 @@ def _scaled_font(f):
     if f not in _FONT_CACHE:
         _FONT_CACHE[f] = font(max(8, int(f.size * S))) if hasattr(f, "size") else f
     return _FONT_CACHE[f]
+_TEXT_SPRITE = {}
 class ScaledDraw:
-    """ImageDraw yang mengecilkan semua koordinat/font ke kanvas OUT_W x OUT_H."""
-    def __init__(self, img): self.d = ImageDraw.Draw(img, "RGBA")
+    """ImageDraw yang mengecilkan koordinat/font ke kanvas OUT_W x OUT_H.
+    Metode di-cache per instance dan teks dirender sekali jadi sprite di
+    RAM (RAM longgar, tukar untuk CPU): label nama/menu/papan yang sama
+    tidak dirender ulang tiap frame."""
+    def __init__(self, img):
+        self.img = img
+        self.d = ImageDraw.Draw(img, "RGBA")
     def _c(self, v):
         if isinstance(v, (list, tuple)):
-            if v and isinstance(v[0], (list, tuple)): return [tuple(self._c(p)) for p in v]
+            if v and isinstance(v[0], (list, tuple)):
+                return [(round(a * S), round(b * S)) for a, b in v]
             return [round(x * S) for x in v]
         return v
+    def text(self, xy, txt, font=None, fill=None, anchor=None,
+             stroke_width=0, stroke_fill=None, **kw):
+        if kw:  # opsi jarang: jalur biasa
+            return self.d.text(self._c(xy), txt, font=_scaled_font(font) if font else None,
+                               fill=fill, anchor=anchor,
+                               stroke_width=max(1, int(stroke_width * S)) if stroke_width else 0,
+                               stroke_fill=stroke_fill, **kw)
+        key = (txt, id(font), fill, stroke_width, stroke_fill, anchor)
+        cached = _TEXT_SPRITE.get(key)
+        if cached is None:
+            sf = _scaled_font(font) if font else None
+            sw = max(1, int(stroke_width * S)) if stroke_width else 0
+            # bbox dengan anchor yang sama: posisi sprite persis seperti
+            # teks langsung, tidak bergeser.
+            bbox = self.d.textbbox((0, 0), txt, font=sf, anchor=anchor,
+                                   stroke_width=sw)
+            spr = Image.new("RGBA", (max(1, bbox[2] - bbox[0] + 2),
+                                     max(1, bbox[3] - bbox[1] + 2)), (0, 0, 0, 0))
+            ImageDraw.Draw(spr).text((-bbox[0] + 1, -bbox[1] + 1), txt, font=sf,
+                                     fill=fill, anchor=anchor,
+                                     stroke_width=sw, stroke_fill=stroke_fill)
+            if len(_TEXT_SPRITE) > 512: _TEXT_SPRITE.clear()
+            cached = _TEXT_SPRITE[key] = (spr, bbox[0] - 1, bbox[1] - 1)
+        spr, ox, oy = cached
+        self.img.alpha_composite(spr, (int(xy[0] * S + ox), int(xy[1] * S + oy)))
     def __getattr__(self, name):
         fn = getattr(self.d, name)
         def wrap(*args, **kw):
@@ -344,6 +421,7 @@ class ScaledDraw:
             if "radius" in kw: kw["radius"] = kw["radius"] * S
             r = fn(*args, **kw)
             return r / S if name == "textlength" else r
+        self.__dict__[name] = wrap
         return wrap
 
 def make_draw(img):
@@ -408,13 +486,13 @@ def paste_center(img, spr, x, y, scale=1.0, alpha=1.0):
         if key[2] < 8:
             var = var.copy()
             var.putalpha(var.getchannel("A").point(lambda a: int(a * key[2] / 8)))
-        if len(_SPRITE_CACHE) > 120: _SPRITE_CACHE.clear()
+        if len(_SPRITE_CACHE) > 512: _SPRITE_CACHE.clear()  # RAM longgar
         _SPRITE_CACHE[key] = var
     img.alpha_composite(var, (int(x * S - var.width / 2), int(y * S - var.height / 2)))
 
 # kursi pelanggan: (x, y_lantai, skala, hadap)  hadap 1=kanan -1=kiri
 _rng = random.Random(23)
-TWINKLES = [(_rng.randint(0, W), _rng.randint(0, 300)) for _ in range(12)]
+TWINKLES = [(_rng.randint(0, W), _rng.randint(0, 300)) for _ in range(8)]
 STRING_LIGHTS = []
 for _y0, _sag in [(352, 40), (380, 30)]:
     _pts = [(x, _y0 + _sag * math.sin(math.pi * x / W)) for x in range(0, W + 1, 24)]
@@ -429,19 +507,22 @@ class Scene:
     def __init__(self):
         self.customers = []
         self.steam_until = self.lamp_until = self.rain_until = self.hearts_until = self.share_until = 0
-        self.seen = set()
+        self.seen = {}  # dict berurutan, dipangkas supaya tidak membengkak
         self.banner = ""; self.banner_kind = ""; self.banner_at = -9; self.banner_until = 0
+        self.banner_queue = []  # maks 8, bergilir tiap 2,2 detik
+        self._lb_top = []; self._lb_dirty = True; self._lb_at = 0
+        self._last_tts = -9; self._last_audio = -9
         self.served = 0; self.likes = 0; self.subs = 0; self.shares = 0
         self.money = 0; self.level = 1; self.levelup_until = 0
         self.leaderboard = {}  # nama -> poin pelanggan setia
         self.rain = [(random.randint(0, W), random.uniform(0, H), random.randint(10, 21),
-                      random.uniform(330, 560)) for _ in range(18)]
+                      random.uniform(330, 560)) for _ in range(10)]
         self.hearts = [(random.randint(70, 610), random.uniform(0, 1),
-                        random.uniform(11, 20)) for _ in range(8)]
+                        random.uniform(11, 20)) for _ in range(5)]
         self.confetti = [(random.randint(0, W), random.uniform(0, 1),
-                          random.choice(SHIRTS), random.uniform(0, 6.28)) for _ in range(28)]
+                          random.choice(SHIRTS), random.uniform(0, 6.28)) for _ in range(16)]
         self.papers = [(random.randint(60, 620), random.uniform(0, 1),
-                        random.choice(SHIRTS), random.uniform(0, 6.28)) for _ in range(18)]
+                        random.choice(SHIRTS), random.uniform(0, 6.28)) for _ in range(10)]
         self.bg = None
         self.seed = random.randint(0, 999)
 
@@ -494,7 +575,13 @@ class Scene:
 
     def _points(self, name, pts):
         self.leaderboard[name] = self.leaderboard.get(name, 0) + pts
+        self._lb_dirty = True
+        if len(self.leaderboard) > 200:  # pangkas ke 50 teratas
+            self.leaderboard = dict(sorted(self.leaderboard.items(),
+                                           key=lambda kv: -kv[1])[:50])
     def _spawn(self, name, t, menu=None):
+        if len(self.customers) >= 6: return False  # pelanggan tampil maks 6
+        if any(c["name"] == name for c in self.customers): return False
         taken = {c["seat"] for c in self.customers}
         free = [i for i in range(len(SEATS)) if i not in taken]
         if not free: return False
@@ -509,13 +596,18 @@ class Scene:
         kind = ev["kind"]
         first = name not in self.seen
         if first:
-            self.seen.add(name)
-            if tts_available(): speak_welcome(name)
-            elif audio: audio.trigger("welcome")
-        elif audio and kind != "comment":
-            audio.trigger(kind)
-        elif audio:
-            audio.trigger("comment")
+            self.seen[name] = t
+            if len(self.seen) > 2000:
+                for old_name in list(self.seen)[:500]:
+                    del self.seen[old_name]
+            # Sapaan suara maks 1 per 3 detik walau penonton masuk banjir.
+            if tts_available() and t - self._last_tts >= 3:
+                self._last_tts = t; speak_welcome(name)
+            elif audio and t - self._last_audio >= 0.4:
+                self._last_audio = t; audio.trigger("welcome")
+        elif audio and t - self._last_audio >= 0.4:
+            self._last_audio = t
+            audio.trigger(kind if kind != "comment" else "comment")
         if kind in ("comment", "order"):
             menu = find_menu(ev["text"]) if kind == "order" else None
             self._points(name, 3 if menu else 1)
@@ -539,9 +631,45 @@ class Scene:
             self._points(name, 10); self.money += 20000; self.rain_until = t + 6; self.lamp_until = max(self.lamp_until, t + 6)
             self.set_banner("superchat", f"SUPER CHAT {name}! Hujan bakso!", t)
 
+    def handle_aggregate(self, kind, agg, t):
+        """Satu efek besar untuk like/share/subscribe massal."""
+        n = agg["count"]
+        for nm, pts in agg["points"].items():
+            self._points(nm, pts)
+        who = agg["names"][0] if agg["names"] else "Penonton"
+        big = min(15, 5 + n // 10)
+        if kind == "like":
+            self.likes += n; self.steam_until = t + big; self.hearts_until = t + big
+            text = f"{n} LIKE sekaligus! Kuah ngebul besar!" if n > 1 else f"{who} LIKE! Kuah ngebul!"
+        elif kind == "subscribe":
+            self.subs += n; self.lamp_until = t + max(9, big)
+            text = f"{n} SUBSCRIBE sekaligus! Lampu menyala semua!" if n > 1 else f"{who} SUBSCRIBE! Lampu nyala!"
+        else:
+            self.shares += n; self.share_until = t + big
+            text = f"{n} SHARE sekaligus! Terima kasih semua!" if n > 1 else f"{who} SHARE! Terima kasih!"
+        if audio and t - self._last_audio >= 0.4:
+            self._last_audio = t; audio.trigger(kind)
+        self.set_banner(kind, text, t)
+
     def set_banner(self, kind, text, t):
+        # Banner bergilir: yang sedang tampil tidak ditimpa banjir event.
+        if t < self.banner_until and self.banner:
+            if any(b[1] == text for b in self.banner_queue):
+                return
+            if kind in ("level", "superchat"):
+                self.banner_queue.insert(0, (kind, text))
+            elif len(self.banner_queue) < 8:
+                self.banner_queue.append((kind, text))
+            del self.banner_queue[8:]
+            return
         self.banner_kind, self.banner = kind, text
-        self.banner_at, self.banner_until = t, t + 4.2
+        self.banner_at, self.banner_until = t, t + 2.2
+
+    def _rotate_banner(self, t):
+        if t >= self.banner_until and self.banner_queue:
+            kind, text = self.banner_queue.pop(0)
+            self.banner_kind, self.banner = kind, text
+            self.banner_at, self.banner_until = t, t + 2.2
 
     # ---------- komponen ----------
     def _sign_board(self, img, d):
@@ -570,10 +698,15 @@ class Scene:
         mid = f"Lv{self.level}  Rp{self.money // 1000}rb"
         mw = text_w(d, mid, F_SMALL)
         self.pill(d, 360 - (mw + 30) / 2, 300, mid, (255, 210, 70))
-        self.leaderboard_draw(d)
+        self.leaderboard_draw(d, t)
 
-    def leaderboard_draw(self, d):
-        top = sorted(self.leaderboard.items(), key=lambda kv: -kv[1])[:3]
+    def leaderboard_draw(self, d, t=0):
+        # Top-3 dihitung ulang maks 1x/detik, bukan tiap frame.
+        if self._lb_dirty or t - self._lb_at >= 1:
+            self._lb_top = sorted(self.leaderboard.items(),
+                                  key=lambda kv: -kv[1])[:3]
+            self._lb_dirty = False; self._lb_at = t
+        top = self._lb_top
         if not top: return
         d.rounded_rectangle([48, 350, 252, 350 + 34 + 28 * len(top)], 14,
                             fill=(14, 16, 34, 185), outline=(255, 210, 70), width=2)
@@ -677,8 +810,8 @@ class Scene:
             d.ellipse([gx - 5, gy - 3, gx + 5, gy + 3], fill=(92, 190, 92))
         # uap animasi
         steam = 1.0 if t < self.steam_until else 0.45
-        for i in range(6):
-            ph = (t * 0.42 + i / 6) % 1
+        for i in range(4):
+            ph = (t * 0.42 + i / 4) % 1
             x = px + 58 * math.sin(i * 2.4) + 26 * math.sin(ph * 8 + i)
             y = py - 46 - ph * 215
             paste_center(img, puff, x, y, .6 + ph * 1.0, steam * (1 - ph))
@@ -866,7 +999,7 @@ class Scene:
         if not walking and (c["bowl"] or age > 2.6):
             self.menu_item(d, x + 6 * s, top + 88 * s, .82 * s, c.get("menu"))
             _, _, puff = sprites()
-            for i in range(2):
+            for i in range(1):
                 ph = (t * .7 + i * .5 + c["phase"]) % 1
                 paste_center(img, puff, x + 6 * s + 10 * math.sin(ph * 7 + i),
                              top + 52 * s - ph * 46 * s, .32 + ph * .3, (1 - ph) * .7)
@@ -989,6 +1122,7 @@ class Scene:
                           fill=(255, 220, 90, 235))
         self.effects(img, d, t)
         self.sign(img, d, t)
+        self._rotate_banner(t)
         self.banner_draw(d, t)
         # petunjuk bawah bila banner tidak tampil
         if t >= self.banner_until:
@@ -1012,7 +1146,123 @@ def _fps_mode_opt():
         _FPS_MODE = "-fps_mode" if major >= 7 else "-vsync"
     return _FPS_MODE
 
-def ffmpeg_cmd(live, audio_fd):
+# ---------- satu instance + bersih-bersih yatim ----------
+_LOCK_FD = None
+def acquire_single_instance():
+    """Kunci file eksklusif: instance kedua langsung keluar, tidak berebut
+    port event/stream key dengan instance yang sedang live."""
+    global _LOCK_FD
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".warung-bakso.lock")
+    try:
+        _LOCK_FD = open(path, "a+")
+        fcntl.flock(_LOCK_FD, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, OSError):
+        print("Warung Bakso sudah jalan (kunci satu instance dipegang proses lain); "
+              "instance ini keluar.", flush=True)
+        return False
+    _LOCK_FD.seek(0); _LOCK_FD.truncate(); _LOCK_FD.write(str(os.getpid())); _LOCK_FD.flush()
+    return True
+
+def cleanup_orphans():
+    """Bersihkan sisa proses lama sebelum start: ffmpeg yatim ke RTMP
+    YouTube dan python main.py folder ini dari instance lama (sebelum ada
+    kunci file). Cmdline ffmpeg mengandung stream key: hanya dicocokkan,
+    tidak pernah dicatat."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    me = os.getpid()
+    targets = []
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == me:
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                cmd = f.read().decode("utf-8", "ignore").replace("\0", " ")
+        except OSError:
+            continue
+        if not cmd:
+            continue
+        is_ffmpeg = "ffmpeg" in cmd and "a.rtmp.youtube.com" in cmd
+        is_bakso_py = "main.py" in cmd and "python" in cmd
+        if is_bakso_py:
+            try:
+                is_bakso_py = os.readlink(f"/proc/{pid}/cwd") == here
+            except OSError:
+                is_bakso_py = here in cmd
+        if is_ffmpeg:
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    ppid = int(f.read().rsplit(") ", 1)[1].split()[1])
+            except Exception:
+                ppid = 0
+            is_ffmpeg = ppid <= 1 or not os.path.exists(f"/proc/{ppid}")
+        if is_ffmpeg or is_bakso_py:
+            targets.append(pid)
+    if not targets:
+        return
+    print(f"Membersihkan {len(targets)} proses yatim lama (pid {targets}) sebelum start.",
+          flush=True)
+    for pid in targets:
+        try: os.kill(pid, signal.SIGTERM)
+        except OSError: pass
+    time.sleep(0.8)
+    for pid in targets:
+        if os.path.exists(f"/proc/{pid}"):
+            try: os.kill(pid, signal.SIGKILL)
+            except OSError: pass
+
+class AdaptiveBitrate:
+    """Bitrate adaptif anti-buffering: speed ffmpeg <0,9x = pengiriman
+    tertinggal dari realtime -> turun satu tingkat. Stabil >=0,98x selama
+    6 statistik berturut (60 dtk) -> naik satu tingkat, maksimal 1000k.
+    Perubahan diterapkan dengan restart sesi ffmpeg."""
+    LEVELS = [350, 500, 650, 800, 1000]
+    def __init__(self, start_kbps=800):
+        self.idx = self.LEVELS.index(start_kbps)
+        self.stable = 0
+        self.last_change = -1e18
+        self.pending_reason = ""
+    @property
+    def kbps(self):
+        return self.LEVELS[self.idx]
+    def force_min(self):
+        self.idx = 0; self.stable = 0
+    def on_stats(self, speed, now=None):
+        now = time.monotonic() if now is None else now
+        if speed < 0.9:
+            self.stable = 0
+            if self.idx > 0 and now - self.last_change >= 20:
+                self.idx -= 1; self.last_change = now
+                self.pending_reason = (f"bitrate adaptif turun ke {self.kbps}k "
+                                       f"(speed ffmpeg {speed:.2f}x < 0,90x)")
+                return self.kbps
+            return None
+        if speed >= 0.98:
+            self.stable += 1
+            if (self.idx < len(self.LEVELS) - 1 and self.stable >= 6
+                    and now - self.last_change >= 60):
+                self.idx += 1; self.stable = 0; self.last_change = now
+                self.pending_reason = (f"bitrate adaptif naik ke {self.kbps}k "
+                                       f"(stabil speed {speed:.2f}x)")
+                return self.kbps
+            return None
+        self.stable = 0
+        return None
+
+def restart_delay(consecutive, recent_restarts):
+    """Backoff watchdog: restart tidak beruntun. 2,4,8,... maks 60 dtk;
+    lebih dari 5 restart dalam 10 menit -> jeda penuh 60 dtk."""
+    if recent_restarts > 5:
+        return 60
+    return min(60, 2 * (2 ** min(consecutive, 5)))
+
+def ffmpeg_cmd(live, audio_fd, bitrate_kbps=800):
     # Pacing realtime dilakukan penulis frame di Python (lihat main):
     # frame terakhir dikirim tepat 20x/detik wallclock, diduplikasi bila
     # render lambat. Rawvideo "-r 20" memberi timestamp frame/20, yang
@@ -1032,10 +1282,11 @@ def ffmpeg_cmd(live, audio_fd):
     # keyframe tiap 1 detik, zerolatency (tanpa B-frame/lookahead).
     cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
             "-pix_fmt", "yuv420p", "-profile:v", "main",
-            "-b:v", "800k", "-minrate", "800k", "-maxrate", "800k",
-            "-bufsize", "400k", "-threads", "2",
+            "-b:v", f"{bitrate_kbps}k", "-minrate", f"{bitrate_kbps}k",
+            "-maxrate", f"{bitrate_kbps}k",
+            "-bufsize", f"{max(175, bitrate_kbps // 2)}k", "-threads", "1",
             "-g", str(FPS), "-keyint_min", str(FPS), "-sc_threshold", "0",
-            "-x264-params", "nal-hrd=cbr:force-cfr=1:keyint=20:min-keyint=20",
+            "-x264-params", f"nal-hrd=cbr:force-cfr=1:keyint={FPS}:min-keyint={FPS}",
             "-stats", "-stats_period", "10",
             _fps_mode_opt(), "cfr", "-r", str(FPS),
             # Keluaran audio standar YouTube: AAC 44,1 kHz stereo.
@@ -1140,12 +1391,15 @@ DEMO_SCRIPT = [(0.6, "order", "Budi", "bakso urat satu bang!"), (2.0, "order", "
                (11.8, "share", "Eko", "share"), (13.0, "order", "Sari", "bakso telur")]
 
 
-def _run_session(live, scene, start, fired, restart_count):
+def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     """Satu sesi ffmpeg. Live: kembali dengan alasan restart bila mati/stall."""
     global audio
     audio = AudioMixer(music=not os.path.exists(AUDIO))
     threading.Thread(target=audio.run, daemon=True).start()
-    proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd), stdin=subprocess.PIPE,
+    kbps = adaptive.kbps if adaptive else 800
+    if live:
+        print(f"anti-buffering: sesi ffmpeg bitrate {kbps}k restart={restart_count}", flush=True)
+    proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps), stdin=subprocess.PIPE,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0,
                             pass_fds=(audio.rfd,))
     watchdog = FfmpegWatchdog()
@@ -1160,6 +1414,12 @@ def _run_session(live, scene, start, fired, restart_count):
             stats = parse_ffmpeg_stats(line)
             if stats:
                 watchdog.note_stats(stats)
+                # Abaikan statistik awal sesi (startup) untuk adaptif,
+                # kecuali speed sangat rendah.
+                if live and adaptive and (time.monotonic() - watchdog.started > 15
+                                          or stats["speed"] < 0.5):
+                    if adaptive.on_stats(stats["speed"]):
+                        print(f"anti-buffering: {adaptive.pending_reason}", flush=True)
                 print(f"anti-buffering: frame={stats['frame']} fps={stats['fps']:.0f} "
                       f"bitrate={stats['bitrate_kbps']:.0f}kbps speed={stats['speed']:.2f}x "
                       f"pacer_sent={pacer.sent if pacer else '-'} "
@@ -1173,6 +1433,7 @@ def _run_session(live, scene, start, fired, restart_count):
         threading.Thread(target=pacer.run, daemon=True).start()
     frame = 0
     reason = ""
+    last_agg_flush = time.monotonic() if live else 0
     try:
         while True:
             t = time.time() - start
@@ -1182,6 +1443,11 @@ def _run_session(live, scene, start, fired, restart_count):
                 for i, (at, kind, name, msg) in enumerate(DEMO_SCRIPT):
                     if t >= at and i not in fired:
                         fired.add(i); push(kind, name, msg)
+            if live and adaptive and adaptive.pending_reason:
+                reason = adaptive.pending_reason
+                adaptive.pending_reason = ""
+                print(f"Watchdog: {reason}; restart sesi ffmpeg.", flush=True)
+                break
             if live:
                 reason = watchdog.stall_reason(proc.poll() is None)
                 if reason:
@@ -1190,8 +1456,17 @@ def _run_session(live, scene, start, fired, restart_count):
             elif proc.poll() is not None:
                 print(f"ffmpeg berhenti (kode {proc.returncode}), lihat log di atas.", flush=True)
                 break
-            while not events.empty():
-                scene.handle(events.get(), t)
+            # Maks 30 event/frame: banjir chat tidak membuat frame molor.
+            for _ in range(30):
+                try:
+                    scene.handle(events.get_nowait(), t)
+                except queue.Empty:
+                    break
+            if (live and time.monotonic() - last_agg_flush >= 2) or \
+                    (not live and t - last_agg_flush >= 2):
+                last_agg_flush = time.monotonic() if live else 0 if live else t
+                for agg_kind, agg in drain_aggregates().items():
+                    scene.handle_aggregate(agg_kind, agg, t)
             frame_bytes = scene.draw(t).tobytes()
             frame += 1
             if pacer:
@@ -1224,9 +1499,12 @@ def main():
     if Image is None:
         print("Pillow belum terpasang: pip install Pillow", file=sys.stderr); return 1
     live = bool(KEY)
-    print("Mode LIVE YouTube anti-buffering 480x854 20fps 800k" if live
+    print("Mode LIVE YouTube anti-buffering ketat 480x854 15fps bitrate adaptif 350-1000k" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
+        if not acquire_single_instance():
+            return 0
+        cleanup_orphans()
         for fn in (file_watcher, http_server, yt_chat):
             threading.Thread(target=fn, daemon=True).start()
     scene, start, fired = Scene(), time.time(), set()
@@ -1235,12 +1513,29 @@ def main():
         print("Selesai. pratinjau.mp4 jadi.", flush=True)
         return 0
     restarts = 0
+    consecutive = 0
+    restart_times = []
+    adaptive = AdaptiveBitrate(800)
     while True:
-        reason = _run_session(True, scene, start, fired, restarts)
+        session_start = time.monotonic()
+        reason = _run_session(True, scene, start, fired, restarts, adaptive)
+        lasted = time.monotonic() - session_start
         restarts += 1
+        if lasted > 120:
+            consecutive = 0  # sesi stabil lama: backoff mulai dari awal
+        else:
+            consecutive += 1
+        now_m = time.monotonic()
+        restart_times = [t for t in restart_times if now_m - t < 600] + [now_m]
+        if len(restart_times) > 5:
+            adaptive.force_min()
+            print("anti-buffering: restart terlalu sering, bitrate diturunkan "
+                  "ke minimum 350k dan jeda diperpanjang.", flush=True)
+        delay = restart_delay(consecutive, len(restart_times))
         print(f"Watchdog: ffmpeg direstart ke-{restarts} ({reason or 'berhenti'}), "
-              "live lanjut tanpa Stop manual.", flush=True)
-        time.sleep(2)
+              f"jeda {delay} detik (backoff, tidak beruntun), live lanjut "
+              "tanpa Stop manual.", flush=True)
+        time.sleep(delay)
 
 if __name__ == "__main__":
     sys.exit(main())

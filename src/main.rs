@@ -562,9 +562,30 @@ fn panel_conf_save(home: &Path, port: u16) {
         .or_else(|| old.get(key).cloned()).unwrap_or_default();
     let quota = pick("PANEL_DISK_QUOTA_GB", "disk_quota_gb");
     let dpath = pick("PANEL_DISK_PATH", "disk_path");
-    let txt = format!("port={}\ndisk_quota_gb={}\ndisk_path={}\n", port, quota, dpath);
+    // auto_update dipertahankan; belum pernah diset = AKTIF (default v1.0.28)
+    let auto = old.get("auto_update").cloned().unwrap_or_else(|| "1".into());
+    let txt = format!("port={}\ndisk_quota_gb={}\ndisk_path={}\nauto_update={}\n", port, quota, dpath, auto);
     let path = home.join("panel.conf");
     let _ = fs::write(&path, txt);
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
+}
+/// Auto-update panel: default AKTIF, bisa dimatikan di menu Sistem
+/// (tersimpan di panel.conf). Env PANEL_AUTO_UPDATE=0/1 menimpa untuk tes.
+fn auto_update_enabled(home: &Path) -> bool {
+    if let Ok(v) = std::env::var("PANEL_AUTO_UPDATE") {
+        if v == "0" { return false; }
+        if v == "1" { return true; }
+    }
+    panel_conf(home).get("auto_update").map(|v| v != "0").unwrap_or(true)
+}
+fn auto_update_set(home: &Path, on: bool) {
+    let path = home.join("panel.conf");
+    let old = fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = old.lines()
+        .filter(|l| !l.starts_with("auto_update=")).map(|l| l.to_string()).collect();
+    lines.push(format!("auto_update={}", if on { 1 } else { 0 }));
+    let _ = fs::write(&path, lines.join("\n") + "\n");
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
 }
@@ -581,7 +602,12 @@ const HOOK_BEGIN: &str = "# >>> hozin-panel autostart >>>";
 const HOOK_END: &str = "# <<< hozin-panel autostart <<<";
 fn hook_block(exe: &Path, home: &Path) -> String {
     let log = exe.parent().map(|d| d.join("panel.log")).unwrap_or_else(|| home.join("panel.log"));
-    format!("{begin}\n# Ditulis Hozin Panel: watchdog menjaga panel tetap hidup (Altare: ./.sandbox/start.sh).\n# Port & kuota dibaca panel dari panel.conf. Blok ini diperbarui otomatis, jangan edit manual.\nif [ -x {exe} ]; then\n  ( while :; do\n      if ! pgrep -x hozin-panel >/dev/null 2>&1; then\n        PANEL_HOME={home} nohup {exe} >> {log} 2>&1 &\n      fi\n      sleep 5\n    done ) >/dev/null 2>&1 &\nfi\n{end}\n",
+    // Watchdog TIDAK boleh menghidupkan panel selama update berjalan:
+    // dulu watchdog (cek tiap 5 dtk) menghidupkan binary LAMA dalam jeda
+    // pkill->mv script update, health-check lolos oleh proses lama, dan
+    // versi tidak naik (update harus 2x). Lock update-in-progress menahan
+    // watchdog; flock membuat watchdog tunggal (tidak menumpuk tiap install).
+    format!("{begin}\n# Ditulis Hozin Panel: watchdog menjaga panel tetap hidup (Altare: ./.sandbox/start.sh).\n# Port & kuota dibaca panel dari panel.conf. Blok ini diperbarui otomatis, jangan edit manual.\nif [ -x {exe} ]; then\n  ( exec 9>{home}/watchdog.lock; if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi\n    while :; do\n      if [ -f {home}/update-in-progress ]; then\n        _now=$(date +%s); _mt=$(stat -c %Y {home}/update-in-progress 2>/dev/null || echo 0)\n        if [ $((_now-_mt)) -lt 180 ]; then sleep 2; continue; fi\n      fi\n      if ! pgrep -x hozin-panel >/dev/null 2>&1; then\n        PANEL_HOME={home} nohup {exe} >> {log} 2>&1 9>&- &\n      fi\n      sleep 5\n    done ) >/dev/null 2>&1 &\nfi\n{end}\n",
         begin = HOOK_BEGIN, end = HOOK_END,
         exe = shell_quote(&exe.to_string_lossy()),
         home = shell_quote(&home.to_string_lossy()),
@@ -643,11 +669,29 @@ fn autostart_all(st: Arc<State>) {
             None => elog(&st, "PERINGATAN auto-start WordPress: situs tidak ada di daftar situs"),
         }
     }
+    // Aplikasi yang sedang jalan saat panel update/restart dicatat di
+    // restart-apps.txt sebelum panel berhenti; jalankan lagi semuanya
+    // (termasuk yang tidak ditandai auto-start), tanpa langkah manual.
+    let restart_file = st.home.join("restart-apps.txt");
+    let restart_names: Vec<String> = fs::read_to_string(&restart_file).unwrap_or_default()
+        .lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    if !restart_names.is_empty() {
+        let _ = fs::remove_file(&restart_file);
+        elog(&st, &format!("menjalankan lagi aplikasi dari sebelum restart/update: {}", restart_names.join(", ")));
+    }
     let apps: Vec<App> = st.apps.lock().unwrap().iter()
-        .filter(|a| a.autostart)
+        .filter(|a| a.autostart || restart_names.contains(&a.name))
         .map(|a| App { name: a.name.clone(), command: a.command.clone(), cwd: a.cwd.clone(), autostart: true })
         .collect();
     for a in apps {
+        if a.name == BAKSO_APP && !bakso_deps_ok() {
+            // Dependensi game belum lengkap (mis. habis ganti server):
+            // pasang otomatis lalu start, pengguna tidak perlu klik Pasang.
+            elog(&st, "dependensi Warung Bakso belum lengkap, memasang otomatis lalu start");
+            let st6 = st.clone();
+            std::thread::spawn(move || bakso_install(st6));
+            continue;
+        }
         let r = if a.name == BAKSO_APP { bakso_start(&st) }
                 else { start_proc(&st, &format!("app:{}", a.name), &a.command, &a.cwd) };
         match r {
@@ -1003,6 +1047,12 @@ fn bakso_parse_video_id(v: &str) -> String {
     }
     if valid(v) { v.to_string() } else { String::new() }
 }
+fn bakso_deps_ok() -> bool {
+    which("python3") && which("ffmpeg") && Command::new("python3")
+        .args(["-c", "import PIL, pytchat"])
+        .stdout(Stdio::null()).stderr(Stdio::null())
+        .status().map(|s| s.success()).unwrap_or(false)
+}
 fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     // Satu instance saja: kunci start bersamaan, tolak bila sudah jalan,
     // bersihkan instance lama yatim (berebut port 8765/stream key) dulu.
@@ -1031,16 +1081,39 @@ fn bakso_install(st: Arc<State>) {
     bakso_log(&st, "Giliran pasang Warung Bakso jalan sekarang.");
     let r = (|| -> Result<(), String> {
         bakso_log(&st, "[bakso 10%] Menyiapkan Warung Bakso Live...");
-        if !which("python3") || !which("ffmpeg") || (!which("espeak-ng") && !which("espeak")) {
-            bakso_log(&st, "[bakso 25%] Memasang Python 3 + FFmpeg + espeak-ng (suara sapaan)...");
-            bakso_run(&st, "apt install python3 ffmpeg espeak-ng",
-                "(apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update || echo apt-update-sebagian-gagal-lanjut) && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-pip ffmpeg fonts-dejavu-core espeak-ng")?;
-        } else {
-            bakso_log(&st, "[bakso 25%] Python 3 + FFmpeg + TTS sudah ada.");
+        // Hanya pasang yang kurang: pasang ulang tidak boleh mengulang
+        // apt/pip untuk yang sudah terpasang (lama + buang kuota).
+        let pip_ok = which("python3") && Command::new("python3").args(["-m", "pip", "--version"])
+            .stdout(Stdio::null()).stderr(Stdio::null())
+            .status().map(|x| x.success()).unwrap_or(false);
+        let mut apt_missing: Vec<&str> = Vec::new();
+        if !which("python3") { apt_missing.push("python3"); }
+        if !pip_ok { apt_missing.push("python3-pip"); }
+        if !which("ffmpeg") { apt_missing.push("ffmpeg"); }
+        if !Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").exists() {
+            apt_missing.push("fonts-dejavu-core");
         }
-        bakso_log(&st, "[bakso 55%] Memasang Pillow + pytchat...");
-        bakso_run(&st, "pip install Pillow pytchat",
-            "python3 -m pip install --break-system-packages Pillow pytchat || python3 -m pip install Pillow pytchat")?;
+        if !which("espeak-ng") && !which("espeak") { apt_missing.push("espeak-ng"); }
+        if apt_missing.is_empty() {
+            bakso_log(&st, "[bakso 25%] Python 3 + pip + FFmpeg + font + TTS sudah terpasang, apt dilewati.");
+        } else {
+            bakso_log(&st, &format!("[bakso 25%] Memasang yang kurang saja: {}...", apt_missing.join(" ")));
+            bakso_run(&st, &format!("apt install {}", apt_missing.join(" ")),
+                &format!("(apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update || echo apt-update-sebagian-gagal-lanjut) && DEBIAN_FRONTEND=noninteractive apt-get install -y {}", apt_missing.join(" ")))?;
+        }
+        let py_import_ok = |m: &str| Command::new("python3").args(["-c", &format!("import {}", m)])
+            .stdout(Stdio::null()).stderr(Stdio::null())
+            .status().map(|x| x.success()).unwrap_or(false);
+        let mut pip_missing: Vec<&str> = Vec::new();
+        if !py_import_ok("PIL") { pip_missing.push("Pillow"); }
+        if !py_import_ok("pytchat") { pip_missing.push("pytchat"); }
+        if pip_missing.is_empty() {
+            bakso_log(&st, "[bakso 55%] Pillow + pytchat sudah terpasang, pip dilewati.");
+        } else {
+            bakso_log(&st, &format!("[bakso 55%] Memasang yang kurang saja: {}...", pip_missing.join(" ")));
+            bakso_run(&st, &format!("pip install {}", pip_missing.join(" ")),
+                &format!("python3 -m pip install --break-system-packages {0} || python3 -m pip install {0}", pip_missing.join(" ")))?;
+        }
         bakso_log(&st, "[bakso 80%] Menulis aplikasi warung bakso...");
         let dir = bakso_dir(&st);
         bakso_write_main(&st)?;
@@ -2017,6 +2090,10 @@ fn curl_get(url: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 fn check_update(st: &Arc<State>) -> Result<UpdateInfo, String> {
+    {
+        let cur = st.update.lock().unwrap().clone();
+        if cur.state == "running" { return Ok(cur); }
+    }
     let api = std::env::var("PANEL_UPDATE_API_URL").unwrap_or_else(|_| {
         let repo = std::env::var("PANEL_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
         format!("https://api.github.com/repos/{}/releases/latest", repo)
@@ -2044,9 +2121,25 @@ fn check_update(st: &Arc<State>) -> Result<UpdateInfo, String> {
     if info.available { elog(st, &format!("update tersedia: v{} (sekarang v{})", info.latest, VERSION)); }
     Ok(info)
 }
-fn update_json(info: &UpdateInfo) -> String {
-    format!("{{\"ok\":true,\"version\":\"{}\",\"latest\":\"{}\",\"available\":{},\"notes\":\"{}\",\"checked\":{},\"state\":\"{}\",\"error\":\"{}\",\"progress\":{},\"stage\":\"{}\"}}",
-        VERSION, jesc(&info.latest), info.available, jesc(&info.notes), info.checked, jesc(&info.state), jesc(&info.error), info.progress, jesc(&info.stage))
+fn update_json(st: &Arc<State>, info: &UpdateInfo) -> String {
+    format!("{{\"ok\":true,\"version\":\"{}\",\"latest\":\"{}\",\"available\":{},\"notes\":\"{}\",\"checked\":{},\"state\":\"{}\",\"error\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"auto_update\":{}}}",
+        VERSION, jesc(&info.latest), info.available, jesc(&info.notes), info.checked, jesc(&info.state), jesc(&info.error), info.progress, jesc(&info.stage), auto_update_enabled(&st.home))
+}
+/// Catat percobaan update versi ini, supaya auto-update tidak berputar
+/// restart tanpa henti bila binary baru gagal jalan & rollback: versi yang
+/// sama hanya dicoba otomatis lagi setelah 6 jam (manual tetap bisa).
+fn update_attempt_record(st: &Arc<State>, version: &str) {
+    let _ = fs::write(st.home.join("update-attempt.conf"),
+        format!("version={}\nat={}\n", version, now()));
+}
+fn update_attempt_recent(st: &Arc<State>, version: &str) -> bool {
+    let t = fs::read_to_string(st.home.join("update-attempt.conf")).unwrap_or_default();
+    let mut v = ""; let mut at = 0u64;
+    for line in t.lines() {
+        if let Some(x) = line.strip_prefix("version=") { v = x; }
+        if let Some(x) = line.strip_prefix("at=") { at = x.parse().unwrap_or(0); }
+    }
+    v == version && now().saturating_sub(at) < 6 * 3600
 }
 fn sh_quote(p: &Path) -> String { format!("'{}'", p.display().to_string().replace('\'', "'\\''")) }
 // Unduh + verifikasi checksum, lalu jadwalkan ganti binary + restart + rollback.
@@ -2066,9 +2159,11 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
         if u.state == "running" { return Err("Update sedang berjalan".into()); }
         u.state = "running".into(); u.error = String::new(); u.progress = 5; u.stage = "Menyiapkan update".into();
     }
+    update_attempt_record(st, &info.latest);
+    elog(st, &format!("update ke v{} dimulai (sekarang v{})", info.latest, VERSION));
     let fail = |st: &Arc<State>, e: String| -> String {
         let mut u = st.update.lock().unwrap(); u.state = "error".into(); u.error = e.clone();
-        elog(st, &format!("PERINGATAN update gagal: {}", e)); e
+        elog(st, &format!("PERINGATAN update ke v{} gagal: {}; panel v{} tetap jalan", info.latest, e, VERSION)); e
     };
     let dir = st.home.join("update");
     let _ = fs::create_dir_all(&dir);
@@ -2085,55 +2180,134 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
     let actual = hex(&sha256(&data));
     if expected.len() != 64 || actual != expected {
         let _ = fs::remove_file(&newbin);
-        return Err(fail(st, "checksum SHA-256 tidak cocok, binary baru dibuang dan panel lama tetap jalan".into()));
+        return Err(fail(st, "checksum SHA-256 tidak cocok, binary baru dibuang".into()));
     }
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&newbin, fs::Permissions::from_mode(0o755)); }
+    // Binary baru juga harus mengaku versi yang dituju sebelum dipasang.
+    let ver_out = Command::new(&newbin).arg("--version").output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    if ver_out != format!("hozin-panel v{}", info.latest) {
+        let _ = fs::remove_file(&newbin);
+        return Err(fail(st, format!("binary terunduh mengaku '{}', bukan v{}; dibuang", ver_out, info.latest)));
+    }
     set_progress(st, 90, "Checksum cocok, menyiapkan restart");
-    set_progress(st, 90, "Checksum cocok, menyiapkan restart");
+    // Hentikan aplikasi yang jalan (termasuk Warung Bakso live) dan catat,
+    // supaya panel baru menjalankannya lagi otomatis dengan versi baru:
+    // game Warung Bakso ditulis ulang dari binary baru saat Start.
+    {
+        let keys: Vec<String> = st.procs.lock().unwrap().keys().cloned().collect();
+        let mut names: Vec<String> = Vec::new();
+        for k in &keys {
+            if proc_running(st, k) {
+                if let Some(n) = k.strip_prefix("app:") { names.push(n.to_string()); }
+            }
+        }
+        if !names.is_empty() {
+            let _ = fs::write(st.home.join("restart-apps.txt"), names.join("\n") + "\n");
+            elog(st, &format!("update: menghentikan aplikasi {} (dijalankan lagi otomatis setelah panel baru naik)", names.join(", ")));
+        }
+        for k in &keys {
+            if k == &format!("app:{}", BAKSO_APP) { bakso_cleanup_old(st); }
+            else { let _ = stop_proc(st, k); }
+        }
+    }
     let exe = std::env::current_exe().map_err(|e| fail(st, e.to_string()))?;
     let script = dir.join("apply-update.sh");
     let logf = st.home.join("panel.log");
+    // Script: tahan watchdog dengan lock, bunuh panel lama sampai benar
+    // mati, ganti binary, start, lalu VERIFIKASI versi yang menjawab
+    // /api/version harus versi baru. Dulu health-check hanya curl / :
+    // watchdog menghidupkan binary lama dalam jeda pkill->mv, curl lolos
+    // oleh proses lama, log bilang berhasil tapi versi tidak naik.
     let body = format!(r#"#!/bin/sh
-# Hozin Panel: ganti binary, restart, rollback otomatis bila gagal jalan.
+# Hozin Panel: ganti binary, restart, verifikasi versi, rollback bila gagal.
 sleep 1
-EXE={exe}; NEW={new}; HOME_DIR={home}; PORT={port}; LOG={log}
+EXE={exe}; NEW={new}; HOME_DIR={home}; PORT={port}; LOG={log}; WANT={want}
+LOCK="$HOME_DIR/update-in-progress"
+log() {{ echo "$(date '+%F %T') $*" >> "$LOG"; }}
+touch "$LOCK"
 cp -f "$EXE" "$EXE.bak" 2>/dev/null
-pkill -x hozin-panel 2>/dev/null; sleep 1
+log "update ke v$WANT: menghentikan panel lama (watchdog ditahan lock update)"
+pkill -x hozin-panel 2>/dev/null
+i=0
+while pgrep -x hozin-panel >/dev/null 2>&1 && [ $i -lt 6 ]; do
+  sleep 1; i=$((i+1))
+  if [ $i -eq 3 ]; then pkill -9 -x hozin-panel 2>/dev/null; fi
+done
+if pgrep -x hozin-panel >/dev/null 2>&1; then
+  log "PERINGATAN proses panel lama masih hidup (dihidupkan watchdog lama?), lanjut: binary baru akan mengambil alih port"
+fi
 mv -f "$NEW" "$EXE"; chmod +x "$EXE"
 start_panel() {{ PANEL_HOME="$HOME_DIR" PANEL_PORT="$PORT" nohup "$EXE" >> "$LOG" 2>&1 & }}
 start_panel
-i=0; OK=0
-while [ $i -lt 15 ]; do
+i=0; OK=0; BODY=""
+while [ $i -lt 20 ]; do
   sleep 1
-  if curl -s -o /dev/null "http://127.0.0.1:$PORT/"; then OK=1; break; fi
+  BODY=$(curl -s --max-time 2 "http://127.0.0.1:$PORT/api/version" 2>/dev/null)
+  case "$BODY" in *"\"version\":\"$WANT\""*) OK=1; break;; esac
   i=$((i+1))
 done
 if [ "$OK" = 1 ]; then
-  echo "$(date '+%F %T') update berhasil, panel jalan lagi" >> "$LOG"
+  log "update berhasil: panel v$WANT jalan dan terverifikasi lewat /api/version"
+  rm -f "$LOCK"
 else
-  echo "$(date '+%F %T') PERINGATAN binary baru gagal jalan, rollback ke versi lama" >> "$LOG"
-  pkill -x hozin-panel 2>/dev/null; sleep 1
+  log "PERINGATAN update ke v$WANT GAGAL verifikasi dalam 20 detik (respons /api/version: ${{BODY:-kosong}}); rollback ke versi lama"
+  pkill -x hozin-panel 2>/dev/null; sleep 1; pkill -9 -x hozin-panel 2>/dev/null; sleep 1
   mv -f "$EXE.bak" "$EXE"; chmod +x "$EXE"
   start_panel
+  sleep 2
+  rm -f "$LOCK"
+  log "rollback selesai, panel versi lama dijalankan lagi (cek log di atas untuk alasan gagal)"
 fi
 "#,
         exe = sh_quote(&exe), new = sh_quote(&newbin), home = sh_quote(&st.home),
-        port = st.port, log = sh_quote(&logf));
+        port = st.port, log = sh_quote(&logf), want = sh_quote(Path::new(&info.latest)));
     fs::write(&script, body).map_err(|e| fail(st, e.to_string()))?;
     set_progress(st, 100, "Restart panel dengan versi baru");
-    elog(st, &format!("update ke v{}: checksum cocok, mengganti binary dan restart panel", info.latest));
-    Command::new("sh").arg(&script).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn().map_err(|e| fail(st, e.to_string()))?;
-    Ok(format!("Update ke v{} dimulai. Panel restart sebentar; muat ulang halaman ini setelah ±10 detik.", info.latest))
+    elog(st, &format!("update ke v{}: checksum + versi binary cocok, mengganti binary dan restart panel", info.latest));
+    match Command::new("sh").arg(&script).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(_) => Ok(format!("Update ke v{} dimulai. Panel restart sebentar lalu aplikasi jalan lagi otomatis; muat ulang halaman ini setelah ±10 detik.", info.latest)),
+        Err(e) => {
+            // Script gagal jalan: hidupkan lagi aplikasi yang tadi dihentikan.
+            let st2 = st.clone();
+            std::thread::spawn(move || autostart_all(st2));
+            Err(fail(st, format!("gagal menjalankan script update: {}", e)))
+        }
+    }
+}
+/// Satu putaran cek + (bila auto-update aktif) langsung pasang versi baru.
+/// Dipakai scheduler dan saat saklar auto-update baru dinyalakan.
+fn maybe_auto_update(st: &Arc<State>) {
+    match check_update(st) {
+        Ok(info) => {
+            if !info.available { return; }
+            if !auto_update_enabled(&st.home) {
+                elog(st, &format!("update v{} tersedia, auto-update MATI: menunggu Update sekarang di menu Sistem", info.latest));
+                return;
+            }
+            if update_attempt_recent(st, &info.latest) {
+                elog(st, &format!("auto-update v{} dilewati: percobaan terakhir belum 6 jam (gagal/rollback sebelumnya); Update sekarang tetap bisa manual", info.latest));
+                return;
+            }
+            elog(st, &format!("auto-update: memasang v{} sekarang (panel + aplikasi restart otomatis)", info.latest));
+            if let Err(e) = apply_update(st) {
+                elog(st, &format!("PERINGATAN auto-update v{} gagal: {}", info.latest, e));
+            }
+        }
+        Err(e) => elog(st, &format!("cek update gagal: {}", e)),
+    }
 }
 /// Cek update otomatis: langsung saat panel start, lalu tiap 10 menit.
-/// Hanya mengecek + menandai tersedia (badge/banner di UI); TIDAK pernah
-/// memasang update sendiri — pemasangan tetap menunggu klik pengguna.
+/// Auto-update default AKTIF (menu Sistem): versi baru langsung diunduh,
+/// diverifikasi SHA-256, dipasang, panel restart, aplikasi auto-start
+/// (termasuk Warung Bakso dengan game terbaru) jalan lagi sendiri.
 fn update_scheduler(st: Arc<State>) {
+    let interval: u64 = std::env::var("PANEL_UPDATE_INTERVAL_SECS").ok()
+        .and_then(|v| v.parse().ok()).filter(|v| *v >= 1).unwrap_or(10 * 60);
     loop {
-        let _ = check_update(&st);
-        std::thread::sleep(Duration::from_secs(10 * 60));
+        maybe_auto_update(&st);
+        std::thread::sleep(Duration::from_secs(interval));
     }
 }
 
@@ -3295,13 +3469,21 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         }
         ("GET", "/api/update") => {
             let info = st.update.lock().unwrap().clone();
-            json(stream, 200, update_json(&info));
+            json(stream, 200, update_json(st, &info));
         }
         ("POST", "/api/update/check") => {
             match check_update(st) {
-                Ok(info) => json(stream, 200, update_json(&info)),
+                Ok(info) => json(stream, 200, update_json(st, &info)),
                 Err(e) => err(stream, 400, &e),
             }
+        }
+        ("POST", "/api/update/auto") => {
+            let on = f.get("enabled").map(|v| v == "1").unwrap_or(true);
+            auto_update_set(&st.home, on);
+            elog(st, &format!("auto-update panel {}", if on { "diaktifkan" } else { "dimatikan" }));
+            if on { let st2 = st.clone(); std::thread::spawn(move || maybe_auto_update(&st2)); }
+            let info = st.update.lock().unwrap().clone();
+            json(stream, 200, update_json(st, &info));
         }
         ("POST", "/api/update/apply") => {
             let st2 = st.clone();
@@ -3386,6 +3568,10 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         respond(stream, 302, "text/plain", b"", "Location: /admin\r\n");
         return;
     }
+    if req.path == "/api/version" {
+        json(stream, 200, format!("{{\"ok\":true,\"version\":\"{}\"}}", VERSION));
+        return;
+    }
     if req.path.starts_with("/api/agent/") { handle_agent(st, stream, req); return; }
     if req.path.starts_with("/api/") { handle_api(st, stream, req); return; }
     if let Some(rest) = req.path.strip_prefix("/s/") {
@@ -3423,6 +3609,54 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             }
         }
     }
+}
+/// Pid panel lain yang exe-nya berkas yang sama dengan exe ini
+/// (proses lama yang dihidupkan watchdog saat update; inode lama
+/// terbaca sebagai "path (deleted)").
+fn other_panel_pids() -> Vec<u32> {
+    let exe = match std::env::current_exe() { Ok(e) => e, Err(_) => return Vec::new() };
+    let self_pid = std::process::id();
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+            if pid == self_pid { continue; }
+            if let Ok(link) = fs::read_link(e.path().join("exe")) {
+                let path = link.to_string_lossy().trim_end_matches(" (deleted)").to_string();
+                if Path::new(&path) == exe { out.push(pid); }
+            }
+        }
+    }
+    out
+}
+fn bind_panel(st: &Arc<State>, port: u16) -> TcpListener {
+    for attempt in 0..12 {
+        match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => return l,
+            Err(e) => {
+                let pids = if std::env::var("PANEL_NO_TAKEOVER").map(|v| v == "1").unwrap_or(false) {
+                    Vec::new()
+                } else { other_panel_pids() };
+                if pids.is_empty() {
+                    if attempt >= 4 {
+                        elog(st, &format!("PERINGATAN panel v{} gagal bind port {}: {} (tidak ada panel lama se-exe untuk diambil alih)", VERSION, port, e));
+                        eprintln!("gagal bind port panel {}: {}", port, e);
+                        std::process::exit(1);
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+                elog(st, &format!("panel v{} mengambil alih port {} dari proses panel lama pid {:?} (watchdog menghidupkan versi lama saat update)", VERSION, port, pids));
+                for pid in &pids { kill_group(*pid, "TERM"); }
+                std::thread::sleep(Duration::from_millis(800));
+                for pid in other_panel_pids() { kill_group(pid, "KILL"); }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+    }
+    elog(st, &format!("PERINGATAN panel v{} gagal mengambil alih port {} setelah beberapa percobaan", VERSION, port));
+    eprintln!("gagal bind port panel {}", port);
+    std::process::exit(1);
 }
 fn main() {
     let _ = panel_started();
@@ -3537,6 +3771,11 @@ fn main() {
             Err(e) => { eprintln!("Update gagal: {}", e); std::process::exit(1); }
         }
     }
+    // Bind DULU sebelum scheduler/auto-start: instance duplikat (mis.
+    // binary baru saat proses lama dihidupkan watchdog) mengambil alih
+    // port dari panel lama dengan exe yang sama, bukan mati panic dan
+    // membiarkan versi lama jalan (penyebab update harus 2x).
+    let listener = bind_panel(&st, port);
     { let st4 = st.clone(); std::thread::spawn(move || update_scheduler(st4)); }
     panel_conf_save(&st.home, port);
     match install_autostart_hook(&st.home) {
@@ -3546,7 +3785,6 @@ fn main() {
     }
     elog(&st, &format!("panel v{} mulai di port {}", VERSION, port));
     { let st5 = st.clone(); std::thread::spawn(move || autostart_all(st5)); }
-    let listener = TcpListener::bind(("0.0.0.0", port)).expect("gagal bind port panel");
     println!("Panel Server jalan di http://0.0.0.0:{} (data: {})", port, st.home.display());
     for stream in listener.incoming() {
         if let Ok(mut s) = stream {
