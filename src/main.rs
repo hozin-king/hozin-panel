@@ -118,7 +118,7 @@ struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)>, 
 impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enabled: false, devices: Vec::new(),
     smtp_host: String::new(), smtp_port: 587, smtp_user: String::new(), smtp_pass: String::new(), smtp_from: String::new() } } }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, price: i64 }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -228,7 +228,7 @@ fn read_req(stream: &mut TcpStream) -> Option<Req> {
     Some(Req { method, path, qs, headers, body, ip })
 }
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], extra: &str) {
-    let status = match code { 200=>"OK",201=>"Created",302=>"Found",303=>"See Other",400=>"Bad Request",401=>"Unauthorized",404=>"Not Found",500=>"Internal Server Error",502=>"Bad Gateway",_=>"OK" };
+    let status = match code { 200=>"OK",201=>"Created",302=>"Found",303=>"See Other",400=>"Bad Request",401=>"Unauthorized",404=>"Not Found",500=>"Internal Server Error",502=>"Bad Gateway",503=>"Service Unavailable",_=>"OK" };
     let head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: no-referrer\r\n{}\r\n", code, status, ctype, body.len(), extra);
     let _ = stream.write_all(head.as_bytes());
     let _ = stream.write_all(body);
@@ -1247,20 +1247,25 @@ fn bakso_load(st: &Arc<State>) {
     for line in t.lines() {
         if let Some((k, v)) = line.split_once('=') {
             match k { "key" => b.key = v.into(), "video_id" => b.video_id = v.into(), "handle" => b.handle = v.into(),
-                      "installed" => b.installed = v == "1", _ => {} }
+                      "installed" => b.installed = v == "1",
+                      "saweria_token" => b.saweria_token = v.into(),
+                      "price" => b.price = v.parse().unwrap_or(10000), _ => {} }
         }
     }
+    if b.price <= 0 { b.price = 10000; }
+    b.price = bakso_clamp_price(b.price);
     b.video_id = bakso_parse_video_id(&b.video_id); // ID lama invalid dibuang
     if b.installed && !bakso_dir(st).join("main.py").exists() { b.installed = false; }
     *st.bakso.lock().unwrap() = b;
 }
 fn bakso_save(st: &Arc<State>) {
     let b = st.bakso.lock().unwrap().clone();
-    let txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0});
+    let txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nprice={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, bakso_clamp_price(b.price));
     let _ = fs::write(bakso_conf_path(st), txt);
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(bakso_conf_path(st), fs::Permissions::from_mode(0o600)); }
 }
+fn bakso_clamp_price(v: i64) -> i64 { ((v + 250) / 500 * 500).clamp(1000, 100000) }
 fn bakso_log(st: &Arc<State>, msg: &str) {
     let logdir = st.home.join("logs");
     let _ = fs::create_dir_all(&logdir);
@@ -1330,11 +1335,161 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     // supaya update panel benar-benar mengganti game lama tanpa Pasang ulang.
     bakso_write_main(st)?;
     let handle = if b.handle.is_empty() { "hozinwate".to_string() } else { b.handle };
-    let envs = vec![("YT_STREAM_KEY".to_string(), b.key),
+    let envs = vec![("BAKSO_PRICE".to_string(), bakso_clamp_price(b.price).to_string()),
+                    ("YT_STREAM_KEY".to_string(), b.key),
                     ("YT_VIDEO_ID".to_string(), bakso_parse_video_id(&b.video_id)),
                     ("YT_HANDLE".to_string(), handle)];
     start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
                    &bakso_dir(st).to_string_lossy(), &envs)
+}
+
+// ---------- Webhook donasi Saweria ----------
+// Saweria POST JSON donasi ke /webhook/saweria dengan header
+// Saweria-Callback-Signature = HMAC-SHA256(stream key Saweria,
+// version+id+amount_raw+donator_name+donator_email). Token yang Kas
+// isi di panel adalah stream key Saweria itu; tersimpan di bakso.conf
+// mode 600, tidak pernah ditampilkan lagi / masuk log.
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 { k[..32].copy_from_slice(&sha256(key)); }
+    else { k[..key.len()].copy_from_slice(key); }
+    let mut inner: Vec<u8> = k.iter().map(|b| b ^ 0x36).collect();
+    inner.extend_from_slice(msg);
+    let ih = sha256(&inner);
+    let mut outer: Vec<u8> = k.iter().map(|b| b ^ 0x5c).collect();
+    outer.extend_from_slice(&ih);
+    sha256(&outer)
+}
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() { return false; }
+    let mut d = 0u8;
+    for i in 0..a.len() { d |= a[i] ^ b[i]; }
+    d == 0
+}
+/// Ambil field string JSON sederhana ("k":"v" dengan escape dasar).
+fn json_str(body: &str, key: &str) -> String {
+    let pat = format!("\"{}\"", key);
+    let Some(mut i) = body.find(&pat) else { return String::new() };
+    i += pat.len();
+    let rest = &body[i..];
+    let Some(c) = rest.find(':') else { return String::new() };
+    let rest = rest[c + 1..].trim_start();
+    if !rest.starts_with('"') { return String::new(); }
+    let mut out = String::new();
+    let mut chars = rest[1..].chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'), Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('u') => {
+                    let h: String = chars.by_ref().take(4).collect();
+                    if let Some(c) = u32::from_str_radix(&h, 16).ok().and_then(char::from_u32) {
+                        out.push(c);
+                    }
+                }
+                Some(other) => out.push(other), None => break,
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+fn json_num(body: &str, key: &str) -> i64 {
+    let pat = format!("\"{}\"", key);
+    let Some(mut i) = body.find(&pat) else { return 0 };
+    i += pat.len();
+    let rest = &body[i..];
+    let Some(c) = rest.find(':') else { return 0 };
+    let rest = rest[c + 1..].trim_start();
+    if rest.starts_with('"') { return json_str(body, key).parse().unwrap_or(0); }
+    let num: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+    num.parse().unwrap_or(0)
+}
+fn bakso_send_event(body: &str) -> Result<(), String> {
+    let req = format!("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                      body.len(), body);
+    let addr = "127.0.0.1:8765".parse().unwrap();
+    let mut c = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|_| "Warung Bakso belum siap menerima event".to_string())?;
+    let _ = c.set_read_timeout(Some(Duration::from_secs(3)));
+    c.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    let _ = c.read_to_string(&mut resp);
+    if resp.contains("\"ok\":true") { Ok(()) }
+    else { Err("aplikasi tidak menjawab event".into()) }
+}
+fn saweria_pending_path(st: &Arc<State>) -> PathBuf { st.home.join("saweria-pending.jsonl") }
+fn saweria_deliver(st: &Arc<State>, event_json: &str) {
+    // Kirim ke game; bila game sedang restart, simpan antrean di disk
+    // (tanpa email donatur) dan supervisor mengirim ulang tiap 5 detik.
+    if bakso_send_event(event_json).is_ok() { return; }
+    let path = saweria_pending_path(st);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{}", event_json);
+    }
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
+    elog(st, "donasi Saweria diterima, Warung Bakso belum siap: disimpan antrean, dikirim ulang otomatis");
+}
+fn saweria_flush_pending(st: &Arc<State>) {
+    let path = saweria_pending_path(st);
+    let Ok(txt) = fs::read_to_string(&path) else { return };
+    if txt.trim().is_empty() { return; }
+    let mut sisa: Vec<&str> = Vec::new();
+    for line in txt.lines() {
+        if line.trim().is_empty() { continue; }
+        if !sisa.is_empty() || bakso_send_event(line).is_err() { sisa.push(line); }
+    }
+    if sisa.is_empty() {
+        let _ = fs::remove_file(&path);
+        elog(st, "antrean donasi Saweria terkirim ke Warung Bakso");
+    } else if sisa.len() < txt.lines().filter(|l| !l.trim().is_empty()).count() {
+        let _ = fs::write(&path, sisa.join("\n") + "\n");
+    }
+}
+fn handle_saweria_webhook(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
+    if req.method != "POST" { err(stream, 400, "Webhook Saweria hanya menerima POST"); return; }
+    if req.body.len() > 65536 { err(stream, 400, "Payload terlalu besar"); return; }
+    let token = st.bakso.lock().unwrap().saweria_token.clone();
+    if token.is_empty() {
+        err(stream, 503, "Webhook Saweria belum aktif: isi token Saweria di panel dulu");
+        return;
+    }
+    let body = String::from_utf8_lossy(&req.body).into_owned();
+    let version = json_str(&body, "version");
+    let id = json_str(&body, "id");
+    let amount = json_num(&body, "amount_raw");
+    let name = json_str(&body, "donator_name");
+    let email = json_str(&body, "donator_email");
+    let message = json_str(&body, "message");
+    let typ = json_str(&body, "type");
+    if !typ.is_empty() && typ != "donation" {
+        json(stream, 200, "{\"ok\":true,\"ignored\":true}".into());
+        return;
+    }
+    if id.is_empty() || amount <= 0 {
+        err(stream, 400, "Payload donasi tidak lengkap");
+        return;
+    }
+    // Verifikasi tanda tangan Saweria (HMAC-SHA256 stream key).
+    let sig = req.headers.get("saweria-callback-signature")
+        .cloned().unwrap_or_default().trim().to_lowercase();
+    let payload = format!("{}{}{}{}{}", version, id, amount, name, email);
+    let expect = hex(&hmac_sha256(token.as_bytes(), payload.as_bytes()));
+    if sig.is_empty() || !ct_eq(&sig, &expect) {
+        elog(st, &format!("PERINGATAN webhook Saweria ditolak: tanda tangan tidak cocok dari {}", req.ip));
+        err(stream, 401, "Tanda tangan webhook tidak cocok");
+        return;
+    }
+    let donor = if name.trim().is_empty() { "Anonim".to_string() } else { name };
+    let event = format!("{{\"kind\":\"saweria\",\"name\":\"{}\",\"amount\":{},\"message\":\"{}\",\"donation_id\":\"{}\"}}",
+                        jesc(&donor), amount, jesc(&message), jesc(&id));
+    saweria_deliver(st, &event);
+    elog(st, &format!("donasi Saweria masuk Rp{} dari {}", amount, donor));
+    json(stream, 200, "{\"ok\":true}".into());
 }
 fn bakso_install(st: Arc<State>) {
     let _antre = st.install_lock.lock().unwrap();
@@ -1493,10 +1648,13 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut next = Instant::now();
     let mut started: Option<Instant> = None;
     let mut was_running = false;
-    let mut main_synced = false;
+    let mut hot_pending: Option<Instant> = None; // main.py baru ditulis, menunggu ack hot-reload game
+    let mut flush_tick: u32 = 0;
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
         std::thread::sleep(Duration::from_millis(500));
+        flush_tick += 1;
+        if flush_tick % 10 == 0 { saweria_flush_pending(&st); }
         let b = st.bakso.lock().unwrap().clone();
         if b.key.is_empty() { was_running = false; started = None; continue; }
         // Paksa entri aplikasi ada dan auto-start selalu aktif.
@@ -1519,13 +1677,29 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             }
         }
         if proc_running(&st, &key) {
-            if !main_synced {
-                // Game versi panel ini ditulis ke disk TANPA mematikan
-                // live yang jalan; berlaku mulai restart alami berikutnya.
-                main_synced = true;
-                let cur = fs::read_to_string(bakso_dir(&st).join("main.py")).unwrap_or_default();
-                if cur != BAKSO_MAIN_PY && bakso_write_main(&st).is_ok() {
-                    elog(&st, "game Warung Bakso versi panel ini ditulis ke disk; live yang jalan tidak dimatikan, versi baru berlaku mulai restart alami berikutnya");
+            // FULL AUTO: main.py versi panel ini ditulis atomik; game yang
+            // sedang live hot-reload sendiri (ffmpeg tidak putus, state
+            // lanjut) dan menulis ack hash. Ack tidak datang 30 detik
+            // (game lama tanpa hot-reload / gagal muat) -> restart game
+            // sekali sebagai cadangan, tetap tanpa campur tangan Kas.
+            let cur = fs::read_to_string(bakso_dir(&st).join("main.py")).unwrap_or_default();
+            if cur != BAKSO_MAIN_PY {
+                if bakso_write_main(&st).is_ok() && hot_pending.is_none() {
+                    hot_pending = Some(Instant::now());
+                    elog(&st, "game Warung Bakso versi baru ditulis; live hot-reload otomatis tanpa restart");
+                }
+            } else if let Some(since) = hot_pending {
+                let ack = fs::read_to_string(bakso_dir(&st).join(".bakso-code-ack"))
+                    .unwrap_or_default();
+                if ack.trim() == hex(&sha256(BAKSO_MAIN_PY.as_bytes())) {
+                    hot_pending = None;
+                    elog(&st, "hot-reload Warung Bakso berhasil: game baru tampil di live, state dilanjutkan");
+                } else if since.elapsed() > Duration::from_secs(30) {
+                    hot_pending = None;
+                    elog(&st, "hot-reload tidak terkonfirmasi 30 detik; restart Warung Bakso otomatis sebagai cadangan");
+                    let _ = stop_proc(&st, &key);
+                    was_running = false; started = None; next = Instant::now();
+                    continue;
                 }
             }
             if !was_running { was_running = true; started = Some(Instant::now()); }
@@ -2841,7 +3015,7 @@ fn agent_path(st: &Arc<State>, p: &str) -> Result<PathBuf, String> {
     if !norm.starts_with(&base) { return Err("Agen hanya boleh mengakses folder panel".into()); }
     if norm.ends_with("password.hash") || norm.ends_with("telegram.conf") || norm.ends_with("agent.conf")
         || norm.ends_with("wordpress.conf") || norm.ends_with("otp.conf") || norm.ends_with("bakso.conf") || norm.ends_with("wp-config.php")
-        || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.ends_with("network-totals.conf") || norm.ends_with("bakso-viewers.db") || norm.ends_with("bakso-viewers.db-wal") || norm.ends_with("bakso-viewers.db-shm") || norm.to_string_lossy().contains("/mariadb-data/") {
+        || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.ends_with("network-totals.conf") || norm.ends_with("saweria-pending.jsonl") || norm.ends_with("bakso-viewers.db") || norm.ends_with("bakso-viewers.db-wal") || norm.ends_with("bakso-viewers.db-shm") || norm.to_string_lossy().contains("/mariadb-data/") {
         return Err("File rahasia panel tidak bisa diakses agen".into());
     }
     Ok(norm)
@@ -3036,11 +3210,11 @@ fn is_secret(st: &Arc<State>, p: &str) -> bool {
     let canon = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     canon == st.home.join("password.hash") || canon == st.home.join("telegram.conf")
         || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf") || canon == st.home.join("bakso.conf")
-        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("network-totals.conf") || canon == st.home.join("bakso-viewers.db") || canon == st.home.join("bakso-viewers.db-wal") || canon == st.home.join("bakso-viewers.db-shm")
+        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("network-totals.conf") || canon == st.home.join("saweria-pending.jsonl") || canon == st.home.join("bakso-viewers.db") || canon == st.home.join("bakso-viewers.db-wal") || canon == st.home.join("bakso-viewers.db-shm")
         || canon.starts_with(st.home.join("mariadb-data"))
         || p.ends_with("password.hash") || p.ends_with("telegram.conf")
         || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf") || p.ends_with("bakso.conf")
-        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("network-totals.conf") || p.ends_with("bakso-viewers.db") || p.ends_with("bakso-viewers.db-wal") || p.ends_with("bakso-viewers.db-shm")
+        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("network-totals.conf") || p.ends_with("saweria-pending.jsonl") || p.ends_with("bakso-viewers.db") || p.ends_with("bakso-viewers.db-wal") || p.ends_with("bakso-viewers.db-shm")
         || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
 }
 
@@ -3077,7 +3251,7 @@ fn run_zip_python(mode: &str, src: &Path, dst: &Path) -> Result<String, String> 
     let script = r#"
 import os, sys, zipfile, stat
 mode, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
-SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","network-totals.conf","bakso-viewers.db","bakso-viewers.db-wal","bakso-viewers.db-shm","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
+SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","network-totals.conf","saweria-pending.jsonl","bakso-viewers.db","bakso-viewers.db-wal","bakso-viewers.db-shm","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
 MAXU = 1024*1024*1024
 if mode == "zip":
     parent = os.path.dirname(src.rstrip("/")) or "/"
@@ -3609,9 +3783,52 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let b = st.bakso.lock().unwrap().clone();
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\"}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"price\":{}}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
-                proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage)));
+                proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
+                !b.saweria_token.is_empty(), bakso_clamp_price(b.price)));
+        }
+        ("POST", "/api/bakso/saweria") => {
+            // Simpan token webhook Saweria (stream key Saweria). Kosong =
+            // pakai tersimpan; token tidak pernah ditampilkan lagi.
+            let tok = f.get("saweria_token").cloned().unwrap_or_default().trim().to_string();
+            if tok.contains(char::is_whitespace) { err(stream, 400, "Token Saweria tidak boleh mengandung spasi"); return; }
+            if !tok.is_empty() {
+                st.bakso.lock().unwrap().saweria_token = tok;
+                bakso_save(st);
+                elog(st, "token webhook Saweria diperbarui (tidak ditampilkan)");
+            }
+            let has = !st.bakso.lock().unwrap().saweria_token.is_empty();
+            json(stream, 200, format!("{{\"ok\":true,\"has_saweria_token\":{},\"msg\":\"{}\"}}",
+                has, if has { "Webhook Saweria aktif. Pasang URL webhook di Saweria > Integrations > Webhook." }
+                     else { "Isi token Saweria dulu." }));
+        }
+        ("POST", "/api/bakso/saweria-test") => {
+            if !proc_running(st, &format!("app:{}", BAKSO_APP)) {
+                err(stream, 400, "Warung Bakso belum jalan. Tekan Start dulu, baru Tes Donasi.");
+                return;
+            }
+            let event = format!("{{\"kind\":\"saweria\",\"name\":\"Penonton Tes\",\"amount\":25000,\"message\":\"Semangat bang!\",\"donation_id\":\"tes-{}\"}}", now());
+            match bakso_send_event(&event) {
+                Ok(()) => json(stream, 200, "{\"ok\":true,\"msg\":\"Donasi contoh Rp25.000 terkirim: hujan bakso + uang, banner, klunting/TTS. Lihat live-nya.\"}".into()),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("POST", "/api/bakso/price") => {
+            // Naik/turun harga bakso dari panel: tersimpan di bakso.conf,
+            // diteruskan live ke game (papan/menu/uang mengikuti).
+            let raw: i64 = f.get("price").cloned().unwrap_or_default().trim().parse().unwrap_or(0);
+            if raw <= 0 { err(stream, 400, "Harga harus angka rupiah, contoh 15000"); return; }
+            let price = bakso_clamp_price(raw);
+            st.bakso.lock().unwrap().price = price;
+            bakso_save(st);
+            let live = proc_running(st, &format!("app:{}", BAKSO_APP));
+            if live {
+                let _ = bakso_send_event(&format!("{{\"kind\":\"price\",\"price\":{}}}", price));
+            }
+            elog(st, &format!("harga bakso diubah dari panel: Rp{}", price));
+            json(stream, 200, format!("{{\"ok\":true,\"price\":{},\"msg\":\"Harga bakso Rp{} tersimpan{}.\"}}",
+                price, price, if live { " dan langsung berlaku di live" } else { ", berlaku saat live start" }));
         }
         ("POST", "/api/bakso/action") => {
             let action = f.get("action").cloned().unwrap_or_default();
@@ -4047,6 +4264,7 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         json(stream, 200, format!("{{\"ok\":true,\"version\":\"{}\"}}", VERSION));
         return;
     }
+    if req.path == "/webhook/saweria" { handle_saweria_webhook(st, stream, req); return; }
     if req.path.starts_with("/api/agent/") { handle_agent(st, stream, req); return; }
     if req.path.starts_with("/api/") { handle_api(st, stream, req); return; }
     if let Some(rest) = req.path.strip_prefix("/s/") {

@@ -442,6 +442,28 @@ async function installBakso(){
   installLog('bakso');
 }
 async function baksoAct(a){try{await apiJ('POST','/api/bakso/action',{action:a})}catch(e){alert(e.message)}pollPasang()}
+async function saweriaSave(){
+  try{const j=await apiJ('POST','/api/bakso/saweria',{saweria_token:$('saweriatoken').value.trim()});
+    $('saweriatoken').value='';alert(j.msg||'Token Saweria tersimpan.');pollPasang();}
+  catch(e){alert(e.message)}
+}
+async function saweriaTest(btn){
+  if(btn)btn.disabled=true;
+  try{const j=await apiJ('POST','/api/bakso/saweria-test',{});alert(j.msg||'Donasi contoh terkirim.')}
+  catch(e){alert(e.message)}
+  if(btn)btn.disabled=false;
+}
+async function baksoPrice(delta){
+  const inp=$('baksoprice');let v=parseInt(inp.value||'10000',10)||10000;
+  if(delta){v=Math.max(1000,Math.min(100000,v+delta));inp.value=v;}
+  try{const j=await apiJ('POST','/api/bakso/price',{price:v});inp.value=j.price;toast(j.msg||'Harga tersimpan.');}
+  catch(e){alert(e.message)}
+}
+function saweriaCopyUrl(){
+  const u=location.origin+'/webhook/saweria';
+  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(u).then(()=>toast('URL webhook Saweria disalin'));
+  else prompt('Salin URL webhook Saweria:',u);
+}
 async function baksoTest(btn){
   if(btn)btn.disabled=true;
   try{const j=await apiJ('POST','/api/bakso/test',{});alert(j.msg||'Event contoh terkirim. Lihat live-nya.')}
@@ -512,19 +534,35 @@ async function pasang(){
     <p class="muted">Live interaktif siap pakai: komentar penonton jadi pelanggan warung, kata LIKE bikin kuah ngebul,
     SUBSCRIBE menyalakan lampu, Super Chat hujan bakso. Ambil stream key di YouTube Studio &gt; Go Live &gt; Stream settings.
     Stream key tersimpan aman di panel dan tidak ditampilkan lagi; kosongkan untuk memakai yang tersimpan.
-    URL/ID live opsional untuk membaca live chat; kosongkan untuk deteksi otomatis dari handle channel, penonton baru langsung disapa.</p>
+    URL/ID live opsional untuk membaca live chat; kosongkan untuk deteksi otomatis dari handle channel,
+    penonton baru disambut klunting + suara "Selamat datang" (nama maks 2 kata).</p>
+    <p class="muted"><b>Donasi Saweria:</b> pasang URL webhook <code>${location.origin}/webhook/saweria</code>
+    di Saweria &gt; Integrations &gt; Webhook, lalu isi token di bawah dengan <b>stream key Saweria</b> kamu
+    (di halaman Integrations yang sama). Token tersimpan aman dan tidak ditampilkan lagi.
+    Donasi masuk = hujan bakso + uang, banner nama/nominal/pesan, klunting/TTS, tercatat di database pelanggan.
+    ${bk.has_saweria_token?'<span class="ok">● Webhook Saweria aktif</span>':'<span class="bad">○ Token Saweria belum diisi</span>'}</p>
     <p id="bakso-st">${baksoStatus(bk)}</p>
     <div class="grid" style="margin-top:10px">
       <input id="baksokey" type="password" autocomplete="new-password"
         placeholder="${bk.has_key?'stream key YouTube (kosongkan bila tidak diganti)':'stream key YouTube'}">
       <input id="baksovid" placeholder="URL/ID live (opsional; kosong = deteksi otomatis)" value="${esc(bk.video_id||'')}">
       <input id="baksohandle" placeholder="handle channel (opsional, default hozinwate)" value="${esc(bk.handle||'')}">
+      <input id="baksoprice" type="number" min="1000" max="100000" step="500" value="${bk.price||10000}"
+        placeholder="harga bakso biasa (Rp)">
+      <input id="saweriatoken" type="password" autocomplete="new-password"
+        placeholder="${bk.has_saweria_token?'token Saweria (kosongkan bila tidak diganti)':'token Saweria (stream key dari Integrations)'}">
     </div>
     <div class="row">
       <button id="btn-bakso" ${bk.state==='running'?'disabled':''} onclick="installBakso()">${bk.installed?'Pasang ulang & Start':'Pasang & Start'}</button>
       <button class="alt" onclick="baksoAct('start')">Start</button>
       <button class="alt" onclick="baksoAct('stop')">Stop</button>
       <button class="alt" onclick="baksoTest(this)">Tes/Coba</button>
+      <button class="alt" onclick="baksoPrice(-1000)">Harga -1rb</button>
+      <button class="alt" onclick="baksoPrice(1000)">Harga +1rb</button>
+      <button class="alt" onclick="baksoPrice(0)">Simpan harga</button>
+      <button class="alt" onclick="saweriaSave()">Simpan token Saweria</button>
+      <button class="alt" onclick="saweriaCopyUrl()">Salin URL webhook</button>
+      <button class="alt" onclick="saweriaTest(this)">Tes Donasi</button>
       <button class="alt" onclick="baksoLog()">Log</button>
       <button class="alt" onclick="installLog('bakso')">Log pasang</button>
     </div></div>`;

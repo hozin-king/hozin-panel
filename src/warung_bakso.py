@@ -17,14 +17,14 @@ Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
 """
-import array, fcntl, io, json, math, os, queue, random, re, shutil, signal, sqlite3, struct, subprocess, sys, threading, time, wave
+import array, fcntl, hashlib, importlib.util, io, json, math, os, queue, random, re, shutil, signal, sqlite3, struct, subprocess, sys, threading, time, wave
 from datetime import date, datetime, timedelta, timezone
 import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # 20fps: mulus, CPU masih dijaga cache RAM
-OUT_W, OUT_H = 720, 1280  # render langsung resolusi output: teks/aset tidak di-upscale buram
+OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
 def extract_video_id(value):
@@ -222,7 +222,7 @@ def _identity_key(name, identity):
     uname = str(identity.get("username") or name or "Penonton").strip().lstrip("@")
     return "name:" + re.sub(r"\s+", " ", uname).lower()
 
-def push(kind, name="", text="", identity=None):
+def push(kind, name="", text="", identity=None, extra=None):
     global _dropped
     name = (name or "Penonton")[:24]
     identity = identity or {}
@@ -240,12 +240,13 @@ def push(kind, name="", text="", identity=None):
                 e["name"] = name; e["identity"] = identity
                 e["pts"] += pts; e["count"] += 1
         return
-    ev = {"kind": kind, "name": name, "text": text[:80], "identity": identity}
+    ev = {"kind": kind, "name": name, "text": text[:160], "identity": identity}
+    if extra: ev.update(extra)
     try:
         events.put_nowait(ev)
     except queue.Full:
-        if kind == "superchat":
-            try: events.get_nowait()  # buang yang paling lama demi Super Chat
+        if kind in ("superchat", "saweria"):
+            try: events.get_nowait()  # buang yang paling lama demi Super Chat/Saweria
             except queue.Empty: pass
             try: events.put_nowait(ev); return
             except queue.Full: pass
@@ -333,6 +334,17 @@ def _seasonal_music_loop(key):
         at+=beat*d
     return buf
 def _sfx(kind):
+    if kind == "klunting":
+        # Bel pintu warung "klunting": dua denting logam berharmonik
+        # tumpang tindih (sintesis sendiri), jelas terdengar di atas musik.
+        out = array.array("f", bytes(4 * int(SR * .85)))
+        for freq, at, vol in ((1567.98, 0.0, .34), (1174.66, .16, .30),
+                              (2093.0, .16, .12)):
+            seg = _bell(freq, .62, vol)
+            st = int(at * SR)
+            for i, v in enumerate(seg):
+                if st + i < len(out): out[st + i] += v
+        return out
     seqs = {"comment": [(880, .12), (1174.66, .18)],
             "welcome": [(659.25, .12), (783.99, .12), (1046.5, .22)],
             "like": [(1046.5, .10), (1318.5, .16)],
@@ -375,7 +387,7 @@ class AudioMixer:
         self.fade_left = 0; self.fade_total = 1
         self.pos = 0; self.voices = []; self.lock = threading.Lock()
         self.rfd, self.wfd = os.pipe()
-        for kind in ("comment", "welcome", "like", "subscribe", "share", "superchat"):
+        for kind in ("comment", "welcome", "like", "subscribe", "share", "superchat", "klunting"):
             if kind not in _SFX_PCM: _SFX_PCM[kind] = _to_pcm(_sfx(kind))
     def set_music(self, key):
         """Ganti backsound bertahap (crossfade 8 detik) tanpa restart."""
@@ -459,9 +471,34 @@ audio = None
 _TTS_BIN = shutil.which("espeak-ng") or shutil.which("espeak")
 _PIPER = shutil.which("piper")
 _PIPER_MODEL = os.environ.get("PIPER_MODEL", "")
+def _piper_indonesian():
+    """Piper HANYA bila modelnya jelas Indonesia (nama id_ID/indonesia
+    atau PIPER_MODEL_ID=1). Model Inggris tidak pernah dipakai: sapaan
+    wajib logat Indonesia, lebih baik klunting saja daripada Inggris."""
+    if not (_PIPER and _PIPER_MODEL and os.path.exists(_PIPER_MODEL)):
+        return False
+    if os.environ.get("PIPER_MODEL_ID") == "1":
+        return True
+    name = os.path.basename(_PIPER_MODEL).lower()
+    return "id_id" in name or "indonesia" in name or name.startswith("id-")
+_ESPEAK_ID = None
+def _espeak_indonesian():
+    """Cek voice 'id' benar ada di espeak-ng/espeak (sekali, di-cache)."""
+    global _ESPEAK_ID
+    if _ESPEAK_ID is None:
+        _ESPEAK_ID = False
+        if _TTS_BIN:
+            try:
+                out = subprocess.run([_TTS_BIN, "--voices=id"], capture_output=True,
+                                     text=True, timeout=5).stdout
+                _ESPEAK_ID = any(line.split()[1:2] == ["id"] or " id " in line
+                                 for line in out.splitlines()[1:])
+            except Exception:
+                _ESPEAK_ID = False
+    return _ESPEAK_ID
 _TTS_CACHE = ByteLRU(TTS_BUDGET)
 def tts_available():
-    return bool(_TTS_BIN or (_PIPER and _PIPER_MODEL and os.path.exists(_PIPER_MODEL)))
+    return bool(_piper_indonesian() or _espeak_indonesian())
 def _resample(samples, src_sr):
     if src_sr == SR: return samples
     n = int(len(samples) * SR / src_sr); out = array.array("f", bytes(4 * n))
@@ -470,22 +507,32 @@ def _resample(samples, src_sr):
         a = samples[j]; b = samples[j + 1] if j + 1 < len(samples) else a
         out[i] = a + (b - a) * frac
     return out
-def _tts_samples(name, greeting="new"):
-    clean = re.sub(r"[^A-Za-z0-9 ]", " ", name).strip()[:24] or "penonton"
-    hit = _TTS_CACHE.get((clean, greeting))
+def short_name(name):
+    """Nama sapaan maks 2 kata pertama channel: simbol/emoji dibuang,
+    pemisah _ . - jadi spasi, CamelCase dipecah. "Hozin King Official"
+    -> "Hozin King"; "@hozinwate" -> "hozinwate"."""
+    raw = (name or "").strip().lstrip("@")
+    raw = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", raw)
+    words = re.findall(r"[^\W_]+", raw, flags=re.UNICODE)
+    words = [w[:16] for w in words if any(c.isalpha() for c in w) or w.isdigit()]
+    return " ".join(words[:2]) or "penonton"
+def welcome_text(name):
+    return f"Selamat datang {short_name(name)}"
+def _tts_text_samples(text):
+    """Sintesis/cache TTS satu kalimat persis (kunci cache = kalimat,
+    jadi nama 2 kata yang sama tidak disintesis ulang)."""
+    hit = _TTS_CACHE.get(text)
     if hit is not None: return hit
-    text = {"new": f"Selamat datang {clean} di warung bakso!",
-            "returning": f"Selamat datang kembali {clean}!",
-            "regular": f"Langganan setia {clean} datang lagi!"}[greeting]
     samples = None
     try:
-        if _PIPER and _PIPER_MODEL and os.path.exists(_PIPER_MODEL):
+        if _piper_indonesian():
             raw = subprocess.run([_PIPER, "--model", _PIPER_MODEL, "--output-raw"],
                                  input=text.encode(), capture_output=True, timeout=20).stdout
             pcm = array.array("h"); pcm.frombytes(raw[:len(raw) // 2 * 2])
             samples = _resample(array.array("f", [v / 32768 for v in pcm]), 22050)
-        elif _TTS_BIN:
-            raw = subprocess.run([_TTS_BIN, "-v", "id", "-s", "155", "--stdout", text],
+        elif _espeak_indonesian():
+            raw = subprocess.run([_TTS_BIN, "-v", "id", "-s", "155", "-p", "45",
+                                  "--stdout", text],
                                  capture_output=True, timeout=20).stdout
             with wave.open(io.BytesIO(raw)) as wf:
                 frames, ch, sw, rate = wf.readframes(wf.getnframes()), wf.getnchannels(), wf.getsampwidth(), wf.getframerate()
@@ -494,18 +541,74 @@ def _tts_samples(name, greeting="new"):
                 mono = [pcm[i] / 32768 for i in range(0, len(pcm), max(1, ch))]
                 samples = _resample(array.array("f", [max(-1, min(1, v * 1.15)) for v in mono]), rate)
     except Exception as e:
-        print(f"TTS sapaan gagal ({e}); pakai bunyi sambutan.", flush=True)
+        print(f"TTS gagal ({e}); pakai bunyi klunting saja.", flush=True)
     if samples is not None:
-        _TTS_CACHE.put((clean, greeting), samples, len(samples) * 4)
+        _TTS_CACHE.put(text, samples, len(samples) * 4)
     return samples
+def _tts_samples(name, greeting="new"):
+    return _tts_text_samples(welcome_text(name))
+# Antrean suara sapaan/donasi: SATU worker, maks 3 menunggu. Banjir
+# penonton tidak menumpuk: yang berlebih digabung jadi satu sapaan
+# "Selamat datang semuanya" di akhir antrean, bukan antrean tak berujung.
+_TTS_QUEUE = queue.Queue(maxsize=3)
+_TTS_PENDING = set()
+_TTS_LOCK = threading.Lock()
+_TTS_WORKER_STARTED = False
+_TTS_OVERFLOW = [0]
+def _voice_pcm(text):
+    """Klunting dulu, jeda singkat, lalu TTS — satu PCM utuh supaya
+    urutannya tidak pernah tertukar/bertumpuk suara lain."""
+    bell = _sfx("klunting")
+    samples = _tts_text_samples(text) if tts_available() else None
+    if samples is None:
+        return _to_pcm(bell)
+    gap = array.array("f", bytes(4 * int(SR * .12)))
+    return _to_pcm(bell + gap + samples)
+def _tts_worker():
+    while True:
+        text = _TTS_QUEUE.get()
+        try:
+            pcm = _voice_pcm(text)
+            if audio:
+                audio.play_pcm(pcm)
+                # Tunggu suara ini selesai sebelum sapaan berikutnya:
+                # tidak ada TTS bertumpuk, antrean tetap pendek.
+                time.sleep(len(pcm) / 2 / SR)
+            with _TTS_LOCK:
+                overflow = _TTS_OVERFLOW[0]; _TTS_OVERFLOW[0] = 0
+            if overflow:
+                pcm = _voice_pcm("Selamat datang semuanya")
+                if audio:
+                    audio.play_pcm(pcm)
+                    time.sleep(len(pcm) / 2 / SR)
+        except Exception as e:
+            print(f"antrean TTS error ({e}); lanjut.", flush=True)
+        finally:
+            with _TTS_LOCK:
+                _TTS_PENDING.discard(text)
+            _TTS_QUEUE.task_done()
+def speak_text(text):
+    """Masukkan kalimat ke antrean klunting+TTS. True bila masuk;
+    duplikat yang masih menunggu dan kelebihan banjir digabung."""
+    global _TTS_WORKER_STARTED
+    with _TTS_LOCK:
+        if not _TTS_WORKER_STARTED:
+            _TTS_WORKER_STARTED = True
+            threading.Thread(target=_tts_worker, daemon=True).start()
+        if text in _TTS_PENDING:
+            return False
+        try:
+            _TTS_QUEUE.put_nowait(text)
+            _TTS_PENDING.add(text)
+            return True
+        except queue.Full:
+            _TTS_OVERFLOW[0] += 1
+            return False
 def speak_welcome(name, greeting="new"):
-    def run():
-        samples = _tts_samples(name, greeting)
-        if samples is not None and audio:
-            audio.play(samples)
-        elif audio:
-            audio.trigger("welcome")
-    threading.Thread(target=run, daemon=True).start()
+    return speak_text(welcome_text(name))
+def speak_donation(name, amount):
+    return speak_text(f"Terima kasih {short_name(name)}, donasi "
+                      f"{int(amount)} rupiah")
 
 # ---------- menu pesanan lewat chat ----------
 # (kata kunci, label, harga rupiah, jenis gambar)
@@ -522,10 +625,36 @@ MENU = [("bakso natal", "Bakso Natal", 18000, "natal"),
         ("es teh", "Es Teh", 5000, "esteh"), ("esteh", "Es Teh", 5000, "esteh"),
         ("es jeruk", "Es Jeruk", 6000, "esjeruk"), ("kerupuk", "Kerupuk", 3000, "kerupuk"),
         ("bakso", "Bakso Biasa", 10000, "bakso")]
+# Harga bakso biasa (dasar) bisa dinaikkan/diturunkan dari panel,
+# tersimpan di bakso.conf + database game, berlaku live tanpa restart.
+# Semua harga menu lain mengikuti sebanding (dibulatkan Rp500).
+def _clamp_price(v):
+    try: v = int(v)
+    except (TypeError, ValueError): v = 10000
+    return max(1000, min(100000, round(v / 500) * 500))
+BAKSO_PRICE = _clamp_price(os.environ.get("BAKSO_PRICE", "10000"))
+def scaled_price(base):
+    return max(500, round(base * BAKSO_PRICE / 10000 / 500) * 500)
+def fmt_rb(v):
+    return f"Rp{v // 1000}rb" if v % 1000 == 0 else f"Rp{v / 1000:.1f}rb".replace(".", ",")
+def fmt_k(v):
+    return f"{v // 1000}k" if v % 1000 == 0 else f"{v / 1000:.1f}k".replace(".", ",")
+def menu_by_label(label):
+    for _kw, lab, price, kind in MENU:
+        if lab == label: return lab, scaled_price(price), kind
+    return "Bakso Biasa", BAKSO_PRICE, "bakso"
+def _norm_chat(msg):
+    """Normalisasi pesan chat: huruf kecil, emoji/tanda baca jadi spasi,
+    spasi rangkap dirapikan. "BAKSO NATAL!!", "bakso-natal", "Bakso🎄Natal"
+    semua jadi "bakso natal"."""
+    m = re.sub(r"[^0-9a-z]+", " ", (msg or "").lower())
+    return " ".join(m.split())
 def find_menu(msg):
-    m = msg.lower()
+    m = _norm_chat(msg)
+    squashed = m.replace(" ", "")
     for kw, label, price, kind in MENU:
-        if kw in m: return label, price, kind
+        if kw in m or kw.replace(" ", "") in squashed:
+            return label, scaled_price(price), kind
     return None
 
 # ---------- sumber event ----------
@@ -546,7 +675,7 @@ def file_watcher():
         time.sleep(1)
 
 def classify(name, msg, identity=None):
-    m = msg.lower()
+    m = _norm_chat(msg)
     if "superchat" in m or "super chat" in m: push("superchat", name, msg, identity)
     elif any(w in m for w in ("unsubscribe", "unsub", "batal subscribe",
                               "berhenti langganan")):
@@ -563,9 +692,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-            classify(str(data.get("name", "Penonton")), str(data.get("text", "")),
-                     {"channel_id": str(data.get("channel_id", "")),
-                      "username": str(data.get("username", ""))})
+            if data.get("kind") == "price":
+                push("price", "Panel", "", {}, extra={"price": int(data.get("price", 0) or 0)})
+            elif data.get("kind") == "saweria":
+                push("saweria", str(data.get("name", "Anonim"))[:40],
+                     str(data.get("message", ""))[:160],
+                     {"username": str(data.get("name", ""))},
+                     extra={"amount": int(data.get("amount", 0) or 0),
+                            "donation_id": str(data.get("donation_id", ""))[:80]})
+            else:
+                classify(str(data.get("name", "Penonton")), str(data.get("text", "")),
+                         {"channel_id": str(data.get("channel_id", "")),
+                          "username": str(data.get("username", ""))})
             body = b'{"ok":true}'
         except Exception:
             body = b'{"ok":false}'
@@ -636,7 +774,21 @@ def yt_chat():
             except TypeError:  # pytchat lama tanpa parameter interruptable
                 chat = pytchat.create(video_id=vid)
             print(f"Pembaca live chat jalan untuk video {vid}; nama baru akan disambut.", flush=True)
+            last_check = time.monotonic()
             while chat.is_alive():
+                # Video ID tersimpan bisa basi (live lama): tiap 60 detik
+                # cek live aktif dari handle; pindah bila beda, supaya
+                # chat live yang sekarang benar-benar terbaca.
+                if time.monotonic() - last_check > 60:
+                    last_check = time.monotonic()
+                    try:
+                        now_vid = detect_live_id(HANDLE)
+                    except Exception:
+                        now_vid = ""
+                    if now_vid and now_vid != vid:
+                        print(f"Live aktif pindah ke video {now_vid}; "
+                              "pembaca chat mengikuti.", flush=True)
+                        break
                 for c in chat.get().sync_items():
                     author = c.author
                     identity = {
@@ -644,10 +796,12 @@ def yt_chat():
                                           or getattr(author, "channel_id", "")
                                           or getattr(author, "id", "") or ""),
                         "username": str(getattr(author, "name", "") or "")}
+                    msg = str(getattr(c, "message", "") or "")
+                    print(f"chat masuk: {author.name}: {msg[:80]}", flush=True)
                     if getattr(c, "type", "") == "superChat":
-                        push("superchat", author.name, c.message, identity)
+                        push("superchat", author.name, msg, identity)
                     else:
-                        classify(author.name, c.message, identity)
+                        classify(author.name, msg, identity)
             print("Live chat berakhir; deteksi ulang live berikutnya.", flush=True)
         except Exception as e:
             print(f"Pembaca live chat terputus ({e}); coba lagi 2 detik.", flush=True)
@@ -669,12 +823,31 @@ except ImportError:
     Image = None
 
 
-S = OUT_W / W  # 1.0: render langsung ukuran keluaran
+# Anti-aliasing: aset/teks yang di-cache (latar, layer gerobak, papan,
+# banner, meja, pelanggan, label nama) digambar 2x lalu di-downscale
+# LANCZOS sekali saat masuk cache -> tepi mulus tidak bergerigi, biaya
+# per frame nyaris nol (CPU/buffering aman). BAKSO_SS>1 = supersampling
+# full-frame opsional bila CPU longgar.
+S = max(1.0, min(2.0, float(os.environ.get("BAKSO_SS", "1"))))
+CANVAS_W, CANVAS_H = int(W * S), int(H * S)
+import contextlib
+@contextlib.contextmanager
+def _ssaa():
+    """Naikkan skala gambar global 2x selama render sprite ter-cache."""
+    global S, CANVAS_W, CANVAS_H
+    old = (S, CANVAS_W, CANVAS_H)
+    S = old[0] * 2; CANVAS_W, CANVAS_H = int(W * S), int(H * S)
+    try: yield
+    finally: S, CANVAS_W, CANVAS_H = old
+def _down(img):
+    return img.resize((max(1, img.width // 2), max(1, img.height // 2)),
+                      Image.LANCZOS)
 _FONT_CACHE = {}
 def _scaled_font(f):
-    if f not in _FONT_CACHE:
-        _FONT_CACHE[f] = font(max(8, int(f.size * S))) if hasattr(f, "size") else f
-    return _FONT_CACHE[f]
+    key = (id(f), S)
+    if key not in _FONT_CACHE:
+        _FONT_CACHE[key] = font(max(8, int(f.size * S))) if hasattr(f, "size") else f
+    return _FONT_CACHE[key]
 _TEXT_SPRITE = ByteLRU(TEXT_BUDGET)
 class ScaledDraw:
     """ImageDraw yang mengecilkan koordinat/font ke kanvas OUT_W x OUT_H.
@@ -703,7 +876,7 @@ class ScaledDraw:
                                fill=fill, anchor=anchor,
                                stroke_width=max(1, int(stroke_width * S)) if stroke_width else 0,
                                stroke_fill=stroke_fill, **kw)
-        key = (txt, id(font), fill, stroke_width, stroke_fill, anchor)
+        key = (txt, id(font), fill, stroke_width, stroke_fill, anchor, S)
         cached = _TEXT_SPRITE.get(key)
         if cached is None:
             sf = _scaled_font(font) if font else None
@@ -792,7 +965,8 @@ def paste_center(img, spr, x, y, scale=1.0, alpha=1.0):
         var = spr
         if key[1] != 8:
             var = var.resize((max(2, int(spr.width * key[1] / 8)),
-                              max(2, int(spr.height * key[1] / 8))))
+                              max(2, int(spr.height * key[1] / 8))),
+                             Image.LANCZOS)  # bukan NEAREST: tepi tidak bergerigi
         if key[2] < 8:
             var = var.copy()
             var.putalpha(var.getchannel("A").point(lambda a: int(a * key[2] / 8)))
@@ -805,20 +979,20 @@ _HEART = _BAKSO_BALL = None
 def heart_sprite():
     global _HEART
     if _HEART is None:
-        s = Image.new("RGBA", (64, 64), (0, 0, 0, 0)); d = ImageDraw.Draw(s)
-        d.ellipse([6, 10, 32, 36], fill=(245, 84, 128, 235))
-        d.ellipse([32, 10, 58, 36], fill=(245, 84, 128, 235))
-        d.polygon([(8, 30), (56, 30), (32, 60)], fill=(232, 62, 110, 235))
-        _HEART = s
+        s = Image.new("RGBA", (192, 192), (0, 0, 0, 0)); d = ImageDraw.Draw(s)
+        d.ellipse([18, 30, 96, 108], fill=(245, 84, 128, 235))
+        d.ellipse([96, 30, 174, 108], fill=(245, 84, 128, 235))
+        d.polygon([(24, 90), (168, 90), (96, 180)], fill=(232, 62, 110, 235))
+        _HEART = s.resize((64, 64), Image.LANCZOS)
     return _HEART
 def bakso_ball_sprite():
     global _BAKSO_BALL
     if _BAKSO_BALL is None:
-        s = Image.new("RGBA", (64, 64), (0, 0, 0, 0)); d = ImageDraw.Draw(s)
-        d.ellipse([4, 4, 60, 60], fill=(165, 115, 75, 255))
-        d.ellipse([16, 12, 38, 30], fill=(205, 160, 112, 255))
-        d.ellipse([36, 36, 52, 52], fill=(140, 96, 62, 255))
-        _BAKSO_BALL = s
+        s = Image.new("RGBA", (192, 192), (0, 0, 0, 0)); d = ImageDraw.Draw(s)
+        d.ellipse([12, 12, 180, 180], fill=(165, 115, 75, 255))
+        d.ellipse([48, 36, 114, 90], fill=(205, 160, 112, 255))
+        d.ellipse([108, 108, 156, 156], fill=(140, 96, 62, 255))
+        _BAKSO_BALL = s.resize((64, 64), Image.LANCZOS)
     return _BAKSO_BALL
 def prewarm_sprites():
     """Isi cache varian glow/puff yang memang dipakai, sekali di awal,
@@ -894,6 +1068,7 @@ class ViewerStore:
               likes INTEGER DEFAULT 0, subscribes INTEGER DEFAULT 0,
               shares INTEGER DEFAULT 0, superchats INTEGER DEFAULT 0,
               unlikes INTEGER DEFAULT 0, unsubscribes INTEGER DEFAULT 0,
+              donations INTEGER DEFAULT 0, donation_total INTEGER DEFAULT 0,
               first_seen INTEGER, last_seen INTEGER, last_order INTEGER);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_viewers_channel
               ON viewers(channel_id) WHERE channel_id IS NOT NULL AND channel_id<>'';
@@ -907,9 +1082,12 @@ class ViewerStore:
             CREATE TABLE IF NOT EXISTS orders(
               id INTEGER PRIMARY KEY AUTOINCREMENT, viewer_key TEXT,
               label TEXT, price INTEGER, created_at INTEGER);
+            CREATE TABLE IF NOT EXISTS donations(
+              id TEXT PRIMARY KEY, viewer_key TEXT, amount INTEGER,
+              message TEXT, created_at INTEGER);
         """)
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(viewers)")}
-        for col in ("unlikes", "unsubscribes"):
+        for col in ("unlikes", "unsubscribes", "donations", "donation_total"):
             if col not in cols:
                 self.db.execute(f"ALTER TABLE viewers ADD COLUMN {col} "
                                 "INTEGER DEFAULT 0")
@@ -950,7 +1128,7 @@ class ViewerStore:
         else:
             cols = ("visits", "orders", "points", "comments", "likes",
                     "subscribes", "shares", "superchats", "unlikes",
-                    "unsubscribes")
+                    "unsubscribes", "donations", "donation_total")
             sets = ", ".join(f"{c}={c}+?" for c in cols)
             self.db.execute(f"UPDATE viewers SET {sets}, "
                             "first_seen=MIN(first_seen, ?), "
@@ -1029,6 +1207,23 @@ class ViewerStore:
                 self.db.execute("UPDATE viewers SET points=MAX(0,points+?), "
                                 "last_seen=? WHERE key=?", (pts, now, key))
 
+    def record_donation(self, key, donation_id, amount, message):
+        """Catat donasi Saweria sekali saja (id unik = anti dobel saat
+        webhook di-retry). True bila baru, False bila sudah tercatat."""
+        now = int(time.time())
+        with self.db:
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO donations(id,viewer_key,amount,"
+                "message,created_at) VALUES(?,?,?,?,?)",
+                (donation_id or f"tanpa-id-{now}-{key}", key,
+                 int(amount), (message or "")[:160], now))
+            if cur.rowcount == 0:
+                return False
+            self.db.execute(
+                "UPDATE viewers SET donations=donations+1, "
+                "donation_total=donation_total+?, last_seen=? WHERE key=?",
+                (int(amount), now, key))
+        return True
     def record_order(self, key, menu):
         if not key or not menu:
             return
@@ -1138,6 +1333,7 @@ class Scene:
         self.open_tables = 3
         self._last_update_t = 0
         self.steam_until = self.lamp_until = self.rain_until = self.hearts_until = self.share_until = 0
+        self.money_until = 0  # hujan uang donasi Saweria
         self.dim_until = 0       # lampu redup karena unlike/unsubscribe
         self.seen = {}  # dict berurutan, dipangkas supaya tidak membengkak
         self.banner = ""; self.banner_kind = ""; self.banner_at = -9; self.banner_until = 0
@@ -1151,7 +1347,10 @@ class Scene:
         self._state_save_at = 0
         self._restore_state()
         self.rain = [(random.randint(0, W), random.uniform(0, H), random.randint(10, 21),
-                      random.uniform(330, 560)) for _ in range(10)]
+                      random.uniform(330, 560)) for _ in range(16)]
+        self.coins = [(random.randint(40, W - 40), random.uniform(0, H),
+                       random.randint(11, 19), random.uniform(300, 520))
+                      for _ in range(18)]
         self.hearts = [(random.randint(70, 610), random.uniform(0, 1),
                         random.uniform(11, 20)) for _ in range(5)]
         self.confetti = [(random.randint(0, W), random.uniform(0, 1),
@@ -1173,7 +1372,7 @@ class Scene:
         # penjual+panci+uap) di-cache di RAM: frame berikutnya dalam
         # siklus yang sama tinggal disalin, tidak digambar ulang.
         # Panjang siklus dari budget RAM, maks 60 detik (900 frame).
-        frame_bytes = OUT_W * OUT_H * 4  # layer RGBA
+        frame_bytes = CANVAS_W * CANVAS_H * 4  # layer RGBA supersampling
         self._layer_cycle = max(60, min(FPS * 60, LAYER_BUDGET // frame_bytes))
         self._layer_cache = {}
         self._layer_bytes = 0
@@ -1191,12 +1390,15 @@ class Scene:
         st = self.viewers.load_game_state()
         if not st:
             return
+        global BAKSO_PRICE
+        if not os.environ.get("BAKSO_PRICE") and st.get("price"):
+            BAKSO_PRICE = _clamp_price(st["price"])
         self.served = int(st.get("served", 0)); self.money = int(st.get("money", 0))
         self.level = max(1, int(st.get("level", 1)))
         self.likes = int(st.get("likes", 0)); self.subs = int(st.get("subs", 0))
         self.shares = int(st.get("shares", 0))
         for cd in sorted(st.get("customers", []), key=lambda c: c.get("state") != "seated")[:MAX_CUSTOMERS]:
-            menu = tuple(cd.get("menu") or ("Bakso Biasa", 10000, "bakso"))
+            menu = menu_by_label((cd.get("menu") or ["Bakso Biasa"])[0])
             if self._spawn(cd.get("name", "Penonton"), 0, menu,
                            npc=bool(cd.get("npc")),
                            viewer_key=cd.get("viewer_key"),
@@ -1224,6 +1426,7 @@ class Scene:
         self._state_save_at = t + 1
         self.viewers.save_game_state({
             "served": self.served, "money": self.money, "level": self.level,
+            "price": BAKSO_PRICE,
             "likes": self.likes, "subs": self.subs, "shares": self.shares,
             "customers": [{
                 "name": c["name"], "menu": list(c["menu"]) if c.get("menu") else None,
@@ -1269,20 +1472,22 @@ class Scene:
             hit = self._layer_cache.get(idx)
             if hit is not None:
                 return hit.copy()
-        img = self.background().copy()
-        d = make_draw(img)
-        for x, y in TWINKLES:
-            a = int(120 + 110 * math.sin(t * 3 + x))
-            d.line([(x - 7, y), (x + 7, y)], fill=(255, 250, 220, a), width=2)
-            d.line([(x, y - 7), (x, y + 7)], fill=(255, 250, 220, a), width=2)
-        for pts, bulbs in STRING_LIGHTS:
-            d.line(pts, fill=(30, 30, 44), width=3)
-            for i, (x, y) in enumerate(bulbs):
-                col = SHIRTS[i % len(SHIRTS)]
-                d.line([(x, y), (x, y + 12)], fill=(30, 30, 44), width=3)
-                d.ellipse([x - 9, y + 10, x + 9, y + 30], fill=col)
-                d.ellipse([x - 4, y + 14, x + 2, y + 21], fill=(255, 255, 255, 170))
-        self.stall(img, d, t, neutral=True)
+        with _ssaa():
+            img = self.background().resize((CANVAS_W, CANVAS_H), Image.LANCZOS)  # CANVAS sudah 2x di _ssaa
+            d = make_draw(img)
+            for x, y in TWINKLES:
+                a = int(120 + 110 * math.sin(t * 3 + x))
+                d.line([(x - 7, y), (x + 7, y)], fill=(255, 250, 220, a), width=2)
+                d.line([(x, y - 7), (x, y + 7)], fill=(255, 250, 220, a), width=2)
+            for pts, bulbs in STRING_LIGHTS:
+                d.line(pts, fill=(30, 30, 44), width=3)
+                for i, (x, y) in enumerate(bulbs):
+                    col = SHIRTS[i % len(SHIRTS)]
+                    d.line([(x, y), (x, y + 12)], fill=(30, 30, 44), width=3)
+                    d.ellipse([x - 9, y + 10, x + 9, y + 30], fill=col)
+                    d.ellipse([x - 4, y + 14, x + 2, y + 21], fill=(255, 255, 255, 170))
+            self.stall(img, d, t, neutral=True)
+        img = _down(img)
         if t >= self._layer_disabled_until:
             size = _img_bytes(img)
             if self._layer_bytes + size <= LAYER_BUDGET:
@@ -1313,50 +1518,51 @@ class Scene:
     # ---------- latar statis ----------
     def background(self):
         if self.bg: return self.bg
-        img = Image.new("RGBA", (OUT_W, OUT_H))
-        d = make_draw(img)
-        # langit gradasi malam
-        for y in range(0, 820, 4):
-            d.rectangle([0, y, W, y + 4], fill=mix((13, 18, 48), (86, 58, 96), min(1, y / 620)))
-        rng = random.Random(7)
-        for _ in range(110):  # bintang
-            x, y, r = rng.randint(0, W), rng.randint(0, 330), rng.choice([1, 1, 2, 2, 3])
-            d.ellipse([x - r, y - r, x + r, y + r], fill=(255, 250, 220, rng.randint(90, 230)))
-        # bulan sabit + halo
-        paste_center(img, glow_sprite(80, (240, 235, 200), 60), 596, 196)
-        d.ellipse([560, 160, 632, 232], fill=(248, 240, 205))
-        d.ellipse([582, 152, 650, 224], fill=(20, 24, 58))
-        # gedung jauh
-        rng = random.Random(11)
-        x = -10
-        while x < W:
-            bw, bh = rng.randint(56, 110), rng.randint(120, 250)
-            d.rectangle([x, 470 - bh, x + bw, 470], fill=(24, 26, 52))
-            for wy in range(470 - bh + 16, 452, 26):
-                for wx in range(x + 10, x + bw - 12, 22):
-                    if rng.random() < .42:
-                        d.rectangle([wx, wy, wx + 10, wy + 13], fill=(255, 205, 110, 190))
-            x += bw + rng.randint(4, 18)
-        # tanah / trotoar / jalan
-        d.rectangle([0, 800, W, H], fill=(58, 50, 58))
-        for i in range(9):  # paving perspektif
-            y = 812 + i * i * 4 + i * 22
-            d.line([(0, y), (W, y)], fill=(72, 63, 70), width=3)
-        for i in range(-4, 9):
-            d.line([(W // 2 + i * 46, 800), (W // 2 + i * 150, H)], fill=(70, 61, 68), width=3)
-        d.rectangle([0, 1196, W, H], fill=(40, 40, 48))          # aspal
-        for x in range(16, W, 118):                                # marka jalan
-            d.rounded_rectangle([x, 1232, x + 62, 1244], 6, fill=(240, 205, 90, 220))
-        # genangan memantulkan cahaya
-        for (gx, gy, gw) in [(150, 1168, 150), (540, 1146, 180), (350, 1206, 120)]:
-            d.ellipse([gx - gw // 2, gy - 12, gx + gw // 2, gy + 12], fill=(96, 110, 150, 90))
-            d.ellipse([gx - gw // 3, gy - 6, gx + gw // 3, gy + 6], fill=(255, 190, 100, 60))
-        self._sign_board(img, d)
-        self._stall_static(d)
-        # meja/kursi digambar dinamis di draw(): jumlah meja terbuka
-        # berubah mengikuti keramaian/level, tidak bisa di-cache latar.
-        self.bg = img
-        return img
+        with _ssaa():
+            img = Image.new("RGBA", (CANVAS_W, CANVAS_H))
+            d = make_draw(img)
+            # langit gradasi malam
+            for y in range(0, 820, 4):
+                d.rectangle([0, y, W, y + 4], fill=mix((13, 18, 48), (86, 58, 96), min(1, y / 620)))
+            rng = random.Random(7)
+            for _ in range(110):  # bintang
+                x, y, r = rng.randint(0, W), rng.randint(0, 330), rng.choice([1, 1, 2, 2, 3])
+                d.ellipse([x - r, y - r, x + r, y + r], fill=(255, 250, 220, rng.randint(90, 230)))
+            # bulan sabit + halo
+            paste_center(img, glow_sprite(80, (240, 235, 200), 60), 596, 196)
+            d.ellipse([560, 160, 632, 232], fill=(248, 240, 205))
+            d.ellipse([582, 152, 650, 224], fill=(20, 24, 58))
+            # gedung jauh
+            rng = random.Random(11)
+            x = -10
+            while x < W:
+                bw, bh = rng.randint(56, 110), rng.randint(120, 250)
+                d.rectangle([x, 470 - bh, x + bw, 470], fill=(24, 26, 52))
+                for wy in range(470 - bh + 16, 452, 26):
+                    for wx in range(x + 10, x + bw - 12, 22):
+                        if rng.random() < .42:
+                            d.rectangle([wx, wy, wx + 10, wy + 13], fill=(255, 205, 110, 190))
+                x += bw + rng.randint(4, 18)
+            # tanah / trotoar / jalan
+            d.rectangle([0, 800, W, H], fill=(58, 50, 58))
+            for i in range(9):  # paving perspektif
+                y = 812 + i * i * 4 + i * 22
+                d.line([(0, y), (W, y)], fill=(72, 63, 70), width=3)
+            for i in range(-4, 9):
+                d.line([(W // 2 + i * 46, 800), (W // 2 + i * 150, H)], fill=(70, 61, 68), width=3)
+            d.rectangle([0, 1196, W, H], fill=(40, 40, 48))          # aspal
+            for x in range(16, W, 118):                                # marka jalan
+                d.rounded_rectangle([x, 1232, x + 62, 1244], 6, fill=(240, 205, 90, 220))
+            # genangan memantulkan cahaya
+            for (gx, gy, gw) in [(150, 1168, 150), (540, 1146, 180), (350, 1206, 120)]:
+                d.ellipse([gx - gw // 2, gy - 12, gx + gw // 2, gy + 12], fill=(96, 110, 150, 90))
+                d.ellipse([gx - gw // 3, gy - 6, gx + gw // 3, gy + 6], fill=(255, 190, 100, 60))
+            self._sign_board(img, d)
+            self._stall_static(d)
+            # meja/kursi digambar dinamis di draw(): jumlah meja terbuka
+            # berubah mengikuti keramaian/level, tidak bisa di-cache latar.
+        self.bg = _down(img)
+        return self.bg
 
     def _points(self, key, kind, pts, count=1):
         self.viewers.record_event(key, kind, pts, count)
@@ -1368,9 +1574,11 @@ class Scene:
         if len(self.customers) >= MAX_CUSTOMERS: return False
         if len(self.queue) >= MAX_QUEUE: return False
         if any(c["name"] == name for c in self.customers): return False
+        if menu is not None:
+            menu = menu_by_label(menu[0])  # harga selalu mengikuti panel
         if menu is None:
             menu = (self.event["menu"] if getattr(self,"event",None) and random.random() < .3
-                    else ("Bakso Biasa", 10000, "bakso"))
+                    else ("Bakso Biasa", BAKSO_PRICE, "bakso"))
         side = random.choice((-1, 1))          # masuk dari kiri/kanan acak
         spot = QUEUE_SPOTS[min(len(self.queue), len(QUEUE_SPOTS) - 1)]
         c = {"name": name, "seat": None, "born": t, "npc": npc,
@@ -1455,7 +1663,7 @@ class Scene:
         if c.get("viewer_key"):
             self.viewers.record_order(c["viewer_key"], c["menu"])
             self._lb_dirty = True
-        self.set_banner("order", f"{c['name']} pesan {label} Rp{price // 1000}rb", t)
+        self.set_banner("order", f"{c['name']} pesan {label} {fmt_rb(price)}", t)
         if audio and t - self._last_audio >= 0.4:
             self._last_audio = t; audio.trigger("comment")
 
@@ -1518,7 +1726,7 @@ class Scene:
                 and len(self.customers) <= 1
                 and not any(c["npc"] for c in self.customers)):
             menu = self.event["menu"] if self.event and random.random() < .45 else random.choice([("Bakso Biasa", 10000, "bakso"),
-                                  ("Bakso Urat", 15000, "urat"),
+                                  ("Bakso Urat", scaled_price(15000), "urat"),
                                   ("Mie Ayam", 12000, "mie"),
                                   ("Es Teh", 5000, "esteh")])
             if self._spawn(random.choice(NPC_NAMES), t, menu, npc=True):
@@ -1643,17 +1851,30 @@ class Scene:
     def handle(self, ev, t):
         name = ev["name"] or "Penonton"
         kind = ev["kind"]
+        if kind == "price":
+            global BAKSO_PRICE
+            baru = _clamp_price(ev.get("price", BAKSO_PRICE))
+            if baru != BAKSO_PRICE:
+                BAKSO_PRICE = baru
+                # Papan/menu ada di layer cache: buang supaya harga baru
+                # langsung tampil; pesanan berikutnya memakai harga baru.
+                self._layer_cache.clear(); self._layer_bytes = 0
+                for c in self.customers:
+                    if c.get("menu"): c["menu"] = menu_by_label(c["menu"][0])
+                self._save_state(t, force=True)
+                self.set_banner("order", f"Harga bakso sekarang {fmt_rb(baru)}", t)
+                print(f"harga bakso diubah dari panel: Rp{baru}", flush=True)
+            return
         key, rec, greeting = self.viewers.touch(name, ev.get("identity"))
         regular = greeting == "regular" or rec["visits"] >= 5 or rec["orders"] >= 5
-        if greeting:
-            if tts_available() and t - self._last_tts >= 3:
-                self._last_tts = t; speak_welcome(name, greeting)
-            elif audio and t - self._last_audio >= 0.4:
-                self._last_audio = t; audio.trigger("welcome")
-        elif audio and t - self._last_audio >= 0.4:
+        if greeting and kind != "saweria":
+            # Tiap penonton masuk/komentar pertama: klunting + TTS
+            # "Selamat datang {maks 2 kata}" lewat antrean terbatas.
+            speak_welcome(name, greeting)
+        elif kind != "saweria" and audio and t - self._last_audio >= 0.4:
             self._last_audio = t
             audio.trigger(kind if kind != "comment" else "comment")
-        greet_text = {"new": f"Selamat datang {name}!",
+        greet_text = {"new": f"Selamat datang {short_name(name)}!",
                       "returning": f"Balik lagi {name}! Kunjungan ke-{rec['visits']}",
                       "regular": f"Langganan setia {name}! Kunjungan ke-{rec['visits']}"}
         if kind in ("comment", "order"):
@@ -1663,9 +1884,17 @@ class Scene:
             # Pelanggan antre dulu; uang + banner pesanan + catatan
             # pesanan di database muncul saat gilirannya pesan.
             self._spawn(name, t, menu, viewer_key=key, regular=regular)
-            self.set_banner("welcome" if greeting else "comment",
-                            greet_text[greeting] if greeting
-                            else f"{name}: {ev['text']}", t)
+            if menu:
+                # Pesanan menu (mis. ketik BAKSO NATAL) langsung terlihat:
+                # banner order menimpa antrean banner, bukan menunggu.
+                self.set_banner("order",
+                                f"Pesanan {short_name(name)}: {menu[0]} "
+                                f"{fmt_rb(menu[1])}", t)
+                print(f"pesanan chat: {short_name(name)} -> {menu[0]}", flush=True)
+            else:
+                self.set_banner("welcome" if greeting else "comment",
+                                greet_text[greeting] if greeting
+                                else f"{name}: {ev['text']}", t)
         elif kind == "like":
             self._points(key, kind, 1); self.likes += 1
             self.steam_until = t + 5; self.hearts_until = t + 4
@@ -1695,6 +1924,30 @@ class Scene:
             self._points(key, kind, 10); self.money += 20000
             self.rain_until = t + 6; self.lamp_until = max(self.lamp_until, t + 6)
             self.set_banner("superchat", f"SUPER CHAT {name}! Hujan bakso!", t)
+        elif kind == "saweria":
+            amount = max(0, int(ev.get("amount", 0) or 0))
+            msg = (ev.get("text") or "").strip()
+            baru = self.viewers.record_donation(
+                key, ev.get("donation_id", ""), amount, msg)
+            if not baru:
+                return  # webhook retry: sudah tercatat, jangan dobel
+            pts = 10 + min(90, amount // 10000)
+            self._points(key, "superchat", pts)
+            self.money += amount
+            dur = min(15, 6 + amount // 20000)
+            self.rain_until = t + dur; self.money_until = t + dur
+            self.lamp_until = max(self.lamp_until, t + dur)
+            self._spawn(name, t, None, viewer_key=key, regular=regular)
+            speak_donation(name, amount)
+            nominal = f"Rp{amount:,}".replace(",", ".")
+            banner = f"SAWERIA {short_name(name)} {nominal}"
+            if msg:
+                ruang = max(0, 44 - len(banner) - 2)
+                banner += ": " + (msg if len(msg) <= ruang
+                                   else msg[:max(0, ruang - 1)].rstrip() + "…")
+            self.set_banner("saweria", banner, t)
+            print(f"donasi Saweria tercatat: {short_name(name)} {nominal}",
+                  flush=True)
 
     def handle_aggregate(self, kind, agg, t):
         """Satu efek besar untuk like/share/subscribe massal."""
@@ -1733,8 +1986,13 @@ class Scene:
         if t < self.banner_until and self.banner:
             if any(b[1] == text for b in self.banner_queue):
                 return
-            if kind in ("level", "superchat"):
-                self.banner_queue.insert(0, (kind, text))
+            if kind in ("level", "superchat", "saweria", "order"):
+                # Donasi/level langsung tampil, banner lama antre sesudahnya.
+                self.banner_queue.insert(0, (self.banner_kind, self.banner))
+                self.banner_kind, self.banner = kind, text
+                self.banner_at, self.banner_until = t, t + 3.2
+                del self.banner_queue[8:]
+                return
             elif len(self.banner_queue) < 8:
                 self.banner_queue.append((kind, text))
             del self.banner_queue[8:]
@@ -1776,16 +2034,18 @@ class Scene:
                self.money // 1000, tuple(self._lb_top))
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
-            spr = Image.new("RGBA", (int(620 * S), int(218 * S)), (0, 0, 0, 0))
-            sd = make_draw(spr, ox=40, oy=292)
-            self.pill(sd, 48, 300, f"Terlayani {self.served}", (46, 160, 90))
-            txt = f"Antre {len(self.queue)}"
-            tw = text_w(sd, txt, F_SMALL)
-            self.pill(sd, 640 - 30 - tw, 300, txt, (210, 120, 40))
-            mid = f"Lv{self.level}  Rp{self.money // 1000}rb"
-            mw = text_w(sd, mid, F_SMALL)
-            self.pill(sd, 360 - (mw + 30) / 2, 300, mid, (255, 210, 70))
-            self.leaderboard_draw(sd, t)
+            with _ssaa():
+                spr = Image.new("RGBA", (int(620 * S), int(218 * S)), (0, 0, 0, 0))
+                sd = make_draw(spr, ox=40, oy=292)
+                self.pill(sd, 48, 300, f"Terlayani {self.served}", (46, 160, 90))
+                txt = f"Antre {len(self.queue)}"
+                tw = text_w(sd, txt, F_SMALL)
+                self.pill(sd, 640 - 30 - tw, 300, txt, (210, 120, 40))
+                mid = f"Lv{self.level}  Rp{self.money // 1000}rb"
+                mw = text_w(sd, mid, F_SMALL)
+                self.pill(sd, 360 - (mw + 30) / 2, 300, mid, (255, 210, 70))
+                self.leaderboard_draw(sd, t)
+            spr = _down(spr)
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
         img.paste(spr, (int(40 * S), int(292 * S)), spr)
 
@@ -1804,7 +2064,7 @@ class Scene:
             y = 398 + i * 28
             d.ellipse([62, y - 10, 82, y + 10], fill=medals[i])
             d.text((72, y), str(i + 1), font=F_MENU, fill=(40, 30, 10), anchor="mm")
-            d.text((90, y), nm[:11], font=F_MENU, fill=(255, 255, 255), anchor="lm")
+            d.text((90, y), nm[:9], font=F_MENU, fill=(255, 255, 255), anchor="lm")
             d.text((240, y), f"{pts}pt", font=F_MENU, fill=(255, 230, 170), anchor="rm")
     def pill(self, d, x, y, txt, color):
         tw = text_w(d, txt, F_SMALL)
@@ -1835,7 +2095,7 @@ class Scene:
         # spanduk kain di bawah atap
         d.rounded_rectangle([150, 498, W - 150, 546], 10, fill=(250, 244, 226),
                             outline=(190, 60, 48), width=3)
-        d.text((W // 2, 522), "BAKSO SAPI ASLI • 10 RIBU", font=F_SMALL,
+        d.text((W // 2, 522), f"BAKSO SAPI ASLI • {BAKSO_PRICE // 1000} RIBU" if BAKSO_PRICE % 1000 == 0 else f"BAKSO SAPI ASLI • {fmt_rb(BAKSO_PRICE)}", font=F_SMALL,
                fill=(178, 44, 36), anchor="mm")
         # badan gerobak kayu
         d.rounded_rectangle([78, 734, W - 78, 922], 14, fill=(146, 96, 58))
@@ -1861,7 +2121,7 @@ class Scene:
         d.rounded_rectangle([506, 586, 636, 740], 10, fill=(38, 44, 52),
                             outline=(150, 110, 70), width=5)
         d.text((571, 612), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
-        for i, (nm, pr) in enumerate([("Urat", "15k"), ("Mie", "8k"), ("EsTeh", "5k")]):
+        for i, (nm, pr) in enumerate([("Urat", fmt_k(scaled_price(15000))), ("Mie", fmt_k(scaled_price(8000))), ("EsTeh", fmt_k(scaled_price(5000)))]):
             d.text((516, 646 + i * 32), nm, font=F_MENU, fill=(235, 240, 245), anchor="lm")
             d.text((626, 646 + i * 32), pr, font=F_MENU, fill=(255, 214, 120), anchor="rm")
     def stall(self, img, d, t, neutral=False):
@@ -2049,41 +2309,43 @@ class Scene:
         key = ("tables", open_set)
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
-            spr = Image.new("RGBA", (OUT_W, OUT_H), (0, 0, 0, 0))
-            td = make_draw(spr)
-            stool_cols = [(214, 84, 64), (64, 150, 170), (245, 176, 65),
-                          (120, 190, 110), (168, 102, 230)]
-            for ti in open_set:
-                tx, ty, s = TABLES[ti]
-                for (sx, sy, ss, _f, sti) in SEATS:
-                    if sti != ti:
-                        continue
-                    td.ellipse([sx - 40 * ss, sy - 6, sx + 40 * ss, sy + 12],
+            with _ssaa():
+                spr = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
+                td = make_draw(spr)
+                stool_cols = [(214, 84, 64), (64, 150, 170), (245, 176, 65),
+                              (120, 190, 110), (168, 102, 230)]
+                for ti in open_set:
+                    tx, ty, s = TABLES[ti]
+                    for (sx, sy, ss, _f, sti) in SEATS:
+                        if sti != ti:
+                            continue
+                        td.ellipse([sx - 40 * ss, sy - 6, sx + 40 * ss, sy + 12],
+                                   fill=(0, 0, 0, 70))
+                        td.rounded_rectangle([sx - 27 * ss, sy - 56 * ss,
+                                              sx + 27 * ss, sy - 38 * ss], 8,
+                                             fill=stool_cols[ti % len(stool_cols)])
+                        for lx in (-28, 22):
+                            td.rectangle([sx + lx * ss, sy - 40 * ss,
+                                          sx + (lx + 8) * ss, sy],
+                                         fill=(120, 80, 55))
+                    td.ellipse([tx - 54 * s, ty + 52 * s, tx + 54 * s, ty + 70 * s],
                                fill=(0, 0, 0, 70))
-                    td.rounded_rectangle([sx - 27 * ss, sy - 56 * ss,
-                                          sx + 27 * ss, sy - 38 * ss], 8,
-                                         fill=stool_cols[ti % len(stool_cols)])
-                    for lx in (-28, 22):
-                        td.rectangle([sx + lx * ss, sy - 40 * ss,
-                                      sx + (lx + 8) * ss, sy],
-                                     fill=(120, 80, 55))
-                td.ellipse([tx - 54 * s, ty + 52 * s, tx + 54 * s, ty + 70 * s],
-                           fill=(0, 0, 0, 70))
-                td.rectangle([tx - 6 * s, ty + 4 * s, tx + 6 * s, ty + 58 * s],
-                             fill=(90, 64, 48))
-                td.ellipse([tx - 58 * s, ty - 16 * s, tx + 58 * s, ty + 14 * s],
-                           fill=(172, 116, 72))
-                td.ellipse([tx - 58 * s, ty - 19 * s, tx + 58 * s, ty + 9 * s],
-                           fill=(202, 144, 90))
-                td.rounded_rectangle([tx + 26 * s, ty - 46 * s, tx + 40 * s,
-                                      ty - 12 * s], 5, fill=(214, 60, 48))
-                td.rectangle([tx + 29 * s, ty - 55 * s, tx + 37 * s,
-                              ty - 46 * s], fill=(250, 220, 90))
-                td.polygon([(tx - 40 * s, ty - 38 * s), (tx - 18 * s, ty - 38 * s),
-                            (tx - 21 * s, ty - 12 * s), (tx - 37 * s, ty - 12 * s)],
-                           fill=(245, 166, 66, 225))
-                td.line([(tx - 27 * s, ty - 38 * s), (tx - 17 * s, ty - 58 * s)],
-                        fill=(240, 90, 120), width=4)
+                    td.rectangle([tx - 6 * s, ty + 4 * s, tx + 6 * s, ty + 58 * s],
+                                 fill=(90, 64, 48))
+                    td.ellipse([tx - 58 * s, ty - 16 * s, tx + 58 * s, ty + 14 * s],
+                               fill=(172, 116, 72))
+                    td.ellipse([tx - 58 * s, ty - 19 * s, tx + 58 * s, ty + 9 * s],
+                               fill=(202, 144, 90))
+                    td.rounded_rectangle([tx + 26 * s, ty - 46 * s, tx + 40 * s,
+                                          ty - 12 * s], 5, fill=(214, 60, 48))
+                    td.rectangle([tx + 29 * s, ty - 55 * s, tx + 37 * s,
+                                  ty - 46 * s], fill=(250, 220, 90))
+                    td.polygon([(tx - 40 * s, ty - 38 * s), (tx - 18 * s, ty - 38 * s),
+                                (tx - 21 * s, ty - 12 * s), (tx - 37 * s, ty - 12 * s)],
+                               fill=(245, 166, 66, 225))
+                    td.line([(tx - 27 * s, ty - 38 * s), (tx - 17 * s, ty - 58 * s)],
+                            fill=(240, 90, 120), width=4)
+            spr = _down(spr)
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
         img.paste(spr, (0, 0), spr)
 
@@ -2166,13 +2428,15 @@ class Scene:
         spr = _TEXT_SPRITE.get(key)
         if spr is None:
             tw = text_w(d, text, F_TINY)
-            spr = Image.new("RGBA", (int((tw + 26) * S), int(36 * S)),
-                            (0, 0, 0, 0))
-            ld = make_draw(spr)
-            ld.rounded_rectangle([1, 1, tw + 25, 35], 16,
-                                 fill=(14, 16, 32, 200), outline=color, width=2)
-            ld.text(((tw + 26) / 2, 18), text, font=F_TINY,
-                    fill=(255, 255, 255), anchor="mm")
+            with _ssaa():
+                spr = Image.new("RGBA", (int((tw + 26) * S), int(36 * S)),
+                                (0, 0, 0, 0))
+                ld = make_draw(spr)
+                ld.rounded_rectangle([1, 1, tw + 25, 35], 16,
+                                     fill=(14, 16, 32, 200), outline=color, width=2)
+                ld.text(((tw + 26) / 2, 18), text, font=F_TINY,
+                        fill=(255, 255, 255), anchor="mm")
+            spr = _down(spr)
             _TEXT_SPRITE.put(key, spr, _img_bytes(spr))
         lx = max(76, min(612, x))
         img.paste(spr, (int(lx * S - spr.width / 2),
@@ -2200,10 +2464,12 @@ class Scene:
                menu[2] if menu else "", menu[0] if menu else "")
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
-            spr = Image.new("RGBA", (int(220 * S), int(350 * S)), (0, 0, 0, 0))
-            self._customer_body(spr, make_draw(spr), c, 110, 110, 330, s,
-                                walking, step, bob, lift, age,
-                                seated=seated, carrying=carrying)
+            with _ssaa():
+                spr = Image.new("RGBA", (int(220 * S), int(350 * S)), (0, 0, 0, 0))
+                self._customer_body(spr, make_draw(spr), c, 110, 110, 330, s,
+                                    walking, step, bob, lift, age,
+                                    seated=seated, carrying=carrying)
+            spr = _down(spr)
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
         img.paste(spr, (int((x - 110) * S), int((ground - 330) * S)), spr)
         if carrying:
@@ -2339,7 +2605,7 @@ class Scene:
             ev = self.event
         if not ev or alpha <= 0: return
         if alpha < 1.0:
-            overlay = Image.new("RGBA", (OUT_W, OUT_H), (0, 0, 0, 0))
+            overlay = Image.new("RGBA", (CANVAS_W, CANVAS_H), (0, 0, 0, 0))
             self.seasonal_draw(overlay, make_draw(overlay), t, ev=ev, alpha=1.0)
             a = overlay.split()[3].point(lambda v: int(v * alpha))
             overlay.putalpha(a)
@@ -2469,10 +2735,19 @@ class Scene:
                           fill=col + (240,))
                 d.line([(cx, cy + 14), (cx - 8 * math.sin(rot), cy + 40)],
                        fill=(255, 220, 150, 200), width=4)
-        if t < self.rain_until:  # hujan bakso SUPER CHAT
+        if t < self.rain_until:  # hujan bakso SUPER CHAT / Saweria
             for (x, y0, r, spd) in self.rain:
                 y = (y0 + t * spd) % (H + 90) - 45
                 paste_center(img, bakso_ball_sprite(), x, y, r / 30)
+        if t < self.money_until:  # hujan uang donasi Saweria
+            for (x, y0, r, spd) in self.coins:
+                y = (y0 + t * spd) % (H + 90) - 45
+                wob = abs(math.cos(t * 6 + x)) * r + 3
+                d.ellipse([x - wob, y - r, x + wob, y + r],
+                          fill=(255, 210, 90, 240), outline=(210, 150, 40), width=3)
+                if wob > r * .55:
+                    d.text((x, y), "Rp", font=F_TINY, fill=(146, 96, 16),
+                           anchor="mm")
 
     def banner_draw(self, img, d, t):
         if t >= self.banner_until or not self.banner:
@@ -2484,22 +2759,24 @@ class Scene:
         if spr is None:
             colors = {"comment": (66, 135, 245), "like": (245, 84, 128),
                       "subscribe": (245, 176, 65), "superchat": (168, 102, 230),
-                      "share": (64, 201, 201), "welcome": (72, 199, 116), "order": (255, 150, 60), "level": (255, 210, 70), "event": (255, 190, 60)}
+                      "share": (64, 201, 201), "welcome": (72, 199, 116), "order": (255, 150, 60), "level": (255, 210, 70), "event": (255, 190, 60), "saweria": (46, 204, 113)}
             col = colors.get(self.banner_kind, (66, 135, 245))
-            spr = Image.new("RGBA", (int(610 * S), int(84 * S)), (0, 0, 0, 0))
-            bd = make_draw(spr, ox=40, oy=1138)
-            bd.rounded_rectangle([48, 1146, 640, 1214], 22, fill=(14, 16, 34, 228),
-                                 outline=col, width=4)
-            bd.ellipse([64, 1161, 102, 1199], fill=col)
-            bd.text((83, 1180), "!", font=F_MED, fill=(255, 255, 255), anchor="mm")
-            txt = _BANNER_TXT.get(self.banner)
-            if txt is None:
-                txt = self.banner
-                while text_w(bd, txt, F_SMALL) > 500 and len(txt) > 4:
-                    txt = txt[:-2]
-                if len(_BANNER_TXT) > 256: _BANNER_TXT.clear()
-                _BANNER_TXT[self.banner] = txt
-            bd.text((116, 1180), txt, font=F_SMALL, fill=(255, 244, 214), anchor="lm")
+            with _ssaa():
+                spr = Image.new("RGBA", (int(610 * S), int(84 * S)), (0, 0, 0, 0))
+                bd = make_draw(spr, ox=40, oy=1138)
+                bd.rounded_rectangle([48, 1146, 640, 1214], 22, fill=(14, 16, 34, 228),
+                                     outline=col, width=4)
+                bd.ellipse([64, 1161, 102, 1199], fill=col)
+                bd.text((83, 1180), "!", font=F_MED, fill=(255, 255, 255), anchor="mm")
+                txt = _BANNER_TXT.get(self.banner)
+                if txt is None:
+                    txt = self.banner
+                    while text_w(bd, txt, F_SMALL) > 500 and len(txt) > 4:
+                        txt = txt[:-2]
+                    if len(_BANNER_TXT) > 256: _BANNER_TXT.clear()
+                    _BANNER_TXT[self.banner] = txt
+                bd.text((116, 1180), txt, font=F_SMALL, fill=(255, 244, 214), anchor="lm")
+            spr = _down(spr)
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
         img.paste(spr, (int(40 * S), int((1138 + dy) * S)), spr)
 
@@ -2533,14 +2810,78 @@ class Scene:
             hint_key = ("hint", self.event["key"] if self.event else "")
             spr = _SPRITE_CACHE.get(hint_key)
             if spr is None:
-                spr = Image.new("RGBA", (int(540 * S), int(56 * S)), (0, 0, 0, 0))
-                hd = make_draw(spr, ox=90, oy=1188)
-                hd.rounded_rectangle([90, 1188, 630, 1244], 24, fill=(14, 16, 34, 190))
-                hd.text((360, 1216), self.event["subtitle"] if self.event else "Ketik BAKSO \u2022 LIKE \u2022 SHARE", font=F_SMALL,
-                        fill=(255, 238, 200), anchor="mm")
+                with _ssaa():
+                    spr = Image.new("RGBA", (int(540 * S), int(56 * S)), (0, 0, 0, 0))
+                    hd = make_draw(spr, ox=90, oy=1188)
+                    hd.rounded_rectangle([90, 1188, 630, 1244], 24, fill=(14, 16, 34, 190))
+                    hd.text((360, 1216), self.event["subtitle"] if self.event else "Ketik BAKSO \u2022 LIKE \u2022 SHARE", font=F_SMALL,
+                            fill=(255, 238, 200), anchor="mm")
+                spr = _down(spr)
                 _SPRITE_CACHE.put(hint_key, spr, _img_bytes(spr))
             img.paste(spr, (int(90 * S), int(1188 * S)), spr)
+        if S > 1.0:  # downscale supersampling -> anti-aliasing final
+            return img.convert("RGB").resize((OUT_W, OUT_H), Image.BOX)
         return img.convert("RGB")
+
+
+# ---------- hot-reload kode game (full auto sesudah update panel) ----------
+# Panel auto-update menulis main.py baru atomik. Game yang sedang live
+# mendeteksinya, memuat kode baru di proses yang sama, memindahkan state
+# (pelanggan/uang/level/antrean/TTS/audio) dan mengganti scene di antara
+# dua frame. ffmpeg/RTMP tidak disentuh: penonton tidak melihat putus.
+# Gagal muat/render uji -> kode lama lanjut, panel restart sebagai cadangan.
+_CODE_PATH = os.path.abspath(__file__)
+def _code_hash(path=_CODE_PATH):
+    try:
+        with open(path, "rb") as f: return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return ""
+_CODE_HASH = _code_hash()
+_CODE_FAILED = ""
+def _write_code_ack(h):
+    try:
+        with open(os.path.join(os.path.dirname(_CODE_PATH), ".bakso-code-ack"), "w") as f:
+            f.write(h)
+    except OSError:
+        pass
+def _try_hot_reload(scene, t):
+    """Return scene baru bila main.py berubah dan lulus render uji."""
+    global _CODE_HASH, _CODE_FAILED
+    h = _code_hash()
+    if not h or h == _CODE_HASH or h == _CODE_FAILED:
+        return scene
+    try:
+        spec = importlib.util.spec_from_file_location("warung_bakso_baru", _CODE_PATH)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        # Infrastruktur hidup diteruskan: audio/ffmpeg, antrean event dari
+        # thread chat+HTTP lama, agregat, dan worker TTS tunggal.
+        mod.audio = audio; mod.events = events
+        mod._agg = _agg; mod._agg_lock = _agg_lock
+        mod._TTS_QUEUE = _TTS_QUEUE; mod._TTS_PENDING = _TTS_PENDING
+        mod._TTS_LOCK = _TTS_LOCK; mod._TTS_OVERFLOW = _TTS_OVERFLOW
+        mod._TTS_WORKER_STARTED = _TTS_WORKER_STARTED
+        mod._TTS_CACHE = _TTS_CACHE
+        new = mod.Scene()            # atribut baru versi ini terisi default
+        state = dict(scene.__dict__) # state hidup menang atas default
+        new.__dict__.update(state)
+        # Cache layer/latar dipertahankan bila ukuran kanvas sama: tidak
+        # ada stutter render ulang sesudah hot-reload. Beda ukuran -> buang.
+        if new.bg is not None and new.bg.size != (CANVAS_W, CANVAS_H):
+            new.bg = None; new._layer_cache = {}; new._layer_bytes = 0
+        new._event_prewarmed = None
+        frame = new.draw(t)          # render uji sebelum tukar
+        assert frame.size == (OUT_W, OUT_H), frame.size
+    except Exception as e:
+        _CODE_FAILED = h
+        print(f"hot-reload game gagal ({e}); kode lama lanjut, panel akan "
+              "restart game sebagai cadangan.", flush=True)
+        return scene
+    _CODE_HASH = h; _CODE_FAILED = ""
+    _write_code_ack(h)
+    print("hot-reload: game versi baru tampil di live tanpa restart, "
+          "state dilanjutkan.", flush=True)
+    return new
 
 # ---------- ffmpeg ----------
 _FPS_MODE = None
@@ -2991,6 +3332,8 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                 last_agg_flush = time.monotonic() if live else 0 if live else t
                 for agg_kind, agg in drain_aggregates().items():
                     scene.handle_aggregate(agg_kind, agg, t)
+            if live and frame % FPS == 0:
+                scene = _try_hot_reload(scene, t)
             frame_bytes = scene.draw(t).tobytes()
             frame += 1
             if pacer:
@@ -3028,6 +3371,7 @@ def main():
     if live:
         if not acquire_single_instance():
             return 0
+        _write_code_ack(_CODE_HASH)
         cleanup_orphans()
         for fn in (file_watcher, http_server, yt_chat):
             threading.Thread(target=fn, daemon=True).start()
