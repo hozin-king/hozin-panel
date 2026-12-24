@@ -26,7 +26,7 @@ UI bahasa Indonesia.
   dst. — proses panel dari start.sh sering ber-PATH sempit) dan diperbarui
   real-time tanpa refresh; setelah pasang, binary diverifikasi benar-benar
   ketemu, kalau tidak statusnya gagal, bukan "belum terpasang" diam-diam.
-- **Warung Bakso Live (YouTube Shorts)** — 720x1280 20fps, bitrate adaptif 500-4500k mulai 3500k (titik tengah stabil+tajam, turun cepat bila speed ffmpeg <0,9x supaya tidak buffering); dari menu Pasang Aplikasi: isi
+- **Warung Bakso Live (YouTube Shorts)** — 720x1280 60fps, bitrate adaptif 500-4500k mulai 3500k (titik tengah stabil+tajam, turun cepat bila speed ffmpeg <0,9x supaya tidak buffering); dari menu Pasang Aplikasi: isi
   stream key YouTube (tersimpan mode 600 di `bakso.conf`, tidak ditampilkan
   lagi, tidak masuk log/file manager/API agen) + video ID opsional untuk
   live chat, tekan **Pasang & Start**. Panel memasang Python/FFmpeg/
@@ -82,7 +82,7 @@ UI bahasa Indonesia.
   HUT RI (10–18 Agu), Halloween (29–31 Okt), Imlek (tabel tanggal
   sampai 2035) — dekorasi, banner, menu spesial lewat chat (Bakso
   Natal/Tahun Baru/Ketupat, Kolak Takjil, Bakso Merah Putih/Labu/Hoki),
-  kostum pelanggan/penjual (topi Santa dll), efek salju/kembang api/
+  kostum pelanggan/penjual (Natal: jaket puffer tebal + syal + sarung tangan + topi Santa, salju lebat menumpuk, napas dingin), efek salju/kembang api/
   lentera/bunting/kelelawar/koin emas, backsound lagu Natal buatan Kas tertanam di panel (Tahun Baru
   melodi sintesis sendiri), backsound biasa lagu Bakso Tycoon buatan
   Kas tertanam juga; keduanya loop mulus dan otomatis mengecil
@@ -336,6 +336,9 @@ password acak dan mencetaknya sekali di log. Bila password sudah tersimpan,
   (`donations` + total per pelanggan, anti dobel bila webhook di-retry).
   Bila game sedang restart, donasi diantre di disk dan dikirim ulang
   otomatis. Tombol **Tes Donasi** mengirim donasi contoh Rp25.000.
+- **QR donasi Saweria** kecil tampil di pojok live dari username/link
+  publik Saweria yang diisi di panel (atau dicari server-side dari token
+  tersimpan); token/stream key rahasia tidak pernah masuk QR.
 - **Harga bakso** bisa dinaikkan/diturunkan dari panel (tombol
   **Harga -1rb/+1rb**, tersimpan di `bakso.conf`); papan nama, papan menu,
   dan uang pesanan mengikuti harga baru secara live.
