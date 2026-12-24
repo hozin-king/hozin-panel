@@ -362,6 +362,43 @@ def _sfx(kind):
 # tanpa loop Python per sampel.
 _MUSIC_PCM = {}
 _SFX_PCM = {}
+_FILE_MUSIC = {}  # (path,mtime,size) -> PCM; lagu Kas di-decode sekali
+def _file_music_pcm(path):
+    """Decode file lagu (backsound.mp3 / backsound-<event>.mp3) jadi PCM
+    mono SR untuk mixer: dengan begitu ducking + crossfade event berlaku
+    juga untuk lagu file, bukan hanya musik sintesis. Gagal -> None."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (os.path.abspath(path), int(st.st_mtime), st.st_size)
+    if key in _FILE_MUSIC:
+        return _FILE_MUSIC[key]
+    pcm = None
+    try:
+        out = subprocess.run(
+            [os.environ.get("FFMPEG_BIN", "ffmpeg"), "-v", "error", "-i", path,
+             "-t", "600", "-af", "volume=0.40", "-f", "s16le",
+             "-ar", str(SR), "-ac", "1", "-"],
+            capture_output=True, timeout=60)
+        raw = out.stdout[:len(out.stdout) // 2 * 2]
+        if out.returncode == 0 and len(raw) >= SR * 2 * 2:
+            vals = array.array("h"); vals.frombytes(raw)
+            # Loop mulus: crossfade 1 dtk ekor lagu dengan kepalanya,
+            # lalu kepala dibuang -> titik loop tidak bunyi "klik"/putus.
+            fade = min(len(vals) // 4, SR)
+            if fade > SR // 4:
+                for i in range(fade):
+                    k = i / fade
+                    vals[-fade + i] = int(vals[-fade + i] * (1 - k) + vals[i] * k)
+                vals = vals[fade:]
+            pcm = vals.tobytes()
+            print(f"backsound file {os.path.basename(path)}: "
+                  f"{len(pcm) / 2 / SR:.0f} detik, ducking aktif", flush=True)
+    except Exception as e:
+        print(f"backsound file gagal di-decode ({e}); pakai sintesis.", flush=True)
+    _FILE_MUSIC.clear(); _FILE_MUSIC[key] = pcm
+    return pcm
 def _to_pcm(samples, gain=1.0):
     return array.array("h", [int(max(-1, min(1, v * gain)) * 26000)
                              for v in samples]).tobytes()
@@ -370,10 +407,24 @@ def _music_key():
     return ev["key"] if ev and ev["key"] in ("natal", "tahunbaru") else "biasa"
 def _music_pcm_for(key):
     if key not in _MUSIC_PCM:
-        loop = _seasonal_music_loop(key) if key != "biasa" else _music_loop()
-        _MUSIC_PCM[key] = _to_pcm(loop, .8)
-        if key != "biasa":
-            print(f"backsound event {key}: melodi sintesis sendiri", flush=True)
+        # Biasa: lagu Kas di backsound.mp3. Event: backsound-<event>.mp3
+        # bila ada (mis. lagu Natal buatan Kas), selain itu tema sintesis.
+        if key == "biasa":
+            # backsound.mp3 pilihan sendiri menang; selain itu lagu Kas
+            # (backsound-kas.ogg, ditulis panel dari salinan tertanam).
+            path = AUDIO if os.path.exists(AUDIO) else "backsound-kas.ogg"
+        else:
+            # backsound-<event>.mp3 pilihan sendiri menang; selain itu
+            # lagu event tertanam panel (backsound-natal.ogg lagu Kas).
+            path = (f"backsound-{key}.mp3" if os.path.exists(f"backsound-{key}.mp3")
+                    else f"backsound-{key}.ogg")
+        pcm = _file_music_pcm(path) if os.path.exists(path) else None
+        if pcm is None:
+            loop = _seasonal_music_loop(key) if key != "biasa" else _music_loop()
+            pcm = _to_pcm(loop, .8)
+            if key != "biasa":
+                print(f"backsound event {key}: melodi sintesis sendiri", flush=True)
+        _MUSIC_PCM[key] = pcm
     return _MUSIC_PCM[key]
 def _music_pcm():
     return _music_pcm_for(_music_key())
@@ -386,6 +437,10 @@ class AudioMixer:
         self.music_old = None; self.music_old_pos = 0
         self.fade_left = 0; self.fade_total = 1
         self.pos = 0; self.voices = []; self.lock = threading.Lock()
+        # Ducking: gain backsound turun mulus saat suara bicara.
+        self.duck_gain = 1.0
+        self._duck_attack = 1 - math.exp(-1 / (SR * 0.12))   # turun ~120ms
+        self._duck_release = 1 - math.exp(-1 / (SR * 0.90))  # naik ~0,9 dtk
         self.rfd, self.wfd = os.pipe()
         for kind in ("comment", "welcome", "like", "subscribe", "share", "superchat", "klunting"):
             if kind not in _SFX_PCM: _SFX_PCM[kind] = _to_pcm(_sfx(kind))
@@ -400,12 +455,16 @@ class AudioMixer:
             self.fade_total = self.fade_left = SR * 8
         print(f"backsound berganti bertahap ke {key} (crossfade 8 detik)", flush=True)
     def trigger(self, kind):
-        self.play_pcm(_SFX_PCM.get(kind) or _SFX_PCM["comment"])
-    def play(self, samples):
-        self.play_pcm(_to_pcm(samples))
-    def play_pcm(self, pcm):
+        # Pemberitahuan penting ikut mengecilkan backsound sebentar.
+        duck = {"superchat": 0.20, "saweria": 0.15, "subscribe": 0.40,
+                "welcome": 0.35}.get(kind)
+        self.play_pcm(_SFX_PCM.get(kind) or _SFX_PCM["comment"], duck=duck)
+    def play(self, samples, duck=None):
+        self.play_pcm(_to_pcm(samples), duck=duck)
+    def play_pcm(self, pcm, duck=None):
+        """duck=0.15 -> backsound turun ke 15% selama suara ini bunyi."""
         with self.lock:
-            if len(self.voices) < 6: self.voices.append([pcm, 0])
+            if len(self.voices) < 6: self.voices.append([pcm, 0, duck])
     def run(self):
         # Tulis PCM tepat realtime wallclock. Tanpa pacing, audio lari mendahului
         # video (timestamp sampel >> waktu nyata), muxer menumpuk lalu membuang/
@@ -422,7 +481,7 @@ class AudioMixer:
                     deadline = time.monotonic()  # tertinggal jauh: jangan burst
                 with self.lock:
                     voices = self.voices
-                if self.music and not voices and not self.fade_left:
+                if self.music and not voices and not self.fade_left and self.duck_gain >= 0.999:
                     # Jalur cepat: salin PCM musik dari cache RAM.
                     end = self.pos + nbytes
                     if end <= len(self.music):
@@ -438,29 +497,40 @@ class AudioMixer:
                     raw = pcm[pos:end] if end <= len(pcm) else pcm[pos:] + pcm[:end - len(pcm)]
                     vals = array.array("h"); vals.frombytes(raw[:len(raw) // 2 * 2])
                     return vals
+                # Target ducking = suara bicara paling keras yang aktif.
+                ducks = [v[2] for v in voices if len(v) > 2 and v[2] is not None]
+                duck_target = min(ducks) if ducks else 1.0
                 if self.music:
                     vals = _samples(self.music, self.pos)
                     self.pos = (self.pos + nbytes) % len(self.music)
+                    old = None
                     if self.fade_left and self.music_old:
                         old = _samples(self.music_old, self.music_old_pos)
                         self.music_old_pos = (self.music_old_pos + nbytes) % len(self.music_old)
-                        for i in range(min(chunk, len(vals), len(old))):
+                    for i in range(min(chunk, len(vals))):
+                        coef = (self._duck_attack if duck_target < self.duck_gain
+                                else self._duck_release)
+                        self.duck_gain += (duck_target - self.duck_gain) * coef
+                        if old is not None and i < len(old):
                             k = 1 - max(0, self.fade_left - i) / self.fade_total
-                            mix[i] = int(old[i] * (1 - k) + vals[i] * k)
+                            base = old[i] * (1 - k) + vals[i] * k
+                        else:
+                            base = vals[i]
+                        mix[i] = int(base * self.duck_gain)
+                    if old is not None:
                         self.fade_left = max(0, self.fade_left - chunk)
                         if not self.fade_left:
                             self.music_old = None
-                    else:
-                        for i in range(min(chunk, len(vals))):
-                            mix[i] = vals[i]
                 with self.lock:
                     alive = []
-                    for pcm, at in self.voices:
+                    for voice in self.voices:
+                        pcm, at = voice[0], voice[1]
+                        duck = voice[2] if len(voice) > 2 else None
                         seg = pcm[at:at + nbytes]
                         vals = array.array("h"); vals.frombytes(seg[:len(seg) // 2 * 2])
                         for i, v in enumerate(vals):
                             mix[i] = max(-32768, min(32767, mix[i] + v))
-                        if at + nbytes < len(pcm): alive.append([pcm, at + nbytes])
+                        if at + nbytes < len(pcm): alive.append([pcm, at + nbytes, duck])
                     self.voices = alive
                 os.write(self.wfd, mix.tobytes())
         except (BrokenPipeError, OSError, ValueError):
@@ -564,13 +634,20 @@ def _voice_pcm(text):
         return _to_pcm(bell)
     gap = array.array("f", bytes(4 * int(SR * .12)))
     return _to_pcm(bell + gap + samples)
+def _play_ducked(pcm):
+    """TTS/Saweria bicara: backsound turun ke 15%, naik mulus sesudahnya.
+    Mixer lama (sebelum hot-reload) tidak kenal duck -> tetap bunyi."""
+    try:
+        audio.play_pcm(pcm, duck=0.15)
+    except TypeError:
+        audio.play_pcm(pcm)
 def _tts_worker():
     while True:
         text = _TTS_QUEUE.get()
         try:
             pcm = _voice_pcm(text)
             if audio:
-                audio.play_pcm(pcm)
+                _play_ducked(pcm)
                 # Tunggu suara ini selesai sebelum sapaan berikutnya:
                 # tidak ada TTS bertumpuk, antrean tetap pendek.
                 time.sleep(len(pcm) / 2 / SR)
@@ -579,7 +656,7 @@ def _tts_worker():
             if overflow:
                 pcm = _voice_pcm("Selamat datang semuanya")
                 if audio:
-                    audio.play_pcm(pcm)
+                    _play_ducked(pcm)
                     time.sleep(len(pcm) / 2 / SR)
         except Exception as e:
             print(f"antrean TTS error ({e}); lanjut.", flush=True)
@@ -2851,6 +2928,9 @@ def _try_hot_reload(scene, t):
     if not h or h == _CODE_HASH or h == _CODE_FAILED:
         return scene
     try:
+        if audio is not None and not hasattr(audio, "duck_gain"):
+            raise RuntimeError("mixer audio lama tanpa ducking; "
+                               "restart game sekali supaya mixer baru aktif")
         spec = importlib.util.spec_from_file_location("warung_bakso_baru", _CODE_PATH)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
@@ -3050,9 +3130,8 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=3500):
     cmd = [os.environ.get("FFMPEG_BIN", "ffmpeg"), "-y", "-nostdin",
            "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{OUT_W}x{OUT_H}", "-r", str(FPS), "-i", "-"]
-    has_mp3 = os.path.exists(AUDIO)
-    if has_mp3:  # backsound.mp3 tetap dipakai, efek dicampur di atasnya
-        cmd += ["-re", "-stream_loop", "-1", "-i", AUDIO] if live else ["-stream_loop", "-1", "-i", AUDIO]
+    # Musik (lagu file/sintesis/event) + efek + TTS sudah dicampur mixer
+    # Python dengan ducking; ffmpeg cukup satu input PCM.
     cmd += ["-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
     # Tajam+stabil: preset superfast (ultrafast membuat teks buram, veryfast CPU-nya lebih berat),
     # bitrate CBR cukup untuk 720p, VBV hanya 0,5 detik,
@@ -3076,14 +3155,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=3500):
             "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2"]
     if not live:
         cmd += ["-shortest"]
-    if has_mp3:
-        cmd += ["-filter_complex",
-                "[1:a]aresample=async=1:first_pts=0,volume=0.55[bg];"
-                "[2:a]aresample=async=1:first_pts=0,volume=1.0[fx];"
-                "[bg][fx]amix=inputs=2:duration=longest:dropout_transition=0[a]",
-                "-map", "0:v", "-map", "[a]"]
-    else:
-        cmd += ["-af", "aresample=async=1:first_pts=0", "-map", "0:v", "-map", "1:a"]
+    cmd += ["-af", "aresample=async=1:first_pts=0", "-map", "0:v", "-map", "1:a"]
     if live:
         cmd += ["-f", "flv", f"rtmp://a.rtmp.youtube.com/live2/{KEY}"]
     else:
@@ -3215,7 +3287,7 @@ DEMO_SCRIPT = [(0.6, "order", "Budi", "bakso urat satu bang!"), (2.0, "order", "
 def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     """Satu sesi ffmpeg. Live: kembali dengan alasan restart bila mati/stall."""
     global audio
-    audio = AudioMixer(music=not os.path.exists(AUDIO))
+    audio = AudioMixer(music=True)
     threading.Thread(target=audio.run, daemon=True).start()
     kbps = adaptive.kbps if adaptive else 3500
     if live:

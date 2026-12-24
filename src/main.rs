@@ -703,31 +703,201 @@ fn stats_json(s: &SysStats) -> String {
         s.cpu, s.cpu_cores, s.cpu_scope, s.mem_total, s.mem_used, s.mem_scope, s.disk_total, s.disk_used, s.disk_scope,
         s.net_rx_kbps, s.net_tx_kbps, s.net_rx_total, s.net_tx_total, hist(&s.net_rx_hist), hist(&s.net_tx_hist))
 }
-/// Uptime dari /proc/uptime. Di container/sandbox angka ini umur kernel
-/// HOST node (restart sandbox tidak meresetnya), jadi scope-nya jujur
-/// "host" bila panel terdeteksi jalan di container, "server" bila tidak.
-fn server_uptime() -> (u64, &'static str) {
+/// Uptime VPS/sandbox SENDIRI, bukan host node.
+///
+/// Dua angka dilacak dan disimpan persisten di sandbox-uptime.conf
+/// (mode 600, tersembunyi dari file manager/agen/zip):
+/// 1. `first_started_at` — sejak VPS/sandbox pertama dibuat/dinyalakan
+///    sejauh yang bisa diketahui panel. Saat pertama kali dicatat,
+///    waktunya diperkirakan mundur dari umur proses init (PID 1)
+///    sandbox, lalu TIDAK PERNAH direset: panel restart/update dan
+///    sandbox restart tidak mengubahnya. Ini angka utama kartu
+///    "Uptime VPS/sandbox" (termasuk waktu mati saat restart).
+///    Batas jujur: bila sandbox sudah pernah restart sebelum panel
+///    pertama mencatat, tanggal pembuatan aslinya tidak bisa diketahui
+///    dari dalam sandbox; yang tersimpan adalah awal sesi yang pertama
+///    tercatat panel, dan sejak itu persisten selamanya.
+/// 2. `session_started_at` — awal sesi sandbox yang sedang berjalan.
+///    Restart sandbox dideteksi dari identitas yang hanya berubah
+///    saat container dibuat ulang: inode namespace pid/mnt/net,
+///    boot_id host, cgroup, dan start-time PID 1. Panel restart/
+///    update tidak mengubah identitas itu, jadi tidak terhitung
+///    restart sandbox. Setiap restart terdeteksi menaikkan
+///    `restart_count` dan mereset uptime sesi (bukan angka utama).
+/// Di VPS asli (bukan container) /proc/uptime memang uptime VPS itu
+/// sendiri; first_started_at tetap dicatat persisten dari sana.
+#[derive(Clone, Default)]
+struct SandboxUptime {
+    first_started_at: u64,
+    session_started_at: u64,
+    restart_count: u64,
+    identity: String,
+    last_seen: u64,
+    scope: &'static str, // "sandbox" | "server"
+    loaded: bool,
+    last_save: Option<Instant>,
+}
+fn host_uptime_secs() -> u64 {
     // PANEL_UPTIME_FILE: override untuk pengujian
     let path = std::env::var("PANEL_UPTIME_FILE").ok()
         .filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "/proc/uptime".into());
-    let secs = fs::read_to_string(&path).ok()
+    fs::read_to_string(&path).ok()
         .and_then(|t| t.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
-        .map(|v| v as u64).unwrap_or(0);
-    let in_container = Path::new("/.dockerenv").exists()
+        .map(|v| v as u64).unwrap_or(0)
+}
+fn in_container() -> bool {
+    // PANEL_FORCE_CONTAINER=1: pengujian jalur sandbox di VM biasa
+    std::env::var("PANEL_FORCE_CONTAINER").map(|v| v == "1").unwrap_or(false)
+        || Path::new("/.dockerenv").exists()
         || Path::new("/run/.containerenv").exists()
         || std::env::var("container").map(|v| !v.is_empty()).unwrap_or(false)
         || cgroup_mem().is_some() || cgroup_cpu_cores().is_some()
         || fs::read_to_string("/proc/self/cgroup").map(|t| t.lines().any(|l| {
             l.strip_prefix("0::").map(|r| r.trim() != "/").unwrap_or(false)
-        })).unwrap_or(false);
-    (secs, if in_container { "host" } else { "server" })
+        })).unwrap_or(false)
 }
-fn uptime_json() -> String {
-    let (server, scope) = server_uptime();
+/// Start-time PID 1 (field 22 /proc/1/stat, dalam tick sejak boot host).
+/// Umur PID 1 = uptime host - start/CLK_TCK. Di sandbox, PID 1 lahir
+/// saat sandbox dinyalakan, jadi umurnya = uptime sesi sandbox.
+/// PANEL_PID1_STAT_FILE untuk pengujian.
+fn pid1_start_ticks() -> Option<u64> {
+    let path = std::env::var("PANEL_PID1_STAT_FILE").ok()
+        .filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "/proc/1/stat".into());
+    let t = fs::read_to_string(&path).ok()?;
+    // comm di dalam kurung bisa mengandung spasi/kurung: ambil sesudah
+    // ')' terakhir; field berikutnya adalah field 3, starttime field 22.
+    let rest = t.rsplit(')').next()?;
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    f.get(19).and_then(|v| v.parse::<u64>().ok())
+}
+fn pid1_age_secs(host_up: u64) -> Option<u64> {
+    let ticks = pid1_start_ticks()?;
+    // CLK_TCK Linux praktis selalu 100; PANEL_CLK_TCK untuk pengujian.
+    let hz: u64 = std::env::var("PANEL_CLK_TCK").ok()
+        .and_then(|v| v.parse().ok()).filter(|v| *v > 0).unwrap_or(100);
+    let started_after_boot = ticks / hz;
+    if started_after_boot > host_up { return None; }
+    Some(host_up - started_after_boot)
+}
+/// Identitas sesi sandbox: berubah hanya bila container dibuat ulang
+/// (restart sandbox), tetap sama melewati panel restart/update.
+/// PANEL_SANDBOX_IDENTITY untuk pengujian (mensimulasikan restart).
+fn sandbox_identity() -> String {
+    if let Ok(v) = std::env::var("PANEL_SANDBOX_IDENTITY") {
+        if !v.trim().is_empty() { return v.trim().to_string(); }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for ns in ["pid", "mnt", "net"] {
+        if let Ok(t) = fs::read_link(format!("/proc/self/ns/{}", ns)) {
+            parts.push(format!("{}={}", ns, t.to_string_lossy()));
+        }
+    }
+    if let Ok(b) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+        parts.push(format!("boot={}", b.trim()));
+    }
+    if let Ok(c) = fs::read_to_string("/proc/self/cgroup") {
+        let c = c.trim().replace('\n', ";");
+        if !c.is_empty() && c != "0::/" { parts.push(format!("cg={}", c)); }
+    }
+    if let Some(t) = pid1_start_ticks() { parts.push(format!("pid1={}", t)); }
+    parts.join("|")
+}
+fn sandbox_uptime_path(home: &Path) -> PathBuf { home.join("sandbox-uptime.conf") }
+fn sandbox_uptime_load(home: &Path) -> SandboxUptime {
+    let mut u = SandboxUptime::default();
+    for line in fs::read_to_string(sandbox_uptime_path(home)).unwrap_or_default().lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "first_started_at" => u.first_started_at = v.trim().parse().unwrap_or(0),
+                "session_started_at" => u.session_started_at = v.trim().parse().unwrap_or(0),
+                "restart_count" => u.restart_count = v.trim().parse().unwrap_or(0),
+                "identity" => u.identity = v.trim().to_string(),
+                "last_seen" => u.last_seen = v.trim().parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    u.loaded = u.first_started_at > 0;
+    u
+}
+fn sandbox_uptime_save(home: &Path, u: &SandboxUptime) {
+    let txt = format!("first_started_at={}\nsession_started_at={}\nrestart_count={}\nidentity={}\nlast_seen={}\n",
+        u.first_started_at, u.session_started_at, u.restart_count, u.identity, u.last_seen);
+    let tmp = home.join("sandbox-uptime.conf.tmp");
+    if fs::write(&tmp, txt).is_ok() {
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)); }
+        let _ = fs::rename(&tmp, sandbox_uptime_path(home));
+    }
+}
+/// Perbarui catatan uptime sandbox; dipanggil dari uptime_json.
+/// Cache di memori per proses, simpan ke disk maks 1x/5 detik
+/// (dan segera saat pertama dicatat / restart terdeteksi).
+fn sandbox_uptime(home: &Path) -> SandboxUptime {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<Option<SandboxUptime>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap();
+    let now_s = now();
+    let host_up = host_uptime_secs();
+    let container = in_container();
+    let scope: &'static str = if container { "sandbox" } else { "server" };
+    if guard.is_none() {
+        *guard = Some(sandbox_uptime_load(home));
+    }
+    let u = guard.as_mut().unwrap();
+    u.scope = scope;
+    // Awal sesi saat ini: dari umur PID 1 sandbox; di VPS asli dari
+    // /proc/uptime; bila keduanya tidak terbaca, dari sekarang.
+    let session_age = if container {
+        pid1_age_secs(host_up).unwrap_or(0)
+    } else { host_up };
+    let est_session_start = now_s.saturating_sub(session_age);
+    let identity = sandbox_identity();
+    let mut dirty = false;
+    if !u.loaded {
+        // Pertama kali dicatat: mundur sejauh umur sesi sandbox saat
+        // ini (perkiraan awal dinyalakan), lalu persisten selamanya.
+        u.first_started_at = est_session_start;
+        u.session_started_at = est_session_start;
+        u.identity = identity;
+        u.loaded = true;
+        dirty = true;
+    } else if !identity.is_empty() && !u.identity.is_empty() && identity != u.identity {
+        // Identitas container berubah = sandbox restart. Angka utama
+        // (first_started_at) TIDAK direset; sesi baru dimulai.
+        u.restart_count += 1;
+        u.session_started_at = est_session_start;
+        u.identity = identity;
+        dirty = true;
+    } else if u.session_started_at == 0 {
+        u.session_started_at = est_session_start;
+        if u.identity.is_empty() { u.identity = identity; }
+        dirty = true;
+    }
+    // Jam dinding bisa mundur (NTP): jangan sampai uptime negatif.
+    if u.first_started_at > now_s { u.first_started_at = now_s; dirty = true; }
+    if u.session_started_at > now_s { u.session_started_at = now_s; dirty = true; }
+    u.last_seen = now_s;
+    let due = u.last_save.map(|t| t.elapsed() >= Duration::from_secs(5)).unwrap_or(true);
+    if dirty || due {
+        sandbox_uptime_save(home, u);
+        u.last_save = Some(Instant::now());
+    }
+    u.clone()
+}
+fn uptime_json(home: &Path) -> String {
+    let u = sandbox_uptime(home);
+    let now_s = now();
+    let total = now_s.saturating_sub(u.first_started_at);
+    let session = now_s.saturating_sub(u.session_started_at);
     let panel = panel_started().elapsed().as_secs();
-    // "uptime" lama dipertahankan sebagai alias uptime panel
-    format!("\"uptime\":{},\"panel_uptime\":{},\"server_uptime\":{},\"server_uptime_scope\":\"{}\"",
-        panel, panel, server, scope)
+    // "server_uptime" = angka utama: sejak VPS/sandbox pertama
+    // dibuat/dinyalakan (persisten). "sandbox_uptime" = sesi berjalan.
+    // "uptime" lama dipertahankan sebagai alias uptime panel.
+    format!("\"uptime\":{},\"panel_uptime\":{},\"server_uptime\":{},\"server_uptime_scope\":\"{}\",\"sandbox_uptime\":{},\"sandbox_first_started_at\":{},\"sandbox_session_started_at\":{},\"sandbox_restart_count\":{}",
+        panel, panel, total, u.scope, session,
+        u.first_started_at, u.session_started_at, u.restart_count)
 }
 
 // ---------- Konfigurasi panel & auto-start ----------
@@ -1238,6 +1408,10 @@ fn serve_site(st: &Arc<State>, stream: &mut TcpStream, req: &Req, site: &Site, r
 // (mode 600, rahasia) dan diteruskan sebagai env saat proses start —
 // tidak masuk apps.tsv, UI, atau log.
 const BAKSO_MAIN_PY: &str = include_str!("warung_bakso.py");
+// Lagu buatan Kas (Bakso Tycoon) tertanam sebagai backsound non-event;
+// event Natal/Tahun Baru tetap tema sintesis / backsound-<event>.mp3.
+const BAKSO_SONG: &[u8] = include_bytes!("backsound-kas.ogg");
+const BAKSO_SONG_NATAL: &[u8] = include_bytes!("backsound-natal.ogg");
 const BAKSO_APP: &str = "warung-bakso";
 fn bakso_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("bakso.conf") }
 fn bakso_dir(st: &Arc<State>) -> PathBuf { st.home.join("apps").join(BAKSO_APP) }
@@ -1294,7 +1468,21 @@ fn bakso_write_main(st: &Arc<State>) -> Result<(), String> {
     let r = fs::write(&tmp, BAKSO_MAIN_PY)
         .and_then(|_| fs::rename(&tmp, dir.join("main.py")));
     if r.is_err() { let _ = fs::remove_file(&tmp); }
-    r.map_err(|e| format!("gagal menulis ulang main.py Warung Bakso: {}", e))
+    r.map_err(|e| format!("gagal menulis ulang main.py Warung Bakso: {}", e))?;
+    // Lagu Kas: tulis bila belum ada / beda isi (hash), atomik juga.
+    // backsound.mp3 pilihan Kas sendiri tidak disentuh dan tetap menang.
+    for (name, bytes) in [("backsound-kas.ogg", BAKSO_SONG),
+                          ("backsound-natal.ogg", BAKSO_SONG_NATAL)] {
+        let song = dir.join(name);
+        let same = fs::read(&song).map(|old| sha256(&old) == sha256(bytes)).unwrap_or(false);
+        if !same {
+            let tmp = dir.join(format!(".{}.tmp-{}", name, std::process::id()));
+            let r = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, &song));
+            if r.is_err() { let _ = fs::remove_file(&tmp); }
+            r.map_err(|e| format!("gagal menulis backsound lagu Kas: {}", e))?;
+        }
+    }
+    Ok(())
 }
 fn bakso_parse_video_id(v: &str) -> String {
     // Terima URL watch/youtu.be/live/shorts/embed atau ID polos.
@@ -3015,7 +3203,7 @@ fn agent_path(st: &Arc<State>, p: &str) -> Result<PathBuf, String> {
     if !norm.starts_with(&base) { return Err("Agen hanya boleh mengakses folder panel".into()); }
     if norm.ends_with("password.hash") || norm.ends_with("telegram.conf") || norm.ends_with("agent.conf")
         || norm.ends_with("wordpress.conf") || norm.ends_with("otp.conf") || norm.ends_with("bakso.conf") || norm.ends_with("wp-config.php")
-        || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.ends_with("network-totals.conf") || norm.ends_with("saweria-pending.jsonl") || norm.ends_with("bakso-viewers.db") || norm.ends_with("bakso-viewers.db-wal") || norm.ends_with("bakso-viewers.db-shm") || norm.to_string_lossy().contains("/mariadb-data/") {
+        || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.ends_with("network-totals.conf") || norm.ends_with("sandbox-uptime.conf") || norm.ends_with("saweria-pending.jsonl") || norm.ends_with("bakso-viewers.db") || norm.ends_with("bakso-viewers.db-wal") || norm.ends_with("bakso-viewers.db-shm") || norm.to_string_lossy().contains("/mariadb-data/") {
         return Err("File rahasia panel tidak bisa diakses agen".into());
     }
     Ok(norm)
@@ -3049,7 +3237,7 @@ fn handle_agent(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let apps: Vec<String> = st.apps.lock().unwrap().iter()
                 .map(|a| format!("{{\"name\":\"{}\",\"running\":{}}}", jesc(&a.name), proc_running(st, &format!("app:{}", a.name)))).collect();
             json(stream, 200, format!("{{\"ok\":true,\"mode\":\"{}\",{},{},\"warnings\":[{}],\"sites\":[{}],\"apps\":[{}]}}",
-                mode, stats_json(&ss), uptime_json(), w.join(","), sites.join(","), apps.join(",")));
+                mode, stats_json(&ss), uptime_json(&st.home), w.join(","), sites.join(","), apps.join(",")));
         }
         ("GET", "/api/agent/logs") => {
             elog(st, "AGEN membaca log");
@@ -3210,11 +3398,11 @@ fn is_secret(st: &Arc<State>, p: &str) -> bool {
     let canon = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     canon == st.home.join("password.hash") || canon == st.home.join("telegram.conf")
         || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf") || canon == st.home.join("bakso.conf")
-        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("network-totals.conf") || canon == st.home.join("saweria-pending.jsonl") || canon == st.home.join("bakso-viewers.db") || canon == st.home.join("bakso-viewers.db-wal") || canon == st.home.join("bakso-viewers.db-shm")
+        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("network-totals.conf") || canon == st.home.join("sandbox-uptime.conf") || canon == st.home.join("saweria-pending.jsonl") || canon == st.home.join("bakso-viewers.db") || canon == st.home.join("bakso-viewers.db-wal") || canon == st.home.join("bakso-viewers.db-shm")
         || canon.starts_with(st.home.join("mariadb-data"))
         || p.ends_with("password.hash") || p.ends_with("telegram.conf")
         || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf") || p.ends_with("bakso.conf")
-        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("network-totals.conf") || p.ends_with("saweria-pending.jsonl") || p.ends_with("bakso-viewers.db") || p.ends_with("bakso-viewers.db-wal") || p.ends_with("bakso-viewers.db-shm")
+        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("network-totals.conf") || p.ends_with("sandbox-uptime.conf") || p.ends_with("saweria-pending.jsonl") || p.ends_with("bakso-viewers.db") || p.ends_with("bakso-viewers.db-wal") || p.ends_with("bakso-viewers.db-shm")
         || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
 }
 
@@ -3251,7 +3439,7 @@ fn run_zip_python(mode: &str, src: &Path, dst: &Path) -> Result<String, String> 
     let script = r#"
 import os, sys, zipfile, stat
 mode, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
-SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","network-totals.conf","saweria-pending.jsonl","bakso-viewers.db","bakso-viewers.db-wal","bakso-viewers.db-shm","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
+SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","network-totals.conf","sandbox-uptime.conf","saweria-pending.jsonl","bakso-viewers.db","bakso-viewers.db-wal","bakso-viewers.db-shm","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
 MAXU = 1024*1024*1024
 if mode == "zip":
     parent = os.path.dirname(src.rstrip("/")) or "/"
@@ -3519,7 +3707,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let ss = stats_cached(st);
             let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
             let body = format!("{{\"ok\":true,{},\"host\":\"{}\",{},\"cores\":{:.2},\"autostart\":{},\"version\":\"{}\"}}",
-                stats_json(&ss), jesc(&host), uptime_json(), ss.cpu_cores, autostart_hook_installed(), VERSION);
+                stats_json(&ss), jesc(&host), uptime_json(&st.home), ss.cpu_cores, autostart_hook_installed(), VERSION);
             let extra = if sess_extended {
                 session_token(req).map(|t| session_cookie_header(req, &t)).unwrap_or_default()
             } else { String::new() };
@@ -4473,6 +4661,9 @@ fn main() {
     // port dari panel lama dengan exe yang sama, bukan mati panic dan
     // membiarkan versi lama jalan (penyebab update harus 2x).
     let listener = bind_panel(&st, port);
+    // Catat/deteksi restart sandbox sejak panel menyala, walau belum
+    // ada yang membuka Beranda (first_started_at persisten tidak direset).
+    let _ = sandbox_uptime(&st.home);
     { let st4 = st.clone(); std::thread::spawn(move || update_scheduler(st4)); }
     panel_conf_save(&st.home, port);
     match install_autostart_hook(&st.home) {

@@ -307,11 +307,9 @@ function fillStatus(s){
   set('st-disk-t','Disk ('+scopeLabel(s.disk_scope)+')');
   set('st-disk',fmt(s.disk_used)+' / '+fmt(s.disk_total));
   bar('st-disk-bar',s.disk_total?s.disk_used/s.disk_total*100:0);
-  set('st-srvup-t',s.server_uptime_scope==='host'?'Uptime server (host node)':'Uptime server');
+  set('st-srvup-t','Uptime VPS/sandbox');
   set('st-srvup',fmtUp(s.server_uptime));
-  set('st-srvup-note',s.server_uptime_scope==='host'
-    ?'Sandbox/container tidak punya uptime sendiri; ini umur host node, restart sandbox tidak meresetnya.'
-    :'Sejak server ini menyala.');
+  set('st-srvup-note','Sejak pertama dibuat/dinyalakan, tersimpan persisten (termasuk waktu mati saat restart). Sesi sandbox sekarang: '+fmtUp(s.sandbox_uptime??s.server_uptime)+(s.sandbox_restart_count?' · restart terdeteksi '+s.sandbox_restart_count+'x':'')+'.');
   set('st-up',fmtUp(s.panel_uptime??s.uptime));
   fillNet(s);
 }
@@ -345,7 +343,7 @@ async function beranda(){
     +card('st-cpu-t','st-cpu','st-cpu-bar')
     +card('st-ram-t','st-ram','st-ram-bar')
     +card('st-disk-t','st-disk','st-disk-bar')
-    +`<div class="card"><div class="muted" id="st-srvup-t">Uptime server</div><h2 id="st-srvup"></h2>
+    +`<div class="card"><div class="muted" id="st-srvup-t">Uptime VPS/sandbox</div><h2 id="st-srvup"></h2>
       <p class="muted" id="st-srvup-note"></p></div>`
     +`<div class="card"><div class="muted">Uptime panel</div><h2 id="st-up"></h2>
       <p class="muted">Statistik diperbarui otomatis real-time (500 ms).</p></div>`
