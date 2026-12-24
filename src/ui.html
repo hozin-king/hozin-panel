@@ -217,7 +217,7 @@ async function runTerm(){
 }
 // ---- Pasang ----
 function recipeStatus(r){
-  if(r.state==='running')return '<span>⏳ Memasang…</span>';
+  if(r.state==='running')return '<span>⏳ Memasang… '+(r.progress||0)+'%</span><div style="height:12px;background:#1e293b;border-radius:6px;overflow:hidden;margin:8px 0"><div style="height:100%;width:'+(r.progress||0)+'%;background:#2563eb;transition:width .5s"></div></div><span class="muted">'+esc(r.stage||'')+'</span>';
   if(r.installed)return '<span class="ok">● Terpasang</span>'+(r.path?' <span class="muted">'+esc(r.path)+'</span>':'');
   if(r.state==='error')return '<span class="bad">● Gagal dipasang — lihat Log</span>';
   return '<span class="muted">○ Belum terpasang</span>';

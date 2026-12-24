@@ -688,6 +688,33 @@ fn proc_running(st: &Arc<State>, key: &str) -> bool {
         None => false,
     }
 }
+/// Perkiraan progres pasang dari log apt: antre 5%, apt update 15%,
+/// unduh paket 40%, unpack/setup dihitung dari jumlah paket.
+fn install_progress(st: &Arc<State>, id: &str, state: &str) -> (u32, String) {
+    if state == "done" { return (100, "Selesai".into()); }
+    if state == "error" { return (100, "Gagal".into()); }
+    if state != "running" { return (0, String::new()); }
+    let t = fs::read_to_string(st.home.join("logs").join(format!("install-{}.log", id))).unwrap_or_default();
+    if t.contains("Menunggu antrean") && !t.contains("Giliran") { return (5, "Menunggu antrean".into()); }
+    let mut total = 0u32;
+    for line in t.lines() {
+        if line.contains("newly installed") {
+            let nums: Vec<u32> = line.split(|c: char| !c.is_ascii_digit())
+                .filter(|x| !x.is_empty()).filter_map(|x| x.parse().ok()).collect();
+            if nums.len() >= 2 { total = nums[0] + nums[1]; }
+        }
+    }
+    let setup = t.matches("Setting up ").count() as u32;
+    let unpack = t.matches("Unpacking ").count() as u32;
+    if total > 0 && (setup > 0 || unpack > 0) {
+        let done = setup.max(unpack / 2);
+        let pct = 50 + (45 * done.min(total) / total.max(1));
+        return (pct.min(95), format!("Memasang paket {}/{}", done.min(total), total));
+    }
+    if t.contains("Get:") || t.contains("Fetched") { return (40, "Mengunduh paket".into()); }
+    if t.contains("Reading package lists") || t.contains("Hit:") { return (20, "Memperbarui daftar paket".into()); }
+    (10, "Memasang".into())
+}
 fn tail_log(st: &Arc<State>, key: &str, lines: usize) -> String {
     let logname = key.replace(':', "-").replace('/', "_");
     let t = fs::read_to_string(st.home.join("logs").join(format!("{}.log", logname))).unwrap_or_default();
@@ -2263,10 +2290,11 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 // Pasang pernah "done" tapi binary tidak ketemu = gagal, jangan
                 // tampilkan seolah berhasil / belum terpasang tanpa penjelasan.
                 if state == "done" && !installed { state = "error".into(); }
+                let (prog, stage) = install_progress(st, r.id, &state);
                 format!(
-                "{{\"id\":\"{}\",\"name\":\"{}\",\"note\":\"{}\",\"installed\":{},\"state\":\"{}\",\"path\":\"{}\"}}",
+                "{{\"id\":\"{}\",\"name\":\"{}\",\"note\":\"{}\",\"installed\":{},\"state\":\"{}\",\"path\":\"{}\",\"progress\":{},\"stage\":\"{}\"}}",
                 r.id, jesc(r.name), jesc(r.note), installed, state,
-                jesc(&bin.map(|b| b.to_string_lossy().into_owned()).unwrap_or_default()))
+                jesc(&bin.map(|b| b.to_string_lossy().into_owned()).unwrap_or_default()), prog, jesc(&stage))
             }).collect();
             json(stream, 200, format!("{{\"ok\":true,\"items\":[{}]}}", items.join(",")));
         }
