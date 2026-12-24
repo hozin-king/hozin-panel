@@ -2763,7 +2763,7 @@ fn agent_path(st: &Arc<State>, p: &str) -> Result<PathBuf, String> {
     if !norm.starts_with(&base) { return Err("Agen hanya boleh mengakses folder panel".into()); }
     if norm.ends_with("password.hash") || norm.ends_with("telegram.conf") || norm.ends_with("agent.conf")
         || norm.ends_with("wordpress.conf") || norm.ends_with("otp.conf") || norm.ends_with("bakso.conf") || norm.ends_with("wp-config.php")
-        || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.ends_with("network-totals.conf") || norm.to_string_lossy().contains("/mariadb-data/") {
+        || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.ends_with("network-totals.conf") || norm.ends_with("bakso-viewers.db") || norm.ends_with("bakso-viewers.db-wal") || norm.ends_with("bakso-viewers.db-shm") || norm.to_string_lossy().contains("/mariadb-data/") {
         return Err("File rahasia panel tidak bisa diakses agen".into());
     }
     Ok(norm)
@@ -2958,11 +2958,11 @@ fn is_secret(st: &Arc<State>, p: &str) -> bool {
     let canon = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     canon == st.home.join("password.hash") || canon == st.home.join("telegram.conf")
         || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf") || canon == st.home.join("bakso.conf")
-        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("network-totals.conf")
+        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("network-totals.conf") || canon == st.home.join("bakso-viewers.db") || canon == st.home.join("bakso-viewers.db-wal") || canon == st.home.join("bakso-viewers.db-shm")
         || canon.starts_with(st.home.join("mariadb-data"))
         || p.ends_with("password.hash") || p.ends_with("telegram.conf")
         || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf") || p.ends_with("bakso.conf")
-        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("network-totals.conf")
+        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("network-totals.conf") || p.ends_with("bakso-viewers.db") || p.ends_with("bakso-viewers.db-wal") || p.ends_with("bakso-viewers.db-shm")
         || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
 }
 
@@ -2999,7 +2999,7 @@ fn run_zip_python(mode: &str, src: &Path, dst: &Path) -> Result<String, String> 
     let script = r#"
 import os, sys, zipfile, stat
 mode, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
-SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","network-totals.conf","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
+SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","network-totals.conf","bakso-viewers.db","bakso-viewers.db-wal","bakso-viewers.db-shm","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
 MAXU = 1024*1024*1024
 if mode == "zip":
     parent = os.path.dirname(src.rstrip("/")) or "/"

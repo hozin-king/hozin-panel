@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Warung Bakso Live — live interaktif YouTube Shorts.
 
-Titik tengah stabil+tajam: keluaran 540x960 20fps, bitrate adaptif
-350-3000k (mulai 2500k; turun bertingkat cepat bila speed ffmpeg <0,9x dua
+Tajam stabil: render langsung keluaran 720x1280 20fps, bitrate adaptif
+500-4500k (mulai 3500k; turun bertingkat cepat bila speed ffmpeg <0,9x dua
 statistik berturut supaya tidak buffering, naik perlahan bila stabil),
 keyframe 2 detik, tune zerolatency, kunci file satu
 instance, proses yatim dibersihkan sebelum start, watchdog restart ffmpeg dengan
@@ -15,13 +15,13 @@ pemakaian naik) supaya render per frame tinggal menyalin + menempel.
 - Tanpa key          -> mode demo, menghasilkan pratinjau.mp4 (15 detik).
 Stream key hanya dari env, tidak pernah ditulis ke log.
 """
-import array, fcntl, io, json, math, os, queue, random, re, shutil, signal, struct, subprocess, sys, threading, time, wave
+import array, fcntl, io, json, math, os, queue, random, re, shutil, signal, sqlite3, struct, subprocess, sys, threading, time, wave
 import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # 20fps: mulus, CPU masih dijaga cache RAM
-OUT_W, OUT_H = 540, 960  # titik tengah: tajam di Shorts, CPU sandbox sanggup stabil
+OUT_W, OUT_H = 720, 1280  # render langsung resolusi output: teks/aset tidak di-upscale buram
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
 def extract_video_id(value):
@@ -115,25 +115,38 @@ def _img_bytes(img):
 # dihitung lalu jadi satu efek besar tiap ~2 detik. Komentar/pesanan
 # antre maks 200, sisanya dibuang (Super Chat selalu didahulukan).
 events = queue.Queue(maxsize=200)
-_COALESCE = ("like", "share", "subscribe")
+_COALESCE = ("like", "share", "subscribe", "unlike", "unsubscribe")
 _agg_lock = threading.Lock()
 _agg = {k: {"count": 0, "names": [], "points": {}} for k in _COALESCE}
 _dropped = 0
 
-def push(kind, name="", text=""):
+def _identity_key(name, identity):
+    identity = identity or {}
+    cid = str(identity.get("channel_id") or "").strip()
+    if cid:
+        return "yt:" + cid
+    uname = str(identity.get("username") or name or "Penonton").strip().lstrip("@")
+    return "name:" + re.sub(r"\s+", " ", uname).lower()
+
+def push(kind, name="", text="", identity=None):
     global _dropped
     name = (name or "Penonton")[:24]
+    identity = identity or {}
     if kind in _COALESCE:
-        pts = {"like": 1, "share": 3, "subscribe": 5}[kind]
+        pts = {"like": 1, "share": 3, "subscribe": 5, "unlike": -1, "unsubscribe": -5}[kind]
+        key = _identity_key(name, identity)
         with _agg_lock:
             a = _agg[kind]
             a["count"] += 1
             if name not in a["names"] and len(a["names"]) < 3:
                 a["names"].append(name)
-            if name in a["points"] or len(a["points"]) < 500:
-                a["points"][name] = a["points"].get(name, 0) + pts
+            if key in a["points"] or len(a["points"]) < 500:
+                e = a["points"].setdefault(key, {"name": name,
+                        "identity": identity, "pts": 0, "count": 0})
+                e["name"] = name; e["identity"] = identity
+                e["pts"] += pts; e["count"] += 1
         return
-    ev = {"kind": kind, "name": name, "text": text[:80]}
+    ev = {"kind": kind, "name": name, "text": text[:80], "identity": identity}
     try:
         events.put_nowait(ev)
     except queue.Full:
@@ -296,11 +309,13 @@ def _resample(samples, src_sr):
         a = samples[j]; b = samples[j + 1] if j + 1 < len(samples) else a
         out[i] = a + (b - a) * frac
     return out
-def _tts_samples(name):
+def _tts_samples(name, greeting="new"):
     clean = re.sub(r"[^A-Za-z0-9 ]", " ", name).strip()[:24] or "penonton"
-    hit = _TTS_CACHE.get(clean)
+    hit = _TTS_CACHE.get((clean, greeting))
     if hit is not None: return hit
-    text = f"Selamat datang {clean} di warung bakso!"
+    text = {"new": f"Selamat datang {clean} di warung bakso!",
+            "returning": f"Selamat datang kembali {clean}!",
+            "regular": f"Langganan setia {clean} datang lagi!"}[greeting]
     samples = None
     try:
         if _PIPER and _PIPER_MODEL and os.path.exists(_PIPER_MODEL):
@@ -320,11 +335,11 @@ def _tts_samples(name):
     except Exception as e:
         print(f"TTS sapaan gagal ({e}); pakai bunyi sambutan.", flush=True)
     if samples is not None:
-        _TTS_CACHE.put(clean, samples, len(samples) * 4)
+        _TTS_CACHE.put((clean, greeting), samples, len(samples) * 4)
     return samples
-def speak_welcome(name):
+def speak_welcome(name, greeting="new"):
     def run():
-        samples = _tts_samples(name)
+        samples = _tts_samples(name, greeting)
         if samples is not None and audio:
             audio.play(samples)
         elif audio:
@@ -362,20 +377,27 @@ def file_watcher():
             pass
         time.sleep(1)
 
-def classify(name, msg):
+def classify(name, msg, identity=None):
     m = msg.lower()
-    if "superchat" in m or "super chat" in m: push("superchat", name, msg)
-    elif "subscribe" in m or "subs" in m:      push("subscribe", name, msg)
-    elif "share" in m or "bagikan" in m:       push("share", name, msg)
-    elif find_menu(msg):                       push("order", name, msg)
-    elif "like" in m:                          push("like", name, msg)
-    else:                                      push("comment", name, msg)
+    if "superchat" in m or "super chat" in m: push("superchat", name, msg, identity)
+    elif any(w in m for w in ("unsubscribe", "unsub", "batal subscribe",
+                              "berhenti langganan")):
+        push("unsubscribe", name, msg, identity)
+    elif any(w in m for w in ("unlike", "tidak suka", "batal like")):
+        push("unlike", name, msg, identity)
+    elif "subscribe" in m or "subs" in m:      push("subscribe", name, msg, identity)
+    elif "share" in m or "bagikan" in m:       push("share", name, msg, identity)
+    elif find_menu(msg):                       push("order", name, msg, identity)
+    elif "like" in m:                          push("like", name, msg, identity)
+    else:                                      push("comment", name, msg, identity)
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-            classify(str(data.get("name", "Penonton")), str(data.get("text", "")))
+            classify(str(data.get("name", "Penonton")), str(data.get("text", "")),
+                     {"channel_id": str(data.get("channel_id", "")),
+                      "username": str(data.get("username", ""))})
             body = b'{"ok":true}'
         except Exception:
             body = b'{"ok":false}'
@@ -448,10 +470,16 @@ def yt_chat():
             print(f"Pembaca live chat jalan untuk video {vid}; nama baru akan disambut.", flush=True)
             while chat.is_alive():
                 for c in chat.get().sync_items():
+                    author = c.author
+                    identity = {
+                        "channel_id": str(getattr(author, "channelId", "")
+                                          or getattr(author, "channel_id", "")
+                                          or getattr(author, "id", "") or ""),
+                        "username": str(getattr(author, "name", "") or "")}
                     if getattr(c, "type", "") == "superChat":
-                        push("superchat", c.author.name, c.message)
+                        push("superchat", author.name, c.message, identity)
                     else:
-                        classify(c.author.name, c.message)
+                        classify(author.name, c.message, identity)
             print("Live chat berakhir; deteksi ulang live berikutnya.", flush=True)
         except Exception as e:
             print(f"Pembaca live chat terputus ({e}); coba lagi 15 detik.", flush=True)
@@ -648,13 +676,285 @@ for _y0, _sag in [(352, 40), (380, 30)]:
     STRING_LIGHTS.append((_pts, _bulbs))
 SIGN_BULBS = [(x, 148) for x in range(104, W - 120, 64)] + [(x, 282) for x in range(104, W - 120, 64)]
 
-SEATS = [(110, 1028, 1.0, 1), (268, 1054, 1.07, -1), (426, 1028, 1.0, -1),
-         (556, 1054, 1.07, -1), (190, 1136, 1.13, 1), (470, 1136, 1.13, 1)]
+# Meja warung: (x, y_meja, skala). Awalnya 3 meja terbuka; meja ke-4/5
+# dibuka otomatis saat ramai atau level naik (lihat _upgrade_state).
+TABLES = [(165, 1052, 0.92), (360, 1042, 0.90), (555, 1052, 0.92),
+          (245, 1162, 1.05), (485, 1162, 1.05)]
+# Kursi: dua per meja (kiri/kanan meja) -> 10 titik duduk berbeda.
+# (x, y_lantai, skala, hadap, indeks_meja)
+SEATS = []
+for _ti, (_tx, _ty, _ts) in enumerate(TABLES):
+    SEATS.append((_tx - 82 * _ts, _ty + 52 * _ts, _ts, 1, _ti))
+    SEATS.append((_tx + 82 * _ts, _ty + 52 * _ts, _ts, -1, _ti))
+# Antrean di depan gerobak: titik 0 = depan kasir/panci, sisanya
+# berbaris ke kiri lalu membelok di ujung. (x, y_lantai, skala)
+QUEUE_SPOTS = [(438, 958, 0.92), (348, 966, 0.94), (258, 974, 0.96),
+               (168, 982, 0.98), (82, 996, 1.00), (82, 1078, 1.02)]
+# Titik tunggu kursi (sudah dilayani, semua kursi penuh): di sisi kanan
+# gerobak supaya antrean tetap bisa maju.
+WAIT_SPOTS = [(622, 966, 0.94), (622, 1046, 1.00), (545, 1018, 0.96)]
+MAX_CUSTOMERS = 8   # tampil bersamaan (antre + duduk), CPU tetap aman
+MAX_QUEUE = 6
+NPC_NAMES = ["Warga", "Ibu Ani", "Pak Dedi", "Mbak Rina", "Mas Joko",
+             "Bu Sari", "Pak Haji", "Dek Putri", "Bang Udin", "Mbak Tia"]
+
+class ViewerStore:
+    """Identitas penonton persisten di database SQLite lokal panel
+    (panel-data/bakso-viewers.db, mode 600, disembunyikan panel dari
+    file manager/agen/zip): channel id/username, nama, kunjungan,
+    pesanan, poin, like/subscribe/share/Super Chat, pertama/terakhir
+    datang. Bertahan restart panel/game dan update (panel hanya
+    menulis ulang main.py, database tidak disentuh)."""
+    def __init__(self, path=None):
+        if path is None:
+            path = os.environ.get("BAKSO_VIEWERS_DB", "").strip()
+        if not path:
+            here = os.path.dirname(os.path.abspath(__file__))
+            if (os.path.basename(here) == "warung-bakso"
+                    and os.path.basename(os.path.dirname(here)) == "apps"):
+                path = os.path.join(os.path.dirname(os.path.dirname(here)),
+                                    "bakso-viewers.db")
+            else:
+                path = os.path.join(here, "bakso-viewers.db")
+        self.path = path
+        self.db = sqlite3.connect(path, timeout=10)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS viewers(
+              key TEXT PRIMARY KEY, channel_id TEXT, username TEXT,
+              name TEXT, visits INTEGER DEFAULT 0, orders INTEGER DEFAULT 0,
+              points INTEGER DEFAULT 0, comments INTEGER DEFAULT 0,
+              likes INTEGER DEFAULT 0, subscribes INTEGER DEFAULT 0,
+              shares INTEGER DEFAULT 0, superchats INTEGER DEFAULT 0,
+              unlikes INTEGER DEFAULT 0, unsubscribes INTEGER DEFAULT 0,
+              first_seen INTEGER, last_seen INTEGER, last_order INTEGER);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_viewers_channel
+              ON viewers(channel_id) WHERE channel_id IS NOT NULL AND channel_id<>'';
+            CREATE INDEX IF NOT EXISTS idx_viewers_points
+              ON viewers(points DESC);
+            CREATE TABLE IF NOT EXISTS viewer_menus(
+              viewer_key TEXT, label TEXT, count INTEGER DEFAULT 0,
+              PRIMARY KEY(viewer_key, label));
+            CREATE TABLE IF NOT EXISTS orders(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, viewer_key TEXT,
+              label TEXT, price INTEGER, created_at INTEGER);
+        """)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(viewers)")}
+        for col in ("unlikes", "unsubscribes"):
+            if col not in cols:
+                self.db.execute(f"ALTER TABLE viewers ADD COLUMN {col} "
+                                "INTEGER DEFAULT 0")
+        self.db.commit()
+        self.retention_days = int(os.environ.get(
+            "BAKSO_VIEWER_RETENTION_DAYS", "180"))
+        self.max_viewers = int(os.environ.get("BAKSO_VIEWER_MAX", "5000"))
+        self.max_db_bytes = int(os.environ.get(
+            "BAKSO_VIEWER_MAX_DB_MB", "20")) * 1024 * 1024
+        self._prune()
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        self._session = set()
+        self._last_touch = {}
+
+    def _merge_name_record(self, key, name, identity):
+        """Rekaman lama berbasis nama digabung ke kunci channel id
+        begitu pytchat menyediakan channel id, supaya pelanggan lama
+        tetap dikenali walau dulu hanya tercatat namanya."""
+        name_key = _identity_key(name, {"username": identity.get("username") or name})
+        if name_key == key:
+            return
+        old = self.db.execute("SELECT * FROM viewers WHERE key=?",
+                              (name_key,)).fetchone()
+        if old is None:
+            return
+        cur = self.db.execute("SELECT * FROM viewers WHERE key=?",
+                              (key,)).fetchone()
+        if cur is None:
+            self.db.execute("UPDATE viewers SET key=? WHERE key=?",
+                            (key, name_key))
+            self.db.execute("UPDATE viewer_menus SET viewer_key=? "
+                            "WHERE viewer_key=?", (key, name_key))
+            self.db.execute("UPDATE orders SET viewer_key=? WHERE viewer_key=?",
+                            (key, name_key))
+        else:
+            cols = ("visits", "orders", "points", "comments", "likes",
+                    "subscribes", "shares", "superchats", "unlikes",
+                    "unsubscribes")
+            sets = ", ".join(f"{c}={c}+?" for c in cols)
+            self.db.execute(f"UPDATE viewers SET {sets}, "
+                            "first_seen=MIN(first_seen, ?), "
+                            "last_seen=MAX(last_seen, ?) WHERE key=?",
+                            [old[c] for c in cols]
+                            + [old["first_seen"], old["last_seen"], key])
+            for m in self.db.execute("SELECT label, count FROM viewer_menus "
+                                     "WHERE viewer_key=?", (name_key,)):
+                self.db.execute(
+                    "INSERT INTO viewer_menus(viewer_key,label,count) "
+                    "VALUES(?,?,?) ON CONFLICT(viewer_key,label) "
+                    "DO UPDATE SET count=count+excluded.count",
+                    (key, m["label"], m["count"]))
+            self.db.execute("UPDATE orders SET viewer_key=? WHERE viewer_key=?",
+                            (key, name_key))
+            self.db.execute("DELETE FROM viewer_menus WHERE viewer_key=?",
+                            (name_key,))
+            self.db.execute("DELETE FROM viewers WHERE key=?", (name_key,))
+
+    def touch(self, name, identity=None):
+        """Catat kehadiran; kunjungan dihitung sekali per sesi live.
+        Kembali (key, rekaman, sapaan) sapaan None bila sudah disapa
+        sesi ini, selain itu 'new'/'returning'/'regular'."""
+        identity = identity or {}
+        key = _identity_key(name, identity)
+        now = int(time.time())
+        with self.db:
+            if identity.get("channel_id"):
+                self._merge_name_record(key, name, identity)
+            row = self.db.execute("SELECT * FROM viewers WHERE key=?",
+                                  (key,)).fetchone()
+            greeting = None
+            if row is None:
+                self.db.execute(
+                    "INSERT INTO viewers(key,channel_id,username,name,visits,"
+                    "first_seen,last_seen) VALUES(?,?,?,?,1,?,?)",
+                    (key, identity.get("channel_id") or None,
+                     identity.get("username") or name, name, now, now))
+                greeting = "new"
+                self._session.add(key)
+            else:
+                if key not in self._session:
+                    self._session.add(key)
+                    prior_visits, prior_orders, prior_points = (
+                        row["visits"], row["orders"], row["points"])
+                    self.db.execute(
+                        "UPDATE viewers SET visits=visits+1, last_seen=?, "
+                        "name=?, username=COALESCE(NULLIF(?,''),username), "
+                        "channel_id=COALESCE(NULLIF(?,''),channel_id) "
+                        "WHERE key=?",
+                        (now, name, identity.get("username") or "",
+                         identity.get("channel_id") or "", key))
+                    greeting = ("regular" if prior_visits >= 4
+                                or prior_orders >= 5 or prior_points >= 50
+                                else "returning")
+                elif now - self._last_touch.get(key, 0) >= 60:
+                    self.db.execute("UPDATE viewers SET last_seen=?, name=? "
+                                    "WHERE key=?", (now, name, key))
+            self._last_touch[key] = now
+            row = self.db.execute("SELECT * FROM viewers WHERE key=?",
+                                  (key,)).fetchone()
+        return key, dict(row), greeting
+
+    def record_event(self, key, kind, pts=0, count=1):
+        col = {"comment": "comments", "order": "comments", "like": "likes",
+               "subscribe": "subscribes", "share": "shares",
+               "superchat": "superchats", "unlike": "unlikes",
+               "unsubscribe": "unsubscribes"}.get(kind)
+        now = int(time.time())
+        with self.db:
+            if col:
+                self.db.execute(f"UPDATE viewers SET {col}={col}+?, "
+                                "points=MAX(0,points+?), last_seen=? WHERE key=?",
+                                (count, pts, now, key))
+            elif pts:
+                self.db.execute("UPDATE viewers SET points=MAX(0,points+?), "
+                                "last_seen=? WHERE key=?", (pts, now, key))
+
+    def record_order(self, key, menu):
+        if not key or not menu:
+            return
+        label, price, _kind = menu
+        now = int(time.time())
+        with self.db:
+            self.db.execute("UPDATE viewers SET orders=orders+1, "
+                            "last_order=?, last_seen=? WHERE key=?",
+                            (now, now, key))
+            self.db.execute(
+                "INSERT INTO viewer_menus(viewer_key,label,count) VALUES(?,?,1) "
+                "ON CONFLICT(viewer_key,label) DO UPDATE SET count=count+1",
+                (key, label))
+            self.db.execute("INSERT INTO orders(viewer_key,label,price,"
+                            "created_at) VALUES(?,?,?,?)",
+                            (key, label, price, now))
+
+    def top(self, limit=3):
+        return [(r["name"], r["points"]) for r in self.db.execute(
+            "SELECT name, points FROM viewers WHERE points>0 "
+            "ORDER BY points DESC, last_seen DESC LIMIT ?", (limit,))]
+
+    def _prune(self):
+        """Bersihkan pelanggan lama tidak aktif >retention_days dan
+        batasi ukuran database. Pelanggan setia (kunjungan>=5 atau
+        pesanan>=5 atau poin>=50) tidak pernah dihapus otomatis."""
+        now = int(time.time())
+        cutoff = now - self.retention_days * 86400
+        loyal = "(visits>=5 OR orders>=5 OR points>=50)"
+        with self.db:
+            old = [r[0] for r in self.db.execute(
+                f"SELECT key FROM viewers WHERE last_seen<? AND NOT {loyal}",
+                (cutoff,))]
+            for key in old:
+                self.db.execute("DELETE FROM viewer_menus WHERE viewer_key=?",
+                                (key,))
+                self.db.execute("DELETE FROM orders WHERE viewer_key=?", (key,))
+                self.db.execute("DELETE FROM viewers WHERE key=?", (key,))
+            # Detail pesanan dibatasi; ringkasannya tetap di viewers/menus.
+            self.db.execute(
+                "DELETE FROM orders WHERE id NOT IN "
+                "(SELECT id FROM orders ORDER BY id DESC LIMIT 20000)")
+            count = self.db.execute("SELECT COUNT(*) FROM viewers").fetchone()[0]
+            excess = count - self.max_viewers
+            if excess > 0:
+                victims = [r[0] for r in self.db.execute(
+                    f"SELECT key FROM viewers WHERE NOT {loyal} "
+                    "ORDER BY last_seen ASC LIMIT ?", (excess,))]
+                for key in victims:
+                    self.db.execute("DELETE FROM viewer_menus WHERE viewer_key=?",
+                                    (key,))
+                    self.db.execute("DELETE FROM orders WHERE viewer_key=?",
+                                    (key,))
+                    self.db.execute("DELETE FROM viewers WHERE key=?", (key,))
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            size = 0
+        if size > self.max_db_bytes:
+            # Masih kegedean: buang non-setia tertua bertahap + VACUUM.
+            with self.db:
+                victims = [r[0] for r in self.db.execute(
+                    f"SELECT key FROM viewers WHERE NOT {loyal} "
+                    "ORDER BY last_seen ASC LIMIT 500")]
+                for key in victims:
+                    self.db.execute("DELETE FROM viewer_menus WHERE viewer_key=?",
+                                    (key,))
+                    self.db.execute("DELETE FROM orders WHERE viewer_key=?",
+                                    (key,))
+                    self.db.execute("DELETE FROM viewers WHERE key=?", (key,))
+            self.db.execute("VACUUM")
+        if old:
+            print(f"database pelanggan: {len(old)} data tidak aktif "
+                  f">{self.retention_days} hari dibersihkan "
+                  "(pelanggan setia dipertahankan)", flush=True)
+
+    def close(self):
+        self.db.close()
 
 class Scene:
     def __init__(self):
         self.customers = []
+        self.queue = []          # pelanggan antre, urut kedatangan
+        self.last_seat = -1      # kursi terakhir, dihindari berikutnya
+        self.last_real_at = -999 # komentar/pesanan penonton terakhir
+        self.next_npc_at = 14    # sepi: NPC datang sesekali
+        self.crowd_ema = 0.0
+        self.upgrade_tier = 0    # 0..4 dari level + keramaian
+        self.helper_active = False
+        self.open_tables = 3
+        self._last_update_t = 0
         self.steam_until = self.lamp_until = self.rain_until = self.hearts_until = self.share_until = 0
+        self.dim_until = 0       # lampu redup karena unlike/unsubscribe
         self.seen = {}  # dict berurutan, dipangkas supaya tidak membengkak
         self.banner = ""; self.banner_kind = ""; self.banner_at = -9; self.banner_until = 0
         self.banner_queue = []  # maks 8, bergilir tiap 2,2 detik
@@ -662,7 +962,8 @@ class Scene:
         self._last_tts = -9; self._last_audio = -9
         self.served = 0; self.likes = 0; self.subs = 0; self.shares = 0
         self.money = 0; self.level = 1; self.levelup_until = 0
-        self.leaderboard = {}  # nama -> poin pelanggan setia
+        self.viewers = ViewerStore()
+        self._lb_dirty = True
         self.rain = [(random.randint(0, W), random.uniform(0, H), random.randint(10, 21),
                       random.uniform(330, 560)) for _ in range(10)]
         self.hearts = [(random.randint(70, 610), random.uniform(0, 1),
@@ -750,7 +1051,9 @@ class Scene:
     def _active_overlay(self, img, d, t):
         """Lampu menyala + uap besar di atas layer netral yang di-cache."""
         glow, _, puff = sprites()
-        if t < self.lamp_until:
+        if t < self.dim_until:  # unlike/unsubscribe: warung meredup
+            d.rectangle([0, 330, W, H], fill=(5, 8, 26, 96))
+        if t < self.lamp_until and t >= self.dim_until:
             for i, x in enumerate((128, 288, 448, 600)):
                 sway = 10 * math.sin(t * 1.7 + i * 1.3)
                 paste_center(img, glow, x + sway, 596, 1.0, .9)
@@ -807,76 +1110,323 @@ class Scene:
             d.ellipse([gx - gw // 3, gy - 6, gx + gw // 3, gy + 6], fill=(255, 190, 100, 60))
         self._sign_board(img, d)
         self._stall_static(d)
-        self.tables(d, 0)
+        # meja/kursi digambar dinamis di draw(): jumlah meja terbuka
+        # berubah mengikuti keramaian/level, tidak bisa di-cache latar.
         self.bg = img
         return img
 
-    def _points(self, name, pts):
-        self.leaderboard[name] = self.leaderboard.get(name, 0) + pts
+    def _points(self, key, kind, pts, count=1):
+        self.viewers.record_event(key, kind, pts, count)
         self._lb_dirty = True
-        if len(self.leaderboard) > 200:  # pangkas ke 50 teratas
-            self.leaderboard = dict(sorted(self.leaderboard.items(),
-                                           key=lambda kv: -kv[1])[:50])
-    def _spawn(self, name, t, menu=None):
-        if len(self.customers) >= 6: return False  # pelanggan tampil maks 6
+    def _spawn(self, name, t, menu=None, npc=False, viewer_key=None, regular=False):
+        """Pelanggan datang -> masuk antrean depan gerobak (bukan
+        langsung duduk). Alur: antre -> pesan -> dilayani bergilir ->
+        duduk acak -> selesai pergi, antrean maju."""
+        if len(self.customers) >= MAX_CUSTOMERS: return False
+        if len(self.queue) >= MAX_QUEUE: return False
         if any(c["name"] == name for c in self.customers): return False
-        taken = {c["seat"] for c in self.customers}
-        free = [i for i in range(len(SEATS)) if i not in taken]
-        if not free: return False
-        self.customers.append({
-            "name": name, "seat": free[0], "born": t,
-            "shirt": SHIRTS[(free[0] + self.seed) % len(SHIRTS)], "skin": random.choice(SKINS),
-            "hair": HAIRS[(free[0] + self.seed) % len(HAIRS)], "style": (free[0] + self.seed) % 4,
-            "bowl": True, "menu": menu, "phase": random.uniform(0, 6.28)})
+        if menu is None:
+            menu = ("Bakso Biasa", 10000, "bakso")
+        side = random.choice((-1, 1))          # masuk dari kiri/kanan acak
+        spot = QUEUE_SPOTS[min(len(self.queue), len(QUEUE_SPOTS) - 1)]
+        c = {"name": name, "seat": None, "born": t, "npc": npc,
+             "viewer_key": viewer_key, "regular": regular,
+             "shirt": random.choice(SHIRTS), "skin": random.choice(SKINS),
+             "hair": random.choice(HAIRS), "style": random.randrange(4),
+             "menu": menu, "phase": random.uniform(0, 6.28),
+             "state": "to_queue", "state_at": t, "server": None,
+             "pos": (-90 if side < 0 else W + 90,
+                     spot[1] + random.uniform(-46, 78)),
+             "scale": spot[2], "moving": False, "target_key": None,
+             "order_dur": 0, "serve_dur": 0, "eat_dur": random.uniform(6, 10)}
+        self.customers.append(c)
+        self.queue.append(c)
+        self._move_to(c, t, spot, next_state="queue",
+                      waypoint=(random.uniform(120, 600),
+                                spot[1] + random.uniform(26, 86)))
         return True
+
+    def _move_to(self, c, t, target, next_state, waypoint=None, dur=None):
+        """Jalan melengkung (Bezier) ke target; jalur bervariasi."""
+        tx, ty, ts = target
+        dist = math.hypot(tx - c["pos"][0], ty - c["pos"][1])
+        if dur is None:
+            dur = max(0.45, min(2.4, dist / random.uniform(150, 210)))
+        if waypoint is None:
+            mx, my = (c["pos"][0] + tx) / 2, (c["pos"][1] + ty) / 2
+            waypoint = (mx + random.uniform(-70, 70),
+                        my + random.uniform(-16, 64))
+        c.update({"from_pos": c["pos"], "to_pos": (tx, ty),
+                  "from_scale": c["scale"], "to_scale": ts,
+                  "waypoint": waypoint, "move_start": t, "move_dur": dur,
+                  "next_state": next_state, "moving": True})
+
+    def _pos_at(self, c, t):
+        if not c["moving"]:
+            return
+        k = ease((t - c["move_start"]) / max(0.01, c["move_dur"]))
+        (x0, y0), (wx, wy), (x1, y1) = c["from_pos"], c["waypoint"], c["to_pos"]
+        c["pos"] = ((1 - k) ** 2 * x0 + 2 * (1 - k) * k * wx + k * k * x1,
+                    (1 - k) ** 2 * y0 + 2 * (1 - k) * k * wy + k * k * y1)
+        c["scale"] = lerp(c["from_scale"], c["to_scale"], k)
+        if k >= 1:
+            c["pos"] = c["to_pos"]; c["scale"] = c["to_scale"]
+            c["moving"] = False; c["state"] = c["next_state"]
+            c["state_at"] = t
+
+    def _choose_seat(self):
+        """Kursi acak dari meja terbuka, tersebar: hindari kursi
+        terakhir dan yang menempel pelanggan lain."""
+        taken = {c["seat"] for c in self.customers
+                 if c["seat"] is not None and c["state"] in ("to_seat", "seated")}
+        free = [i for i, st in enumerate(SEATS)
+                if i not in taken and st[4] < self.open_tables]
+        if not free:
+            return None
+        if len(free) > 1 and self.last_seat in free:
+            free.remove(self.last_seat)
+        seated = [SEATS[c["seat"]] for c in self.customers
+                  if c["seat"] is not None and c["state"] in ("to_seat", "seated")]
+        def spread(i):
+            if not seated:
+                return 999
+            return min(math.hypot(SEATS[i][0] - o[0], SEATS[i][1] - o[1])
+                       for o in seated)
+        roomy = [i for i in free if spread(i) >= 118]
+        pool = roomy or free
+        pool.sort(key=spread, reverse=True)
+        seat = random.choice(pool[:max(1, (len(pool) + 1) // 2)])
+        self.last_seat = seat
+        return seat
+
+    def _start_order(self, c, t, server):
+        c["state"] = "ordering"; c["state_at"] = t; c["server"] = server
+        speed = 0.68 if server == "helper" else 1.0
+        c["order_dur"] = random.uniform(1.5, 2.3) * speed
+        c["serve_dur"] = random.uniform(1.8, 2.8) * speed
+        label, price, _k = c["menu"]
+        self.money += price
+        if c.get("viewer_key"):
+            self.viewers.record_order(c["viewer_key"], c["menu"])
+            self._lb_dirty = True
+        self.set_banner("order", f"{c['name']} pesan {label} Rp{price // 1000}rb", t)
+        if audio and t - self._last_audio >= 0.4:
+            self._last_audio = t; audio.trigger("comment")
+
+    def _finish_serving(self, c, t):
+        """Selesai dilayani: hitung terlayani/level, keluar antrean
+        (antrean maju), lalu duduk acak atau tunggu kursi."""
+        self.served += 1
+        targets = [2, 5, 9, 14, 20, 28, 38, 50]
+        new_level = 1 + sum(1 for tg in targets if self.served >= tg)
+        if new_level > self.level:
+            self.level = new_level; self.levelup_until = t + 6
+            self.lamp_until = max(self.lamp_until, t + 6)
+            self.set_banner("level", f"WARUNG NAIK LEVEL {self.level}!", t)
+            if audio: audio.trigger("subscribe")
+        if c in self.queue:
+            self.queue.remove(c)
+        c["server"] = None
+        seat = self._choose_seat()
+        if seat is None:
+            c["state"] = "wait_seat"; c["state_at"] = t
+            spot = WAIT_SPOTS[min(sum(1 for o in self.customers
+                                      if o["state"] == "wait_seat"),
+                                  len(WAIT_SPOTS) - 1)]
+            self._move_to(c, t, spot, next_state="wait_seat")
+        else:
+            c["seat"] = seat
+            sx, sy, ss, _f, _ti = SEATS[seat]
+            c["state"] = "to_seat"
+            self._move_to(c, t, (sx, sy, ss), next_state="seated",
+                          waypoint=(random.uniform(90, 630),
+                                    max(sy, c["pos"][1]) + random.uniform(10, 70)))
+
+    def _upgrade_state(self, t):
+        """Upgrade otomatis dari level (permanen) + keramaian (sementara):
+        meja tambahan dibuka, karyawan pembantu datang, dekorasi naik."""
+        n = len(self.customers)
+        dt = max(0.0, min(1.0, t - self._last_update_t))
+        self._last_update_t = t
+        self.crowd_ema += (n - self.crowd_ema) * min(1.0, dt * 0.25)
+        tier = 0
+        for lv, tr in ((2, 1), (3, 2), (5, 3), (7, 4)):
+            if self.level >= lv:
+                tier = tr
+        if n >= 7 or len(self.queue) >= 4:
+            tier = min(4, tier + 1)
+        elif n >= 5:
+            tier = max(tier, 2)
+        self.upgrade_tier = tier
+        self.open_tables = (3 + (1 if self.level >= 2 or n >= 4 else 0)
+                            + (1 if self.level >= 4 or n >= 6 else 0))
+        self.helper_active = (self.level >= 3 or len(self.queue) >= 3
+                              or n >= 6)
+
+    def _npc_maybe(self, t):
+        """Sepi tetap hidup: penonton lama tidak komentar -> pelanggan
+        NPC sesekali datang antre seperti biasa (maks 1, tanpa poin)."""
+        if t < self.next_npc_at:
+            return
+        if (t - self.last_real_at > 18 and not self.queue
+                and len(self.customers) <= 1
+                and not any(c["npc"] for c in self.customers)):
+            menu = random.choice([("Bakso Biasa", 10000, "bakso"),
+                                  ("Bakso Urat", 15000, "urat"),
+                                  ("Mie Ayam", 12000, "mie"),
+                                  ("Es Teh", 5000, "esteh")])
+            if self._spawn(random.choice(NPC_NAMES), t, menu, npc=True):
+                self.next_npc_at = t + random.uniform(26, 42)
+                return
+        self.next_npc_at = t + 8
+
+    def _update_customers(self, t):
+        self._upgrade_state(t)
+        self._npc_maybe(t)
+        for c in list(self.customers):
+            self._pos_at(c, t)
+        # Antrean maju: target tiap orang = titik sesuai urutannya.
+        for i, c in enumerate(self.queue):
+            if c["state"] in ("to_queue", "queue"):
+                spot = QUEUE_SPOTS[min(i, len(QUEUE_SPOTS) - 1)]
+                if c["target_key"] != i or (not c["moving"]
+                        and math.hypot(c["pos"][0] - spot[0],
+                                       c["pos"][1] - spot[1]) > 5):
+                    c["target_key"] = i
+                    self._move_to(c, t, spot, next_state="queue")
+        # Dilayani bergilir: kepala antrean ke penjual; bila karyawan
+        # pembantu aktif, orang kedua dilayani pembantu bersamaan.
+        busy = {c["server"] for c in self.queue
+                if c["state"] in ("ordering", "serving")}
+        for i, c in enumerate(self.queue):
+            if c["state"] != "queue" or c["moving"]:
+                continue
+            if i == 0 and "main" not in busy:
+                self._start_order(c, t, "main"); busy.add("main")
+            elif i <= 1 and self.helper_active and "helper" not in busy:
+                self._start_order(c, t, "helper"); busy.add("helper")
+        for c in list(self.customers):
+            st = c["state"]
+            if st == "ordering" and t - c["state_at"] >= c["order_dur"]:
+                c["state"] = "serving"; c["state_at"] = t
+                self.steam_until = max(self.steam_until, t + 2)
+            elif st == "serving" and t - c["state_at"] >= c["serve_dur"]:
+                self._finish_serving(c, t)
+            elif st == "wait_seat" and not c["moving"]:
+                seat = self._choose_seat()
+                if seat is not None:
+                    c["seat"] = seat
+                    sx, sy, ss, _f, _ti = SEATS[seat]
+                    c["state"] = "to_seat"
+                    self._move_to(c, t, (sx, sy, ss), next_state="seated")
+            elif st == "seated" and t - c["state_at"] >= c["eat_dur"]:
+                side = random.choice((-1, 1))   # pergi ke sisi acak
+                c["state"] = "leaving"; c["state_at"] = t
+                self._move_to(c, t, (-90 if side < 0 else W + 90,
+                                     max(946, min(1230, c["pos"][1]
+                                                  + random.uniform(-36, 72))),
+                                     c["scale"]),
+                              next_state="gone",
+                              waypoint=(random.uniform(90, 630),
+                                        c["pos"][1] + random.uniform(16, 76)))
+            elif st == "gone":
+                self.customers.remove(c)
+        self.queue = [c for c in self.queue if c in self.customers]
+    def _sad_leave(self, name, key, t):
+        """Pelanggan yang unlike/unsubscribe jadi sedih dan pergi;
+        antrean/seat-nya dilepas supaya yang lain maju."""
+        for c in self.customers:
+            if c.get("viewer_key") == key or c["name"] == name:
+                if c["state"] == "leaving":
+                    return
+                if c in self.queue:
+                    self.queue.remove(c)
+                c["sad"] = True
+                c["state"] = "leaving"; c["state_at"] = t
+                side = random.choice((-1, 1))
+                self._move_to(c, t, (-90 if side < 0 else W + 90,
+                                     max(946, min(1230, c["pos"][1]
+                                                  + random.uniform(-20, 50))),
+                                     c["scale"]),
+                              next_state="gone")
+                return
+
     def handle(self, ev, t):
         name = ev["name"] or "Penonton"
         kind = ev["kind"]
-        first = name not in self.seen
-        if first:
-            self.seen[name] = t
-            if len(self.seen) > 2000:
-                for old_name in list(self.seen)[:500]:
-                    del self.seen[old_name]
-            # Sapaan suara maks 1 per 3 detik walau penonton masuk banjir.
+        key, rec, greeting = self.viewers.touch(name, ev.get("identity"))
+        regular = greeting == "regular" or rec["visits"] >= 5 or rec["orders"] >= 5
+        if greeting:
             if tts_available() and t - self._last_tts >= 3:
-                self._last_tts = t; speak_welcome(name)
+                self._last_tts = t; speak_welcome(name, greeting)
             elif audio and t - self._last_audio >= 0.4:
                 self._last_audio = t; audio.trigger("welcome")
         elif audio and t - self._last_audio >= 0.4:
             self._last_audio = t
             audio.trigger(kind if kind != "comment" else "comment")
+        greet_text = {"new": f"Selamat datang {name}!",
+                      "returning": f"Balik lagi {name}! Kunjungan ke-{rec['visits']}",
+                      "regular": f"Langganan setia {name}! Kunjungan ke-{rec['visits']}"}
         if kind in ("comment", "order"):
-            menu = find_menu(ev["text"]) if kind == "order" else None
-            self._points(name, 3 if menu else 1)
-            self._spawn(name, t, menu)
-            if menu:
-                label, price, _k = menu; self.money += price
-                self.set_banner("order", f"{name} pesan {label} Rp{price // 1000}rb", t)
-            else:
-                self.set_banner("welcome" if first else "comment",
-                                f"Selamat datang {name}!" if first else f"{name}: {ev['text']}", t)
+            self.last_real_at = t
+            menu = find_menu(ev["text"])
+            self._points(key, kind, 3 if menu else 1)
+            # Pelanggan antre dulu; uang + banner pesanan + catatan
+            # pesanan di database muncul saat gilirannya pesan.
+            self._spawn(name, t, menu, viewer_key=key, regular=regular)
+            self.set_banner("welcome" if greeting else "comment",
+                            greet_text[greeting] if greeting
+                            else f"{name}: {ev['text']}", t)
         elif kind == "like":
-            self._points(name, 1); self.likes += 1; self.steam_until = t + 5; self.hearts_until = t + 4
-            self.set_banner("like", f"{name} LIKE! Kuah ngebul!", t)
+            self._points(key, kind, 1); self.likes += 1
+            self.steam_until = t + 5; self.hearts_until = t + 4
+            self.set_banner("like", greet_text[greeting] if greeting
+                            else f"{name} LIKE! Kuah ngebul!", t)
         elif kind == "subscribe":
-            self._points(name, 5); self.subs += 1; self.lamp_until = t + 9
-            self.set_banner("subscribe", f"{name} SUBSCRIBE! Lampu nyala!", t)
+            self._points(key, kind, 5); self.subs += 1; self.lamp_until = t + 9
+            self.set_banner("subscribe", greet_text[greeting] if greeting
+                            else f"{name} SUBSCRIBE! Lampu nyala!", t)
         elif kind == "share":
-            self._points(name, 3); self.shares += 1; self.share_until = t + 5
-            self.set_banner("share", f"{name} SHARE! Terima kasih!", t)
+            self._points(key, kind, 3); self.shares += 1; self.share_until = t + 5
+            self.set_banner("share", greet_text[greeting] if greeting
+                            else f"{name} SHARE! Terima kasih!", t)
+        elif kind == "unlike":
+            self._points(key, kind, -1)
+            self.steam_until = self.hearts_until = 0
+            self.dim_until = t + 4
+            self._sad_leave(name, key, t)
+            self.set_banner("comment", f"{name} UNLIKE... lampu redup", t)
+        elif kind == "unsubscribe":
+            self._points(key, kind, -5)
+            self.lamp_until = 0
+            self.dim_until = t + 8
+            self._sad_leave(name, key, t)
+            self.set_banner("comment", f"{name} UNSUBSCRIBE... lampu padam", t)
         elif kind == "superchat":
-            self._points(name, 10); self.money += 20000; self.rain_until = t + 6; self.lamp_until = max(self.lamp_until, t + 6)
+            self._points(key, kind, 10); self.money += 20000
+            self.rain_until = t + 6; self.lamp_until = max(self.lamp_until, t + 6)
             self.set_banner("superchat", f"SUPER CHAT {name}! Hujan bakso!", t)
 
     def handle_aggregate(self, kind, agg, t):
         """Satu efek besar untuk like/share/subscribe massal."""
         n = agg["count"]
-        for nm, pts in agg["points"].items():
-            self._points(nm, pts)
+        for entry in agg["points"].values():
+            vkey, _rec, _greet = self.viewers.touch(entry["name"],
+                                                    entry["identity"])
+            self._points(vkey, kind, entry["pts"], entry["count"])
         who = agg["names"][0] if agg["names"] else "Penonton"
         big = min(15, 5 + n // 10)
-        if kind == "like":
+        if kind in ("unlike", "unsubscribe"):
+            self.steam_until = self.hearts_until = 0
+            if kind == "unsubscribe":
+                self.lamp_until = 0
+            self.dim_until = t + big
+            for entry in agg["points"].values():
+                self._sad_leave(entry["name"],
+                                _identity_key(entry["name"], entry["identity"]), t)
+            text = (f"{n} UNLIKE... lampu redup" if kind == "unlike"
+                    else f"{n} UNSUBSCRIBE... lampu padam")
+        elif kind == "like":
             self.likes += n; self.steam_until = t + big; self.hearts_until = t + big
             text = f"{n} LIKE sekaligus! Kuah ngebul besar!" if n > 1 else f"{who} LIKE! Kuah ngebul!"
         elif kind == "subscribe":
@@ -931,17 +1481,16 @@ class Scene:
         # Pil skor + leaderboard di-cache jadi sprite: hanya dirender
         # ulang bila angkanya benar-benar berubah.
         if self._lb_dirty or t - self._lb_at >= 1:
-            self._lb_top = sorted(self.leaderboard.items(),
-                                  key=lambda kv: -kv[1])[:3]
+            self._lb_top = self.viewers.top(3)
             self._lb_dirty = False; self._lb_at = t
-        key = ("sign", self.served, len(self.customers), self.level,
+        key = ("sign", self.served, len(self.queue), len(self.customers), self.level,
                self.money // 1000, tuple(self._lb_top))
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
             spr = Image.new("RGBA", (int(620 * S), int(218 * S)), (0, 0, 0, 0))
             sd = make_draw(spr, ox=40, oy=292)
             self.pill(sd, 48, 300, f"Terlayani {self.served}", (46, 160, 90))
-            txt = f"Antre {len(self.customers)}"
+            txt = f"Antre {len(self.queue)}"
             tw = text_w(sd, txt, F_SMALL)
             self.pill(sd, 640 - 30 - tw, 300, txt, (210, 120, 40))
             mid = f"Lv{self.level}  Rp{self.money // 1000}rb"
@@ -954,8 +1503,7 @@ class Scene:
     def leaderboard_draw(self, d, t=0):
         # Top-3 dihitung ulang maks 1x/detik, bukan tiap frame.
         if self._lb_dirty or t - self._lb_at >= 1:
-            self._lb_top = sorted(self.leaderboard.items(),
-                                  key=lambda kv: -kv[1])[:3]
+            self._lb_top = self.viewers.top(3)
             self._lb_dirty = False; self._lb_at = t
         top = self._lb_top
         if not top: return
@@ -1102,6 +1650,13 @@ class Scene:
         if happy:
             d.arc([x - 13 * s, y + 2 * s, x + 13 * s, y + 24 * s], 15, 165,
                   fill=(120, 60, 50), width=max(2, int(4 * s)))
+        else:  # mulut sedih + alis turun
+            d.arc([x - 13 * s, y + 12 * s, x + 13 * s, y + 34 * s], 195, 345,
+                  fill=(120, 60, 50), width=max(2, int(4 * s)))
+            d.line([(x - 20 * s, y - 14 * s), (x - 6 * s, y - 9 * s)],
+                   fill=(60, 44, 40), width=max(2, int(3 * s)))
+            d.line([(x + 20 * s, y - 14 * s), (x + 6 * s, y - 9 * s)],
+                   fill=(60, 44, 40), width=max(2, int(3 * s)))
 
     def bowl(self, d, x, y, s=1.0, steam=True, t=0):
         w = 46 * s
@@ -1160,36 +1715,152 @@ class Scene:
             d.rounded_rectangle([x - tw / 2 - 9, y - 128 * s, x + tw / 2 + 9, y - 128 * s + 26],
                                 12, fill=(14, 16, 34, 205), outline=(255, 150, 60), width=2)
             d.text((x, y - 128 * s + 13), label, font=F_MENU, fill=(255, 235, 200), anchor="mm")
-    def tables(self, d, t):
-        for (sx, sy, s, _f) in SEATS:
-            tx, ty = sx + 76 * s, sy - 66 * s
-            if tx > 592: tx = sx - 76 * s
-            d.ellipse([tx - 54 * s, ty + 52 * s, tx + 54 * s, ty + 70 * s], fill=(0, 0, 0, 70))
-            d.rectangle([tx - 6 * s, ty + 4 * s, tx + 6 * s, ty + 58 * s], fill=(90, 64, 48))
-            d.ellipse([tx - 58 * s, ty - 16 * s, tx + 58 * s, ty + 14 * s], fill=(172, 116, 72))
-            d.ellipse([tx - 58 * s, ty - 19 * s, tx + 58 * s, ty + 9 * s], fill=(202, 144, 90))
-            d.rounded_rectangle([tx + 26 * s, ty - 46 * s, tx + 40 * s, ty - 12 * s], 5,
-                                fill=(214, 60, 48))
-            d.rectangle([tx + 29 * s, ty - 55 * s, tx + 37 * s, ty - 46 * s], fill=(250, 220, 90))
-            d.polygon([(tx - 40 * s, ty - 38 * s), (tx - 18 * s, ty - 38 * s),
-                       (tx - 21 * s, ty - 12 * s), (tx - 37 * s, ty - 12 * s)],
-                      fill=(245, 166, 66, 225))
-            d.line([(tx - 27 * s, ty - 38 * s), (tx - 17 * s, ty - 58 * s)],
-                   fill=(240, 90, 120), width=4)
+    def tables(self, img, d, t):
+        """Meja+kursi yang terbuka (upgrade ramai/level) sebagai sprite
+        cache per kombinasi meja; meja yang sedang diduduki tetap
+        digambar walau keramaian turun."""
+        occupied = {SEATS[c["seat"]][4] for c in self.customers
+                    if c["seat"] is not None
+                    and c["state"] in ("to_seat", "seated")}
+        open_set = tuple(sorted(set(range(self.open_tables)) | occupied))
+        key = ("tables", open_set)
+        spr = _SPRITE_CACHE.get(key)
+        if spr is None:
+            spr = Image.new("RGBA", (OUT_W, OUT_H), (0, 0, 0, 0))
+            td = make_draw(spr)
+            stool_cols = [(214, 84, 64), (64, 150, 170), (245, 176, 65),
+                          (120, 190, 110), (168, 102, 230)]
+            for ti in open_set:
+                tx, ty, s = TABLES[ti]
+                for (sx, sy, ss, _f, sti) in SEATS:
+                    if sti != ti:
+                        continue
+                    td.ellipse([sx - 40 * ss, sy - 6, sx + 40 * ss, sy + 12],
+                               fill=(0, 0, 0, 70))
+                    td.rounded_rectangle([sx - 27 * ss, sy - 56 * ss,
+                                          sx + 27 * ss, sy - 38 * ss], 8,
+                                         fill=stool_cols[ti % len(stool_cols)])
+                    for lx in (-28, 22):
+                        td.rectangle([sx + lx * ss, sy - 40 * ss,
+                                      sx + (lx + 8) * ss, sy],
+                                     fill=(120, 80, 55))
+                td.ellipse([tx - 54 * s, ty + 52 * s, tx + 54 * s, ty + 70 * s],
+                           fill=(0, 0, 0, 70))
+                td.rectangle([tx - 6 * s, ty + 4 * s, tx + 6 * s, ty + 58 * s],
+                             fill=(90, 64, 48))
+                td.ellipse([tx - 58 * s, ty - 16 * s, tx + 58 * s, ty + 14 * s],
+                           fill=(172, 116, 72))
+                td.ellipse([tx - 58 * s, ty - 19 * s, tx + 58 * s, ty + 9 * s],
+                           fill=(202, 144, 90))
+                td.rounded_rectangle([tx + 26 * s, ty - 46 * s, tx + 40 * s,
+                                      ty - 12 * s], 5, fill=(214, 60, 48))
+                td.rectangle([tx + 29 * s, ty - 55 * s, tx + 37 * s,
+                              ty - 46 * s], fill=(250, 220, 90))
+                td.polygon([(tx - 40 * s, ty - 38 * s), (tx - 18 * s, ty - 38 * s),
+                            (tx - 21 * s, ty - 12 * s), (tx - 37 * s, ty - 12 * s)],
+                           fill=(245, 166, 66, 225))
+                td.line([(tx - 27 * s, ty - 38 * s), (tx - 17 * s, ty - 58 * s)],
+                        fill=(240, 90, 120), width=4)
+            _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
+        img.paste(spr, (0, 0), spr)
+
+    def upgrades_draw(self, img, d, t):
+        """Dekorasi/lampu/gerobak makin bagus mengikuti tier upgrade."""
+        tier = self.upgrade_tier
+        if tier >= 1:  # lampu tali ekstra + glow
+            glow, _, _ = sprites()
+            paste_center(img, glow, 360, 430, 2.6, .30 + .06 * tier)
+            for row, y0 in enumerate((452, 472) if tier >= 3 else (452,)):
+                for i, x in enumerate(range(90, 640, 55)):
+                    y = y0 + 18 * math.sin(math.pi * x / W)
+                    col = SHIRTS[(i + row + self.level) % len(SHIRTS)]
+                    d.ellipse([x - 8, y - 8, x + 8, y + 8], fill=col)
+                    d.ellipse([x - 3, y - 4, x + 2, y + 2],
+                              fill=(255, 255, 255, 180))
+        if tier >= 2:  # tanaman + peti di sisi gerobak
+            for x in (52, W - 52):
+                d.polygon([(x - 24, 922), (x + 24, 922), (x + 17, 968),
+                           (x - 17, 968)], fill=(178, 92, 58))
+                for dx, dy, r in ((-16, -22, 20), (0, -38, 24), (16, -22, 20)):
+                    d.ellipse([x + dx - r, 922 + dy - r, x + dx + r,
+                               922 + dy + r], fill=(62, 150, 84))
+            d.rounded_rectangle([596, 862, 652, 922], 6, fill=(146, 96, 58),
+                                outline=(110, 72, 42), width=4)
+            d.line([(596, 892), (652, 892)], fill=(110, 72, 42), width=4)
+        if tier >= 2:  # lis emas + taplak gerobak makin rapi
+            d.rounded_rectangle([78, 734, W - 78, 748], 7,
+                                fill=(255, 205, 90) if tier >= 4 else (214, 150, 70))
+            for x in range(96, W - 90, 44):
+                d.polygon([(x, 748), (x + 22, 748), (x + 11, 772)],
+                          fill=(214, 64, 52) if tier >= 3 else (250, 240, 224))
+        if tier >= 3:  # papan level + roda berhias
+            d.rounded_rectangle([286, 884, 434, 918], 12, fill=(90, 44, 24),
+                                outline=(255, 205, 90), width=3)
+            d.text((360, 901), f"WARUNG LV{self.level}", font=F_MENU,
+                   fill=(255, 230, 170), anchor="mm")
+            for x in (150, W - 150):
+                d.ellipse([x - 13, 915, x + 13, 941], fill=(255, 205, 90))
+        if tier >= 4:  # bintang hias di atap
+            for i, x in enumerate(range(120, 640, 104)):
+                y = 366 + 10 * math.sin(t * 2 + i)
+                d.polygon([(x, y - 15), (x + 4, y - 4), (x + 15, y),
+                           (x + 4, y + 4), (x, y + 15), (x - 4, y + 4),
+                           (x - 15, y), (x - 4, y - 4)],
+                          fill=(255, 220, 90, 235))
+
+    def helper_draw(self, d, t):
+        """Karyawan pembantu di belakang gerobak sisi kanan: muncul
+        saat ramai/level cukup, ikut melayani antrean kedua."""
+        if not self.helper_active:
+            return
+        x, y = 522, 660
+        bob = 3 * math.sin(t * 2.6 + 1.2)
+        busy = any(c["server"] == "helper"
+                   and c["state"] in ("ordering", "serving")
+                   for c in self.queue)
+        d.rounded_rectangle([x - 36, y + 4 + bob, x + 36, y + 92], 15,
+                            fill=(245, 176, 65))
+        d.polygon([(x - 26, y + 30 + bob), (x + 26, y + 30 + bob),
+                   (x + 32, y + 92), (x - 32, y + 92)], fill=(64, 150, 170))
+        stir = 12 * math.sin(t * (4.2 if busy else 1.6))
+        d.line([(x - 32, y + 30 + bob), (x - 66, y + 58 + stir * .4)],
+               fill=(245, 205, 170), width=15)
+        d.line([(x + 32, y + 30 + bob), (x + 58, y + 62 - stir * .4)],
+               fill=(245, 205, 170), width=15)
+        if busy:  # mangkok yang sedang disiapkan pembantu
+            self.bowl(d, x - 74, y + 66 + stir * .4, .62, steam=False)
+        d.ellipse([x - 30, y - 56 + bob, x + 30, y + 6 + bob],
+                  fill=(245, 205, 170))
+        d.pieslice([x - 34, y - 66 + bob, x + 34, y + 2 + bob], 180, 360,
+                   fill=(214, 64, 52))
+        d.rectangle([x - 34, y - 34 + bob, x + 34, y - 24 + bob],
+                    fill=(178, 44, 36))
+        self.face(d, x, y - 22 + bob, .92, happy=True)
+
+    def _text_label(self, img, d, text, color, x, y):
+        key = ("label", text, color)
+        spr = _TEXT_SPRITE.get(key)
+        if spr is None:
+            tw = text_w(d, text, F_TINY)
+            spr = Image.new("RGBA", (int((tw + 26) * S), int(36 * S)),
+                            (0, 0, 0, 0))
+            ld = make_draw(spr)
+            ld.rounded_rectangle([1, 1, tw + 25, 35], 16,
+                                 fill=(14, 16, 32, 200), outline=color, width=2)
+            ld.text(((tw + 26) / 2, 18), text, font=F_TINY,
+                    fill=(255, 255, 255), anchor="mm")
+            _TEXT_SPRITE.put(key, spr, _img_bytes(spr))
+        lx = max(76, min(612, x))
+        img.paste(spr, (int(lx * S - spr.width / 2),
+                        int(y * S - spr.height / 2)), spr)
 
     def customer(self, img, d, c, t):
-        sx, sy, s, face_dir = SEATS[c["seat"]]
+        x, ground = c["pos"]
+        s = c["scale"]
         age = t - c["born"]
-        walk = ease(age / 1.6)                       # berjalan masuk
-        leave = ease((age - 9.2) / 1.3)             # pergi
-        start_x = -70 if c["seat"] % 2 == 0 else W + 70
-        x = lerp(start_x, sx, walk)
-        if leave > 0:
-            x = lerp(sx, start_x, leave)
-        walking = walk < 1 or leave > 0
-        # Pose dikuantisasi 8 langkah: sprite badan semua varian
-        # (kursi/baju/kulit/rambut/gaya/menu/pose) di-cache di RAM,
-        # frame berikutnya tinggal menempel sprite.
+        seated = c["state"] == "seated"
+        walking = c["moving"]
+        carrying = c["state"] in ("wait_seat", "to_seat", "seated")
         if walking:
             pose_q = int(((t * 11 + c["phase"]) % 6.2832) / 6.2832 * 8) % 8
             ang = pose_q / 8 * 6.2832
@@ -1198,48 +1869,54 @@ class Scene:
             pose_q = int(((t * 2.4 + c["phase"]) % 6.2832) / 6.2832 * 8) % 8
             ang = pose_q / 8 * 6.2832
             step = 0; bob = 2.5 * math.sin(ang)
-            lift = 6 * s * max(0, math.sin(ang * 2.6 / 2.4))
+            lift = 6 * s * max(0, math.sin(ang * 2.6 / 2.4)) if seated else 0
         menu = c.get("menu")
-        key = ("cust", round(s, 2), c["shirt"], c["skin"], c["hair"], c["style"],
-               walking, pose_q, menu[2] if menu else "", menu[0] if menu else "",
-               bool(c["bowl"] or age > 2.6))
+        key = ("cust", round(s, 2), c["shirt"], c["skin"], c["hair"],
+               c["style"], walking, seated, carrying, bool(c.get("sad")), pose_q,
+               menu[2] if menu else "", menu[0] if menu else "")
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
             spr = Image.new("RGBA", (int(220 * S), int(350 * S)), (0, 0, 0, 0))
             self._customer_body(spr, make_draw(spr), c, 110, 110, 330, s,
-                                walking, step, bob, lift, age)
+                                walking, step, bob, lift, age,
+                                seated=seated, carrying=carrying)
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
-        img.paste(spr, (int((x - 110) * S), int((sy - 330) * S)), spr)
-        if not walking and (c["bowl"] or age > 2.6):
+        img.paste(spr, (int((x - 110) * S), int((ground - 330) * S)), spr)
+        if carrying:
             _, _, puff = sprites()
-            top = sy - 74 * s - bob - 96 * s
+            top = ground - 74 * s - bob - 96 * s
             ph = (t * .7 + c["phase"]) % 1
             paste_center(img, puff, x + 6 * s + 10 * math.sin(ph * 7),
-                         top + 52 * s - ph * 46 * s, .32 + ph * .3, (1 - ph) * .7)
-        # label nama: sprite di-cache per nama+warna baju
-        label = c["name"][:12]
-        lkey = ("label", label, c["shirt"])
-        lspr = _TEXT_SPRITE.get(lkey)
-        if lspr is None:
-            tw = text_w(d, label, F_TINY)
-            lspr = Image.new("RGBA", (int((tw + 26) * S), int(36 * S)), (0, 0, 0, 0))
-            ld = make_draw(lspr)
-            ld.rounded_rectangle([1, 1, tw + 25, 35], 16,
-                                 fill=(14, 16, 32, 200), outline=c["shirt"], width=2)
-            ld.text(((tw + 26) / 2, 18), label, font=F_TINY,
-                    fill=(255, 255, 255), anchor="mm")
-            _TEXT_SPRITE.put(lkey, lspr, _img_bytes(lspr))
-        lx = max(76, min(612, x))
-        ly = sy - 74 * s - bob - 96 * s - 40 * s - 78 * s
-        img.paste(lspr, (int(lx * S - lspr.width / 2),
-                         int(ly * S - lspr.height / 2)), lspr)
-        return age > 10.6
+                         top + 52 * s - ph * 46 * s, .32 + ph * .3,
+                         (1 - ph) * .7)
+        ly = ground - 74 * s - bob - 96 * s - 40 * s - 78 * s
+        name_label = c["name"][:12] + (" \u2605" if c.get("regular") else "")
+        if c in self.queue and c["state"] in ("to_queue", "queue"):
+            name_label = f"{self.queue.index(c) + 1}. {name_label}"
+        self._text_label(img, d, name_label, c["shirt"], x, ly)
+        # Penanda alur antre: nomor antre / status layanan.
+        status = None
+        if c in self.queue:
+            idx = self.queue.index(c)
+            if c["state"] == "ordering":
+                status = "Pesan..."
+            elif c["state"] == "serving":
+                status = "Dibuatkan..."
+            else:
+                status = None  # nomor antre sudah menyatu di label nama
+        elif c["state"] == "wait_seat":
+            status = "Cari kursi"
+        elif c.get("sad"):
+            status = "Sedih..."
+        if status:
+            self._text_label(img, d, status, (255, 176, 65), x, ly - 40)
 
-    def _customer_body(self, img, d, c, x, sx, ground, s, walking, step, bob, lift, age):
+    def _customer_body(self, img, d, c, x, sx, ground, s, walking, step, bob, lift, age, seated=False, carrying=False):
         hip = ground - 74 * s - bob
-        # bayangan + bangku
+        # bayangan + bangku (bangku hanya saat benar-benar duduk;
+        # antre/berdiri tidak digambar bangku)
         d.ellipse([x - 52 * s, ground - 8, x + 52 * s, ground + 14], fill=(0, 0, 0, 90))
-        if not walking:
+        if seated:
             d.rounded_rectangle([sx - 40 * s, ground - 58 * s, sx + 40 * s, ground - 40 * s],
                                 8, fill=(214, 84, 64))
             for lx in (-30, 24):
@@ -1292,9 +1969,9 @@ class Scene:
             d.pieslice([x - 40 * s, hy - 44 * s, x + 40 * s, hy + 20 * s], 180, 360, fill=c["hair"])
             d.ellipse([x + 30 * s, hy - 34 * s, x + 54 * s, hy + 26 * s], fill=c["hair"])
             d.ellipse([x + 32 * s, hy - 38 * s, x + 46 * s, hy - 24 * s], fill=(245, 114, 182))
-        self.face(d, x, hy + 6 * s, s, happy=not walking)
-        # mangkok di depan saat duduk
-        if not walking and (c["bowl"] or age > 2.6):
+        self.face(d, x, hy + 6 * s, s, happy=not c.get("sad"))
+        # mangkok dibawa setelah dilayani: jalan ke kursi + saat duduk
+        if carrying:
             self.menu_item(d, x + 6 * s, top + 88 * s, .82 * s, c.get("menu"))
 
     def effects(self, img, d, t):
@@ -1333,7 +2010,7 @@ class Scene:
         if t >= self.banner_until or not self.banner:
             return
         slide = ease((t - self.banner_at) / .35)
-        dy = lerp(H + 40, 972, slide) - 972
+        dy = lerp(H + 40, 1180, slide) - 1180
         key = ("banner", self.banner_kind, self.banner)
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
@@ -1342,11 +2019,11 @@ class Scene:
                       "share": (64, 201, 201), "welcome": (72, 199, 116), "order": (255, 150, 60), "level": (255, 210, 70)}
             col = colors.get(self.banner_kind, (66, 135, 245))
             spr = Image.new("RGBA", (int(610 * S), int(84 * S)), (0, 0, 0, 0))
-            bd = make_draw(spr, ox=40, oy=930)
-            bd.rounded_rectangle([48, 938, 640, 1006], 22, fill=(14, 16, 34, 228),
+            bd = make_draw(spr, ox=40, oy=1138)
+            bd.rounded_rectangle([48, 1146, 640, 1214], 22, fill=(14, 16, 34, 228),
                                  outline=col, width=4)
-            bd.ellipse([64, 953, 102, 991], fill=col)
-            bd.text((83, 972), "!", font=F_MED, fill=(255, 255, 255), anchor="mm")
+            bd.ellipse([64, 1161, 102, 1199], fill=col)
+            bd.text((83, 1180), "!", font=F_MED, fill=(255, 255, 255), anchor="mm")
             txt = _BANNER_TXT.get(self.banner)
             if txt is None:
                 txt = self.banner
@@ -1354,40 +2031,24 @@ class Scene:
                     txt = txt[:-2]
                 if len(_BANNER_TXT) > 256: _BANNER_TXT.clear()
                 _BANNER_TXT[self.banner] = txt
-            bd.text((116, 972), txt, font=F_SMALL, fill=(255, 244, 214), anchor="lm")
+            bd.text((116, 1180), txt, font=F_SMALL, fill=(255, 244, 214), anchor="lm")
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
-        img.paste(spr, (int(40 * S), int((930 + dy) * S)), spr)
+        img.paste(spr, (int(40 * S), int((1138 + dy) * S)), spr)
 
     def draw(self, t):
         self._memory_guard(t)
+        self._update_customers(t)
         # Layer animasi dari cache siklus RAM (latar/bintang/lampu tali/
         # gerobak/penjual/panci/uap): tinggal salin + overlay aktif.
         img = self._layer_frame(t)
         d = make_draw(img)
         self._active_overlay(img, d, t)
-        # pelanggan (yang di belakang dulu)
-        alive = []
-        for c in sorted(self.customers, key=lambda c: SEATS[c["seat"]][1]):
-            if self.customer(img, d, c, t):
-                self.served += 1
-                targets = [2, 5, 9, 14, 20, 28, 38, 50]
-                new_level = 1 + sum(1 for tg in targets if self.served >= tg)
-                if new_level > self.level:
-                    self.level = new_level; self.levelup_until = t + 6
-                    self.lamp_until = max(self.lamp_until, t + 6)
-                    self.set_banner("level", f"WARUNG NAIK LEVEL {self.level}!", t)
-                    if audio: audio.trigger("subscribe")
-            else:
-                alive.append(c)
-        self.customers = alive
-        if self.level >= 2:  # dekorasi level: lampu tali ekstra + glow
-            glow, _, _ = sprites()
-            paste_center(img, glow, 360, 430, 2.6, .35)
-            for i, x in enumerate(range(90, 640, 55)):
-                y = 452 + 18 * math.sin(math.pi * x / W)
-                col = SHIRTS[(i + self.level) % len(SHIRTS)]
-                d.ellipse([x - 8, y - 8, x + 8, y + 8], fill=col)
-                d.ellipse([x - 3, y - 4, x + 2, y + 2], fill=(255, 255, 255, 180))
+        self.upgrades_draw(img, d, t)
+        self.helper_draw(d, t)
+        self.tables(img, d, t)
+        # pelanggan (yang di belakang dulu menurut posisi lantainya)
+        for c in sorted(self.customers, key=lambda c: c["pos"][1]):
+            self.customer(img, d, c, t)
         if t < self.levelup_until:  # bintang level up
             for i in range(14):
                 x = 80 + (i * 43) % 560; y = 320 + (i * 67 + int(t * 60)) % 260
@@ -1403,12 +2064,12 @@ class Scene:
             spr = _SPRITE_CACHE.get("hint")
             if spr is None:
                 spr = Image.new("RGBA", (int(540 * S), int(56 * S)), (0, 0, 0, 0))
-                hd = make_draw(spr, ox=90, oy=946)
-                hd.rounded_rectangle([90, 946, 630, 1002], 24, fill=(14, 16, 34, 190))
-                hd.text((360, 974), "Ketik BAKSO \u2022 LIKE \u2022 SHARE", font=F_SMALL,
+                hd = make_draw(spr, ox=90, oy=1188)
+                hd.rounded_rectangle([90, 1188, 630, 1244], 24, fill=(14, 16, 34, 190))
+                hd.text((360, 1216), "Ketik BAKSO \u2022 LIKE \u2022 SHARE", font=F_SMALL,
                         fill=(255, 238, 200), anchor="mm")
                 _SPRITE_CACHE.put("hint", spr, _img_bytes(spr))
-            img.paste(spr, (int(90 * S), int(946 * S)), spr)
+            img.paste(spr, (int(90 * S), int(1188 * S)), spr)
         return img.convert("RGB")
 
 # ---------- ffmpeg ----------
@@ -1515,14 +2176,14 @@ class AdaptiveBitrate:
     """Bitrate adaptif anti-buffering: speed ffmpeg <0,9x = pengiriman
     tertinggal dari realtime -> turun satu tingkat. Stabil >=0,98x selama
     30 statistik berturut (statistik tiap 2 dtk = 60 dtk) -> tingkat
-    berikutnya dicatat untuk sesi ffmpeg BERIKUTNYA saja, maksimal 3000k.
+    berikutnya dicatat untuk sesi ffmpeg BERIKUTNYA saja, maksimal 4500k.
     Prioritas stabil/tidak burik/lancar/tidak buffering di atas angka upload. Turun butuh 2 statistik rendah berturut
     (4 dtk) supaya satu statistik jelek sesaat tidak menurunkan kualitas,
     lalu jeda 10 dtk antar penurunan.
     Naik bitrate TIDAK PERNAH me-restart ffmpeg (live tidak boleh putus
     hanya demi kualitas); hanya turun bitrate yang restart sesi."""
-    LEVELS = [350, 500, 800, 1200, 1800, 2500, 3000]
-    def __init__(self, start_kbps=2500):
+    LEVELS = [500, 800, 1200, 1800, 2500, 3500, 4500]
+    def __init__(self, start_kbps=3500):
         self.idx = self.LEVELS.index(start_kbps)
         self.stable = 0
         self.low_streak = 0
@@ -1566,7 +2227,7 @@ def restart_delay(consecutive, recent_restarts):
     cepat tersambung lagi; jeda panjang hanya membuat penonton menunggu."""
     return min(10, 1 << min(consecutive, 4))
 
-def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2500):
+def ffmpeg_cmd(live, audio_fd, bitrate_kbps=3500):
     # Pacing realtime dilakukan penulis frame di Python (lihat main):
     # frame terakhir dikirim tepat 20x/detik wallclock, diduplikasi bila
     # render lambat. Rawvideo "-r 20" memberi timestamp frame/20, yang
@@ -1582,9 +2243,10 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2500):
     if has_mp3:  # backsound.mp3 tetap dipakai, efek dicampur di atasnya
         cmd += ["-re", "-stream_loop", "-1", "-i", AUDIO] if live else ["-stream_loop", "-1", "-i", AUDIO]
     cmd += ["-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
-    # Anti-buffering agresif: bitrate rendah CBR, VBV hanya 0,5 detik,
+    # Tajam+stabil: preset superfast (ultrafast membuat teks buram, veryfast CPU-nya lebih berat),
+    # bitrate CBR cukup untuk 720p, VBV hanya 0,5 detik,
     # keyframe tiap 1 detik, zerolatency (tanpa B-frame/lookahead).
-    cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+    cmd += ["-c:v", "libx264", "-preset", "superfast", "-tune", "zerolatency",
             "-pix_fmt", "yuv420p", "-profile:v", "main",
             "-b:v", f"{bitrate_kbps}k", "-minrate", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
@@ -1744,7 +2406,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     global audio
     audio = AudioMixer(music=not os.path.exists(AUDIO))
     threading.Thread(target=audio.run, daemon=True).start()
-    kbps = adaptive.kbps if adaptive else 2500
+    kbps = adaptive.kbps if adaptive else 3500
     if live:
         print(f"anti-buffering: sesi ffmpeg bitrate {kbps}k restart={restart_count}", flush=True)
     proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps), stdin=subprocess.PIPE,
@@ -1891,7 +2553,7 @@ def main():
     if Image is None:
         print("Pillow belum terpasang: pip install Pillow", file=sys.stderr); return 1
     live = bool(KEY)
-    print("Mode LIVE YouTube 540x960 20fps bitrate adaptif 350-3000k (mulai 2500k, stabil+tajam)" if live
+    print("Mode LIVE YouTube 720x1280 20fps bitrate adaptif 500-4500k (mulai 3500k, stabil+tajam)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
@@ -1908,7 +2570,7 @@ def main():
     restarts = 0
     consecutive = 0
     restart_times = []
-    adaptive = AdaptiveBitrate(2500)
+    adaptive = AdaptiveBitrate(3500)
     while True:
         session_start = time.monotonic()
         reason = _run_session(True, scene, start, fired, restarts, adaptive)
