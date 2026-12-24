@@ -9,7 +9,7 @@ Stream key hanya dari env, tidak pernah ditulis ke log.
 import json, math, os, queue, random, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-W, H, FPS = 720, 1280, 30
+W, H, FPS = 720, 1280, 24
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
 VIDEO_ID = os.environ.get("YT_VIDEO_ID", "").strip()
 AUDIO = os.environ.get("BACKSOUND", "backsound.mp3")
@@ -613,8 +613,9 @@ def ffmpeg_cmd(live):
     else:
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
     cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
-            "-b:v", "2500k", "-maxrate", "2500k", "-bufsize", "5000k",
-            "-g", str(FPS * 2), "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+            "-b:v", "1500k", "-maxrate", "1500k", "-bufsize", "1500k",
+            "-g", str(FPS * 2), "-keyint_min", str(FPS * 2), "-sc_threshold", "0",
+            "-x264-params", "nal-hrd=cbr:force-cfr=1", "-c:a", "aac", "-b:a", "64k", "-ar", "44100",
             "-shortest"]
     if live:
         cmd += ["-f", "flv", f"rtmp://a.rtmp.youtube.com/live2/{KEY}"]
@@ -637,7 +638,7 @@ def main():
         for fn in (file_watcher, http_server, yt_chat):
             threading.Thread(target=fn, daemon=True).start()
     proc = subprocess.Popen(ffmpeg_cmd(live), stdin=subprocess.PIPE,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, bufsize=0)
     scene, start, frame, fired = Scene(), time.time(), 0, set()
     try:
         while True:
@@ -654,7 +655,11 @@ def main():
             frame += 1
             if live:
                 delay = start + frame / FPS - time.time()
-                if delay > 0: time.sleep(delay)
+                if delay > 0:
+                    time.sleep(delay)
+                elif delay < -0.25:
+                    # render tertinggal: geser jadwal, jangan kirim burst mengejar
+                    start = time.time() - frame / FPS
     except (BrokenPipeError, KeyboardInterrupt):
         pass
     finally:
