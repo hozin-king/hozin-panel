@@ -105,7 +105,7 @@ UI bahasa Indonesia.
   Override pengujian/relay sendiri: `PANEL_SMTP_HOST`, `PANEL_SMTP_PORT`,
   `PANEL_SMTP_FROM`.
 - Header keamanan (CSP, nosniff, frame, referrer), path traversal ditolak.
-- **Update otomatis** — panel mengecek rilis terbaru di GitHub tiap 6 jam,
+- **Update otomatis** — panel mengecek rilis terbaru di GitHub saat start dan tiap 10 menit (badge ● baru di menu Sistem + banner Beranda; tidak auto-install),
   menampilkan pemberitahuan di Beranda + menu **Sistem**, dan tombol
   **Update sekarang**: unduh binary baru, verifikasi checksum SHA-256,
   backup binary lama, restart sendiri, rollback otomatis bila gagal jalan.
