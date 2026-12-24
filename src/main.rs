@@ -74,7 +74,7 @@ struct App { name: String, command: String, cwd: String, autostart: bool }
 struct State {
     home: PathBuf,
     pass_hash: String, // salt:hash
-    sessions: Mutex<HashMap<String, (Instant, String)>>, // token -> (expiry, cwd terminal)
+    sessions: Mutex<HashMap<String, (u64, String)>>, // hash token -> (kedaluwarsa unix, cwd terminal); persisten di sessions.conf
     sites: Mutex<Vec<Site>>,
     apps: Mutex<Vec<App>>,
     procs: Mutex<HashMap<String, Child>>, // "app:<name>" / "php:<site>"
@@ -1574,16 +1574,46 @@ fn otp_code() -> String {
     if let Ok(mut f) = File::open("/dev/urandom") { let _ = f.read_exact(&mut buf); }
     format!("{:06}", u32::from_be_bytes(buf) % 1_000_000)
 }
+// Sesi login persisten: tetap masuk walau panel restart/update. Yang disimpan
+// di sessions.conf (mode 600) hanya hash SHA-256 token + kedaluwarsa, bukan
+// token mentah, jadi berkas bocor pun tidak bisa dipakai login.
+const SESSION_TTL: u64 = 90 * 24 * 3600; // 90 hari, diperpanjang saat dipakai
+fn sessions_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("sessions.conf") }
+fn sessions_save(st: &Arc<State>) {
+    let mut map = st.sessions.lock().unwrap();
+    map.retain(|_, (exp, _)| *exp > now());
+    let txt: Vec<String> = map.iter().map(|(h, (exp, _))| format!("{} {}", h, exp)).collect();
+    drop(map);
+    let _ = fs::write(sessions_conf_path(st), txt.join("\n"));
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(sessions_conf_path(st), fs::Permissions::from_mode(0o600)); }
+}
+fn sessions_load(st: &Arc<State>) {
+    let t = fs::read_to_string(sessions_conf_path(st)).unwrap_or_default();
+    let mut map = st.sessions.lock().unwrap();
+    for line in t.lines() {
+        let mut it = line.split_whitespace();
+        if let (Some(h), Some(exp)) = (it.next(), it.next().and_then(|v| v.parse::<u64>().ok())) {
+            if exp > now() && h.len() == 64 { map.insert(h.to_string(), (exp, "/root".into())); }
+        }
+    }
+}
 fn make_session(st: &Arc<State>, req: &Req) -> (String, String) {
     let tok = rand_token();
-    st.sessions.lock().unwrap().insert(tok.clone(), (Instant::now() + Duration::from_secs(7 * 24 * 3600), "/root".into()));
+    let h = hex(&sha256(tok.as_bytes()));
+    st.sessions.lock().unwrap().insert(h, (now() + SESSION_TTL, "/root".into()));
+    sessions_save(st);
     let dev = register_device(st, req);
     (tok, dev)
 }
+fn session_cookie_header(req: &Req, tok: &str) -> String {
+    let secure = if forwarded_proto(req) == "https" { "; Secure" } else { "" };
+    format!("Set-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}\r\n", tok, SESSION_TTL, secure)
+}
 fn session_cookies(req: &Req, tok: &str, dev: &str) -> String {
     let secure = if forwarded_proto(req) == "https" { "; Secure" } else { "" };
-    format!("Set-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800{}\r\nSet-Cookie: panel_device={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7776000{}\r\n",
-        tok, secure, dev, secure)
+    format!("{}Set-Cookie: panel_device={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=7776000{}\r\n",
+        session_cookie_header(req, tok), dev, secure)
 }
 
 // ---------- Log kejadian & peringatan ----------
@@ -2109,24 +2139,35 @@ fn session_token(req: &Req) -> Option<String> {
     }
     None
 }
-fn authed(st: &Arc<State>, req: &Req) -> Option<String> {
-    let tok = session_token(req)?;
-    let mut s = st.sessions.lock().unwrap();
-    match s.get(&tok) {
-        Some((exp, _)) if *exp > Instant::now() => Some(tok),
-        _ => { s.remove(&tok); None }
+/// Kembalikan (hash sesi, sesi baru diperpanjang). Perpanjang masa sesi dan
+/// cookie saat dipakai (maks sekali sehari) supaya perangkat aktif tidak
+/// pernah diminta password lagi; pemanggil menyegarkan cookie bila flag true.
+fn authed(st: &Arc<State>, req: &Req) -> Option<(String, bool)> {
+    let tok = session_token(req).filter(|t| !t.is_empty())?;
+    let h = hex(&sha256(tok.as_bytes()));
+    let mut extended = false;
+    {
+        let mut s = st.sessions.lock().unwrap();
+        match s.get_mut(&h) {
+            Some((exp, _)) if *exp > now() => {
+                if *exp < now() + SESSION_TTL - 24 * 3600 { *exp = now() + SESSION_TTL; extended = true; }
+            }
+            _ => { s.remove(&h); return None; }
+        }
     }
+    if extended { sessions_save(st); }
+    Some((h, extended))
 }
 
 fn is_secret(st: &Arc<State>, p: &str) -> bool {
     let canon = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     canon == st.home.join("password.hash") || canon == st.home.join("telegram.conf")
         || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf")
-        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf")
+        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf")
         || canon.starts_with(st.home.join("mariadb-data"))
         || p.ends_with("password.hash") || p.ends_with("telegram.conf")
         || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf")
-        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf")
+        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf")
         || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
 }
 
@@ -2372,7 +2413,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         }
         return;
     }
-    let tok = match authed(st, req) { Some(t) => t, None => { err(stream, 401, "Belum login"); return; } };
+    let (tok, sess_extended) = match authed(st, req) { Some(t) => t, None => { err(stream, 401, "Belum login"); return; } };
     let q = query(&req.qs);
     let f = form(&req.body);
     match (req.method.as_str(), path) {
@@ -2422,13 +2463,20 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         }
         ("POST", "/api/logout") => {
             st.sessions.lock().unwrap().remove(&tok);
-            respond(stream, 200, "application/json", b"{\"ok\":true}", "Set-Cookie: panel_session=; Path=/; Max-Age=0\r\n");
+            sessions_save(st);
+            let secure = if forwarded_proto(req) == "https" { "; Secure" } else { "" };
+            respond(stream, 200, "application/json", b"{\"ok\":true}",
+                &format!("Set-Cookie: panel_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{}\r\n", secure));
         }
         ("GET", "/api/status") => {
             let ss = sys_stats(&st.home);
             let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
-            json(stream, 200, format!("{{\"ok\":true,{},\"host\":\"{}\",{},\"cores\":{:.2},\"autostart\":{},\"version\":\"{}\"}}",
-                stats_json(&ss), jesc(&host), uptime_json(), ss.cpu_cores, autostart_hook_installed(), VERSION));
+            let body = format!("{{\"ok\":true,{},\"host\":\"{}\",{},\"cores\":{:.2},\"autostart\":{},\"version\":\"{}\"}}",
+                stats_json(&ss), jesc(&host), uptime_json(), ss.cpu_cores, autostart_hook_installed(), VERSION);
+            let extra = if sess_extended {
+                session_token(req).map(|t| session_cookie_header(req, &t)).unwrap_or_default()
+            } else { String::new() };
+            respond(stream, 200, "application/json", body.as_bytes(), &extra);
         }
         // ---- File manager ----
         ("GET", "/api/files") => {
@@ -3016,7 +3064,11 @@ const UI: &str = include_str!("ui.html");
 fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     // Panel di /admin. Root / untuk situs utama. API tetap /api/... (login/token).
     if req.path == "/admin" || req.path == "/admin/" {
-        respond(stream, 200, "text/html; charset=utf-8", UI.as_bytes(), "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:\r\n");
+        let mut extra = "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:\r\n".to_string();
+        if let Some((_, true)) = authed(st, req) {
+            if let Some(t) = session_token(req) { extra.push_str(&session_cookie_header(req, &t)); }
+        }
+        respond(stream, 200, "text/html; charset=utf-8", UI.as_bytes(), &extra);
         return;
     }
     if req.path == "/panel" {
@@ -3147,6 +3199,7 @@ fn main() {
     tg_load(&st);
     wp_load(&st);
     otp_load(&st);
+    sessions_load(&st);
     { let st3 = st.clone(); std::thread::spawn(move || backup_scheduler(st3)); }
     if args.iter().any(|a| a == "--reset-otp") {
         // jalan darurat lewat SSH/console: matikan OTP + hapus perangkat dikenal
