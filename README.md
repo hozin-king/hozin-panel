@@ -11,7 +11,10 @@ UI bahasa Indonesia.
 
 - **Login aman** — password di-hash SHA-256 100.000 iterasi + salt,
   session cookie HttpOnly + SameSite=Strict (+ Secure di HTTPS),
-  rate-limit: 5× gagal login → IP dikunci 5 menit.
+  rate-limit: 5× gagal login → IP dikunci 5 menit. Sesi persisten 90 hari
+  (diperpanjang saat dipakai, tersimpan sebagai hash di `sessions.conf`
+  mode 600): perangkat tetap masuk walau panel restart/update, sampai
+  kamu menekan Keluar.
 - **File manager** — list, baca, edit, simpan, unggah, unduh, hapus,
   buat folder, ganti nama. File rahasia panel tidak bisa diakses dari sini.
 - **Terminal web** — jalankan perintah, lihat output (maks 60 detik,
