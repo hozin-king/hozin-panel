@@ -963,12 +963,12 @@ fn bakso_install(st: Arc<State>) {
     bakso_log(&st, "Giliran pasang Warung Bakso jalan sekarang.");
     let r = (|| -> Result<(), String> {
         bakso_log(&st, "[bakso 10%] Menyiapkan Warung Bakso Live...");
-        if !which("python3") || !which("ffmpeg") {
-            bakso_log(&st, "[bakso 25%] Memasang Python 3 + FFmpeg...");
-            bakso_run(&st, "apt install python3 ffmpeg",
-                "(apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update || echo apt-update-sebagian-gagal-lanjut) && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-pip ffmpeg fonts-dejavu-core")?;
+        if !which("python3") || !which("ffmpeg") || (!which("espeak-ng") && !which("espeak")) {
+            bakso_log(&st, "[bakso 25%] Memasang Python 3 + FFmpeg + espeak-ng (suara sapaan)...");
+            bakso_run(&st, "apt install python3 ffmpeg espeak-ng",
+                "(apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update || echo apt-update-sebagian-gagal-lanjut) && DEBIAN_FRONTEND=noninteractive apt-get install -y python3 python3-pip ffmpeg fonts-dejavu-core espeak-ng")?;
         } else {
-            bakso_log(&st, "[bakso 25%] Python 3 + FFmpeg sudah ada.");
+            bakso_log(&st, "[bakso 25%] Python 3 + FFmpeg + TTS sudah ada.");
         }
         bakso_log(&st, "[bakso 55%] Memasang Pillow + pytchat...");
         bakso_run(&st, "pip install Pillow pytchat",

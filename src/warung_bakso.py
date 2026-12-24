@@ -6,7 +6,7 @@ Render 720x1280 24fps, latar statis di-pre-render dan sprite/teks di-cache (ring
 - Tanpa key          -> mode demo, menghasilkan pratinjau.mp4 (15 detik).
 Stream key hanya dari env, tidak pernah ditulis ke log.
 """
-import array, json, math, os, queue, random, re, struct, subprocess, sys, threading, time
+import array, io, json, math, os, queue, random, re, shutil, struct, subprocess, sys, threading, time, wave
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -84,8 +84,10 @@ class AudioMixer:
         self.rfd, self.wfd = os.pipe()
     def trigger(self, kind):
         if kind not in _SFX_CACHE: _SFX_CACHE[kind] = _sfx(kind)
+        self.play(_SFX_CACHE[kind])
+    def play(self, samples):
         with self.lock:
-            if len(self.voices) < 4: self.voices.append([_SFX_CACHE[kind], 0])
+            if len(self.voices) < 6: self.voices.append([samples, 0])
     def run(self):
         # Tulis PCM tepat realtime wallclock. Tanpa pacing, audio lari mendahului
         # video (timestamp sampel >> waktu nyata), muxer menumpuk lalu membuang/
@@ -120,6 +122,69 @@ class AudioMixer:
             pass
 audio = None
 
+# ---------- TTS lokal sapaan nama (opsional, tanpa internet) ----------
+_TTS_BIN = shutil.which("espeak-ng") or shutil.which("espeak")
+_PIPER = shutil.which("piper")
+_PIPER_MODEL = os.environ.get("PIPER_MODEL", "")
+_TTS_CACHE = {}
+def tts_available():
+    return bool(_TTS_BIN or (_PIPER and _PIPER_MODEL and os.path.exists(_PIPER_MODEL)))
+def _resample(samples, src_sr):
+    if src_sr == SR: return samples
+    n = int(len(samples) * SR / src_sr); out = array.array("f", bytes(4 * n))
+    for i in range(n):
+        pos = i * src_sr / SR; j = int(pos); frac = pos - j
+        a = samples[j]; b = samples[j + 1] if j + 1 < len(samples) else a
+        out[i] = a + (b - a) * frac
+    return out
+def _tts_samples(name):
+    clean = re.sub(r"[^A-Za-z0-9 ]", " ", name).strip()[:24] or "penonton"
+    if clean in _TTS_CACHE: return _TTS_CACHE[clean]
+    text = f"Selamat datang {clean} di warung bakso!"
+    samples = None
+    try:
+        if _PIPER and _PIPER_MODEL and os.path.exists(_PIPER_MODEL):
+            raw = subprocess.run([_PIPER, "--model", _PIPER_MODEL, "--output-raw"],
+                                 input=text.encode(), capture_output=True, timeout=20).stdout
+            pcm = array.array("h"); pcm.frombytes(raw[:len(raw) // 2 * 2])
+            samples = _resample(array.array("f", [v / 32768 for v in pcm]), 22050)
+        elif _TTS_BIN:
+            raw = subprocess.run([_TTS_BIN, "-v", "id", "-s", "155", "--stdout", text],
+                                 capture_output=True, timeout=20).stdout
+            with wave.open(io.BytesIO(raw)) as wf:
+                frames, ch, sw, rate = wf.readframes(wf.getnframes()), wf.getnchannels(), wf.getsampwidth(), wf.getframerate()
+            if sw == 2:
+                pcm = array.array("h"); pcm.frombytes(frames[:len(frames) // 2 * 2])
+                mono = [pcm[i] / 32768 for i in range(0, len(pcm), max(1, ch))]
+                samples = _resample(array.array("f", [max(-1, min(1, v * 1.15)) for v in mono]), rate)
+    except Exception as e:
+        print(f"TTS sapaan gagal ({e}); pakai bunyi sambutan.", flush=True)
+    if samples is not None and len(_TTS_CACHE) < 64:
+        _TTS_CACHE[clean] = samples
+    return samples
+def speak_welcome(name):
+    def run():
+        samples = _tts_samples(name)
+        if samples is not None and audio:
+            audio.play(samples)
+        elif audio:
+            audio.trigger("welcome")
+    threading.Thread(target=run, daemon=True).start()
+
+# ---------- menu pesanan lewat chat ----------
+# (kata kunci, label, harga rupiah, jenis gambar)
+MENU = [("urat", "Bakso Urat", 15000, "urat"), ("mercon", "Bakso Mercon", 18000, "mercon"),
+        ("beranak", "Bakso Beranak", 20000, "beranak"), ("telur", "Bakso Telur", 14000, "telur"),
+        ("mie ayam", "Mie Ayam", 12000, "mie"), ("mie", "Mie", 8000, "mie"),
+        ("es teh", "Es Teh", 5000, "esteh"), ("esteh", "Es Teh", 5000, "esteh"),
+        ("es jeruk", "Es Jeruk", 6000, "esjeruk"), ("kerupuk", "Kerupuk", 3000, "kerupuk"),
+        ("bakso", "Bakso Biasa", 10000, "bakso")]
+def find_menu(msg):
+    m = msg.lower()
+    for kw, label, price, kind in MENU:
+        if kw in m: return label, price, kind
+    return None
+
 # ---------- sumber event ----------
 def file_watcher():
     path, pos = "events.txt", 0
@@ -142,6 +207,7 @@ def classify(name, msg):
     if "superchat" in m or "super chat" in m: push("superchat", name, msg)
     elif "subscribe" in m or "subs" in m:      push("subscribe", name, msg)
     elif "share" in m or "bagikan" in m:       push("share", name, msg)
+    elif find_menu(msg):                       push("order", name, msg)
     elif "like" in m:                          push("like", name, msg)
     else:                                      push("comment", name, msg)
 
@@ -355,7 +421,9 @@ class Scene:
         self.steam_until = self.lamp_until = self.rain_until = self.hearts_until = self.share_until = 0
         self.seen = set()
         self.banner = ""; self.banner_kind = ""; self.banner_at = -9; self.banner_until = 0
-        self.served = 0; self.likes = 0; self.subs = 0
+        self.served = 0; self.likes = 0; self.subs = 0; self.shares = 0
+        self.money = 0; self.level = 1; self.levelup_until = 0
+        self.leaderboard = {}  # nama -> poin pelanggan setia
         self.rain = [(random.randint(0, W), random.uniform(0, H), random.randint(10, 21),
                       random.uniform(330, 560)) for _ in range(18)]
         self.hearts = [(random.randint(70, 610), random.uniform(0, 1),
@@ -414,33 +482,51 @@ class Scene:
         self.bg = img
         return img
 
+    def _points(self, name, pts):
+        self.leaderboard[name] = self.leaderboard.get(name, 0) + pts
+    def _spawn(self, name, t, menu=None):
+        taken = {c["seat"] for c in self.customers}
+        free = [i for i in range(len(SEATS)) if i not in taken]
+        if not free: return False
+        self.customers.append({
+            "name": name, "seat": free[0], "born": t,
+            "shirt": SHIRTS[(free[0] + self.seed) % len(SHIRTS)], "skin": random.choice(SKINS),
+            "hair": HAIRS[(free[0] + self.seed) % len(HAIRS)], "style": (free[0] + self.seed) % 4,
+            "bowl": True, "menu": menu, "phase": random.uniform(0, 6.28)})
+        return True
     def handle(self, ev, t):
         name = ev["name"] or "Penonton"
         kind = ev["kind"]
-        if audio: audio.trigger("welcome" if kind == "comment" and name not in self.seen else kind)
-        if kind == "comment":
-            first = name not in self.seen; self.seen.add(name)
-            taken = {c["seat"] for c in self.customers}
-            free = [i for i in range(len(SEATS)) if i not in taken]
-            if free:
-                self.customers.append({
-                    "name": name, "seat": free[0], "born": t,
-                    "shirt": SHIRTS[(free[0] + self.seed) % len(SHIRTS)], "skin": random.choice(SKINS),
-                    "hair": HAIRS[(free[0] + self.seed) % len(HAIRS)], "style": (free[0] + self.seed) % 4,
-                    "bowl": "bakso" in ev["text"].lower(), "phase": random.uniform(0, 6.28)})
-            self.set_banner("welcome" if first else "comment",
-                            f"Selamat datang {name}!" if first else f"{name}: {ev['text']}", t)
+        first = name not in self.seen
+        if first:
+            self.seen.add(name)
+            if tts_available(): speak_welcome(name)
+            elif audio: audio.trigger("welcome")
+        elif audio and kind != "comment":
+            audio.trigger(kind)
+        elif audio:
+            audio.trigger("comment")
+        if kind in ("comment", "order"):
+            menu = find_menu(ev["text"]) if kind == "order" else None
+            self._points(name, 3 if menu else 1)
+            self._spawn(name, t, menu)
+            if menu:
+                label, price, _k = menu; self.money += price
+                self.set_banner("order", f"{name} pesan {label} Rp{price // 1000}rb", t)
+            else:
+                self.set_banner("welcome" if first else "comment",
+                                f"Selamat datang {name}!" if first else f"{name}: {ev['text']}", t)
         elif kind == "like":
-            self.likes += 1; self.steam_until = t + 5; self.hearts_until = t + 4
+            self._points(name, 1); self.likes += 1; self.steam_until = t + 5; self.hearts_until = t + 4
             self.set_banner("like", f"{name} LIKE! Kuah ngebul!", t)
         elif kind == "subscribe":
-            self.subs += 1; self.lamp_until = t + 9
+            self._points(name, 5); self.subs += 1; self.lamp_until = t + 9
             self.set_banner("subscribe", f"{name} SUBSCRIBE! Lampu nyala!", t)
         elif kind == "share":
-            self.share_until = t + 5
+            self._points(name, 3); self.shares += 1; self.share_until = t + 5
             self.set_banner("share", f"{name} SHARE! Terima kasih!", t)
         elif kind == "superchat":
-            self.rain_until = t + 6; self.lamp_until = max(self.lamp_until, t + 6)
+            self._points(name, 10); self.money += 20000; self.rain_until = t + 6; self.lamp_until = max(self.lamp_until, t + 6)
             self.set_banner("superchat", f"SUPER CHAT {name}! Hujan bakso!", t)
 
     def set_banner(self, kind, text, t):
@@ -471,7 +557,24 @@ class Scene:
         txt = f"Antre {len(self.customers)}"
         tw = text_w(d, txt, F_SMALL)
         self.pill(d, 640 - 30 - tw, 300, txt, (210, 120, 40))
+        mid = f"Lv{self.level}  Rp{self.money // 1000}rb"
+        mw = text_w(d, mid, F_SMALL)
+        self.pill(d, 360 - (mw + 30) / 2, 300, mid, (255, 210, 70))
+        self.leaderboard_draw(d)
 
+    def leaderboard_draw(self, d):
+        top = sorted(self.leaderboard.items(), key=lambda kv: -kv[1])[:3]
+        if not top: return
+        d.rounded_rectangle([48, 350, 252, 350 + 34 + 28 * len(top)], 14,
+                            fill=(14, 16, 34, 185), outline=(255, 210, 70), width=2)
+        d.text((62, 367), "Pelanggan Setia", font=F_MENU, fill=(255, 220, 130), anchor="lm")
+        medals = [(255, 210, 70), (210, 215, 225), (220, 150, 90)]
+        for i, (nm, pts) in enumerate(top):
+            y = 398 + i * 28
+            d.ellipse([62, y - 10, 82, y + 10], fill=medals[i])
+            d.text((72, y), str(i + 1), font=F_MENU, fill=(40, 30, 10), anchor="mm")
+            d.text((90, y), nm[:11], font=F_MENU, fill=(255, 255, 255), anchor="lm")
+            d.text((240, y), f"{pts}pt", font=F_MENU, fill=(255, 230, 170), anchor="rm")
     def pill(self, d, x, y, txt, color):
         tw = text_w(d, txt, F_SMALL)
         d.rounded_rectangle([x, y, x + tw + 30, y + 42], 21, fill=(16, 18, 34, 205),
@@ -527,7 +630,7 @@ class Scene:
         d.rounded_rectangle([506, 586, 636, 740], 10, fill=(38, 44, 52),
                             outline=(150, 110, 70), width=5)
         d.text((571, 612), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
-        for i, (nm, pr) in enumerate([("Bakso", "10k"), ("Mie", "8k"), ("EsTeh", "5k")]):
+        for i, (nm, pr) in enumerate([("Urat", "15k"), ("Mie", "8k"), ("EsTeh", "5k")]):
             d.text((516, 646 + i * 32), nm, font=F_MENU, fill=(235, 240, 245), anchor="lm")
             d.text((626, 646 + i * 32), pr, font=F_MENU, fill=(255, 214, 120), anchor="rm")
     def stall(self, img, d, t):
@@ -623,6 +726,44 @@ class Scene:
         d.line([(x + 26 * s, y - 30 * s), (x + 66 * s, y - 66 * s)], fill=(170, 122, 72),
                width=max(2, int(5 * s)))
 
+    def menu_item(self, d, x, y, s, menu):
+        kind = menu[2] if menu else "bakso"
+        if kind in ("esteh", "esjeruk"):
+            col = (245, 166, 66) if kind == "esteh" else (250, 140, 40)
+            d.polygon([(x - 26 * s, y - 58 * s), (x + 26 * s, y - 58 * s),
+                       (x + 19 * s, y + 8 * s), (x - 19 * s, y + 8 * s)], fill=col + (235,))
+            d.rectangle([x - 22 * s, y - 44 * s, x + 22 * s, y - 34 * s], fill=(255, 255, 255, 120))
+            d.line([(x + 8 * s, y - 58 * s), (x + 30 * s, y - 96 * s)], fill=(240, 90, 120), width=max(3, int(6 * s)))
+            d.ellipse([x - 14 * s, y - 66 * s, x + 14 * s, y - 50 * s], fill=(255, 240, 200))
+        elif kind == "kerupuk":
+            d.ellipse([x - 44 * s, y - 18 * s, x + 44 * s, y + 14 * s], fill=(248, 248, 252))
+            for (ox, oy) in [(-18, -22), (8, -30), (24, -14)]:
+                d.ellipse([x + (ox - 20) * s, y + (oy - 14) * s, x + (ox + 20) * s, y + (oy + 14) * s],
+                          fill=(250, 226, 180), outline=(220, 180, 120), width=2)
+        elif kind == "mie":
+            self.bowl(d, x, y, s)
+            for i in range(4):  # mie menjuntai
+                d.arc([x - 34 * s + i * 16 * s, y - 62 * s, x - 4 * s + i * 16 * s, y - 24 * s],
+                      180, 360, fill=(252, 220, 130), width=max(3, int(5 * s)))
+        else:
+            self.bowl(d, x, y, s)
+            if kind == "mercon":  # cabai merah
+                for ox in (-22, 0, 22):
+                    d.polygon([(x + ox * s, y - 52 * s), (x + (ox + 10) * s, y - 34 * s),
+                               (x + (ox - 6) * s, y - 32 * s)], fill=(220, 40, 40))
+            elif kind == "telur":
+                d.ellipse([x - 18 * s, y - 58 * s, x + 18 * s, y - 30 * s], fill=(255, 252, 240))
+                d.ellipse([x - 8 * s, y - 50 * s, x + 8 * s, y - 36 * s], fill=(250, 180, 40))
+            elif kind in ("urat", "beranak"):
+                r = 24 if kind == "beranak" else 19
+                d.ellipse([x - r * s, y + (-40 - r) * s, x + r * s, y + (-40 + r) * s], fill=(140, 94, 60))
+                d.ellipse([x - r * .4 * s, y - 58 * s, x + r * .3 * s, y - 42 * s], fill=(190, 142, 98))
+        if menu:  # label pesanan kecil
+            label = menu[0]
+            tw = text_w(d, label, F_MENU)
+            d.rounded_rectangle([x - tw / 2 - 9, y - 128 * s, x + tw / 2 + 9, y - 128 * s + 26],
+                                12, fill=(14, 16, 34, 205), outline=(255, 150, 60), width=2)
+            d.text((x, y - 128 * s + 13), label, font=F_MENU, fill=(255, 235, 200), anchor="mm")
     def tables(self, d, t):
         for (sx, sy, s, _f) in SEATS:
             tx, ty = sx + 76 * s, sy - 66 * s
@@ -644,7 +785,7 @@ class Scene:
         sx, sy, s, face_dir = SEATS[c["seat"]]
         age = t - c["born"]
         walk = ease(age / 1.6)                       # berjalan masuk
-        leave = ease((age - 12.4) / 1.4)             # pergi
+        leave = ease((age - 9.2) / 1.3)             # pergi
         start_x = -70 if c["seat"] % 2 == 0 else W + 70
         x = lerp(start_x, sx, walk)
         if leave > 0:
@@ -713,7 +854,7 @@ class Scene:
         self.face(d, x, hy + 6 * s, s, happy=not walking)
         # mangkok di depan saat duduk
         if not walking and (c["bowl"] or age > 2.6):
-            self.bowl(d, x + 6 * s, top + 88 * s, .82 * s)
+            self.menu_item(d, x + 6 * s, top + 88 * s, .82 * s, c.get("menu"))
             _, _, puff = sprites()
             for i in range(2):
                 ph = (t * .7 + i * .5 + c["phase"]) % 1
@@ -727,7 +868,7 @@ class Scene:
         d.rounded_rectangle([x - tw / 2 - 12, ly - 17, x + tw / 2 + 12, ly + 17], 16,
                             fill=(14, 16, 32, 200), outline=c["shirt"], width=2)
         d.text((x, ly), label, font=F_TINY, fill=(255, 255, 255), anchor="mm")
-        return age > 13.9
+        return age > 10.6
 
     def effects(self, img, d, t):
         glow, pink, _ = sprites()
@@ -775,7 +916,7 @@ class Scene:
         y = lerp(H + 40, 972, slide)
         colors = {"comment": (66, 135, 245), "like": (245, 84, 128),
                   "subscribe": (245, 176, 65), "superchat": (168, 102, 230),
-                  "share": (64, 201, 201), "welcome": (72, 199, 116)}
+                  "share": (64, 201, 201), "welcome": (72, 199, 116), "order": (255, 150, 60), "level": (255, 210, 70)}
         col = colors.get(self.banner_kind, (66, 135, 245))
         d.rounded_rectangle([48, y - 34, 640, y + 34], 22, fill=(14, 16, 34, 228),
                             outline=col, width=4)
@@ -812,9 +953,30 @@ class Scene:
         for c in sorted(self.customers, key=lambda c: SEATS[c["seat"]][1]):
             if self.customer(img, d, c, t):
                 self.served += 1
+                targets = [2, 5, 9, 14, 20, 28, 38, 50]
+                new_level = 1 + sum(1 for tg in targets if self.served >= tg)
+                if new_level > self.level:
+                    self.level = new_level; self.levelup_until = t + 6
+                    self.lamp_until = max(self.lamp_until, t + 6)
+                    self.set_banner("level", f"WARUNG NAIK LEVEL {self.level}!", t)
+                    if audio: audio.trigger("subscribe")
             else:
                 alive.append(c)
         self.customers = alive
+        if self.level >= 2:  # dekorasi level: lampu tali ekstra + glow
+            glow, _, _ = sprites()
+            paste_center(img, glow, 360, 430, 2.6, .35)
+            for i, x in enumerate(range(90, 640, 55)):
+                y = 452 + 18 * math.sin(math.pi * x / W)
+                col = SHIRTS[(i + self.level) % len(SHIRTS)]
+                d.ellipse([x - 8, y - 8, x + 8, y + 8], fill=col)
+                d.ellipse([x - 3, y - 4, x + 2, y + 2], fill=(255, 255, 255, 180))
+        if t < self.levelup_until:  # bintang level up
+            for i in range(14):
+                x = 80 + (i * 43) % 560; y = 320 + (i * 67 + int(t * 60)) % 260
+                d.polygon([(x, y - 14), (x + 4, y - 4), (x + 14, y), (x + 4, y + 4),
+                           (x, y + 14), (x - 4, y + 4), (x - 14, y), (x - 4, y - 4)],
+                          fill=(255, 220, 90, 235))
         self.effects(img, d, t)
         self.sign(img, d, t)
         self.banner_draw(d, t)
@@ -922,11 +1084,11 @@ class FramePacer:
         except (BrokenPipeError, OSError):
             pass
 
-DEMO_SCRIPT = [(0.6, "comment", "Budi", "bakso satu bang!"), (2.2, "comment", "Sari", "aku juga bakso"),
-               (4.0, "like", "Andi", "like"), (5.6, "comment", "Rina", "bakso pedas ya"),
-               (7.4, "comment", "Joko", "bakso urat dong"), (9.0, "subscribe", "Dodi", "subscribe"),
-               (10.8, "superchat", "Maya", "superchat"), (12.4, "share", "Eko", "share"),
-               (13.6, "comment", "Eko", "bakso!")]
+DEMO_SCRIPT = [(0.6, "order", "Budi", "bakso urat satu bang!"), (2.0, "order", "Sari", "es teh dong"),
+               (3.4, "like", "Andi", "like"), (4.6, "order", "Rina", "mie ayam ya"),
+               (6.0, "order", "Budi", "kerupuk juga"), (7.4, "order", "Joko", "bakso mercon"),
+               (9.0, "subscribe", "Dodi", "subscribe"), (10.4, "superchat", "Maya", "superchat"),
+               (11.8, "share", "Eko", "share"), (13.0, "order", "Sari", "bakso telur")]
 
 def main():
     if Image is None:
