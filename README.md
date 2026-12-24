@@ -382,12 +382,14 @@ password acak dan mencetaknya sekali di log. Bila password sudah tersimpan,
   tawaran; pelanggan menerima menu tawaran itu.
 - **Live web publik + pratinjau panel**: halaman tontonan publik
   tanpa login di `https://domain-panel-kamu/live` (alias `/tonton`)
-  menampilkan video HLS fMP4 720x1280 30fps + suara AAC dari render
-  yang sama (bukan MJPEG kecil burik/patah), dengan tombol
-  **Nyalakan suara** karena browser melarang autoplay bersuara.
-  Maksimal 4 penonton HLS bersamaan, segmen diunduh terpacing, dan
-  bitrate web ikut turun bersama bitrate adaptif RTMP supaya live
-  YouTube/TikTok tidak ikut buffering. Tidak ada kontrol/API atau
+  menampilkan video HLS fMP4 540x960 30fps veryfast maks 850k +
+  suara AAC 48k dari render yang sama, dengan tombol
+  **Nyalakan suara** (browser melarang autoplay bersuara) dan
+  **Layar penuh**. Maksimal 4 penonton HLS bersamaan; bitrate web
+  ikut turun bersama bitrate adaptif RTMP supaya total uplink
+  (RTMP + web) muat di sandbox dan tidak buffering. Pemutar
+  mengunduh segmen paralel dan melompat ke live edge bila
+  tertinggal, bukan mengejar segmen lama sampai buffering terus. Tidak ada kontrol/API atau
   stream key di halaman publik. Pratinjau kecil di kartu panel tetap
   MJPEG ringan tanpa suara; MJPEG juga jadi cadangan halaman publik
   bila pemutar video browser tidak mendukung HLS/MSE.
