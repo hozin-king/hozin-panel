@@ -194,6 +194,15 @@ UI bahasa Indonesia.
   `WP_SECRETS_KEY`.
 - **Manajer proses** — start/stop/restart aplikasi (bot, server game, dll)
   lengkap dengan log, plus tanda **auto-start** per aplikasi.
+- **Login tidak terkunci OTP rusak + penjaga tema + kartu keepalive
+  (v1.0.72)** — OTP perangkat baru hanya ditegakkan bila relay SMTP
+  diatur; email langsung port 25 yang timeout tidak lagi mengunci
+  pemilik di luar panel (password + rate-limit tetap berlaku, relay
+  gagal diberi jeda 10 menit, bukan dicoba tiap klik). `functions.php`
+  tema WordPress yang terbukti error sintaks (`php -l`) disimpan sebagai
+  `functions.php.rusak-*` dan diganti minimal supaya situs/wp-admin
+  tidak 500 total. Beranda menampilkan kartu ping keepalive Cloudflare
+  (target hidup, kode, ms, terakhir dicek) untuk domain Las Wate.
 - **Tanpa API key tertanam (v1.0.71)** — pembaca chat YouTube tidak lagi
   membawa Google API key di source; endpoint Innertube dipanggil tanpa
   key (terbukti jalan), jadi pemindai rahasia GitHub tidak terpicu.
