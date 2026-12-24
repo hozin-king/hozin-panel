@@ -26,7 +26,7 @@ UI bahasa Indonesia.
   dst. — proses panel dari start.sh sering ber-PATH sempit) dan diperbarui
   real-time tanpa refresh; setelah pasang, binary diverifikasi benar-benar
   ketemu, kalau tidak statusnya gagal, bukan "belum terpasang" diam-diam.
-- **Warung Bakso Live (YouTube Shorts)** — 540x960 20fps, bitrate adaptif 350-3000k mulai 2500k (titik tengah stabil+tajam, turun cepat bila speed ffmpeg <0,9x supaya tidak buffering); dari menu Pasang Aplikasi: isi
+- **Warung Bakso Live (YouTube Shorts)** — 720x1280 20fps, bitrate adaptif 500-4500k mulai 3500k (titik tengah stabil+tajam, turun cepat bila speed ffmpeg <0,9x supaya tidak buffering); dari menu Pasang Aplikasi: isi
   stream key YouTube (tersimpan mode 600 di `bakso.conf`, tidak ditampilkan
   lagi, tidak masuk log/file manager/API agen) + video ID opsional untuk
   live chat, tekan **Pasang & Start**. Panel memasang Python/FFmpeg/
@@ -57,6 +57,22 @@ UI bahasa Indonesia.
   Penonton bisa pesan menu lewat chat (bakso urat/mercon/beranak/telur,
   mie ayam, es teh, es jeruk, kerupuk) dengan skor uang, ada leaderboard
   Pelanggan Setia top 3, warung naik level tiap target terlayani, dan
+  pelanggan antre di depan gerobak, pesan dan dilayani bergilir, lalu
+  duduk acak di banyak meja/kursi (jalan masuk/keluar bervariasi),
+  selesai pergi dan antrean maju. Ramai/level naik membuka meja
+  tambahan, karyawan pembantu ikut melayani antrean kedua, lampu,
+  dekorasi, dan gerobak makin bagus; saat sepi pelanggan NPC sesekali
+  datang supaya warung tetap hidup. Identitas penonton (channel
+  id/username dari pytchat bila tersedia, nama, kunjungan, pesanan,
+  poin, like/subscribe/share/Super Chat, unlike/unsubscribe,
+  pertama/terakhir datang) disimpan persisten di database SQLite
+  lokal panel `bakso-viewers.db` (mode 600, disembunyikan dari file
+  manager/agen/zip, bertahan restart/update); pelanggan lama/langganan
+  dikenali dan disapa beda, leaderboard diambil dari database itu.
+  Unlike/unsubscribe dari chat tercatat, lampu meredup, pelanggan
+  sedih/pergi, poin berkurang wajar. Data tidak aktif >180 hari
+  dibersihkan otomatis dan ukuran database dibatasi (maks 5.000
+  pelanggan/20 MB); pelanggan aktif/setia tidak dihapus.
   penonton baru disapa namanya dengan TTS lokal espeak-ng (dipasang
   sekalian saat Pasang & Start; tanpa TTS fallback bunyi sambutan).
 - **WordPress sekali klik** — dari menu Pasang Aplikasi: PHP + ekstensi,
