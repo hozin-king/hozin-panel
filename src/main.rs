@@ -78,6 +78,7 @@ struct State {
     sites: Mutex<Vec<Site>>,
     apps: Mutex<Vec<App>>,
     procs: Mutex<HashMap<String, Child>>, // "app:<name>" / "php:<site>"
+    adopted: Mutex<HashMap<String, u32>>, // proses lama diambil alih panel baru: update TIDAK mematikan aplikasi
     install_state: Mutex<HashMap<String, String>>, // recipe -> running/done/error
     install_lock: Mutex<()>, // antrean pasang: apt tidak boleh paralel (lock dpkg)
     login_fails: Mutex<HashMap<String, (u32, Instant)>>, // ip -> (gagal, kunci sampai)
@@ -680,10 +681,14 @@ fn autostart_all(st: Arc<State>) {
         elog(&st, &format!("menjalankan lagi aplikasi dari sebelum restart/update: {}", restart_names.join(", ")));
     }
     let apps: Vec<App> = st.apps.lock().unwrap().iter()
-        .filter(|a| a.autostart || restart_names.contains(&a.name))
+        .filter(|a| a.autostart || a.name == BAKSO_APP || restart_names.contains(&a.name))
         .map(|a| App { name: a.name.clone(), command: a.command.clone(), cwd: a.cwd.clone(), autostart: true })
         .collect();
     for a in apps {
+        if proc_running(&st, &format!("app:{}", a.name)) {
+            elog(&st, &format!("aplikasi '{}' tetap jalan dari sebelum update/restart, pemantauan diambil alih panel baru", a.name));
+            continue;
+        }
         if a.name == BAKSO_APP && !bakso_deps_ok() {
             // Dependensi game belum lengkap (mis. habis ganti server):
             // pasang otomatis lalu start, pengguna tidak perlu klik Pasang.
@@ -701,11 +706,49 @@ fn autostart_all(st: Arc<State>) {
     }
 }
 
+
+// ---------- Adopsi proses: update panel tidak mematikan aplikasi ----------
+// Setiap proses yang distart panel dicatat pid-nya di procs/<key>.pid.
+// Panel baru (habis update/restart) membaca catatan itu dan mengambil
+// alih pemantauan proses lama yang masih hidup, jadi aplikasi (termasuk
+// live Warung Bakso) jalan terus melewati update panel.
+fn proc_pid_path(home: &Path, key: &str) -> PathBuf {
+    home.join("procs").join(format!("{}.pid", key.replace(':', "-").replace('/', "_")))
+}
+fn proc_pid_write(home: &Path, key: &str, pid: u32) {
+    let _ = fs::create_dir_all(home.join("procs"));
+    let _ = fs::write(proc_pid_path(home, key), format!("{}\n{}\n", key, pid));
+}
+fn pid_alive(pid: u32) -> bool {
+    // Hidup dan bukan zombie.
+    match fs::read_to_string(format!("/proc/{}/stat", pid)) {
+        Ok(s) => s.rsplit(") ").next().map(|r| !r.starts_with('Z')).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+fn adopt_procs(st: &Arc<State>) {
+    let dir = st.home.join("procs");
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let txt = fs::read_to_string(e.path()).unwrap_or_default();
+            let mut lines = txt.lines();
+            let (Some(key), Some(pid)) = (lines.next(), lines.next().and_then(|v| v.trim().parse::<u32>().ok())) else { continue };
+            if pid_alive(pid) {
+                st.adopted.lock().unwrap().insert(key.to_string(), pid);
+                elog(st, &format!("mengambil alih pemantauan proses '{}' pid {} yang tetap jalan (tidak dimatikan update/restart panel)", key, pid));
+            } else {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 // ---------- Proses ----------
 fn start_proc(st: &Arc<State>, key: &str, command: &str, cwd: &str) -> Result<(), String> {
     start_proc_env(st, key, command, cwd, &[])
 }
 fn start_proc_env(st: &Arc<State>, key: &str, command: &str, cwd: &str, envs: &[(String, String)]) -> Result<(), String> {
+    if proc_running(st, key) { return Err("Sudah jalan".into()); }
     {
         let mut p = st.procs.lock().unwrap();
         if let Some(c) = p.get_mut(key) {
@@ -729,6 +772,7 @@ fn start_proc_env(st: &Arc<State>, key: &str, command: &str, cwd: &str, envs: &[
     let child = cmd
         .stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(log2))
         .spawn().map_err(|e| e.to_string())?;
+    proc_pid_write(&st.home, key, child.id());
     st.procs.lock().unwrap().insert(key.to_string(), child);
     Ok(())
 }
@@ -785,6 +829,13 @@ fn bakso_stop(st: &Arc<State>) -> Result<(), String> {
     Ok(())
 }
 fn stop_proc(st: &Arc<State>, key: &str) -> Result<(), String> {
+    if let Some(pid) = st.adopted.lock().unwrap().remove(key) {
+        kill_group(pid, "TERM");
+        std::thread::sleep(Duration::from_millis(800));
+        kill_group(pid, "KILL");
+        let _ = fs::remove_file(proc_pid_path(&st.home, key));
+        return Ok(());
+    }
     let mut p = st.procs.lock().unwrap();
     match p.get_mut(key) {
         Some(c) => {
@@ -798,15 +849,28 @@ fn stop_proc(st: &Arc<State>, key: &str) -> Result<(), String> {
             let _ = c.kill();
             let _ = c.wait();
             p.remove(key);
+            drop(p);
+            let _ = fs::remove_file(proc_pid_path(&st.home, key));
             Ok(())
         }
         None => Err("Tidak jalan".into()),
     }
 }
 fn proc_running(st: &Arc<State>, key: &str) -> bool {
-    let mut p = st.procs.lock().unwrap();
-    match p.get_mut(key) {
-        Some(c) => c.try_wait().map(|s| s.is_none()).unwrap_or(false),
+    {
+        let mut p = st.procs.lock().unwrap();
+        if let Some(c) = p.get_mut(key) {
+            if c.try_wait().map(|s| s.is_none()).unwrap_or(false) { return true; }
+        }
+    }
+    let pid = st.adopted.lock().unwrap().get(key).copied();
+    match pid {
+        Some(pid) if pid_alive(pid) => true,
+        Some(_) => {
+            st.adopted.lock().unwrap().remove(key);
+            let _ = fs::remove_file(proc_pid_path(&st.home, key));
+            false
+        }
         None => false,
     }
 }
@@ -1141,6 +1205,98 @@ fn bakso_install(st: Arc<State>) {
             bakso_log(&st, &format!("=== GAGAL: {} ===", e));
             elog(&st, &format!("PERINGATAN pasang Warung Bakso gagal: {}", e));
             st.install_state.lock().unwrap().insert("bakso".into(), "error".into());
+        }
+    }
+}
+
+
+/// MODE BRUTAL Warung Bakso: selama stream key tersimpan, aplikasi
+/// TIDAK BOLEH menetap berhenti. Supervisor ini mengecek tiap detik dan
+/// menghidupkan lagi apa pun sebab berhentinya (crash, dibunuh, Stop
+/// manual, habis update/restart panel/sandbox, entri aplikasi terhapus,
+/// auto-start dimatikan) dengan backoff singkat 1-10 detik. Satu-satunya
+/// cara menghentikannya permanen: kosongkan stream key / hapus bakso.conf.
+fn bakso_brutal_supervisor(st: Arc<State>) {
+    let key = format!("app:{}", BAKSO_APP);
+    let mut fails: u32 = 0;
+    let mut next = Instant::now();
+    let mut started: Option<Instant> = None;
+    let mut was_running = false;
+    let mut main_synced = false;
+    let backoff = |f: u32| Duration::from_secs((1u64 << f.min(4)).min(10));
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let b = st.bakso.lock().unwrap().clone();
+        if b.key.is_empty() { was_running = false; started = None; continue; }
+        // Paksa entri aplikasi ada dan auto-start selalu aktif.
+        {
+            let mut apps = st.apps.lock().unwrap();
+            match apps.iter_mut().find(|a| a.name == BAKSO_APP) {
+                Some(a) => {
+                    if !a.autostart {
+                        a.autostart = true;
+                        drop(apps); st.save_apps();
+                        elog(&st, "mode brutal: auto-start Warung Bakso dipaksa aktif lagi");
+                    }
+                }
+                None => {
+                    apps.push(App { name: BAKSO_APP.into(), command: "python3 main.py".into(),
+                        cwd: bakso_dir(&st).to_string_lossy().into_owned(), autostart: true });
+                    drop(apps); st.save_apps();
+                    elog(&st, "mode brutal: entri aplikasi Warung Bakso dibuat lagi (auto-start paksa)");
+                }
+            }
+        }
+        if proc_running(&st, &key) {
+            if !main_synced {
+                // Game versi panel ini ditulis ke disk TANPA mematikan
+                // live yang jalan; berlaku mulai restart alami berikutnya.
+                main_synced = true;
+                let cur = fs::read_to_string(bakso_dir(&st).join("main.py")).unwrap_or_default();
+                if cur != BAKSO_MAIN_PY && bakso_write_main(&st).is_ok() {
+                    elog(&st, "game Warung Bakso versi panel ini ditulis ke disk; live yang jalan tidak dimatikan, versi baru berlaku mulai restart alami berikutnya");
+                }
+            }
+            if !was_running { was_running = true; started = Some(Instant::now()); }
+            if started.map(|s| s.elapsed() > Duration::from_secs(60)).unwrap_or(false) { fails = 0; }
+            continue;
+        }
+        if was_running {
+            was_running = false;
+            let lived = started.map(|s| s.elapsed()).unwrap_or(Duration::ZERO);
+            started = None;
+            if lived < Duration::from_secs(60) { fails += 1; } else { fails = 0; }
+            next = Instant::now() + backoff(fails);
+            elog(&st, &format!("mode brutal: Warung Bakso berhenti, dihidupkan lagi dalam {} detik", backoff(fails).as_secs()));
+        }
+        if Instant::now() < next { continue; }
+        if st.install_state.lock().unwrap().get("bakso").map(|v| v.as_str()) == Some("running") { continue; }
+        if !bakso_deps_ok() {
+            st.install_state.lock().unwrap().insert("bakso".into(), "running".into());
+            elog(&st, "mode brutal: dependensi Warung Bakso belum lengkap, memasang otomatis lalu start");
+            let st2 = st.clone();
+            std::thread::spawn(move || bakso_install(st2));
+            next = Instant::now() + Duration::from_secs(10);
+            continue;
+        }
+        if !b.installed {
+            // main.py ditulis ulang dari salinan tertanam oleh bakso_start.
+            st.bakso.lock().unwrap().installed = true;
+            bakso_save(&st);
+        }
+        match bakso_start(&st) {
+            Ok(()) => {
+                was_running = true; started = Some(Instant::now());
+                elog(&st, "mode brutal: Warung Bakso jalan lagi (auto-start paksa)");
+            }
+            Err(e) if e.contains("sudah jalan") => {
+                was_running = true; started = Some(Instant::now());
+            }
+            Err(e) => {
+                fails += 1;
+                next = Instant::now() + backoff(fails);
+                elog(&st, &format!("mode brutal: start Warung Bakso gagal ({}), coba lagi dalam {} detik", e, backoff(fails).as_secs()));
+            }
         }
     }
 }
@@ -2238,25 +2394,25 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
         let _ = fs::remove_file(&newbin);
         return Err(fail(st, format!("binary terunduh mengaku '{}', bukan v{}; dibuang", ver_out, info.latest)));
     }
-    set_progress(st, 90, "Checksum cocok, menyiapkan restart");
-    // Hentikan aplikasi yang jalan (termasuk Warung Bakso live) dan catat,
-    // supaya panel baru menjalankannya lagi otomatis dengan versi baru:
-    // game Warung Bakso ditulis ulang dari binary baru saat Start.
+    set_progress(st, 90, "Checksum cocok, menyiapkan restart panel");
+    // Update panel TIDAK menghentikan aplikasi yang jalan (termasuk live
+    // Warung Bakso): hanya binary panel yang diganti. Pid semua proses
+    // dicatat supaya panel baru mengambil alih pemantauannya; game baru
+    // ditulis ke disk oleh panel baru tanpa mematikan live dan berlaku
+    // mulai restart alami berikutnya.
     {
-        let keys: Vec<String> = st.procs.lock().unwrap().keys().cloned().collect();
-        let mut names: Vec<String> = Vec::new();
-        for k in &keys {
-            if proc_running(st, k) {
-                if let Some(n) = k.strip_prefix("app:") { names.push(n.to_string()); }
+        let mut running: Vec<String> = Vec::new();
+        for (k, c) in st.procs.lock().unwrap().iter_mut() {
+            if c.try_wait().map(|s| s.is_none()).unwrap_or(false) {
+                proc_pid_write(&st.home, k, c.id());
+                running.push(k.clone());
             }
         }
-        if !names.is_empty() {
-            let _ = fs::write(st.home.join("restart-apps.txt"), names.join("\n") + "\n");
-            elog(st, &format!("update: menghentikan aplikasi {} (dijalankan lagi otomatis setelah panel baru naik)", names.join(", ")));
+        for (k, pid) in st.adopted.lock().unwrap().iter() {
+            if pid_alive(*pid) { proc_pid_write(&st.home, k, *pid); running.push(k.clone()); }
         }
-        for k in &keys {
-            if k == &format!("app:{}", BAKSO_APP) { bakso_cleanup_old(st); }
-            else { let _ = stop_proc(st, k); }
+        if !running.is_empty() {
+            elog(st, &format!("update: aplikasi {} TETAP JALAN melewati update, panel baru mengambil alih pemantauannya", running.join(", ")));
         }
     }
     let exe = std::env::current_exe().map_err(|e| fail(st, e.to_string()))?;
@@ -2314,11 +2470,10 @@ fi
     set_progress(st, 100, "Restart panel dengan versi baru");
     elog(st, &format!("update ke v{}: checksum + versi binary cocok, mengganti binary dan restart panel", info.latest));
     match Command::new("sh").arg(&script).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
-        Ok(_) => Ok(format!("Update ke v{} dimulai. Panel restart sebentar lalu aplikasi jalan lagi otomatis; muat ulang halaman ini setelah ±10 detik.", info.latest)),
+        Ok(_) => Ok(format!("Update ke v{} dimulai. Hanya panel yang restart; aplikasi yang jalan tidak dimatikan.", info.latest)),
         Err(e) => {
-            // Script gagal jalan: hidupkan lagi aplikasi yang tadi dihentikan.
-            let st2 = st.clone();
-            std::thread::spawn(move || autostart_all(st2));
+            // Script gagal jalan: panel lama tetap jalan, aplikasi tidak
+            // pernah dihentikan, tidak ada yang perlu dihidupkan lagi.
             Err(fail(st, format!("gagal menjalankan script update: {}", e)))
         }
     }
@@ -3777,6 +3932,7 @@ fn main() {
         home, pass_hash,
         sessions: Mutex::new(HashMap::new()),
         procs: Mutex::new(HashMap::new()),
+        adopted: Mutex::new(HashMap::new()),
         install_state: Mutex::new(HashMap::new()),
         install_lock: Mutex::new(()),
         login_fails: Mutex::new(HashMap::new()),
@@ -3833,7 +3989,9 @@ fn main() {
         Err(e) => elog(&st, &format!("PERINGATAN hook auto-start gagal dipasang: {}", e)),
     }
     elog(&st, &format!("panel v{} mulai di port {}", VERSION, port));
+    adopt_procs(&st);
     { let st5 = st.clone(); std::thread::spawn(move || autostart_all(st5)); }
+    { let st6 = st.clone(); std::thread::spawn(move || bakso_brutal_supervisor(st6)); }
     println!("Panel Server jalan di http://0.0.0.0:{} (data: {})", port, st.home.display());
     for stream in listener.incoming() {
         if let Ok(mut s) = stream {

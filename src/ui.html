@@ -127,7 +127,8 @@ const TABS=[['beranda','Beranda'],['file','File'],['terminal','Terminal'],['pasa
 let cur='';
 let updAvail=false,updLatest='';
 function tab(t){cur=t;viewKey=t;rememberTab();$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}${x[0]==='sistem'?`<span id="upd-badge" class="upd-badge${updAvail?' show':''}" title="Update panel tersedia">● baru</span>`:''}</button>`).join('');
-  ({beranda,file,terminal,pasang,situs,aplikasi,backup,agen,sistem,log}[t])()}
+  ({beranda,file,terminal,pasang,situs,aplikasi,backup,agen,sistem,log}[t])();
+  restoreScroll(t);restoreOpenLog(t)}
 // ---- update tanpa refresh halaman sama sekali ----
 // Polling versi tiap 2 detik (di poll()). Bila panel restart dengan versi
 // baru (update manual/auto), halaman TIDAK dimuat ulang: UI lama tetap di
@@ -143,6 +144,38 @@ function rememberTab(){
 function restoredTab(){
   try{const t=sessionStorage.getItem('panel-tab');
     return TABS.some(x=>x[0]===t)?t:'beranda'}catch(e){return 'beranda'}
+}
+// ---- ingat posisi scroll + log yang dibuka (refresh tidak mengulang dari atas) ----
+let scrollSaveT=null;
+addEventListener('scroll',()=>{
+  if(!cur||scrollSaveT)return;
+  scrollSaveT=setTimeout(()=>{scrollSaveT=null;
+    try{localStorage.setItem('panel-scroll-'+cur,String(scrollY||0))}catch(e){}},200);
+},{passive:true});
+function restoreScroll(t){
+  let y=0;try{y=parseInt(localStorage.getItem('panel-scroll-'+t)||'0',10)||0}catch(e){}
+  if(!y)return;
+  // Konten tab dimuat async + log dibuka lagi: coba beberapa kali.
+  [150,600,1500].forEach(ms=>setTimeout(()=>{if(cur===t)scrollTo(0,y)},ms));
+}
+function rememberOpenLog(kind,id){
+  try{sessionStorage.setItem('panel-open-log',JSON.stringify({kind,id:id||'',tab:cur}))}catch(e){}
+}
+let restoringLog=false;
+function restoreOpenLog(t){
+  if(restoringLog)return;
+  let o=null;try{o=JSON.parse(sessionStorage.getItem('panel-open-log')||'null')}catch(e){}
+  if(!o||o.tab!==t)return;
+  restoringLog=true;
+  setTimeout(async()=>{
+    try{
+      if(o.kind==='bakso')await baksoLog();
+      else if(o.kind==='install')await installLog(o.id,true);
+      else if(o.kind==='app')await appLog(o.id);
+      else if(o.kind==='site')await siteLog(o.id);
+    }catch(e){}
+    restoringLog=false;restoreScroll(t);
+  },400);
 }
 function refreshUiInPlace(newVersion){
   const keepTab=cur||'beranda';
@@ -381,7 +414,7 @@ async function baksoTest(btn){
   catch(e){alert(e.message)}
   if(btn)btn.disabled=false;
 }
-async function baksoLog(){
+async function baksoLog(){rememberOpenLog('bakso');
   const j=await apiJ('GET','/api/apps/log?name=warung-bakso').catch(e=>({log:'error: '+e.message}));
   const box=$('ilog');if(box)box.innerHTML='<div class="card"><b>Log Warung Bakso Live</b> '+copyBtn+'<pre>'+esc(j.log||'(kosong)')+'</pre></div>';
 }
@@ -526,7 +559,7 @@ async function installWp(){
 }
 async function wpAct(a){try{await apiJ('POST','/api/wordpress/action',{action:a})}catch(e){alert(e.message)}pollPasang()}
 let logTimer=null;
-async function installLog(id,keep){
+async function installLog(id,keep){rememberOpenLog('install',id);
   clearInterval(logTimer);
   const label={running:'⏳ memasang…',done:'<span class="ok">● berhasil</span>',error:'<span class="bad">● gagal</span>'};
   const show=async()=>{const j=await apiJ('GET','/api/install-log?id='+id);
@@ -574,7 +607,7 @@ async function addSite(){
 async function primarySite(n){await apiJ('POST','/api/sites/primary',{name:n});situs()}
 async function delSite(n){if(!confirm('Hapus situs '+n+'? File di folder tidak ikut terhapus.'))return;await apiJ('POST','/api/sites/delete',{name:n});situs()}
 async function siteAct(n,a){try{await apiJ('POST','/api/sites/action',{name:n,action:a})}catch(e){alert(e.message)}situs()}
-async function siteLog(n){const j=await apiJ('GET','/api/sites/log?name='+encodeURIComponent(n));
+async function siteLog(n){rememberOpenLog('site',n);const j=await apiJ('GET','/api/sites/log?name='+encodeURIComponent(n));
   $('slog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b> ${copyBtn}<pre>${esc(j.log)||'(kosong)'}</pre></div>`}
 // ---- Aplikasi ----
 async function aplikasi(){
@@ -620,7 +653,7 @@ async function saveApp(idx){const old=window._apps[idx].name;
 async function appAuto(n,on){await apiJ('POST','/api/apps/autostart',{name:n,autostart:on?'1':'0'});aplikasi()}
 async function delApp(n){if(!confirm('Hapus aplikasi '+n+'?'))return;await apiJ('POST','/api/apps/delete',{name:n});aplikasi()}
 async function appAct(n,a){try{await apiJ('POST','/api/apps/action',{name:n,action:a})}catch(e){alert(e.message)}aplikasi()}
-async function appLog(n){const j=await apiJ('GET','/api/apps/log?name='+encodeURIComponent(n));
+async function appLog(n){rememberOpenLog('app',n);const j=await apiJ('GET','/api/apps/log?name='+encodeURIComponent(n));
   $('alog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b> ${copyBtn}<pre>${esc(j.log)||'(kosong)'}</pre></div>`}
 
 // ---- Backup Telegram ----

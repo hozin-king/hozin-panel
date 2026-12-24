@@ -1176,6 +1176,20 @@ def cleanup_orphans():
     tidak pernah dicatat."""
     here = os.path.dirname(os.path.abspath(__file__))
     me = os.getpid()
+    # Leluhur sendiri (sh induk dari panel) cmdline-nya mengandung
+    # "python3 main.py" dan cwd folder ini: jangan pernah dibunuh,
+    # panel akan mengira aplikasi berhenti.
+    ancestors = set()
+    pid = me
+    for _ in range(10):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rsplit(") ", 1)[1].split()[1])
+        except Exception:
+            break
+        if pid <= 1:
+            break
+        ancestors.add(pid)
     targets = []
     try:
         names = os.listdir("/proc")
@@ -1185,7 +1199,7 @@ def cleanup_orphans():
         if not name.isdigit():
             continue
         pid = int(name)
-        if pid == me:
+        if pid == me or pid in ancestors:
             continue
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as f:
@@ -1226,9 +1240,10 @@ def cleanup_orphans():
 class AdaptiveBitrate:
     """Bitrate adaptif anti-buffering: speed ffmpeg <0,9x = pengiriman
     tertinggal dari realtime -> turun satu tingkat. Stabil >=0,98x selama
-    30 statistik berturut (statistik tiap 2 dtk = 60 dtk) -> naik satu
-    tingkat, maksimal 1000k.
-    Perubahan diterapkan dengan restart sesi ffmpeg."""
+    30 statistik berturut (statistik tiap 2 dtk = 60 dtk) -> tingkat
+    berikutnya dicatat untuk sesi ffmpeg BERIKUTNYA saja, maksimal 1000k.
+    Naik bitrate TIDAK PERNAH me-restart ffmpeg (live tidak boleh putus
+    hanya demi kualitas); hanya turun bitrate yang restart sesi."""
     LEVELS = [350, 500, 650, 800, 1000]
     def __init__(self, start_kbps=800):
         self.idx = self.LEVELS.index(start_kbps)
@@ -1255,19 +1270,21 @@ class AdaptiveBitrate:
             if (self.idx < len(self.LEVELS) - 1 and self.stable >= 30
                     and now - self.last_change >= 60):
                 self.idx += 1; self.stable = 0; self.last_change = now
-                self.pending_reason = (f"bitrate adaptif naik ke {self.kbps}k "
-                                       f"(stabil speed {speed:.2f}x)")
-                return self.kbps
+                # Tanpa pending_reason: sesi ffmpeg yang sedang jalan
+                # dibiarkan; bitrate lebih tinggi dipakai mulai sesi
+                # berikutnya bila ffmpeg memang harus restart karena lain.
+                print(f"anti-buffering: stabil speed {speed:.2f}x, bitrate "
+                      f"{self.kbps}k dicatat untuk sesi berikutnya "
+                      f"(ffmpeg tidak direstart demi naik bitrate).", flush=True)
+                return None
             return None
         self.stable = 0
         return None
 
 def restart_delay(consecutive, recent_restarts):
-    """Backoff watchdog: restart tidak beruntun. 2,4,8,... maks 60 dtk;
-    lebih dari 5 restart dalam 10 menit -> jeda penuh 60 dtk."""
-    if recent_restarts > 5:
-        return 60
-    return min(60, 2 * (2 ** min(consecutive, 5)))
+    """Backoff watchdog mode brutal: 1,2,4,8, maks 10 dtk. Live harus
+    cepat tersambung lagi; jeda panjang hanya membuat penonton menunggu."""
+    return min(10, 1 << min(consecutive, 4))
 
 def ffmpeg_cmd(live, audio_fd, bitrate_kbps=800):
     # Pacing realtime dilakukan penulis frame di Python (lihat main):
@@ -1624,7 +1641,7 @@ def main():
         if len(restart_times) > 5:
             adaptive.force_min()
             print("anti-buffering: restart terlalu sering, bitrate diturunkan "
-                  "ke minimum 350k dan jeda diperpanjang.", flush=True)
+                  "ke minimum 350k.", flush=True)
         delay = restart_delay(consecutive, len(restart_times))
         print(f"Watchdog: ffmpeg direstart ke-{restarts} ({reason or 'berhenti'}), "
               f"jeda {delay} detik (backoff, tidak beruntun), live lanjut "
