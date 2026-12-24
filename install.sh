@@ -108,10 +108,15 @@ install_hook() {
   fi
   cat >> "$HOOK_TMP" <<EOF
 # >>> hozin-panel autostart >>>
-# Ditulis Hozin Panel: jalankan panel saat sandbox/server start (Altare: ./.sandbox/start.sh).
+# Ditulis Hozin Panel: watchdog menjaga panel tetap hidup (Altare: ./.sandbox/start.sh).
 # Port & kuota dibaca panel dari panel.conf. Blok ini diperbarui otomatis, jangan edit manual.
-if [ -x '$DIR/hozin-panel' ] && ! pgrep -x hozin-panel >/dev/null 2>&1; then
-  PANEL_HOME='$DIR/panel-data' nohup '$DIR/hozin-panel' >> '$DIR/panel.log' 2>&1 &
+if [ -x '$DIR/hozin-panel' ]; then
+  ( while :; do
+      if ! pgrep -x hozin-panel >/dev/null 2>&1; then
+        PANEL_HOME='$DIR/panel-data' nohup '$DIR/hozin-panel' >> '$DIR/panel.log' 2>&1 &
+      fi
+      sleep 5
+    done ) >/dev/null 2>&1 &
 fi
 # <<< hozin-panel autostart <<<
 EOF
@@ -126,6 +131,8 @@ EOF
   fi
 }
 install_hook
+# jalankan watchdog sekarang juga (bukan hanya saat restart)
+sh "${PANEL_SANDBOX_DIR:-${HOME:-/root}/.sandbox}/start.sh" >/dev/null 2>&1 &
 echo "== Jalankan panel di port $PORT =="
 start_panel
 i=0; OK=0
