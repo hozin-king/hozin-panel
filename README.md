@@ -126,7 +126,7 @@ UI bahasa Indonesia.
   `PANEL_SMTP_FROM`.
 - Header keamanan (CSP, nosniff, frame, referrer), path traversal ditolak.
 - **Auto-update (default AKTIF, bisa dimatikan di menu Sistem)** — panel
-  mengecek rilis terbaru di GitHub saat start dan tiap 10 menit; bila ada
+  mengecek rilis terbaru di GitHub saat start dan tiap 1 menit (ETag/304, tidak kena batas API); bila ada
   versi baru langsung diunduh, diverifikasi checksum SHA-256 + versi
   binary, dipasang, dan panel restart sendiri. Aplikasi yang sedang jalan
   dan yang ditandai auto-start (termasuk Warung Bakso, game-nya ditulis
@@ -225,8 +225,11 @@ binary baru gagal jalan. Password, situs, dan pengaturan tidak berubah.
 Aplikasi auto-start dan yang sedang jalan (termasuk Warung Bakso dengan game
 terbaru) dijalankan lagi otomatis setelah panel baru naik.
 
-1. **Auto-update (default aktif)** — cek saat start + tiap 10 menit, versi
-   baru langsung terpasang sendiri. Matikan/nyalakan di menu **Sistem**.
+1. **Auto-update (default aktif)** — cek saat start + tiap 1 menit, versi
+   baru langsung terpasang sendiri real-time. Tampilan panel yang sedang
+   terbuka berubah di tempat tanpa refresh halaman (UI polling versi,
+   tab aktif dirender ulang dengan data segar, isian form dipertahankan).
+   Matikan/nyalakan di menu **Sistem**.
 2. **Dari panel** — pemberitahuan muncul di Beranda; buka menu **Sistem** →
    **Cek update** → **Update sekarang**. Panel restart sendiri sebentar.
 3. **Manual satu baris** dari terminal/SSH:
