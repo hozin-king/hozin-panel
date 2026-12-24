@@ -358,6 +358,15 @@ password acak dan mencetaknya sekali di log. Bila password sudah tersimpan,
   menipis -> pembantu pergi belanja ke pasar membawa keranjang,
   menunggu, lalu pulang membawa kantong belanjaan dan stok penuh lagi.
   Ketik `stok` di chat untuk melihat stok.
+- **Meja penuh -> beli bungkus**: bila semua meja/kursi yang terbuka
+  sudah terisi saat pelanggan pesan/bayar, pesanannya langsung
+  dibungkus (label "Pesan bungkus/Dibungkus", banner "Meja & kursi
+  penuh, ... beli bungkus"); pelanggan menerima kantong plastik
+  berisi wadah bakso + minuman lalu pulang, tanpa menunggu kursi,
+  tanpa diantar pembantu ke meja, dan tanpa meninggalkan piring
+  kotor. Penonton juga bisa minta sendiri lewat chat, misalnya
+  "bakso urat dibungkus" / "mie ayam bungkus aja" / "es teh bawa
+  pulang" (satuan jumlah "2 bungkus" tetap makan di tempat).
 - **Bereskan meja kotor**: pelanggan selesai makan meninggalkan
   mangkuk, piring, dan gelas kotor sesuai pesanannya di meja.
   Pembantu datang membereskannya dengan nampan saat tidak sedang
