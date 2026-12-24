@@ -65,8 +65,10 @@ UI bahasa Indonesia.
   cgroup (target total pemakaian <=70% kuota 4 GB, cadangan aman, eviksi
   otomatis anti-OOM bila pemakaian naik; log anti-buffering menunjukkan
   cache_ram terpakai/budget).
-  Penonton bisa pesan menu lewat chat (bakso urat/mercon/beranak/telur,
-  mie ayam, es teh, es jeruk, kerupuk) dengan skor uang, ada leaderboard
+  Penonton bisa pesan menu lewat chat (bakso biasa/urat/mercon/beranak/
+  telur/tusuk/bakar/jumbo/keju/campur/tetelan, mie ayam, mie ayam bakso,
+  mie bakso, pangsit bakso, es teh, es jeruk, es campur, kerupuk)
+  dengan skor uang, ada leaderboard
   Pelanggan Setia top 3, warung naik level tiap target terlayani, dan
   pelanggan antre di depan gerobak, pesan dan dilayani bergilir, lalu
   duduk acak di banyak meja/kursi (jalan masuk/keluar bervariasi),
@@ -350,6 +352,35 @@ password acak dan mencetaknya sekali di log. Bila password sudah tersimpan,
 - **QR donasi Saweria** kecil tampil di pojok live dari username/link
   publik Saweria yang diisi di panel (atau dicari server-side dari token
   tersimpan); token/stream key rahasia tidak pernah masuk QR.
+- **Stok & belanja pasar**: pesanan mengurangi stok bakso/mie/minuman
+  (panel stok tampil di depan warung, tersimpan di database). Stok
+  menipis -> pembantu pergi belanja ke pasar membawa keranjang,
+  menunggu, lalu pulang membawa kantong belanjaan dan stok penuh lagi.
+  Ketik `stok` di chat untuk melihat stok.
+- **Progresi warung**: Gerobak Kaki Lima -> Gerobak Premium
+  (Lv3 + Rp300rb) -> Sewa Ruko (Lv6 + Rp1,5jt) -> Ruko Sendiri
+  (Lv9 + Rp5jt), permanen dan tersimpan; visual gerobak/fasad ruko
+  berubah, progres berikutnya tampil di depan warung. Ketik `ruko`.
+- **Menu tidak ada**: penonton meminta menu yang tidak dijual
+  (mis. pizza, nasi goreng, ramen) -> penjual menyodorkan
+  mangkok menu yang tersedia dengan gelembung kata, banner, dan TTS
+  tawaran; pelanggan menerima menu tawaran itu.
+- **Pratinjau stream langsung**: kartu Warung Bakso di panel
+  menampilkan pratinjau MJPEG ringan (~8fps di panel, ~5fps di halaman publik, tanpa suara). Halaman
+  tontonan publik tanpa login di `https://domain-panel-kamu/live`
+  (alias `/tonton`) hanya menampilkan gambar stream + tautan
+  YouTube/TikTok, tanpa kontrol/API dan tanpa stream key; penonton
+  pratinjau dibatasi bersamaan supaya bandwidth sandbox aman.
+- **Delay minimal tanpa buffering**: keyframe 1 detik, VBV 0,25 detik,
+  buffer RTMP ffmpeg diturunkan 3000ms -> 100ms + TCP_NODELAY,
+  paket langsung di-flush, polling chat mengikuti timeout YouTube
+  (lantai 0,3 detik), dedupe chat ditulis di latar, efek gabungan
+  like/share tampil maks 0,5 detik. Untuk delay penonton paling
+  kecil, pilih juga **Latensi ultra-rendah** di YouTube Studio.
+- **Form Warung Bakso per bagian**: Status & kontrol, YouTube, Harga
+  menu, TikTok, Donasi Saweria, Suara narator, Pratinjau & halaman
+  publik — tiap bagian berlabel dan menampilkan status tersimpan
+  (kunci/token tidak pernah ditampilkan, hanya statusnya).
 - **Harga bakso** bisa dinaikkan/diturunkan dari panel (tombol
   **Harga -1rb/+1rb**, tersimpan di `bakso.conf`); papan nama, papan menu,
   dan uang pesanan mengikuti harga baru secara live.
