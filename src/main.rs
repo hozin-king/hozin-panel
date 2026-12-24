@@ -2035,6 +2035,130 @@ fn is_secret(st: &Arc<State>, p: &str) -> bool {
         || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf")
         || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
 }
+
+// ---------- Zip / Unzip (python3 zipfile, tanpa dependensi baru) ----------
+const ZIP_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const ZIP_MAX_ENTRIES: usize = 10_000;
+fn dir_total_size(st: &Arc<State>, path: &Path) -> Result<(u64, usize), String> {
+    let md = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if md.file_type().is_symlink() { return Err("Symlink tidak di-zip demi keamanan".into()); }
+    if is_secret(st, &path.to_string_lossy()) { return Err("File rahasia panel tidak bisa di-zip".into()); }
+    if md.is_file() { return Ok((md.len(), 1)); }
+    if !md.is_dir() { return Err("Hanya file/folder biasa yang bisa di-zip".into()); }
+    let mut total = 0u64; let mut count = 0usize;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in fs::read_dir(&d).map_err(|e| e.to_string())? {
+            let e = e.map_err(|e| e.to_string())?;
+            let ep = e.path();
+            if is_secret(st, &ep.to_string_lossy()) { continue; }
+            let m = fs::symlink_metadata(&ep).map_err(|e| e.to_string())?;
+            if m.file_type().is_symlink() { continue; }
+            if m.is_dir() { stack.push(ep); }
+            else if m.is_file() { total += m.len(); count += 1; }
+            if total > ZIP_MAX_BYTES { return Err("Terlalu besar untuk di-zip (maks 512 MB)".into()); }
+            if count > ZIP_MAX_ENTRIES { return Err("Terlalu banyak file untuk di-zip (maks 10000)".into()); }
+        }
+    }
+    Ok((total, count))
+}
+fn run_zip_python(mode: &str, src: &Path, dst: &Path) -> Result<String, String> {
+    if !which("python3") {
+        return Err("python3 belum terpasang, zip/unzip belum bisa jalan. Pasang Python dari menu Pasang Aplikasi dulu.".into());
+    }
+    let script = r#"
+import os, sys, zipfile, stat
+mode, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","panel.conf","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
+MAXU = 1024*1024*1024
+if mode == "zip":
+    parent = os.path.dirname(src.rstrip("/")) or "/"
+    count = 0
+    with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
+        if os.path.isfile(src):
+            z.write(src, os.path.basename(src)); count = 1
+        else:
+            for base, dirs, files in os.walk(src):
+                dirs[:] = [d for d in dirs if d != "mariadb-data" and not os.path.islink(os.path.join(base, d))]
+                for fn in files:
+                    if fn in SECRET: continue
+                    full = os.path.join(base, fn)
+                    if os.path.islink(full): continue
+                    z.write(full, os.path.relpath(full, parent)); count += 1
+    print(count)
+else:
+    dest = os.path.dirname(os.path.abspath(src))
+    with zipfile.ZipFile(src) as z:
+        infos = z.infolist()
+        if len(infos) > 10000: raise SystemExit("Terlalu banyak isi zip (maks 10000)")
+        total = sum(i.file_size for i in infos)
+        if total > MAXU: raise SystemExit("Isi zip terlalu besar (maks 1 GB setelah dibuka)")
+        # validasi semua dulu sebelum ekstrak apa pun (zip slip / symlink / rahasia / timpa)
+        for i in infos:
+            name = i.filename.replace("\\", "/")
+            parts = [x for x in name.split("/") if x not in ("", ".")]
+            if name.startswith("/") or ".." in parts: raise SystemExit("Zip berisi path berbahaya: " + i.filename)
+            if stat.S_ISLNK(i.external_attr >> 16): raise SystemExit("Zip berisi symlink, ditolak: " + i.filename)
+            if parts and parts[-1] in SECRET: raise SystemExit("Zip berisi file rahasia panel, ditolak: " + i.filename)
+            if "mariadb-data" in parts: raise SystemExit("Zip berisi mariadb-data, ditolak")
+            target = os.path.join(dest, *parts) if parts else dest
+            if os.path.lexists(target) and not i.is_dir():
+                raise SystemExit("Sudah ada, tidak ditimpa: " + "/".join(parts))
+        count = 0
+        for i in infos:
+            name = i.filename.replace("\\", "/")
+            parts = [x for x in name.split("/") if x not in ("", ".")]
+            if not parts: continue
+            target = os.path.join(dest, *parts)
+            if i.is_dir():
+                os.makedirs(target, exist_ok=True); continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with z.open(i) as r, open(target, "xb") as w:
+                while True:
+                    chunk = r.read(1024*256)
+                    if not chunk: break
+                    w.write(chunk)
+            count += 1
+    print(count)
+"#;
+    let out = Command::new("python3").arg("-c").arg(script).arg(mode).arg(src).arg(dst)
+        .env("PATH", full_path()).stdin(Stdio::null()).output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        let e = String::from_utf8_lossy(&out.stderr);
+        let last = e.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("gagal").trim();
+        Err(last.to_string())
+    }
+}
+fn zip_path(st: &Arc<State>, p: &str) -> Result<String, String> {
+    let src = fs::canonicalize(p).map_err(|_| "File/folder tidak ada".to_string())?;
+    let (total, _) = dir_total_size(st, &src)?;
+    if total > ZIP_MAX_BYTES { return Err("Terlalu besar untuk di-zip (maks 512 MB)".into()); }
+    let parent = src.parent().ok_or("Folder induk tidak ada")?.to_path_buf();
+    let base = src.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "arsip".into());
+    let stem = if src.is_file() { base.rsplit_once('.').map(|x| x.0.to_string()).filter(|x| !x.is_empty()).unwrap_or(base.clone()) } else { base };
+    let mut dst = parent.join(format!("{}.zip", stem));
+    let mut n = 1;
+    while dst.exists() { dst = parent.join(format!("{} ({}).zip", stem, n)); n += 1; }
+    match run_zip_python("zip", &src, &dst) {
+        Ok(count) => Ok(format!("Zip dibuat: {} ({} file)", dst.display(), count)),
+        Err(e) => { let _ = fs::remove_file(&dst); Err(e) }
+    }
+}
+fn unzip_path(st: &Arc<State>, p: &str) -> Result<String, String> {
+    let src = fs::canonicalize(p).map_err(|_| "File zip tidak ada".to_string())?;
+    if !src.is_file() || !src.to_string_lossy().to_lowercase().ends_with(".zip") {
+        return Err("Hanya file .zip yang bisa di-unzip".into());
+    }
+    if is_secret(st, &src.to_string_lossy()) { return Err("File rahasia panel tidak bisa diakses".into()); }
+    let size = fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+    if size > ZIP_MAX_BYTES { return Err("File zip terlalu besar (maks 512 MB)".into()); }
+    let count = run_zip_python("unzip", &src, &src)?;
+    Ok(format!("Unzip selesai: {} file diekstrak ke folder yang sama", count))
+}
+
 // ---------- API ----------
 fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     let path = req.path.as_str();
@@ -2284,6 +2408,20 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let to = f.get("to").cloned().unwrap_or_default();
             if is_secret(st, &from) || is_secret(st, &to) { err(stream, 400, "File rahasia panel tidak bisa diganti nama dari file manager"); return; }
             match fs::rename(&from, &to) { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e.to_string()) }
+        }
+        ("POST", "/api/zip") => {
+            let p = f.get("path").cloned().unwrap_or_default();
+            match zip_path(st, &p) {
+                Ok(msg) => { elog(st, &msg); json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&msg))); }
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("POST", "/api/unzip") => {
+            let p = f.get("path").cloned().unwrap_or_default();
+            match unzip_path(st, &p) {
+                Ok(msg) => { elog(st, &msg); json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&msg))); }
+                Err(e) => err(stream, 400, &e),
+            }
         }
         // ---- Terminal ----
         ("POST", "/api/term") => {
@@ -2566,6 +2704,38 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             }
             st.save_apps();
             json(stream, 200, "{\"ok\":true}".into());
+        }
+        ("POST", "/api/apps/update") => {
+            let old = f.get("old_name").cloned().unwrap_or_default().trim().to_string();
+            let name = f.get("name").cloned().unwrap_or_default().trim().to_string();
+            let command = f.get("command").cloned().unwrap_or_default();
+            let cwd = f.get("cwd").cloned().filter(|x| !x.trim().is_empty()).unwrap_or_else(|| "/root".into());
+            if old.is_empty() || name.is_empty() || command.trim().is_empty() { err(stream, 400, "Nama lama, nama & perintah wajib diisi"); return; }
+            if name.contains('\t') || name.contains('\n') || command.contains('\t') || command.contains('\n') || cwd.contains('\t') || cwd.contains('\n') {
+                err(stream, 400, "Nama/perintah/folder tidak boleh mengandung tab atau baris baru"); return;
+            }
+            let autostart = f.get("autostart").map(|v| v == "1").unwrap_or(false);
+            let was_running = proc_running(st, &format!("app:{}", old));
+            {
+                let mut apps = st.apps.lock().unwrap();
+                if !apps.iter().any(|a| a.name == old) { err(stream, 404, "Aplikasi tidak ada"); return; }
+                if apps.iter().any(|a| a.name == name && a.name != old) {
+                    err(stream, 400, "Nama aplikasi sudah dipakai aplikasi lain"); return;
+                }
+            }
+            if was_running { let _ = stop_proc(st, &format!("app:{}", old)); }
+            {
+                let mut apps = st.apps.lock().unwrap();
+                if let Some(a) = apps.iter_mut().find(|a| a.name == old) {
+                    a.name = name.clone(); a.command = command; a.cwd = cwd; a.autostart = autostart;
+                }
+            }
+            st.save_apps();
+            elog(st, &format!("aplikasi '{}' diedit menjadi '{}'{}", old, name, if was_running { " (dihentikan dulu)" } else { "" }));
+            let msg = if was_running {
+                format!("Aplikasi '{}' tersimpan. Karena sedang jalan, prosesnya dihentikan dulu — tekan Start untuk menjalankan lagi.", name)
+            } else { format!("Aplikasi '{}' tersimpan.", name) };
+            json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\",\"was_running\":{}}}", jesc(&msg), was_running));
         }
         ("POST", "/api/apps/delete") => {
             let name = f.get("name").cloned().unwrap_or_default();

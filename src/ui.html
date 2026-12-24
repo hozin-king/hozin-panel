@@ -177,6 +177,8 @@ async function file(path){
   ${j.items.map(i=>`<tr><td>${i.dir?'📁':'📄'} <a onclick="${i.dir?`file('${esc(cwd+'/'+i.name)}')`:`edit('${esc(cwd+'/'+i.name)}')`}">${esc(i.name)}</a></td>
     <td>${i.dir?'-':fmt(i.size)}</td>
     <td class="row">${i.dir?'':`<button class="alt" onclick="location='/api/download?path=${encodeURIComponent(cwd+'/'+i.name)}'">Unduh</button>`}
+    <button class="alt" onclick="zip_('${esc(cwd+'/'+i.name)}')">Zip</button>
+    ${(!i.dir&&i.name.toLowerCase().endsWith('.zip'))?`<button class="alt" onclick="unzip_('${esc(cwd+'/'+i.name)}')">Unzip</button>`:''}
     <button class="alt" onclick="rename_('${esc(cwd+'/'+i.name)}','${esc(i.name)}')">Ganti nama</button>
     <button class="danger" onclick="del_('${esc(cwd+'/'+i.name)}')">Hapus</button></td></tr>`).join('')||'<tr><td colspan="3" class="muted">Folder kosong</td></tr>'}
   </table></div><div id="editor"></div>`;
@@ -185,6 +187,8 @@ async function mkdir_(){const n=prompt('Nama folder baru:');if(!n)return;await a
 async function newfile(){const n=prompt('Nama file baru:');if(!n)return;await api('POST','/api/file?path='+encodeURIComponent(cwd+'/'+n),'',true);file();edit(cwd+'/'+n)}
 async function del_(p){if(!confirm('Hapus '+p+' ?'))return;await apiJ('POST','/api/delete',{path:p});file()}
 async function rename_(p,n){const t=prompt('Nama baru:',n);if(!t||t===n)return;await apiJ('POST','/api/rename',{from:p,to:cwd+'/'+t});file()}
+async function zip_(p){try{const j=await apiJ('POST','/api/zip',{path:p});alert(j.msg)}catch(e){alert(e.message)}file()}
+async function unzip_(p){try{const j=await apiJ('POST','/api/unzip',{path:p});alert(j.msg)}catch(e){alert(e.message)}file()}
 async function upload(inp){for(const f of inp.files){await api('POST','/api/upload?path='+encodeURIComponent(cwd)+'&name='+encodeURIComponent(f.name),f,true)}file()}
 async function edit(p){
   const r=await api('GET','/api/file?path='+encodeURIComponent(p));
@@ -388,7 +392,7 @@ async function siteLog(n){const j=await apiJ('GET','/api/sites/log?name='+encode
 // ---- Aplikasi ----
 async function aplikasi(){
   skeleton(3);
-  const j=await apiJ('GET','/api/apps');
+  const j=await apiJ('GET','/api/apps');window._apps=j.items;
   $('main').innerHTML=`<div class="card"><b>Tambah aplikasi / proses</b>
   <div class="grid" style="margin-top:10px">
     <input id="aname" placeholder="nama (contoh: bot-wa)">
@@ -397,7 +401,7 @@ async function aplikasi(){
     <label><input type="checkbox" id="aauto" style="width:auto"> Auto-start saat panel/server menyala</label>
   </div><p><button onclick="addApp()">Tambah</button></p>
   <p class="muted">Proses jalan di latar belakang, log tercatat. Yang ditandai auto-start dijalankan panel otomatis setelah restart sandbox/server (hook .sandbox/start.sh menjalankan panel, panel menjalankan WordPress + aplikasi auto-start).</p></div>
-  ${j.items.map(a=>`<div class="card"><b>${esc(a.name)}</b> ${a.running?'<span class="ok">● jalan</span>':'<span class="muted">○ berhenti</span>'} ${a.autostart?'<span class="ok">· auto-start</span>':''}
+  ${j.items.map((a,idx)=>`<div class="card"><b>${esc(a.name)}</b> ${a.running?'<span class="ok">● jalan</span>':'<span class="muted">○ berhenti</span>'} ${a.autostart?'<span class="ok">· auto-start</span>':''}
     <p class="muted" style="font-family:monospace">${esc(a.command)}<br>di ${esc(a.cwd)}</p>
     <div class="row">
       <button onclick="appAct('${esc(a.name)}','start')">Start</button>
@@ -405,10 +409,27 @@ async function aplikasi(){
       <button class="alt" onclick="appAct('${esc(a.name)}','stop')">Stop</button>
       <button class="alt" onclick="appLog('${esc(a.name)}')">Log</button>
       <button class="alt" onclick="appAuto('${esc(a.name)}',${a.autostart?0:1})">${a.autostart?'Matikan auto-start':'Aktifkan auto-start'}</button>
+      <button class="alt" onclick="editApp(${idx})">Edit</button>
       <button class="danger" onclick="delApp('${esc(a.name)}')">Hapus</button>
+    </div>
+    <div id="editapp-${idx}" style="display:none;margin-top:10px">
+      <div class="grid">
+        <input id="ename-${idx}" value="${esc(a.name)}" placeholder="nama">
+        <input id="ecmd-${idx}" value="${esc(a.command)}" placeholder="perintah">
+        <input id="ecwd-${idx}" value="${esc(a.cwd)}" placeholder="folder kerja">
+        <label><input type="checkbox" id="eauto-${idx}" style="width:auto" ${a.autostart?'checked':''}> Auto-start</label>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <button onclick="saveApp(${idx})">Simpan edit</button>
+        <button class="alt" onclick="document.getElementById('editapp-${idx}').style.display='none'">Batal</button>
+      </div>
     </div></div>`).join('')||'<div class="card muted">Belum ada aplikasi.</div>'}<div id="alog"></div>`;
 }
 async function addApp(){await apiJ('POST','/api/apps',{name:$('aname').value,command:$('acmd').value,cwd:$('acwd').value,autostart:$('aauto').checked?'1':'0'});aplikasi()}
+function editApp(idx){const d=$('editapp-'+idx);d.style.display=d.style.display==='none'?'block':'none';if(d.style.display==='block')$('ename-'+idx).focus()}
+async function saveApp(idx){const old=window._apps[idx].name;
+  try{const j=await apiJ('POST','/api/apps/update',{old_name:old,name:$('ename-'+idx).value,command:$('ecmd-'+idx).value,cwd:$('ecwd-'+idx).value,autostart:$('eauto-'+idx).checked?'1':'0'});
+  alert(j.msg);aplikasi()}catch(e){alert(e.message)}}
 async function appAuto(n,on){await apiJ('POST','/api/apps/autostart',{name:n,autostart:on?'1':'0'});aplikasi()}
 async function delApp(n){if(!confirm('Hapus aplikasi '+n+'?'))return;await apiJ('POST','/api/apps/delete',{name:n});aplikasi()}
 async function appAct(n,a){try{await apiJ('POST','/api/apps/action',{name:n,action:a})}catch(e){alert(e.message)}aplikasi()}
