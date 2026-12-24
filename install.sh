@@ -31,9 +31,10 @@ PORT="${PANEL_PORT:-$(conf_get port)}"
 PORT="${PORT:-7681}"
 PANEL_DISK_QUOTA_GB="${PANEL_DISK_QUOTA_GB:-$(conf_get disk_quota_gb)}"
 PANEL_DISK_PATH="${PANEL_DISK_PATH:-$(conf_get disk_path)}"
+AUTO_UPDATE="$(conf_get auto_update)"; AUTO_UPDATE="${AUTO_UPDATE:-1}"
 # simpan konfigurasi (mode 600)
-( umask 077; printf 'port=%s\ndisk_quota_gb=%s\ndisk_path=%s\n' \
-    "$PORT" "$PANEL_DISK_QUOTA_GB" "$PANEL_DISK_PATH" > "$CONF" )
+( umask 077; printf 'port=%s\ndisk_quota_gb=%s\ndisk_path=%s\nauto_update=%s\n' \
+    "$PORT" "$PANEL_DISK_QUOTA_GB" "$PANEL_DISK_PATH" "$AUTO_UPDATE" > "$CONF" )
 chmod 600 "$CONF" 2>/dev/null || true
 echo "== Hozin Panel: unduh binary terbaru =="
 if [ -n "$PANEL_BINARY_URL" ]; then
@@ -56,6 +57,8 @@ else
   echo "Peringatan: aset checksum tidak ditemukan, lanjut tanpa verifikasi."
 fi
 chmod +x "$DIR/hozin-panel.new"
+NEW_VER="$("$DIR/hozin-panel.new" --version 2>/dev/null | sed 's/^hozin-panel v//')"
+echo "Versi binary baru: v${NEW_VER:-?}"
 # curl & tar dipakai backup Telegram; pasang kalau belum ada
 command -v curl >/dev/null 2>&1 || { apt-get update && apt-get install -y curl; }
 command -v tar  >/dev/null 2>&1 || { apt-get update && apt-get install -y tar; }
@@ -63,8 +66,16 @@ command -v tar  >/dev/null 2>&1 || { apt-get update && apt-get install -y tar; }
 [ -f "$DIR/hozin-panel" ] && cp -f "$DIR/hozin-panel" "$DIR/hozin-panel.bak"
 # hentikan ttyd lama & panel lama supaya port bebas (tunnel yang sudah ada tetap menunjuk port ini)
 pkill -x ttyd 2>/dev/null || true
+# Tahan watchdog selama ganti binary: dulu watchdog menghidupkan binary
+# LAMA dalam jeda pkill->mv, health-check lolos oleh proses lama, dan
+# versi tidak naik (update harus 2x).
+touch "$DIR/panel-data/update-in-progress"
 pkill -x hozin-panel 2>/dev/null || true
-sleep 1
+i=0
+while pgrep -x hozin-panel >/dev/null 2>&1 && [ $i -lt 6 ]; do
+  sleep 1; i=$((i+1))
+  if [ $i -eq 3 ]; then pkill -9 -x hozin-panel 2>/dev/null || true; fi
+done
 mv -f "$DIR/hozin-panel.new" "$DIR/hozin-panel"
 # --- password ---
 if [ -f "$DIR/panel-data/password.hash" ] && [ "$PANEL_PASSWORD_FORCE" != "1" ]; then
@@ -111,9 +122,14 @@ install_hook() {
 # Ditulis Hozin Panel: watchdog menjaga panel tetap hidup (Altare: ./.sandbox/start.sh).
 # Port & kuota dibaca panel dari panel.conf. Blok ini diperbarui otomatis, jangan edit manual.
 if [ -x '$DIR/hozin-panel' ]; then
-  ( while :; do
+  ( exec 9>'$DIR/panel-data/watchdog.lock'; if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi
+    while :; do
+      if [ -f '$DIR/panel-data/update-in-progress' ]; then
+        _now=$(date +%s); _mt=$(stat -c %Y '$DIR/panel-data/update-in-progress' 2>/dev/null || echo 0)
+        if [ $((_now-_mt)) -lt 180 ]; then sleep 2; continue; fi
+      fi
       if ! pgrep -x hozin-panel >/dev/null 2>&1; then
-        PANEL_HOME='$DIR/panel-data' nohup '$DIR/hozin-panel' >> '$DIR/panel.log' 2>&1 &
+        PANEL_HOME='$DIR/panel-data' nohup '$DIR/hozin-panel' >> '$DIR/panel.log' 2>&1 9>&- &
       fi
       sleep 5
     done ) >/dev/null 2>&1 &
@@ -135,20 +151,23 @@ install_hook
 sh "${PANEL_SANDBOX_DIR:-${HOME:-/root}/.sandbox}/start.sh" >/dev/null 2>&1 &
 echo "== Jalankan panel di port $PORT =="
 start_panel
-i=0; OK=0
-while [ $i -lt 15 ]; do
+i=0; OK=0; BODY=""
+while [ $i -lt 20 ]; do
   sleep 1
-  if curl -s -o /dev/null "http://127.0.0.1:$PORT/admin"; then OK=1; break; fi
+  BODY=$(curl -s --max-time 2 "http://127.0.0.1:$PORT/api/version" 2>/dev/null || true)
+  case "$BODY" in *"\"version\":\"$NEW_VER\""*) OK=1; break;; esac
   i=$((i+1))
 done
 if [ "$OK" = 1 ]; then
-  echo "Panel jalan di port $PORT."
+  rm -f "$DIR/panel-data/update-in-progress"
+  echo "Panel v$NEW_VER jalan di port $PORT (terverifikasi /api/version)."
   echo "Panel: /admin di alamat server ini (port $PORT), lalu login. Root / untuk situs utama."
   echo "Log: $DIR/panel.log"
 else
-  echo "Panel baru gagal jalan, rollback ke binary lama..."
+  echo "Panel baru v${NEW_VER:-?} GAGAL verifikasi versi dalam 20 detik (respons /api/version: ${BODY:-kosong}), rollback ke binary lama..."
+  echo "$(date '+%F %T') PERINGATAN install/update ke v${NEW_VER:-?} gagal verifikasi versi (respons: ${BODY:-kosong}); rollback ke versi lama" >> "$DIR/panel.log"
   pkill -x hozin-panel 2>/dev/null || true
-  sleep 1
+  sleep 1; pkill -9 -x hozin-panel 2>/dev/null || true; sleep 1
   if [ -f "$DIR/hozin-panel.bak" ]; then
     mv -f "$DIR/hozin-panel.bak" "$DIR/hozin-panel"
     chmod +x "$DIR/hozin-panel"
@@ -156,6 +175,7 @@ else
     sleep 2
     curl -s -o /dev/null "http://127.0.0.1:$PORT/admin" && echo "Rollback berhasil, panel versi lama jalan lagi."
   fi
+  rm -f "$DIR/panel-data/update-in-progress"
   echo "Cek log: $DIR/panel.log"
   tail -20 "$DIR/panel.log" || true
   exit 1

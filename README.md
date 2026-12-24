@@ -125,10 +125,18 @@ UI bahasa Indonesia.
   Override pengujian/relay sendiri: `PANEL_SMTP_HOST`, `PANEL_SMTP_PORT`,
   `PANEL_SMTP_FROM`.
 - Header keamanan (CSP, nosniff, frame, referrer), path traversal ditolak.
-- **Update otomatis** — panel mengecek rilis terbaru di GitHub saat start dan tiap 10 menit (badge ● baru di menu Sistem + banner Beranda; tidak auto-install),
-  menampilkan pemberitahuan di Beranda + menu **Sistem**, dan tombol
-  **Update sekarang**: unduh binary baru, verifikasi checksum SHA-256,
-  backup binary lama, restart sendiri, rollback otomatis bila gagal jalan.
+- **Auto-update (default AKTIF, bisa dimatikan di menu Sistem)** — panel
+  mengecek rilis terbaru di GitHub saat start dan tiap 10 menit; bila ada
+  versi baru langsung diunduh, diverifikasi checksum SHA-256 + versi
+  binary, dipasang, dan panel restart sendiri. Aplikasi yang sedang jalan
+  dan yang ditandai auto-start (termasuk Warung Bakso, game-nya ditulis
+  ulang dari binary panel terbaru) dijalankan lagi otomatis — sekali
+  update langsung naik versi, tanpa langkah manual. Watchdog ditahan
+  selama update dan versi yang menjawab diverifikasi; bila gagal,
+  rollback ke versi lama dengan alasan tercatat di log, dan versi yang
+  sama tidak dicoba otomatis lagi selama 6 jam. Bila auto-update
+  dimatikan, update hanya ditandai badge ● baru + banner Beranda dan
+  menunggu tombol **Update sekarang**.
 - **API agen untuk Stella** — token khusus (disimpan hash, tampil sekali,
   bisa dicabut) + saklar izin di panel: mati total / baca saja / boleh ubah.
   Endpoint terbatas: status, log, file di folder panel, perintah dari daftar
@@ -211,19 +219,23 @@ proxy/tunnel HTTPS (Caddy, Nginx, Cloudflare Tunnel) dengan cara yang sama.
 
 ## Update (patch / bug / keamanan)
 
-Tiga cara, semuanya memverifikasi checksum SHA-256, membackup binary lama,
-dan rollback otomatis bila binary baru gagal jalan. Password, situs, dan
-pengaturan tidak berubah.
+Semuanya memverifikasi checksum SHA-256, membackup binary lama, memverifikasi
+versi yang jalan setelah restart, dan rollback otomatis (alasan di log) bila
+binary baru gagal jalan. Password, situs, dan pengaturan tidak berubah.
+Aplikasi auto-start dan yang sedang jalan (termasuk Warung Bakso dengan game
+terbaru) dijalankan lagi otomatis setelah panel baru naik.
 
-1. **Dari panel** — pemberitahuan muncul di Beranda; buka menu **Sistem** →
+1. **Auto-update (default aktif)** — cek saat start + tiap 10 menit, versi
+   baru langsung terpasang sendiri. Matikan/nyalakan di menu **Sistem**.
+2. **Dari panel** — pemberitahuan muncul di Beranda; buka menu **Sistem** →
    **Cek update** → **Update sekarang**. Panel restart sendiri sebentar.
-2. **Manual satu baris** dari terminal/SSH:
+3. **Manual satu baris** dari terminal/SSH:
 
    ```sh
    curl -fsSL https://raw.githubusercontent.com/hozin-king/hozin-panel/main/update.sh | sh
    ```
 
-3. **Install ulang** dengan perintah install di atas (password lama tetap).
+4. **Install ulang** dengan perintah install di atas (password lama tetap).
 
 Cek versi: `./hozin-panel --version` · cek update saja:
 `PANEL_HOME=/root/hozin-panel/panel-data ./hozin-panel --check-update`
