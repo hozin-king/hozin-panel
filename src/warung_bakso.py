@@ -149,7 +149,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 24  # v1.0.68: 24fps unik; 30fps+encode ganda tetap buffering di sandbox Kas (CPU sandbox jauh lebih lambat dari VM uji), 24fps memotong render+encode 20%
-SESSION_VERSION = 11  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
+SESSION_VERSION = 12  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -1654,14 +1654,13 @@ def parse_live_page(final_url, html):
         if m: return m.group(1)
     return ""
 
-_YT_API_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8"
 _YT_CTX = {"client": {"clientName": "WEB",
                       "clientVersion": "2.20261201.00.00",
                       "hl": "id", "gl": "ID"}}
 def _yt_api(path, payload, timeout=15):
     body = json.dumps({"context": _YT_CTX, **payload}).encode()
     req = urllib.request.Request(
-        f"https://www.youtube.com/youtubei/v1/{path}?key={_YT_API_KEY}",
+        f"https://www.youtube.com/youtubei/v1/{path}",
         data=body, headers={**_YT_HEADERS,
                             "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -1876,13 +1875,12 @@ def innertube_chat(vid, stop, health=None):
                 headers=_YT_HEADERS)
             with urllib.request.urlopen(req, timeout=15) as r:
                 html = r.read(3_000_000).decode("utf-8", "ignore")
-            key_m = re.search(r'"INNERTUBE_API_KEY":"([^"]+)"', html)
             initial = _initial_data(html)
             cont0 = _find_continuation(initial)
             if not cont0:
                 cont_m = re.search(r'"continuation":"([^"]+)"', html)
                 cont0 = cont_m.group(1) if cont_m else ""
-            if not key_m or not cont0:
+            if not cont0:
                 title_m = re.search(r"<title>([^<]{0,80})", html)
                 raise RuntimeError(
                     "continuation live chat tidak ditemukan "
@@ -1897,7 +1895,7 @@ def innertube_chat(vid, stop, health=None):
                   f"({len(awal)} pesan awal, {baru} baru).", flush=True)
             if health is not None: health["inner_ok"] = time.monotonic()
             _chat_reader_ok("halaman")
-            key, cont = key_m.group(1), cont0
+            cont = cont0
             ctx_m = re.search(r'"INNERTUBE_CONTEXT":(\{.*?\}),"INNERTUBE_CONTEXT_CLIENT_NAME"',
                               html, re.S)
             yt_context = None
@@ -1917,7 +1915,7 @@ def innertube_chat(vid, stop, health=None):
                     "continuation": cont}).encode()
                 req = urllib.request.Request(
                     "https://www.youtube.com/youtubei/v1/live_chat/"
-                    f"get_live_chat?key={key}", data=body,
+                    "get_live_chat", data=body,
                     headers={**_YT_HEADERS,
                              "Content-Type": "application/json"})
                 with urllib.request.urlopen(req, timeout=20) as r:
