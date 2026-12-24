@@ -2,7 +2,7 @@
 """Warung Bakso Live — live interaktif YouTube Shorts.
 
 Tajam stabil: render langsung keluaran 720x1280 30fps, bitrate adaptif
-500-2800k (mulai 2800k, TIDAK pernah naik di atas itu; turun bertingkat
+500-2200k (mulai 2200k, TIDAK pernah naik di atas itu; turun bertingkat
 bila speed ffmpeg tidak berkelanjutan supaya tidak buffering),
 keyframe 2 detik, kunci file satu
 instance, proses yatim dibersihkan sebelum start, watchdog restart ffmpeg dengan
@@ -94,6 +94,21 @@ reconnect otomatis bila keduanya tidak sukses >45 detik atau sesi
 tersimpan digilir bila satu gagal, deteksi live ulang tiap 15 detik
 mengikuti live baru, dan pembaca tetap start walau tujuan live hanya
 TikTok. SESSION_VERSION 7 -> 8: restart game sekali sesudah update
+v1.0.65 darurat stabil: di sandbox Kas v1.0.64 burik+patah+buffering
+saat Uji Ramai. Audit: render ramai 13,7ms/frame (41% satu core) +
+encode ganda veryfast 2800k+550k speed 1,38x di 1 core (72% core) =
+melewati kuota 1,25 core; total uplink 3,49Mbps di atas teramati
+~3,3Mbps. Sekarang SATU profil ringan: main superfast/animation/High
+2200k VBV 1 detik rc-lookahead 0 aq-mode 1 audio 64k, web superfast
+540x960 maks 400k skala bilinear, total maks ~2,71Mbps; encode ganda
+terukur speed ~1,97x di 1 core. Adaptif turun lebih cepat
+(<0,85x 5 statistik / <0,65x 2 statistik, jeda 20 detik). Uji Ramai
+tidak lagi hidup otomatis tiap update (manual saja) dan banner
+pesanan uji tidak menimpa banner chat penonton asli. Pembaca chat:
+konteks Innertube dari halaman, cookie SOCS, deteksi live dua URL,
+stiker berbayar + emoji terbaca, log judul halaman bila continuation
+gagal. SESSION_VERSION 8 -> 9: restart game sekali sesudah update
+supaya encoder + pembaca chat baru aktif, state dilanjutkan.
 supaya encoder + pembaca chat baru benar-benar aktif (hot-reload
 scene saja tidak mengganti ffmpeg/thread chat lama); state lanjut.
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
@@ -107,7 +122,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 30  # 30fps unik mulus; 60fps membuat CPU sandbox penuh (98,1%) -> buffering
-SESSION_VERSION = 8  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
+SESSION_VERSION = 9  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -1605,7 +1620,16 @@ def parse_live_page(final_url, html):
     return ""
 
 def detect_live_id(handle):
-    url = f"https://www.youtube.com/@{handle}/live"
+    for url in (f"https://www.youtube.com/@{handle}/live",
+                f"https://www.youtube.com/@{handle}/live?app=desktop"):
+        try:
+            vid = _detect_live_url(url)
+            if vid:
+                return vid
+        except Exception:
+            continue
+    return ""
+def _detect_live_url(url):
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
                                                "Accept-Language": "id-ID,id;q=0.9",
                                                "Cache-Control": "no-cache",
@@ -1667,8 +1691,16 @@ def _emit_chat(name, msg, identity=None, kind="", mid=""):
 def _runs_text(obj):
     if isinstance(obj, dict):
         if "simpleText" in obj: return str(obj["simpleText"])
-        return "".join(str(r.get("text", "")) for r in obj.get("runs", [])
-                       if isinstance(r, dict))
+        parts = []
+        for r in obj.get("runs", []):
+            if not isinstance(r, dict):
+                continue
+            if r.get("text"):
+                parts.append(str(r["text"]))
+            elif isinstance(r.get("emoji"), dict):
+                sc = r["emoji"].get("shortcuts") or []
+                parts.append(str(sc[0]) if sc else "[stiker]")
+        return "".join(parts)
     return ""
 def parse_chat_actions(data):
     """Ambil (id, nama, pesan, channel_id, jenis, pemilik) dari struktur
@@ -1678,7 +1710,8 @@ def parse_chat_actions(data):
     def walk(o):
         if isinstance(o, dict):
             for k in ("liveChatTextMessageRenderer",
-                      "liveChatPaidMessageRenderer"):
+                      "liveChatPaidMessageRenderer",
+                      "liveChatPaidStickerRenderer"):
                 r = o.get(k)
                 if isinstance(r, dict):
                     name = _runs_text(r.get("authorName", {}))
@@ -1718,7 +1751,7 @@ def _initial_data(html):
 _YT_HEADERS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) "
                "AppleWebKit/537.36 Chrome/120 Safari/537.36",
                "Accept-Language": "id-ID,id;q=0.9",
-               "Cookie": "CONSENT=YES+cb"}
+               "Cookie": "CONSENT=YES+cb; SOCS=CAI"}
 def _find_continuation(data):
     """Continuation live chat dari ytInitialData (bukan regex pertama
     di HTML yang bisa menunjuk continuation lain sesudah restart)."""
@@ -1769,7 +1802,10 @@ def innertube_chat(vid, stop, health=None):
                 cont_m = re.search(r'"continuation":"([^"]+)"', html)
                 cont0 = cont_m.group(1) if cont_m else ""
             if not key_m or not cont0:
-                raise RuntimeError("continuation live chat tidak ditemukan")
+                title_m = re.search(r"<title>([^<]{0,80})", html)
+                raise RuntimeError(
+                    "continuation live chat tidak ditemukan "
+                    f"(judul halaman: {title_m.group(1) if title_m else '?'})")
             awal = parse_chat_actions(initial)
             baru = sum(1 for mid, name, msg, cid, kind, owner in awal
                        if _emit_chat(name, msg,
@@ -1780,12 +1816,22 @@ def innertube_chat(vid, stop, health=None):
                   f"({len(awal)} pesan awal, {baru} baru).", flush=True)
             if health is not None: health["inner_ok"] = time.monotonic()
             key, cont = key_m.group(1), cont0
+            ctx_m = re.search(r'"INNERTUBE_CONTEXT":(\{.*?\}),"INNERTUBE_CONTEXT_CLIENT_NAME"',
+                              html, re.S)
+            yt_context = None
+            if ctx_m:
+                try:
+                    yt_context = json.loads(ctx_m.group(1))
+                except Exception:
+                    yt_context = None
+            if not isinstance(yt_context, dict) or "client" not in yt_context:
+                yt_context = {"client": {
+                    "clientName": "WEB",
+                    "clientVersion": "2.20261201.00.00",
+                    "hl": "id", "gl": "ID"}}
             while not stop.is_set():
                 body = json.dumps({
-                    "context": {"client": {
-                        "clientName": "WEB",
-                        "clientVersion": "2.20240101.00.00",
-                        "hl": "id", "gl": "ID"}},
+                    "context": yt_context,
                     "continuation": cont}).encode()
                 req = urllib.request.Request(
                     "https://www.youtube.com/youtubei/v1/live_chat/"
@@ -3608,7 +3654,8 @@ class Scene:
                   else " (dibungkus)" if c.get("takeaway") else "")
         if c.get("uji"):
             suffix += " (uji, tidak dihitung)"
-        self.set_banner("order", f"{c['name']} pesan {label} {fmt_rb(total)}{suffix}", t)
+        if not c.get("uji"):  # banner uji tidak menimpa chat asli
+            self.set_banner("order", f"{c['name']} pesan {label} {fmt_rb(total)}{suffix}", t)
         if audio and t - self._last_audio >= 0.4:
             self._last_audio = t; audio.trigger("comment")
 
@@ -3622,7 +3669,9 @@ class Scene:
         c["delivered"] = True; c["dirty_left"] = True; c["server"] = None
         if c in self.queue:
             self.queue.remove(c)
-        if c.get("takeaway_reason") == "penuh":
+        if c.get("uji"):
+            pass  # banner bungkus uji tidak menimpa chat asli
+        elif c.get("takeaway_reason") == "penuh":
             self.set_banner("order",
                             f"Meja & kursi penuh, {short_name(c['name'])} "
                             f"beli bungkus {label}", t)
@@ -6542,8 +6591,8 @@ class AdaptiveBitrate:
     v1.0.57: restart ffmpeg untuk speed rendah sesaat justru membuat
     celah hitam di penonton, jadi ambangnya diperketat; jeda 30 dtk
     antar penurunan supaya restart tidak beruntun."""
-    LEVELS = [500, 800, 1200, 1800, 2300, 2800]
-    def __init__(self, start_kbps=2800):
+    LEVELS = [500, 800, 1100, 1500, 1850, 2200]
+    def __init__(self, start_kbps=2200):
         self.idx = self.LEVELS.index(start_kbps)
         self.low_streak = 0
         self.severe_streak = 0
@@ -6559,11 +6608,11 @@ class AdaptiveBitrate:
         if speed >= 0.9:
             self.low_streak = 0; self.severe_streak = 0
             return None
-        self.low_streak = self.low_streak + 1 if speed < 0.8 else 0
-        self.severe_streak = self.severe_streak + 1 if speed < 0.6 else 0
-        steps = 2 if self.severe_streak >= 3 else 1
-        if (self.idx > 0 and now - self.last_change >= 30
-                and (self.severe_streak >= 3 or self.low_streak >= 10)):
+        self.low_streak = self.low_streak + 1 if speed < 0.85 else 0
+        self.severe_streak = self.severe_streak + 1 if speed < 0.65 else 0
+        steps = 2 if self.severe_streak >= 2 else 1
+        if (self.idx > 0 and now - self.last_change >= 20
+                and (self.severe_streak >= 2 or self.low_streak >= 5)):
             self.idx = max(0, self.idx - steps)
             self.last_change = now; self.low_streak = 0
             self.severe_streak = 0
@@ -6586,7 +6635,7 @@ def web_live_kbps(bitrate_kbps):
     850k -> 550k; total RTMP+web+audio tetap ~3,49Mbps, tidak
     menaikkan beban uplink sandbox. Ikut turun saat adaptif
     anti-buffering menurunkan sesi RTMP."""
-    return max(300, min(550, int(round(bitrate_kbps * 0.196 / 50.0)) * 50))
+    return max(250, min(400, int(round(bitrate_kbps * 0.18 / 50.0)) * 50))
 
 def _prepare_web_live():
     """Siapkan folder HLS publik. Gagal menyiapkan folder hanya
@@ -6612,7 +6661,7 @@ def _prepare_web_live():
               "RTMP utama tetap jalan.", flush=True)
         return False
 
-def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2800):
+def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2200):
     # Pacing realtime dilakukan penulis frame di Python (lihat main):
     # frame terakhir dikirim tepat FPS kali/detik wallclock, diduplikasi
     # bila render lambat. Timestamp rawvideo karena itu cocok dengan
@@ -6635,7 +6684,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2800):
                 "[0:v]scale=in_range=pc:out_range=tv:"
                 "out_color_matrix=bt709,format=yuv420p,"
                 "split=2[mainv][webv];"
-                "[webv]scale=540:960:flags=lanczos[web30]"]
+                "[webv]scale=540:960:flags=bilinear[web30]"]
         main_video = "[mainv]"
     else:
         main_video = "0:v"
@@ -6656,27 +6705,27 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2800):
         cmd += ["-vf", "scale=in_range=pc:out_range=tv:"
                        "out_color_matrix=bt709,format=yuv420p"]
     cmd += ["-map", main_video, "-map", "1:a",
-            "-c:v", "libx264", "-preset", "veryfast", "-tune", "animation",
+            "-c:v", "libx264", "-preset", "superfast", "-tune", "animation",
             "-pix_fmt", "yuv420p", "-profile:v", "high",
             "-color_primaries", "bt709", "-color_trc", "bt709",
             "-colorspace", "bt709", "-color_range", "tv",
             "-b:v", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
-            "-bufsize", f"{bitrate_kbps * 3 // 2}k", "-threads", "1",
+            "-bufsize", f"{bitrate_kbps}k", "-threads", "1",
             "-g", str(2 * FPS), "-keyint_min", str(2 * FPS),
             "-sc_threshold", "0",
             "-x264-params",
             f"force-cfr=1:keyint={2 * FPS}:min-keyint={2 * FPS}"
-            ":bframes=0:rc-lookahead=10:aq-mode=3:psy-rd=0.7",
+            ":bframes=0:rc-lookahead=0:aq-mode=1",
             _fps_mode_opt(), "cfr", "-r", str(FPS),
-            "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2",
+            "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
             "-af", "aresample=async=1:first_pts=0"]
     if not live:
         cmd += ["-shortest", "pratinjau.mp4"]
         return cmd
     dests = live_destinations()
     if len(dests) <= 1:
-        cmd += ["-rtmp_buffer", "1000", "-tcp_nodelay", "1",
+        cmd += ["-rtmp_buffer", "500", "-tcp_nodelay", "1",
                 "-f", "flv", dests[0][1]]
     else:
         # YouTube+TikTok: SATU encode utama, tee muxer menyalin paket
@@ -6687,7 +6736,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2800):
                      .replace("|", "\\|").replace("[", "\\[")
                      .replace("]", "\\]"))
         slaves = "|".join(
-            f"[f=flv:rtmp_buffer=1000:tcp_nodelay=1:"
+            f"[f=flv:rtmp_buffer=500:tcp_nodelay=1:"
             f"onfail={'abort' if name == 'YouTube' else 'ignore'}]"
             f"{_esc(url)}" for name, url in dests)
         cmd += ["-use_fifo", "1",
@@ -6706,7 +6755,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2800):
         # menyajikan playlist/init/segmen ini ke publik; tidak ada
         # stream key atau kontrol di folder ini.
         cmd += ["-map", "[web30]", "-map", "1:a",
-                "-c:v", "libx264", "-preset", "veryfast",
+                "-c:v", "libx264", "-preset", "superfast",
                 "-tune", "animation", "-pix_fmt", "yuv420p",
                 "-profile:v", "high", "-level:v", "4.0",
                 "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -6714,11 +6763,11 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2800):
                 # VBV 2 detik: ukuran segmen rata, tidak ada ledakan
                 # bitrate sesaat yang membuat unduhan segmen >2 detik.
                 "-b:v", f"{wk}k", "-maxrate", f"{wk}k",
-                "-bufsize", f"{2 * wk}k", "-threads", "1",
+                "-bufsize", f"{wk}k", "-threads", "1",
                 "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
                 "-x264-params",
                 "force-cfr=1:keyint=60:min-keyint=60"
-                ":bframes=0:rc-lookahead=10:aq-mode=3:psy-rd=0.7",
+                ":bframes=0:rc-lookahead=0:aq-mode=1",
                 _fps_mode_opt(), "cfr", "-r", "30",
                 "-c:a", "aac", "-b:a", "48k", "-ar", "44100", "-ac", "2",
                 "-af", "aresample=async=1:first_pts=0",
@@ -6860,7 +6909,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     global audio
     audio = AudioMixer(music=True)
     threading.Thread(target=audio.run, daemon=True).start()
-    kbps = adaptive.kbps if adaptive else 2800
+    kbps = adaptive.kbps if adaptive else 2200
     if live:
         print(f"anti-buffering: sesi ffmpeg bitrate {kbps}k restart={restart_count}", flush=True)
     proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps), stdin=subprocess.PIPE,
@@ -7041,7 +7090,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 30fps bitrate adaptif 500-2800k (mulai 2800k, stabil anti-buffering)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 30fps bitrate adaptif 500-2200k (mulai 2200k, stabil anti-buffering)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
@@ -7066,7 +7115,7 @@ def main():
     restarts = 0
     consecutive = 0
     restart_times = []
-    adaptive = AdaptiveBitrate(2800)
+    adaptive = AdaptiveBitrate(2200)
     while True:
         session_start = time.monotonic()
         reason = _run_session(True, scene, start, fired, restarts, adaptive)

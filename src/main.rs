@@ -2484,8 +2484,8 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut started: Option<Instant> = None;
     let mut was_running = false;
     let mut hot_pending: Option<Instant> = None; // main.py baru ditulis, menunggu ack hot-reload game
-    let mut uji_auto_done = bakso_uji_auto_done(&st); // Uji Ramai otomatis versi ini sudah jalan?
-    let mut uji_auto_next = Instant::now(); // jeda percobaan otomatis (game belum siap menerima event)
+    let uji_auto_done = bakso_uji_auto_done(&st); // Uji Ramai otomatis versi ini sudah jalan?
+    let uji_auto_next = Instant::now(); // jeda percobaan otomatis (game belum siap menerima event)
     let mut flush_tick: u32 = 0;
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
@@ -2563,38 +2563,11 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     }
                 }
             }
-            // Uji Ramai otomatis SEKALI sesudah update masuk: hanya
-            // sesudah main.py versi panel ini benar-benar terpasang
-            // (cur == tertanam) dan hot-reload selesai diputuskan
-            // (ack berhasil/gagal, atau frame segar). Penanda versi
-            // persisten membuat restart panel/game tidak mengulang,
-            // dan tombol Matikan dari Kas tetap menang. Game belum
-            // siap menerima event -> coba lagi tiap 2 detik, penanda
-            // baru ditulis sesudah event benar-benar terkirim.
-            if !uji_auto_done && hot_pending.is_none() && cur == BAKSO_MAIN_PY
-                && Instant::now() >= uji_auto_next {
-                if *st.bakso_uji_until.lock().unwrap() > now() {
-                    // Sudah hidup manual sebelum otomatis sempat jalan:
-                    // tandai selesai supaya mematikannya nanti tidak
-                    // dihidupkan lagi oleh supervisor.
-                    uji_auto_done = true;
-                    if let Err(e) = bakso_uji_auto_mark(&st) {
-                        elog(&st, &format!("PERINGATAN penanda Uji Ramai otomatis gagal disimpan: {}", e));
-                    }
-                    elog(&st, "Uji Ramai sudah hidup manual; otomatis sesudah update ditandai selesai untuk versi ini");
-                } else {
-                    match bakso_uji_apply(&st, true,
-                        "mode Uji Ramai Warung Bakso dihidupkan OTOMATIS sekali sesudah update (10 menit, data asli aman, bisa dimatikan dari panel)") {
-                        Ok(()) => {
-                            uji_auto_done = true;
-                            if let Err(e) = bakso_uji_auto_mark(&st) {
-                                elog(&st, &format!("PERINGATAN penanda Uji Ramai otomatis gagal disimpan: {}; tidak diulang selama panel ini jalan", e));
-                            }
-                        }
-                        Err(_) => { uji_auto_next = Instant::now() + Duration::from_secs(2); }
-                    }
-                }
-            }
+            // v1.0.65: Uji Ramai TIDAK lagi hidup otomatis sesudah
+            // update. Otomatis tiap versi membuat live ramai paksa
+            // 10 menit, CPU jenuh, dan chat penonton asli tenggelam
+            // banner pelanggan uji. Sekarang manual dari tombol saja.
+            let _ = (&uji_auto_done, &uji_auto_next);
             if !was_running { was_running = true; started = Some(Instant::now()); }
             if started.map(|s| s.elapsed() > Duration::from_secs(60)).unwrap_or(false) { fails = 0; }
             continue;
