@@ -126,16 +126,41 @@ async function logout(){await api('POST','/api/logout');setLive(false);showLogin
 const TABS=[['beranda','Beranda'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
 let cur='';
 let updAvail=false,updLatest='';
-function tab(t){cur=t;$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}${x[0]==='sistem'?`<span id="upd-badge" class="upd-badge${updAvail?' show':''}" title="Update panel tersedia">● baru</span>`:''}</button>`).join('');
+function tab(t){cur=t;viewKey=t;$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}${x[0]==='sistem'?`<span id="upd-badge" class="upd-badge${updAvail?' show':''}" title="Update panel tersedia">● baru</span>`:''}</button>`).join('');
   ({beranda,file,terminal,pasang,situs,aplikasi,backup,agen,sistem,log}[t])()}
 function setUpdBadge(u){
   updAvail=!!(u&&u.available);updLatest=u?u.latest:'';
   const b=$('upd-badge');if(b)b.classList.toggle('show',updAvail);
 }
-function skeleton(cards){
-  const c='<div class="card"><div class="skel skel-line" style="width:35%"></div><div class="skel skel-big"></div><div class="skel skel-line"></div></div>';
-  $('main').innerHTML='<div class="grid">'+c.repeat(cards||4)+'</div>';
+// ---- skeleton maksimal 100ms ----
+// Ada cache tampilan terakhir: langsung tampilkan cache, tanpa skeleton.
+// Belum ada cache: skeleton paling lama 100ms, lalu diganti kerangka konten
+// asli (judul tab + status memuat) sampai data segar datang. Skeleton tidak
+// pernah dibiarkan lama, walau API lambat/terputus.
+const SKEL_MAX_MS=100;
+let viewCache={},viewKey='',skelTimer=null,skelSeq=0;
+function mainIsSkeleton(){return !!document.querySelector('#main [data-skeleton]')}
+function saveViewCache(){
+  if(!viewKey||cur==='agen'||mainIsSkeleton())return;
+  const main=$('main');if(!main||!main.innerHTML)return;
+  const clone=main.cloneNode(true);
+  // Jangan cache isi editor/log/token sekali tampil.
+  clone.querySelectorAll('#editor,#atoken,#ilog,#alog,#slog').forEach(e=>e.remove());
+  viewCache[viewKey]=clone.innerHTML;
 }
+function skeleton(cards,key){
+  const k=key||cur;viewKey=k;
+  const seq=++skelSeq;clearTimeout(skelTimer);
+  if(viewCache[k]){$('main').innerHTML=viewCache[k];return}
+  const c='<div class="card" data-skeleton="1"><div class="skel skel-line" style="width:35%"></div><div class="skel skel-big"></div><div class="skel skel-line"></div></div>';
+  $('main').innerHTML='<div class="grid">'+c.repeat(cards||4)+'</div>';
+  skelTimer=setTimeout(()=>{
+    if(seq!==skelSeq||!mainIsSkeleton())return;
+    const label=(TABS.find(x=>x[0]===cur)||[])[1]||'Panel';
+    $('main').innerHTML=viewCache[k]||('<div class="card"><b>'+esc(label)+'</b><p class="muted">Memuat data terbaru\u2026</p></div>');
+  },SKEL_MAX_MS);
+}
+// ---- akhir skeleton maksimal 100ms ----
 function setLive(on){
   const el=$('live');if(!el)return;
   el.textContent=on?'● langsung':'● terputus';
@@ -221,7 +246,7 @@ async function beranda(){
 let cwd='/root';
 async function file(path){
   if(path)cwd=path;
-  skeleton(2);
+  skeleton(2,'file:'+cwd);
   const j=await apiJ('GET','/api/files?path='+encodeURIComponent(cwd));
   const parent=cwd.split('/').slice(0,-1).join('/')||'/';
   $('main').innerHTML=`<div class="card"><div class="row">
@@ -709,7 +734,7 @@ function fxScan(root){
     else{c.classList.add('reveal');fxIO.observe(c)}
   });
 }
-new MutationObserver(()=>fxScan($('main'))).observe($('main'),{childList:true,subtree:true});
+new MutationObserver(()=>{fxScan($('main'));saveViewCache()}).observe($('main'),{childList:true,subtree:true});
 fxScan(document);
 if(fxFine&&!fxReduced){
   // spotlight + tilt halus (desktop saja) dan magnetic button utama
