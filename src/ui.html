@@ -925,7 +925,16 @@ async function backup(){
     <button class="alt" onclick="backupNow()">Backup sekarang</button>
     <span id="bmsg"></span>
   </div>
-  <p class="muted">Backup terakhir: ${t.last_backup?new Date(t.last_backup*1000).toLocaleString('id-ID'):'belum pernah'} · hasil: ${esc(t.last_result||'-')}</p></div>`;
+  <p class="muted">Backup terakhir: ${t.last_backup?new Date(t.last_backup*1000).toLocaleString('id-ID'):'belum pernah'} · hasil: ${esc(t.last_result||'-')}</p>
+  <p class="muted">Bawaan auto backup tiap 6 jam. Arsip di atas 50 MB dipecah per 45 MB (batas bot Telegram), database WordPress ikut, cache/log tidak.</p></div>
+  <div class="card"><b>Restore</b>
+  <p class="muted">Cara 1: teruskan berkas backup dari grup Telegram ke bot ini, lalu tekan Restore dari Telegram. Cara 2: unggah berkas backup (semua bagian .partNNN sekaligus, atau .tar.gz utuh). Kondisi sekarang dicadangkan dulu sebelum ditimpa.</p>
+  <div class="row">
+    <button onclick="restoreTelegram()">Restore dari Telegram</button>
+    <input id="rfile" type="file" multiple accept=".gz,.part001,.part002,.part003,.part004,.part005" style="flex:1">
+    <button class="alt" onclick="restoreUpload()">Unggah & restore</button>
+    <span id="rmsg"></span>
+  </div></div>`;
 }
 async function saveBackup(){
   await apiJ('POST','/api/telegram',{token:$('btoken').value,chat_id:$('bchat').value,interval_hours:$('binterval').value,enabled:$('benabled').checked?'1':'0'});
@@ -933,6 +942,11 @@ async function saveBackup(){
 }
 async function testBackup(){await saveBackup();try{const j=await apiJ('POST','/api/telegram/test');$('bmsg').textContent=j.msg}catch(e){$('bmsg').textContent=e.message}}
 async function backupNow(){await saveBackup();$('bmsg').textContent='Membuat & mengirim backup…';try{const j=await apiJ('POST','/api/telegram/backup');$('bmsg').textContent=j.msg}catch(e){$('bmsg').textContent=e.message}}
+async function restoreTelegram(){$('rmsg').textContent='Mengambil backup dari bot & memulihkan…';try{const j=await apiJ('POST','/api/telegram/restore-telegram');$('rmsg').textContent=j.msg}catch(e){$('rmsg').textContent=e.message}}
+async function restoreUpload(){const fs=$('rfile').files;if(!fs.length){$('rmsg').textContent='Pilih berkas backup dulu';return}
+  $('rmsg').textContent='Mengunggah '+fs.length+' berkas…';
+  try{for(const f of fs){await api('POST','/api/telegram/restore-upload?name='+encodeURIComponent(f.name),f,true)}
+    const j=await apiJ('POST','/api/telegram/restore-run');$('rmsg').textContent=j.msg}catch(e){$('rmsg').textContent=e.message}}
 // ---- Sistem & update ----
 async function sistem(){
   skeleton(1);

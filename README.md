@@ -194,6 +194,14 @@ UI bahasa Indonesia.
   `WP_SECRETS_KEY`.
 - **Manajer proses** — start/stop/restart aplikasi (bot, server game, dll)
   lengkap dengan log, plus tanda **auto-start** per aplikasi.
+- **Backup 6 jam, pecah 50 MB, restore (v1.0.73)** — auto backup
+  bawaan tiap 6 jam (pengaturan lama 24 jam dimigrasi sekali), arsip
+  di atas batas bot Telegram 50 MB dipecah per 45 MB, dump database
+  WordPress ikut, cache/log/node_modules/.git dikecualikan. Restore
+  dari panel: teruskan berkas backup ke bot lalu **Restore dari
+  Telegram** (Bot API tidak bisa mengambil pesan dari tautan t.me),
+  atau unggah semua bagian sekaligus. Kondisi sekarang dicadangkan ke
+  `restore-snapshot-*.tar.gz` sebelum ditimpa; isi arsip divalidasi.
 - **Login tidak terkunci OTP rusak + penjaga tema + kartu keepalive
   (v1.0.72)** — OTP perangkat baru hanya ditegakkan bila relay SMTP
   diatur; email langsung port 25 yang timeout tidak lagi mengunci

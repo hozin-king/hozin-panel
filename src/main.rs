@@ -4002,7 +4002,7 @@ fn tg_load(st: &Arc<State>) {
             match k {
                 "token" => tg.token = v.into(),
                 "chat_id" => tg.chat_id = v.into(),
-                "interval_hours" => tg.interval_hours = v.parse().unwrap_or(24),
+                "interval_hours" => tg.interval_hours = v.parse().unwrap_or(6),
                 "enabled" => tg.enabled = v == "1",
                 "last_backup" => tg.last_backup = v.parse().unwrap_or(0),
                 "last_result" => tg.last_result = v.into(),
@@ -4010,7 +4010,17 @@ fn tg_load(st: &Arc<State>) {
             }
         }
     }
-    if tg.interval_hours == 0 { tg.interval_hours = 24; }
+    if tg.interval_hours == 0 { tg.interval_hours = 6; }
+    // Migrasi sekali (v1.0.73): bawaan lama 24 jam -> 6 jam sesuai
+    // permintaan pemilik. Penanda mencegah menimpa pilihan sesudahnya.
+    if tg.interval_hours == 24 && !t.contains("interval_migrated=1") {
+        tg.interval_hours = 6;
+        *st.telegram.lock().unwrap() = tg.clone();
+        tg_save(st);
+        let _ = fs::OpenOptions::new().append(true).open(tg_conf_path(st))
+            .map(|mut f| { use std::io::Write as _; let _ = f.write_all(b"interval_migrated=1\n"); });
+        return;
+    }
     *st.telegram.lock().unwrap() = tg;
 }
 fn tg_save(st: &Arc<State>) {
@@ -4043,30 +4053,88 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
     if tg.token.is_empty() || tg.chat_id.is_empty() { return Err("Bot token / chat id belum diisi".into()); }
     let stamp = now();
     let archive = st.home.join(format!("backup-{}.tar.gz", stamp));
-    // arsip: folder situs + config situs/app (tanpa password & token)
+    // Dump database WordPress ikut (tanpa ini restore tidak utuh).
+    // wp-config.php tetap dikecualikan (berisi password DB).
+    let stage = st.home.join(format!("backup-stage-{}", stamp));
+    let _ = fs::remove_dir_all(&stage);
+    let _ = fs::create_dir_all(stage.join("db"));
+    {
+        let wp = st.wp.lock().unwrap().clone();
+        let dump_bin = ["mariadb-dump", "mysqldump"].into_iter().find(|b| which(b));
+        if !wp.db.is_empty() && !wp.user.is_empty() {
+            if let Some(bin) = dump_bin {
+                let out = Command::new(bin)
+                    .env("MYSQL_PWD", &wp.pass)
+                    .args(["-h", &wp.db_host, "-P", &wp.db_port.to_string(), "-u", &wp.user,
+                           "--single-transaction", "--routines", &wp.db])
+                    .output();
+                match out {
+                    Ok(o) if o.status.success() && o.stdout.len() > 100 => {
+                        let _ = fs::write(stage.join("db").join("wordpress.sql"), &o.stdout);
+                    }
+                    Ok(o) => elog(st, &format!("PERINGATAN dump database backup gagal: {}",
+                        String::from_utf8_lossy(&o.stderr).trim())),
+                    Err(e) => elog(st, &format!("PERINGATAN dump database backup gagal: {}", e)),
+                }
+            }
+        }
+    }
+    // arsip: folder situs + config situs/app + dump DB (tanpa password &
+    // token); cache/log/node_modules/.git tidak ikut supaya tidak bengkak.
     let mut tar = Command::new("tar");
-    tar.arg("-czf").arg(&archive).arg("--exclude=wp-config.php").arg("-C").arg(&st.home);
+    tar.arg("-czf").arg(&archive)
+        .arg("--exclude=wp-config.php")
+        .arg("--exclude=*/wp-content/cache/*")
+        .arg("--exclude=*.log")
+        .arg("--exclude=*/node_modules/*")
+        .arg("--exclude=*/.git/*")
+        .arg("-C").arg(&st.home);
     for item in ["sites", "sites.tsv", "apps.tsv"] {
         if st.home.join(item).exists() { tar.arg(item); }
     }
+    tar.arg("-C").arg(&stage).arg("db");
     let out = tar.output().map_err(|e| format!("tar gagal: {}", e))?;
+    let _ = fs::remove_dir_all(&stage);
     if !out.status.success() { return Err(format!("tar gagal: {}", String::from_utf8_lossy(&out.stderr))); }
     let size = fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+    // Telegram bot menolak dokumen >50 MB: pecah per 45 MB.
+    const PART: u64 = 45 * 1024 * 1024;
+    let mut parts: Vec<PathBuf> = Vec::new();
+    if size > PART {
+        let data = fs::read(&archive).map_err(|e| e.to_string())?;
+        for (i, chunk) in data.chunks(PART as usize).enumerate() {
+            let pf = st.home.join(format!("backup-{}.tar.gz.part{:03}", stamp, i + 1));
+            fs::write(&pf, chunk).map_err(|e| e.to_string())?;
+            parts.push(pf);
+        }
+    } else {
+        parts.push(archive.clone());
+    }
     let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
-    let caption = format!("Backup panel {} ({} KB)", host, size / 1024);
-    let args = vec![
-        "-F".into(), format!("chat_id={}", tg.chat_id),
-        "-F".into(), format!("caption={}", caption),
-        "-F".into(), format!("document=@{}", archive.display()),
-    ];
-    let r = tg_api(&tg, "sendDocument", &args);
+    let n = parts.len();
+    let mut result: Result<(), String> = Ok(());
+    for (i, pf) in parts.iter().enumerate() {
+        let caption = if n > 1 {
+            format!("Backup panel {} bagian {}/{} (total {} KB). Restore: teruskan semua bagian ke bot ini, lalu panel > Backup Telegram > Restore dari Telegram.", host, i + 1, n, size / 1024)
+        } else {
+            format!("Backup panel {} ({} KB). Restore: teruskan berkas ini ke bot ini, lalu panel > Backup Telegram > Restore dari Telegram.", host, size / 1024)
+        };
+        let args = vec![
+            "-F".into(), format!("chat_id={}", tg.chat_id),
+            "-F".into(), format!("caption={}", caption),
+            "-F".into(), format!("document=@{}", pf.display()),
+        ];
+        if let Err(e) = tg_api(&tg, "sendDocument", &args) { result = Err(e); break; }
+    }
+    for pf in &parts { let _ = fs::remove_file(pf); }
     let _ = fs::remove_file(&archive);
-    match r {
-        Ok(_) => {
+    match result {
+        Ok(()) => {
             { let mut t = st.telegram.lock().unwrap(); t.last_backup = stamp; t.last_result = "berhasil".into(); }
             tg_save(st);
-            elog(st, &format!("backup Telegram berhasil ({} KB)", size / 1024));
-            Ok(format!("Backup terkirim ke Telegram ({} KB)", size / 1024))
+            elog(st, &format!("backup Telegram berhasil ({} KB, {} bagian)", size / 1024, n));
+            Ok(format!("Backup terkirim ke Telegram ({} KB{})", size / 1024,
+                if n > 1 { format!(", {} bagian", n) } else { String::new() }))
         }
         Err(e) => {
             { let mut t = st.telegram.lock().unwrap(); t.last_result = format!("gagal: {}", e); }
@@ -4075,6 +4143,143 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
             Err(e)
         }
     }
+}
+/// Restore dari arsip backup (utuh atau pecahan .partNNN yang sudah
+/// terkumpul di restore-inbox). Kondisi sekarang dicadangkan dulu ke
+/// restore-snapshot-<waktu>.tar.gz; isi arsip divalidasi hanya
+/// sites/, sites.tsv, apps.tsv, db/ sebelum diekstrak.
+fn do_restore(st: &Arc<State>, archive: &Path) -> Result<String, String> {
+    let list = Command::new("tar").arg("-tzf").arg(archive).output()
+        .map_err(|e| format!("tar gagal: {}", e))?;
+    if !list.status.success() {
+        return Err(format!("Arsip backup tidak terbaca: {}", String::from_utf8_lossy(&list.stderr).trim()));
+    }
+    for line in String::from_utf8_lossy(&list.stdout).lines() {
+        let l = line.trim_start_matches("./");
+        let ok = l == "sites" || l.starts_with("sites/") || l == "sites.tsv"
+            || l == "apps.tsv" || l == "db" || l.starts_with("db/");
+        if !ok || l.contains("..") {
+            return Err(format!("Arsip ditolak, berisi jalur tidak dikenal: {}", line));
+        }
+    }
+    // Cadangkan kondisi sekarang sebelum ditimpa.
+    let snap = st.home.join(format!("restore-snapshot-{}.tar.gz", now()));
+    let mut tar = Command::new("tar");
+    tar.arg("-czf").arg(&snap).arg("-C").arg(&st.home);
+    for item in ["sites", "sites.tsv", "apps.tsv"] {
+        if st.home.join(item).exists() { tar.arg(item); }
+    }
+    let _ = tar.output();
+    let out = Command::new("tar").arg("-xzf").arg(archive).arg("-C").arg(&st.home).output()
+        .map_err(|e| format!("tar gagal: {}", e))?;
+    if !out.status.success() {
+        return Err(format!("Ekstrak restore gagal: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    // Impor dump database bila ada.
+    let sql = st.home.join("db").join("wordpress.sql");
+    let mut db_note = String::new();
+    if sql.exists() {
+        let wp = st.wp.lock().unwrap().clone();
+        let bin = ["mariadb", "mysql"].into_iter().find(|b| which(b));
+        if let (Some(bin), false) = (bin, wp.db.is_empty() || wp.user.is_empty()) {
+            let f = fs::File::open(&sql).map_err(|e| e.to_string())?;
+            let r = Command::new(bin).env("MYSQL_PWD", &wp.pass)
+                .args(["-h", &wp.db_host, "-P", &wp.db_port.to_string(), "-u", &wp.user, &wp.db])
+                .stdin(Stdio::from(f)).output();
+            match r {
+                Ok(o) if o.status.success() => db_note = " + database WordPress".into(),
+                Ok(o) => db_note = format!(" (impor database gagal: {})",
+                    String::from_utf8_lossy(&o.stderr).trim()),
+                Err(e) => db_note = format!(" (impor database gagal: {})", e),
+            }
+        }
+        let _ = fs::remove_dir_all(st.home.join("db"));
+    }
+    // Muat ulang daftar situs/aplikasi + hentikan PHP lama supaya situs
+    // hasil restore langsung dilayani dari berkas baru.
+    {
+        let sites: Vec<Site> = fs::read_to_string(st.home.join("sites.tsv")).unwrap_or_default().lines()
+            .filter_map(|l| { let v: Vec<&str> = l.split('\t').collect();
+                if v.len() >= 4 { Some(Site { name: v[0].into(), folder: v[1].into(), kind: v[2].into(),
+                    port: v[3].parse().unwrap_or(8100), domain: v.get(4).copied().unwrap_or("").into(),
+                    primary: v.get(5).copied().unwrap_or("") == "utama" }) } else { None } }).collect();
+        *st.sites.lock().unwrap() = sites;
+    }
+    let php_keys: Vec<String> = st.procs.lock().unwrap().keys()
+        .filter(|k| k.starts_with("php:")).cloned().collect();
+    for k in php_keys { let _ = stop_proc(st, &k); }
+    elog(st, &format!("restore backup selesai{}; snapshot sebelum restore: {}", db_note, snap.display()));
+    Ok(format!("Restore selesai{}. Snapshot kondisi sebelumnya: {}", db_note,
+        snap.file_name().unwrap_or_default().to_string_lossy()))
+}
+fn restore_inbox(st: &Arc<State>) -> PathBuf {
+    let d = st.home.join("restore-inbox");
+    let _ = fs::create_dir_all(&d);
+    d
+}
+/// Gabungkan pecahan .partNNN di inbox (atau pakai .tar.gz utuh) lalu restore.
+fn restore_from_inbox(st: &Arc<State>) -> Result<String, String> {
+    let inbox = restore_inbox(st);
+    let mut names: Vec<String> = fs::read_dir(&inbox).map(|rd| rd.flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    names.sort();
+    let whole: Vec<&String> = names.iter().filter(|n| n.ends_with(".tar.gz")).collect();
+    let archive = if let Some(w) = whole.last() {
+        inbox.join(w)
+    } else {
+        let parts: Vec<&String> = names.iter().filter(|n| n.contains(".tar.gz.part")).collect();
+        if parts.is_empty() { return Err("Belum ada berkas backup di inbox restore".into()); }
+        let joined = inbox.join("restore-joined.tar.gz");
+        let mut buf: Vec<u8> = Vec::new();
+        for p in &parts { buf.extend(fs::read(inbox.join(p)).map_err(|e| e.to_string())?); }
+        fs::write(&joined, &buf).map_err(|e| e.to_string())?;
+        joined
+    };
+    let r = do_restore(st, &archive);
+    if r.is_ok() {
+        for n in &names { let _ = fs::remove_file(inbox.join(n)); }
+        let _ = fs::remove_file(inbox.join("restore-joined.tar.gz"));
+    }
+    r
+}
+/// Restore dari Telegram: ambil dokumen backup terakhir yang diterima
+/// bot (pemilik meneruskan berkas dari grup ke bot). Bot API tidak bisa
+/// mengambil pesan dari tautan t.me, jadi jalur teruskan-ke-bot ini yang
+/// dipakai.
+fn restore_from_telegram(st: &Arc<State>) -> Result<String, String> {
+    let tg = st.telegram.lock().unwrap().clone();
+    if tg.token.is_empty() { return Err("Bot token belum diisi".into()); }
+    let updates = tg_api(&tg, "getUpdates", &["-d".into(), "limit=100".into()])?;
+    // Kumpulkan (file_name, file_id) dokumen backup-*.
+    let mut docs: Vec<(String, String)> = Vec::new();
+    for chunk in updates.split("\"file_name\":\"").skip(1) {
+        let name = chunk.split('"').next().unwrap_or("").to_string();
+        if !name.starts_with("backup-") { continue; }
+        if let Some(fid) = chunk.split("\"file_id\":\"").nth(1).and_then(|r| r.split('"').next()) {
+            docs.push((name, fid.to_string()));
+        }
+    }
+    if docs.is_empty() {
+        return Err("Bot belum menerima berkas backup. Teruskan berkas backup dari grup ke bot ini dulu, lalu tekan lagi.".into());
+    }
+    // Kelompok stamp terbaru.
+    let stamp_of = |n: &str| n.trim_start_matches("backup-").split('.').next().unwrap_or("").to_string();
+    let latest = docs.iter().map(|(n, _)| stamp_of(n)).max().unwrap_or_default();
+    let inbox = restore_inbox(st);
+    let mut got = 0;
+    for (name, fid) in docs.iter().filter(|(n, _)| stamp_of(n) == latest) {
+        let meta = tg_api(&tg, "getFile", &["-d".into(), format!("file_id={}", fid)])?;
+        let fp = meta.split("\"file_path\":\"").nth(1).and_then(|r| r.split('"').next())
+            .ok_or("Telegram tidak memberi jalur berkas")?;
+        let url = format!("https://api.telegram.org/file/bot{}/{}", tg.token, fp);
+        let dest = inbox.join(name);
+        let out = Command::new("curl").args(["-fsS", "--max-time", "300", "-o"])
+            .arg(&dest).arg(&url).output().map_err(|e| e.to_string())?;
+        if !out.status.success() { return Err(format!("Unduh {} dari Telegram gagal", name)); }
+        got += 1;
+    }
+    if got == 0 { return Err("Tidak ada bagian backup terbaru yang bisa diunduh".into()); }
+    restore_from_inbox(st)
 }
 fn backup_scheduler(st: Arc<State>) {
     loop {
@@ -6016,7 +6221,7 @@ add_action('init', function () {{
                 let token = f.get("token").cloned().unwrap_or_default();
                 if !token.trim().is_empty() && !token.contains('…') { tg.token = token.trim().into(); }
                 tg.chat_id = f.get("chat_id").cloned().unwrap_or_default().trim().into();
-                tg.interval_hours = f.get("interval_hours").and_then(|v| v.parse().ok()).unwrap_or(24).max(1);
+                tg.interval_hours = f.get("interval_hours").and_then(|v| v.parse().ok()).unwrap_or(6).max(1);
                 tg.enabled = f.get("enabled").map(|v| v == "1" || v == "true").unwrap_or(false);
             }
             tg_save(st);
@@ -6035,6 +6240,31 @@ add_action('init', function () {{
         }
         ("POST", "/api/telegram/backup") => {
             match do_backup(st) {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("POST", "/api/telegram/restore-upload") => {
+            let name = q.get("name").cloned().unwrap_or_default();
+            let safe = Path::new(&name).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
+            if !(safe.ends_with(".tar.gz") || safe.contains(".tar.gz.part")) {
+                err(stream, 400, "Berkas restore harus backup-*.tar.gz atau pecahannya .partNNN");
+            } else {
+                let dest = restore_inbox(st).join(&safe);
+                match fs::write(&dest, &req.body) {
+                    Ok(()) => json(stream, 200, format!("{{\"ok\":true,\"name\":\"{}\"}}", jesc(&safe))),
+                    Err(e) => err(stream, 400, &e.to_string()),
+                }
+            }
+        }
+        ("POST", "/api/telegram/restore-run") => {
+            match restore_from_inbox(st) {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("POST", "/api/telegram/restore-telegram") => {
+            match restore_from_telegram(st) {
                 Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
                 Err(e) => err(stream, 400, &e),
             }
