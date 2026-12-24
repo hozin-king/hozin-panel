@@ -24,6 +24,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 60  # 60fps mulus; CPU dijaga cache RAM + pacing deadline
+SESSION_VERSION = 2  # pacing/ffmpeg/QR: berubah = game wajib restart, hot-reload scene saja tidak cukup
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -1796,7 +1797,7 @@ class Scene:
         # siklus yang sama tinggal disalin, tidak digambar ulang.
         # Panjang siklus dari budget RAM, maks 60 detik (900 frame).
         frame_bytes = CANVAS_W * CANVAS_H * 4  # layer RGBA supersampling
-        self._layer_cycle = max(30, min(90, LAYER_BUDGET // frame_bytes))  # maks 3 dtk @30fps
+        self._layer_cycle = max(15, min(60, int(LAYER_BUDGET * 0.92) // frame_bytes))  # wajib muat budget: idx tak ter-cache = render 125ms berulang = patah
         self._layer_cache = {}
         self._layer_bytes = 0
         self._layer_disabled_until = 0
@@ -1918,8 +1919,8 @@ class Scene:
                            key=lambda k: abs(k - idx))
                 return self._layer_cache[near].copy()
             self._layer_fill_at = now + 0.5
-        with _ssaa():
-            img = self.background().resize((CANVAS_W, CANVAS_H), Image.LANCZOS)  # CANVAS sudah 2x di _ssaa
+        if True:  # layer langsung 720p: SSAA 1440p bikin lonjakan 125ms = patah
+            img = self.background().copy()
             d = make_draw(img)
             for x, y in TWINKLES:
                 a = int(120 + 110 * math.sin(t * 3 + x))
@@ -1936,7 +1937,6 @@ class Scene:
             self.upgrades_draw(img, d, t)
             self.seasonal_draw(img, d, t)
             self.tables(img, d, t, open_only=True)
-        img = _down(img)
         if t >= self._layer_disabled_until:
             size = _img_bytes(img)
             if self._layer_bytes + size <= LAYER_BUDGET:
@@ -3373,7 +3373,7 @@ class Scene:
                     threading.Thread(target=pasang, daemon=True).start()
                 return
             qr = qrcode.QRCode(border=2,
-                               error_correction=qrcode.constants.ERROR_CORRECT_M)
+                               error_correction=qrcode.ERROR_CORRECT_M)
             qr.add_data(url)
             qr.make(fit=True)
             m = qr.get_matrix()
@@ -3401,7 +3401,7 @@ class Scene:
             Scene._qr_url_done = url
             print("QR Saweria tampil di live.", flush=True)
         if Scene._qr_sprite is not None:
-            img.paste(Scene._qr_sprite, (int(12 * S), int(964 * S)),
+            img.paste(Scene._qr_sprite, (int((W - 136) * S), int(964 * S)),
                       Scene._qr_sprite)
 
     def effects(self, img, d, t):
@@ -3552,6 +3552,11 @@ def _try_hot_reload(scene, t):
         spec = importlib.util.spec_from_file_location("warung_bakso_baru", _CODE_PATH)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        if getattr(mod, "SESSION_VERSION", 1) != SESSION_VERSION:
+            raise RuntimeError("kode sesi/pacing berubah; restart game sekali supaya 60fps benar-benar aktif")
+        if SAWERIA_QR_URL and not mod.SAWERIA_QR_URL:
+            mod.SAWERIA_QR_URL = SAWERIA_QR_URL
+        mod._resolve_saweria_qr()
         # Infrastruktur hidup diteruskan: audio/ffmpeg, antrean event dari
         # thread chat+HTTP lama, agregat, dan worker TTS tunggal.
         mod.audio = audio; mod.events = events
@@ -3790,8 +3795,9 @@ class FramePacer:
     Sekarang jumlah frame selalu = detik nyata x FPS, timestamp cocok
     dengan audio PCM yang juga dipacing realtime.
     """
-    def __init__(self, stream):
+    def __init__(self, stream, epoch=None):
         self.stream = stream
+        self.epoch = epoch if epoch is not None else time.monotonic()
         self.latest = None
         self.lock = threading.Lock()
         self.stop = False
@@ -3801,7 +3807,7 @@ class FramePacer:
         with self.lock:
             self.latest = frame_bytes
     def run(self):
-        deadline = time.monotonic()
+        deadline = self.epoch
         last_sent = None
         try:
             while not self.stop:
@@ -3914,7 +3920,8 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                             pass_fds=(audio.rfd,))
     watchdog = FfmpegWatchdog()
-    pacer = FramePacer(proc.stdin) if live else None
+    epoch = time.monotonic()
+    pacer = FramePacer(proc.stdin, epoch) if live else None
     _last_stats_print = [0.0]
     def _on_stats(stats):
         watchdog.note_stats(stats)
@@ -3988,7 +3995,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
         threading.Thread(target=pacer.run, daemon=True).start()
     frame = 0
     reason = ""
-    render_deadline = time.monotonic()
+    render_deadline = epoch - 0.5 / FPS  # render selesai sebelum tick pacer yang sama
     last_agg_flush = time.monotonic() if live else 0
     try:
         while True:
@@ -4038,7 +4045,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                 if delay > 0:
                     time.sleep(delay)
                 elif delay < -0.25:
-                    render_deadline = time.monotonic()
+                    render_deadline = time.monotonic() - 0.5 / FPS
             else:
                 proc.stdin.write(frame_bytes)
                 delay = start + frame / FPS - time.time()
