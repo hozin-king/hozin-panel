@@ -1593,7 +1593,10 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
                     ("TIKTOK_RTMP_SERVER".to_string(), b.tiktok_server.clone()),
                     ("TIKTOK_STREAM_KEY".to_string(), b.tiktok_key.clone()),
                     ("TIKTOK_USERNAME".to_string(), b.tiktok_user.clone()),
-                    ("BAKSO_TTS_VOICE".to_string(), bakso_tts_voice(&b.tts_voice))];
+                    ("BAKSO_TTS_VOICE".to_string(), bakso_tts_voice(&b.tts_voice)),
+                    // Port panel untuk sinkron harga dari perintah chat
+                    // pemilik ("harga naik 1rb") ke bakso.conf.
+                    ("PANEL_PORT".to_string(), st.port.to_string())];
     start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
                    &bakso_dir(st).to_string_lossy(), &envs)
 }
@@ -4812,6 +4815,46 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
 Retry-After: 5
 "),
         }
+        return;
+    }
+    // Sinkron harga dari game (perintah chat pemilik "harga naik 1rb"):
+    // hanya dari proses lokal di mesin yang sama, tanpa header proxy.
+    // Permintaan publik lewat domain selalu membawa X-Forwarded-* dan
+    // IP proxy, jadi tidak bisa memakai jalur ini.
+    if req.method == "POST" && req.path == "/internal/bakso/prices" {
+        let lokal = (req.ip == "127.0.0.1" || req.ip == "::1")
+            && !req.headers.contains_key("x-forwarded-host")
+            && !req.headers.contains_key("x-forwarded-for")
+            && !req.headers.contains_key("forwarded");
+        if !lokal { err(stream, 403, "Hanya proses lokal"); return; }
+        let f = form(&req.body);
+        let mut berubah = false;
+        {
+            let mut b = st.bakso.lock().unwrap();
+            let mut prices = bakso_menu_prices(&b);
+            for (slug, _label, _def) in BAKSO_MENU {
+                if let Some(raw) = f.get(&format!("price_{}", slug)) {
+                    if let Ok(v) = raw.trim().parse::<i64>() {
+                        if v > 0 {
+                            let v = bakso_clamp_price(v);
+                            if prices[*slug] != v {
+                                prices.insert(slug.to_string(), v);
+                                berubah = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if berubah {
+                b.price = prices["bakso-biasa"];
+                b.menu_prices = prices;
+            }
+        }
+        if berubah {
+            bakso_save(st);
+            elog(st, "harga menu diubah pemilik dari live chat, tersinkron ke panel");
+        }
+        json(stream, 200, "{\"ok\":true}".into());
         return;
     }
     if req.path.starts_with("/api/agent/") { handle_agent(st, stream, req); return; }

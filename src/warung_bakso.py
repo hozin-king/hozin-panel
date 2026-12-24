@@ -1011,10 +1011,42 @@ apply_menu_prices(os.environ.get("BAKSO_MENU_PRICES", ""))
 def menu_price(label, base=None):
     slug = MENU_LABEL_SLUG.get(label)
     return MENU_PRICES[slug] if slug else _clamp_price(base or BAKSO_PRICE)
+def fmt_uang(v):
+    """Format uang ringkas dan logis: Rp500, Rp14rb, Rp4,1jt, Rp1,2M.
+
+    Skala naik tiap seribu (rb -> jt -> M -> T), satu angka desimal
+    dibulatkan setengah ke atas dan nol desimal dibuang. Nilai yang
+    pembulatannya mencapai 1.000 pada satu skala dipromosikan ke skala
+    berikutnya (Rp999.950 -> Rp1jt, bukan Rp1.000rb).
+    """
+    try:
+        v = int(round(float(v or 0)))
+    except (TypeError, ValueError):
+        v = 0
+    sign = "-" if v < 0 else ""
+    v = abs(v)
+    if v < 1000:
+        return f"{sign}Rp{v}"
+    scales = ((1_000_000_000_000, "T"), (1_000_000_000, "M"),
+              (1_000_000, "jt"), (1_000, "rb"))
+    for i, (div, suffix) in enumerate(scales):
+        if v < div:
+            continue
+        tenths = (v * 10 + div // 2) // div
+        if tenths >= 10_000 and i > 0:
+            div, suffix = scales[i - 1]
+            tenths = (v * 10 + div // 2) // div
+        whole, frac = divmod(tenths, 10)
+        return f"{sign}Rp{whole}" + (f",{frac}" if frac else "") + suffix
+    return f"{sign}Rp{v}"  # tidak tercapai; v >= 1000 selalu kena skala rb
 def fmt_rb(v):
-    return f"Rp{v // 1000}rb" if v % 1000 == 0 else f"Rp{v / 1000:.1f}rb".replace(".", ",")
+    # Nama lama dipertahankan untuk pemanggil yang ada; formatnya kini
+    # mengikuti skala uang penuh, bukan selalu ribu.
+    return fmt_uang(v)
 def fmt_k(v):
-    return f"{v // 1000}k" if v % 1000 == 0 else f"{v / 1000:.1f}k".replace(".", ",")
+    # Papan menu tanpa awalan Rp, skala sama: 14rb / 1,5jt / 1,2M.
+    text = fmt_uang(v)
+    return text.replace("Rp", "", 1)
 def menu_by_label(label):
     for _kw, lab, price, kind in MENU:
         if lab == label: return lab, menu_price(lab, price), kind
@@ -1059,25 +1091,193 @@ def find_menu(msg):
         if kw in m or kw.replace(" ", "") in squashed:
             return label, menu_price(label, price), kind
     return None
+_QTY_UNITS = {"porsi", "gelas", "bungkus", "biji", "buah", "mangkok",
+              "mangkuk", "x"}
+def _qty_token(tok):
+    """Nilai jumlah dari satu token (angka/kata/seporsi), atau None."""
+    if tok.isdigit() and len(tok) <= 2:
+        return max(1, min(20, int(tok)))
+    if tok in _QTY_WORDS:
+        return _QTY_WORDS[tok]
+    if tok in ("seporsi", "segelas", "sebungkus", "sebiji", "sebuah",
+               "semangkok", "semangkuk"):
+        return 1
+    return None
+def _scan_menus(tokens):
+    """Semua menu yang disebut dalam token chat, urut kemunculan:
+    [(awal, akhir, menu_tuple), ...]. Di tiap posisi kata kunci
+    terpanjang menang, jadi 'mie ayam bakso' satu menu (bukan
+    'mie ayam' + 'bakso') dan menu berikutnya tetap terbaca walau
+    tanpa kata penghubung: 'mie ayam bakso esteh' dua menu."""
+    # Nama lengkap menu ikut jadi kata kunci: sebagian menu hanya
+    # punya kata kunci pendek ('urat', 'ketupat', 'merah putih'),
+    # tanpa ini 'bakso urat' terbaca dua menu ('bakso' + 'urat').
+    keywords = sorted(
+        ((tuple(_norm_order(kw).split()), label, price, kind)
+         for kw, label, price, kind in MENU
+         for kw in (kw, label)),
+        key=lambda item: -len(item[0]))
+    found = []
+    i = 0
+    while i < len(tokens):
+        for kw, label, price, kind in keywords:
+            if kw and tokens[i:i + len(kw)] == list(kw):
+                found.append((i, i + len(kw),
+                              (label, menu_price(label, price), kind)))
+                i += len(kw)
+                break
+        else:
+            i += 1
+    return found
 def parse_orders(msg):
     """[(menu_tuple, jumlah), ...] dari bahasa alami, termasuk
     'es teh 1 donk', 'aku pesan es teh1', 'aku mau bakso natal',
-    'dua mie ayam sama es teh x2'. Menu sama digabung jumlahnya."""
-    m = _norm_order(msg)
-    parts = re.split(r"\b(?:sama|dan|plus|tambah)\b|\+", m)
-    found = {}
-    for part in parts:
-        menu = find_menu(part)
-        if menu:
-            qty = _order_qty(part)
-            if menu[0] in found:
-                found[menu[0]] = (found[menu[0]][0], min(20, found[menu[0]][1] + qty))
-            else:
-                found[menu[0]] = (menu, qty)
-    if not found:
+    'dua mie ayam sama es teh x2', dan pesanan gabungan dengan atau
+    tanpa tanda tambah/kata penghubung: 'mie ayam bakso + esteh'
+    maupun 'mie ayam bakso esteh' sama-sama dua menu. Jumlah boleh
+    di depan atau belakang tiap menu ('2 mie ayam bakso esteh 3').
+    Menu sama digabung jumlahnya."""
+    # '+' dan '&' dipertahankan sebagai kata penghubung supaya
+    # 'mie ayam bakso + 3 esteh' jelas jumlahnya milik esteh,
+    # sedangkan tanpa tanda pun menu berikutnya tetap terbaca.
+    m = _norm_order(re.sub(r"\+", " plus ", msg or "").replace("&", " dan "))
+    tokens = m.split()
+    scanned = _scan_menus(tokens)
+    if not scanned:
+        # Bentuk menyatu tanpa spasi ('baksonatal') tetap tertangkap.
         menu = find_menu(m)
-        if menu: found[menu[0]] = (menu, _order_qty(m))
+        return [(menu, _order_qty(m))] if menu else []
+    # Jumlah dicari di celah sebelum/di antara/sesudah menu, diproses
+    # kiri ke kanan. Celah di antara dua menu: jumlah sesudah kata
+    # penghubung milik menu berikutnya ('+ 3 esteh'), jumlah dengan
+    # tanda x milik menu sebelumnya ('mie ayam x2 esteh'), selain itu
+    # milik menu sebelumnya kecuali menu itu sudah punya jumlah
+    # ('2 mie ayam 3 esteh' = mie 2, esteh 3).
+    qtys = [None] * len(scanned)
+    bounds = [(0, scanned[0][0])]
+    bounds += [(scanned[i][1], scanned[i + 1][0])
+               for i in range(len(scanned) - 1)]
+    bounds.append((scanned[-1][1], len(tokens)))
+    connectors = {"sama", "dan", "plus", "tambah"}
+    for gap_idx, (lo, hi) in enumerate(bounds):
+        qty_at = next(
+            (j for j in range(lo, hi)
+             if _qty_token(tokens[j]) is not None
+             and not (j > lo and tokens[j - 1] in ("level", "lv",
+                                                   "harga", "rp"))),
+            None)
+        if qty_at is None:
+            continue
+        if gap_idx == 0:
+            owner = 0
+        elif gap_idx == len(bounds) - 1:
+            owner = len(scanned) - 1
+        elif any(tok in connectors for tok in tokens[lo:qty_at]):
+            owner = gap_idx
+        elif tokens[qty_at - 1:qty_at] == ["x"] or \
+                tokens[qty_at + 1:qty_at + 2] == ["x"]:
+            owner = gap_idx - 1
+        elif qtys[gap_idx - 1] is not None:
+            owner = gap_idx
+        else:
+            owner = gap_idx - 1
+        if qtys[owner] is None:
+            qtys[owner] = _qty_token(tokens[qty_at])
+    found = {}
+    for (_start, _end, menu), qty in zip(scanned, qtys):
+        qty = qty or 1
+        if menu[0] in found:
+            found[menu[0]] = (found[menu[0]][0],
+                              min(20, found[menu[0]][1] + qty))
+        else:
+            found[menu[0]] = (menu, qty)
     return list(found.values())
+# ---------- perintah harga dari pemilik di chat live ----------
+# Pemilik mengetik di live chat, mis. "harga naik 1rb" / "harga turun
+# 1rb" / "harga mie ayam naik 2rb" / "harga semua turun 500": harga
+# langsung berubah di live dan tersinkron ke panel (bakso.conf),
+# jadi tidak hilang saat game restart. Penonton biasa yang mengetik
+# perintah sama TIDAK mengubah harga.
+def is_owner(name, identity=None):
+    """Pemilik = handle YouTube (YT_HANDLE) atau username TikTok
+    (TIKTOK_USERNAME) yang terisi di panel. Nama tampil YouTube
+    pemilik berbentuk '@handle'; TikTok memakai display_id."""
+    owners = {HANDLE.lower()}
+    if TIKTOK_USER:
+        owners.add(TIKTOK_USER.lower())
+    extra = os.environ.get("BAKSO_OWNER", "").strip().lstrip("@").lower()
+    if extra:
+        owners.add(extra)
+    cands = [str(name or "")]
+    if isinstance(identity, dict):
+        cands.append(str(identity.get("username") or ""))
+    return any(c.strip().lstrip("@").lower() in owners for c in cands)
+
+def parse_owner_price_cmd(text):
+    """(delta_rupiah, [label menu] | 'semua') atau None.
+
+    Pola: kata 'harga' + naik/turun (termasuk naikkan/turunkan).
+    Nominal: '1rb', '2 ribu', '500', '1000', 'satu ribu'; tanpa
+    nominal = 1rb. Menu disebut -> menu itu saja (boleh beberapa);
+    'semua' -> semua menu; tanpa menu -> Bakso Biasa (harga utama
+    di papan, sama seperti tombol Harga +/-1rb di panel)."""
+    m = _norm_order(text)
+    if "harga" not in m.split():
+        return None
+    naik = bool(re.search(r"\bnaik(?:kan)?\b|\bnaikin\b", m))
+    turun = bool(re.search(r"\bturun(?:kan)?\b|\bturunin\b", m))
+    if naik == turun:
+        return None
+    amount = 1000
+    mm = re.search(r"(\d+(?:[.,]\d+)?)\s*(rb|ribu|k)\b", m)
+    if mm:
+        amount = int(float(mm.group(1).replace(",", ".")) * 1000)
+    else:
+        mm = re.search(r"\b(satu|dua|tiga|empat|lima|enam|tujuh|"
+                       r"delapan|sembilan|sepuluh)\s*(rb|ribu)\b", m)
+        if mm:
+            amount = _QTY_WORDS[mm.group(1)] * 1000
+        else:
+            mm = re.search(r"\b(\d{3,6})\b", m)
+            if mm:
+                amount = int(mm.group(1))
+            else:
+                mm = re.search(r"\b(\d{1,2})\b", m)
+                if mm:  # 'harga naik 1' di konteks ini = 1rb
+                    amount = int(mm.group(1)) * 1000
+    amount = max(500, min(50000, round(amount / 500) * 500))
+    if re.search(r"\bsemua\b|\bseluruh\b", m):
+        return (amount if naik else -amount), "semua"
+    labels = []
+    for _s, _e, menu in _scan_menus(m.split()):
+        if menu[0] in MENU_LABEL_SLUG and menu[0] not in labels:
+            labels.append(menu[0])
+    return (amount if naik else -amount), labels or ["Bakso Biasa"]
+
+def sync_prices_to_panel():
+    """Kirim harga terkini ke panel (localhost) supaya tersimpan di
+    bakso.conf dan panel menampilkan harga yang sama. Gagal diam:
+    harga tetap berlaku di live + tersimpan di state game."""
+    port = os.environ.get("PANEL_PORT", "").strip()
+    if not port.isdigit():
+        return
+    def kirim():
+        try:
+            import urllib.parse
+            body = urllib.parse.urlencode(
+                {f"price_{slug}": price
+                 for slug, price in MENU_PRICES.items()}).encode()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/internal/bakso/prices",
+                data=body)
+            with urllib.request.urlopen(req, timeout=5) as r:
+                r.read()
+            print("harga tersinkron ke panel", flush=True)
+        except Exception as e:
+            print(f"sinkron harga ke panel gagal ({e}); "
+                  "harga tetap berlaku di live", flush=True)
+    threading.Thread(target=kirim, daemon=True).start()
+
 # Menu baru dari pesanan penonton yang belum ada: otomatis ditambahkan
 # dengan harga wajar menurut jenisnya, tersimpan di state game, lalu
 # bisa dipesan lagi seperti menu biasa.
@@ -1110,7 +1310,11 @@ def requested_new_menu(msg):
     """Nama makanan/minuman yang diminta tapi belum ada, atau None.
     Hanya pola pesanan jelas supaya komentar biasa tidak jadi menu."""
     m = _norm_order(msg)
-    if parse_orders(m) and not detect_unavailable_menu(m): return None
+    orders = parse_orders(m)
+    # Pesanan gabungan menu yang sudah ada ('mie ayam bakso esteh')
+    # dilayani apa adanya, bukan dijadikan menu baru karangan.
+    if len(orders) >= 2: return None
+    if orders and not detect_unavailable_menu(m): return None
     mm = re.search(r"\b(?:aku\s+)?(?:mau|pesan|beli|minta|tolong|boleh|ada|jual)\s+(.+)$", m)
     if not mm: return None
     phrase = mm.group(1)
@@ -1141,7 +1345,13 @@ UNAVAILABLE_FOODS = [
 _BAKSO_VARIANTS = {"natal", "tahun", "ketupat", "merah", "labu", "hoki",
                    "urat", "mercon", "beranak", "telur", "biasa", "sapi",
                    "tusuk", "bakar", "jumbo", "keju", "campur", "tetelan", "halus", "iga", "goreng", "aci",
-                   "asli", "satu", "dua", "tiga", "pedas", "enak"}
+                   "asli", "satu", "dua", "tiga", "pedas", "enak",
+                   # Kata sesudah 'bakso' yang memulai menu berikutnya
+                   # dalam pesanan gabungan ('mie ayam bakso esteh',
+                   # 'bakso es teh', 'bakso kopi') bukan varian asing.
+                   "es", "esteh", "esjeruk", "kopi", "teh", "susu",
+                   "air", "soda", "kerupuk", "pangsit", "mie",
+                   "sama", "dan", "plus", "tambah", "dong", "ya"}
 def detect_unavailable_menu(msg):
     """Label menu yang diminta tapi tidak dijual, atau None.
     Menangkap makanan dikenal, varian bakso asing (bakso keju), dan
@@ -1927,8 +2137,44 @@ def _preview_jpeg():
             return _PREVIEW["jpeg"]
         except Exception:
             return b""
-NPC_NAMES = ["Warga", "Ibu Ani", "Pak Dedi", "Mbak Rina", "Mas Joko",
-             "Bu Sari", "Pak Haji", "Dek Putri", "Bang Udin", "Mbak Tia"]
+# Nama NPC pelanggan: gabungan sapaan + nama dari kolam besar,
+# diambil model kantong acak (shuffle-bag): semua kombinasi habis
+# dulu sebelum ada yang berulang, jadi tidak itu-itu saja.
+_NPC_MALE_TITLES = ["Pak", "Mas", "Bang", "Om", "Aa", "Uda", "Bli", "Mbah"]
+_NPC_FEMALE_TITLES = ["Bu", "Ibu", "Mbak", "Tante", "Neng", "Uni", "Mbah"]
+_NPC_NEUTRAL_TITLES = ["Kak", "Dek"]
+_NPC_MALE = ["Dedi", "Joko", "Haji", "Udin", "Budi", "Agus", "Slamet",
+             "Rudi", "Andi", "Bambang", "Hendra", "Eko", "Fajar", "Hadi",
+             "Jaya", "Made", "Oki", "Rahmat", "Tono", "Wawan", "Zaki",
+             "Asep", "Cecep", "Dede", "Feri", "Galih", "Iwan", "Jumadi",
+             "Lukman", "Maman", "Oman", "Parman", "Rohman", "Saman",
+             "Tatang", "Usman", "Wagiman", "Yusuf", "Zainal", "Barkah",
+             "Darma", "Firman", "Gilang", "Hasan", "Jajang", "Mulyadi",
+             "Nandang", "Oding", "Sugeng", "Ujang", "Wahyudi", "Arman",
+             "Beni", "Candra", "Fandi", "Guntur", "Irfan", "Krisna", "Medi"]
+_NPC_FEMALE = ["Ani", "Rina", "Sari", "Putri", "Tia", "Dewi", "Fitri",
+               "Sri", "Wati", "Dian", "Gita", "Indah", "Kiki", "Lilis",
+               "Nina", "Pipit", "Sinta", "Umi", "Vina", "Yani", "Beti",
+               "Eni", "Heni", "Karti", "Neni", "Aminah", "Cici", "Erna",
+               "Ika", "Kusuma", "Laras", "Purnama", "Ratna", "Tuti",
+               "Vera", "Yuli", "Zahra", "Elis", "Lina"]
+_npc_bag = []
+def npc_name(active=()):
+    """Nama NPC berikutnya: acak berganti-ganti, tidak mengulang
+    sampai kolam habis, dan tidak sama dengan yang sedang tampil."""
+    global _npc_bag
+    active = set(active)
+    for _ in range(60):
+        if not _npc_bag:
+            _npc_bag = ([f"{t} {n}" for t in _NPC_MALE_TITLES + _NPC_NEUTRAL_TITLES
+                         for n in _NPC_MALE]
+                        + [f"{t} {n}" for t in _NPC_FEMALE_TITLES + _NPC_NEUTRAL_TITLES
+                           for n in _NPC_FEMALE])
+            random.shuffle(_npc_bag)
+        name = _npc_bag.pop()
+        if name not in active:
+            return name
+    return name
 
 # Trik salju Kas: SEMUA keping digabung jadi SATU layer, layer itu
 # disalin jadi 3, tiap salinan digerakkan turun dengan kecepatan,
@@ -2802,7 +3048,8 @@ class Scene:
                 and len(self.customers) <= 1
                 and not any(c["npc"] for c in self.customers)):
             menu = self.event["menu"] if self.event and random.random() < .45 else menu_by_label(random.choice(["Bakso Biasa", "Bakso Urat", "Mie Ayam", "Mie Ayam Bakso", "Bakso Tusuk", "Es Teh"]))
-            if self._spawn(random.choice(NPC_NAMES), t, menu, npc=True):
+            if self._spawn(npc_name([c["name"] for c in self.customers]),
+                           t, menu, npc=True):
                 self.next_npc_at = t + random.uniform(26, 42)
                 return
         self.next_npc_at = t + 8
@@ -3012,7 +3259,7 @@ class Scene:
         c["full"] = True; c["unfinished"] = True
         c["vomit_at"] = t + 7; c["vomit_done"] = False
         c["eat_dur"] = max(c.get("eat_dur", 8), 13)
-    def _interactive(self, name, text, key, t):
+    def _interactive(self, name, text, key, t, identity=None):
         """Perintah/reaksi chat penonton. True bila ditangani (bukan
         pesanan biasa). Pelanggan milik penonton ikut beraksi."""
         m = _norm_chat(text).strip()
@@ -3021,6 +3268,55 @@ class Scene:
                      or c["name"] == name), None)
         def banner(txt):
             self.set_banner("order", txt, t)  # interaktif langsung tampil
+        # Perintah harga pemilik: "harga naik 1rb" / "harga turun 1rb"
+        # di live chat langsung mengubah harga. Hanya pemilik channel
+        # (handle YouTube / username TikTok di panel); penonton biasa
+        # tidak bisa mengubah harga.
+        price_cmd = parse_owner_price_cmd(text)
+        if price_cmd:
+            delta, targets = price_cmd
+            if not is_owner(name, identity):
+                banner(f"{short_name(name)}, harga hanya bisa diubah pemilik warung ya")
+                print(f"perintah harga ditolak (bukan pemilik): "
+                      f"{short_name(name)}: {text[:60]}", flush=True)
+                return True
+            labels = ([lab for _slug, lab, _p in MENU_ITEMS]
+                      if targets == "semua" else targets)
+            sebelum = dict(MENU_PRICES)
+            for lab in labels:
+                slug = MENU_LABEL_SLUG[lab]
+                MENU_PRICES[slug] = _clamp_price(MENU_PRICES[slug] + delta,
+                                                 MENU_PRICES[slug])
+            apply_menu_prices({})  # segarkan BAKSO_PRICE dari menu utama
+            if MENU_PRICES == sebelum:
+                banner("Harga sudah di batas " +
+                       ("maksimum" if delta > 0 else "minimum"))
+                return True
+            self._static_img = None; self.bg = None
+            for c in self.customers:
+                if c.get("menu"): c["menu"] = menu_by_label(c["menu"][0])
+                if c.get("orders"):
+                    c["orders"] = [(menu_by_label(m[0]), q)
+                                   for m, q in c["orders"]]
+            self._save_state(t, force=True)
+            sync_prices_to_panel()
+            arah = "naik" if delta > 0 else "turun"
+            if targets == "semua":
+                banner(f"Harga semua menu {arah} {fmt_rb(abs(delta))} • "
+                       f"Bakso {fmt_rb(BAKSO_PRICE)}")
+                speak_text(f"Harga semua menu {arah} "
+                           f"{abs(delta) // 1000} ribu rupiah")
+            else:
+                banner(" • ".join(
+                    f"Harga {lab} {arah} jadi {fmt_rb(menu_price(lab))}"
+                    for lab in labels))
+                speak_text(" dan ".join(
+                    f"Harga {lab} {arah} jadi "
+                    f"{menu_price(lab) // 1000} ribu rupiah"
+                    for lab in labels))
+            print(f"harga diubah pemilik dari chat: {arah} "
+                  f"Rp{abs(delta)} -> {targets}", flush=True)
+            return True
         if cmd in ("menu", "daftar menu", "menu apa", "ada menu apa"):
             labels = []
             if self.event:
@@ -3048,8 +3344,8 @@ class Scene:
             if stage + 1 < len(PROPERTY_STAGES):
                 nname, nlv, nmoney = PROPERTY_STAGES[stage + 1]
                 banner(f"{name} • berikutnya {nname}: "
-                       f"Lv{self.level}/{nlv} • Rp{self.money // 1000}rb/"
-                       f"Rp{nmoney // 1000}rb")
+                       f"Lv{self.level}/{nlv} • {fmt_uang(self.money)}/"
+                       f"{fmt_uang(nmoney)}")
             else:
                 banner(f"{name} • warung sudah milik sendiri!")
             return True
@@ -3180,7 +3476,8 @@ class Scene:
             if not any(c.get("viewer_key") == key or c["name"] == name
                        for c in self.customers):
                 self._spawn(name, t, None, viewer_key=key, regular=regular)
-            if self._interactive(name, ev["text"], key, t):
+            if self._interactive(name, ev["text"], key, t,
+                                 ev.get("identity")):
                 return
             orders = parse_orders(ev["text"])
             menu = orders[0][0] if orders else None
@@ -3371,7 +3668,7 @@ class Scene:
             self._lb_top = self.viewers.top(3)
             self._lb_dirty = False; self._lb_at = t
         key = ("sign", self.served, len(self.queue), len(self.customers), self.level,
-               self.money // 1000, tuple(self._lb_top))
+               fmt_uang(self.money), tuple(self._lb_top))
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
             with _ssaa():
@@ -3381,7 +3678,7 @@ class Scene:
                 txt = f"Antre {len(self.queue)}"
                 tw = text_w(sd, txt, F_SMALL)
                 self.pill(sd, 640 - 30 - tw, 300, txt, (210, 120, 40))
-                mid = f"Lv{self.level}  Rp{self.money // 1000}rb"
+                mid = f"Lv{self.level}  {fmt_uang(self.money)}"
                 mw = text_w(sd, mid, F_SMALL)
                 self.pill(sd, 360 - (mw + 30) / 2, 300, mid, (255, 210, 70))
                 self.leaderboard_draw(sd, t)
@@ -4653,8 +4950,8 @@ class Scene:
                 d.rounded_rectangle([414, 846, 414 + 190 * frac, 858], 6,
                                     fill=(120, 220, 160))
             d.text((509, 870),
-                   f"Lv{self.level}/{nlv} • Rp{self.money // 1000}/"
-                   f"{nmoney // 1000}rb",
+                   f"Lv{self.level}/{nlv} • {fmt_uang(self.money)}/"
+                   f"{fmt_uang(nmoney)}",
                    font=F_MENU, fill=(255, 235, 200), anchor="mm")
         else:
             d.text((509, 840), "Milik sendiri!", font=F_MENU,
