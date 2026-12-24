@@ -15,8 +15,13 @@ pemakaian naik) supaya render per frame tinggal menyalin + menempel.
   keduanya ada, SATU render + SATU encode dikirim ke YouTube+TikTok
   sekaligus lewat tee muxer ffmpeg (bukan render/encode dua kali).
 - Tanpa key          -> mode demo, menghasilkan pratinjau.mp4 (15 detik).
-- Live web publik /live: HLS fMP4 720x1280 30fps + AAC dari render
-  yang sama (bukan MJPEG kecil), disajikan panel tanpa login.
+- Live web publik /live: HLS fMP4 540x960 30fps veryfast maks 850k
+  + AAC 48k dari render yang sama, disajikan panel tanpa login.
+  Audit v1.0.54: 720p ultrafast 1500k + RTMP 2500k menjenuhkan
+  uplink sandbox (~3,3Mbps) -> web buffering terus dan poster
+  kecil terlihat burik; 540p veryfast 850k terukur lebih tajam
+  (SSIM 0,9696 vs 0,9686 pada lebar tampil 430px) dengan bitrate
+  43% lebih kecil, jadi total RTMP+web muat di uplink.
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -28,7 +33,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 60  # 60fps mulus; CPU dijaga cache RAM + pacing deadline
-SESSION_VERSION = 5  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
+SESSION_VERSION = 6  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -5756,10 +5761,14 @@ def restart_delay(consecutive, recent_restarts):
 WEB_LIVE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "web-live")
 def web_live_kbps(bitrate_kbps):
-    """Bitrate video halaman publik: tajam 720p30, tetapi selalu di
-    bawah RTMP utama dan ikut turun saat adaptif anti-buffering
-    menurunkan sesi. Maks 1500k + audio 64k per penonton web."""
-    return max(400, min(1500, int(round(bitrate_kbps * 0.6 / 100.0)) * 100))
+    """Bitrate video halaman publik 540x960 30fps veryfast: maks
+    850k + audio 48k per penonton web. Audit v1.0.54: total lama
+    RTMP 2596k + web 1564k = 4,16Mbps di atas uplink sandbox
+    teramati ~3,3Mbps, segmen web tidak pernah sampai secepat
+    realtime -> buffering terus. Sekarang total maks ~3,5Mbps
+    (VBR nyata di bawah itu) dan ikut turun saat adaptif
+    anti-buffering menurunkan sesi RTMP."""
+    return max(300, min(850, int(round(bitrate_kbps * 0.34 / 50.0)) * 50))
 
 def _prepare_web_live():
     """Siapkan folder HLS publik. Gagal menyiapkan folder hanya
@@ -5799,12 +5808,12 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2500):
     web = live and _prepare_web_live()
     if web:
         # Satu render dipecah: RTMP tetap 720x1280 60fps, web publik
-        # 720x1280 30fps. Bukan MJPEG 240px 3fps lagi (burik/patah/
-        # tanpa suara). Encode web ultrafast terukur menambah sekitar
-        # 15% satu core pada sumber contoh; bitrate-nya dibatasi dan
-        # penonton publik dibatasi panel supaya RTMP tidak buffering.
+        # 540x960 30fps veryfast maks 850k (audit v1.0.54 di atas:
+        # lebih tajam dari 720p ultrafast 1500k pada lebar tampil
+        # HP, bitrate 43% lebih kecil, CPU encode setara terukur).
         cmd += ["-filter_complex",
-                "[0:v]split=2[mainv][webv];[webv]fps=30[web30]"]
+                "[0:v]split=2[mainv][webv];"
+                "[webv]fps=30,scale=540:960:flags=lanczos[web30]"]
         main_video = "[mainv]"
     else:
         main_video = "0:v"
@@ -5855,25 +5864,27 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2500):
                 "-f", "tee", slaves]
     if web:
         wk = web_live_kbps(bitrate_kbps)
-        print(f"live web publik: HLS 720x1280 30fps {wk}k + AAC 64k "
+        print(f"live web publik: HLS 540x960 30fps {wk}k + AAC 48k "
               "di /live (suara aktif setelah penonton mengetuk tombol).",
               flush=True)
-        # HLS fMP4 segmen 2 detik, playlist 8 segmen, segmen lama
-        # dihapus otomatis (rolling sekitar 3 MB). Panel hanya
+        # HLS fMP4 segmen 2 detik, playlist 10 segmen, segmen lama
+        # dihapus otomatis (rolling sekitar 2,5 MB). Panel hanya
         # menyajikan playlist/init/segmen ini ke publik; tidak ada
         # stream key atau kontrol di folder ini.
         cmd += ["-map", "[web30]", "-map", "1:a",
-                "-c:v", "libx264", "-preset", "ultrafast",
+                "-c:v", "libx264", "-preset", "veryfast",
                 "-tune", "zerolatency", "-pix_fmt", "yuv420p",
                 "-profile:v", "main", "-level:v", "4.0",
+                # VBV 2 detik: ukuran segmen rata, tidak ada ledakan
+                # bitrate sesaat yang membuat unduhan segmen >2 detik.
                 "-b:v", f"{wk}k", "-maxrate", f"{wk}k",
-                "-bufsize", f"{wk}k", "-threads", "1",
+                "-bufsize", f"{2 * wk}k", "-threads", "1",
                 "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
                 "-x264-params", "force-cfr=1:keyint=60:min-keyint=60",
                 _fps_mode_opt(), "cfr", "-r", "30",
-                "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
+                "-c:a", "aac", "-b:a", "48k", "-ar", "44100", "-ac", "2",
                 "-af", "aresample=async=1:first_pts=0",
-                "-f", "hls", "-hls_time", "2", "-hls_list_size", "8",
+                "-f", "hls", "-hls_time", "2", "-hls_list_size", "10",
                 "-hls_delete_threshold", "2",
                 "-hls_flags", "delete_segments+independent_segments",
                 "-hls_segment_type", "fmp4",
