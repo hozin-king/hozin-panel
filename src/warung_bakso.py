@@ -111,6 +111,22 @@ gagal. SESSION_VERSION 8 -> 9: restart game sekali sesudah update
 supaya encoder + pembaca chat baru aktif, state dilanjutkan.
 supaya encoder + pembaca chat baru benar-benar aktif (hot-reload
 scene saja tidak mengganti ffmpeg/thread chat lama); state lanjut.
+v1.0.68 darurat buffering: sesudah v1.0.67 live Kas MASIH buffering
+terus (screenshot 21:41, antre 1, tidak ramai). Audit: profil v1.0.65
+(30fps superfast 2200k threads=1 + web 540x960 superfast 400k selalu
+encode walau tanpa penonton web) diukur di VM cepat, tetapi CPU
+sandbox Kas jauh lebih lambat + panel/WordPress/MariaDB/chat/TTS
+berbagi kuota 1,25 core; total uplink 2,71Mbps dekat batas teramati
+~3,3Mbps; dan adaptif me-restart ffmpeg tiap speed <0,85x 5 statistik
+(jeda 20 dtk) = celah ingest berulang = buffering, padahal menurunkan
+bitrate hampir tidak mengurangi CPU encode. Sekarang: 24fps unik
+(render+encode -20%), main superfast 1600k threads=2, web 360x640
+24fps ultrafast 250k, total maks ~1,96Mbps, rtmp_buffer 1000ms,
+adaptif hanya restart bila speed <0,6x 10 statistik berturut dengan
+jeda 180 dtk. SSIM lokal frame ramai: superfast 1500k/24fps 0,914
+vs 2200k/30fps 0,934 — sedikit lebih lunak tetapi stabil; stabil
+1600k lebih tajam di penonton daripada 2200k yang buffering.
+SESSION_VERSION 10->11.
 v1.0.67 darurat chat: di sandbox Kas komentar live tetap tidak
 terdeteksi meski halaman publik terbaca dari luar -- pembaca lama
 bergantung halaman HTML live_chat + pytchat yang dari IP datacenter
@@ -132,8 +148,8 @@ import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-W, H, FPS = 720, 1280, 30  # 30fps unik mulus; 60fps membuat CPU sandbox penuh (98,1%) -> buffering
-SESSION_VERSION = 10  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
+W, H, FPS = 720, 1280, 24  # v1.0.68: 24fps unik; 30fps+encode ganda tetap buffering di sandbox Kas (CPU sandbox jauh lebih lambat dari VM uji), 24fps memotong render+encode 20%
+SESSION_VERSION = 11  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -6724,8 +6740,8 @@ class AdaptiveBitrate:
     v1.0.57: restart ffmpeg untuk speed rendah sesaat justru membuat
     celah hitam di penonton, jadi ambangnya diperketat; jeda 30 dtk
     antar penurunan supaya restart tidak beruntun."""
-    LEVELS = [500, 800, 1100, 1500, 1850, 2200]
-    def __init__(self, start_kbps=2200):
+    LEVELS = [600, 900, 1200, 1600]
+    def __init__(self, start_kbps=1600):
         self.idx = self.LEVELS.index(start_kbps)
         self.low_streak = 0
         self.severe_streak = 0
@@ -6741,11 +6757,16 @@ class AdaptiveBitrate:
         if speed >= 0.9:
             self.low_streak = 0; self.severe_streak = 0
             return None
+        # v1.0.68: restart ffmpeg = celah ingest = buffering penonton,
+        # dan menurunkan bitrate hampir tidak mengurangi CPU encode
+        # (preset/resolusi/fps yang menentukan). Jadi adaptif TIDAK
+        # restart untuk speed rendah biasa; hanya speed parah <0,6x
+        # 10 statistik berturut (uplink benar-benar jenuh), jeda 180 dtk.
         self.low_streak = self.low_streak + 1 if speed < 0.85 else 0
-        self.severe_streak = self.severe_streak + 1 if speed < 0.65 else 0
-        steps = 2 if self.severe_streak >= 2 else 1
-        if (self.idx > 0 and now - self.last_change >= 20
-                and (self.severe_streak >= 2 or self.low_streak >= 5)):
+        self.severe_streak = self.severe_streak + 1 if speed < 0.6 else 0
+        steps = 1
+        if (self.idx > 0 and now - self.last_change >= 180
+                and self.severe_streak >= 10):
             self.idx = max(0, self.idx - steps)
             self.last_change = now; self.low_streak = 0
             self.severe_streak = 0
@@ -6768,7 +6789,7 @@ def web_live_kbps(bitrate_kbps):
     850k -> 550k; total RTMP+web+audio tetap ~3,49Mbps, tidak
     menaikkan beban uplink sandbox. Ikut turun saat adaptif
     anti-buffering menurunkan sesi RTMP."""
-    return max(250, min(400, int(round(bitrate_kbps * 0.18 / 50.0)) * 50))
+    return 250  # v1.0.68: web sekunder 360x640 ultrafast 250k tetap
 
 def _prepare_web_live():
     """Siapkan folder HLS publik. Gagal menyiapkan folder hanya
@@ -6794,7 +6815,7 @@ def _prepare_web_live():
               "RTMP utama tetap jalan.", flush=True)
         return False
 
-def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2200):
+def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
     # Pacing realtime dilakukan penulis frame di Python (lihat main):
     # frame terakhir dikirim tepat FPS kali/detik wallclock, diduplikasi
     # bila render lambat. Timestamp rawvideo karena itu cocok dengan
@@ -6817,7 +6838,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2200):
                 "[0:v]scale=in_range=pc:out_range=tv:"
                 "out_color_matrix=bt709,format=yuv420p,"
                 "split=2[mainv][webv];"
-                "[webv]scale=540:960:flags=bilinear[web30]"]
+                "[webv]scale=360:640:flags=bilinear[web30]"]
         main_video = "[mainv]"
     else:
         main_video = "0:v"
@@ -6844,7 +6865,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2200):
             "-colorspace", "bt709", "-color_range", "tv",
             "-b:v", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
-            "-bufsize", f"{bitrate_kbps}k", "-threads", "1",
+            "-bufsize", f"{bitrate_kbps}k", "-threads", "2",
             "-g", str(2 * FPS), "-keyint_min", str(2 * FPS),
             "-sc_threshold", "0",
             "-x264-params",
@@ -6858,7 +6879,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2200):
         return cmd
     dests = live_destinations()
     if len(dests) <= 1:
-        cmd += ["-rtmp_buffer", "500", "-tcp_nodelay", "1",
+        cmd += ["-rtmp_buffer", "1000", "-tcp_nodelay", "1",
                 "-f", "flv", dests[0][1]]
     else:
         # YouTube+TikTok: SATU encode utama, tee muxer menyalin paket
@@ -6869,7 +6890,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2200):
                      .replace("|", "\\|").replace("[", "\\[")
                      .replace("]", "\\]"))
         slaves = "|".join(
-            f"[f=flv:rtmp_buffer=500:tcp_nodelay=1:"
+            f"[f=flv:rtmp_buffer=1000:tcp_nodelay=1:"
             f"onfail={'abort' if name == 'YouTube' else 'ignore'}]"
             f"{_esc(url)}" for name, url in dests)
         cmd += ["-use_fifo", "1",
@@ -6880,7 +6901,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2200):
                 "-f", "tee", slaves]
     if web:
         wk = web_live_kbps(bitrate_kbps)
-        print(f"live web publik: HLS 540x960 30fps {wk}k + AAC 48k "
+        print(f"live web publik: HLS 360x640 24fps {wk}k + AAC 48k "
               "di /live (suara aktif setelah penonton mengetuk tombol).",
               flush=True)
         # HLS fMP4 segmen 2 detik, playlist 10 segmen, segmen lama
@@ -6888,7 +6909,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2200):
         # menyajikan playlist/init/segmen ini ke publik; tidak ada
         # stream key atau kontrol di folder ini.
         cmd += ["-map", "[web30]", "-map", "1:a",
-                "-c:v", "libx264", "-preset", "superfast",
+                "-c:v", "libx264", "-preset", "ultrafast",
                 "-tune", "animation", "-pix_fmt", "yuv420p",
                 "-profile:v", "high", "-level:v", "4.0",
                 "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -6897,11 +6918,11 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2200):
                 # bitrate sesaat yang membuat unduhan segmen >2 detik.
                 "-b:v", f"{wk}k", "-maxrate", f"{wk}k",
                 "-bufsize", f"{wk}k", "-threads", "1",
-                "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+                "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
                 "-x264-params",
-                "force-cfr=1:keyint=60:min-keyint=60"
+                "force-cfr=1:keyint=48:min-keyint=48"
                 ":bframes=0:rc-lookahead=0:aq-mode=1",
-                _fps_mode_opt(), "cfr", "-r", "30",
+                _fps_mode_opt(), "cfr", "-r", str(FPS),
                 "-c:a", "aac", "-b:a", "48k", "-ar", "44100", "-ac", "2",
                 "-af", "aresample=async=1:first_pts=0",
                 "-f", "hls", "-hls_time", "2", "-hls_list_size", "10",
@@ -7042,7 +7063,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     global audio
     audio = AudioMixer(music=True)
     threading.Thread(target=audio.run, daemon=True).start()
-    kbps = adaptive.kbps if adaptive else 2200
+    kbps = adaptive.kbps if adaptive else 1600
     if live:
         print(f"anti-buffering: sesi ffmpeg bitrate {kbps}k restart={restart_count}", flush=True)
     proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps), stdin=subprocess.PIPE,
@@ -7223,7 +7244,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 30fps bitrate adaptif 500-2200k (mulai 2200k, stabil anti-buffering)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 24fps bitrate 1600k (v1.0.68 anti-buffering: total uplink ~1,96Mbps)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
@@ -7248,7 +7269,7 @@ def main():
     restarts = 0
     consecutive = 0
     restart_times = []
-    adaptive = AdaptiveBitrate(2200)
+    adaptive = AdaptiveBitrate(1600)
     while True:
         session_start = time.monotonic()
         reason = _run_session(True, scene, start, fired, restarts, adaptive)
@@ -7263,7 +7284,7 @@ def main():
         if len(restart_times) > 5:
             adaptive.force_min()
             print("anti-buffering: restart terlalu sering, bitrate diturunkan "
-                  "ke minimum 500k.", flush=True)
+                  "ke minimum 600k.", flush=True)
         delay = restart_delay(consecutive, len(restart_times))
         print(f"Watchdog: ffmpeg direstart ke-{restarts} ({reason or 'berhenti'}), "
               f"jeda {delay} detik (backoff, tidak beruntun), live lanjut "

@@ -584,6 +584,7 @@ async function pasang(){
     ${wp.pass?`<p><b>Password database lokal (tampil sekali, simpan sekarang):</b><br><code>${esc(wp.pass)}</code></p>`:''}
     <div class="row">
     <button onclick="window.open('/','_blank')">Buka situs</button>
+    <button onclick="wpAdminLogin()">Login sebagai Admin</button>
     <button class="alt" onclick="wpAct('start')">Start</button>
     <button class="alt" onclick="wpAct('stop')">Stop</button>
     <button class="alt" onclick="wpAct('restart')">Restart</button>
@@ -788,6 +789,7 @@ async function installWp(){
   installLog('wordpress');
 }
 async function wpAct(a){try{await apiJ('POST','/api/wordpress/action',{action:a})}catch(e){alert(e.message)}pollPasang()}
+async function wpAdminLogin(){try{const j=await apiJ('POST','/api/wordpress/admin-login',{});window.open(j.url,'_blank')}catch(e){alert(e.message)}}
 let logTimer=null;
 async function installLog(id,keep){rememberOpenLog('install',id);
   clearInterval(logTimer);

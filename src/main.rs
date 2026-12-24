@@ -1623,6 +1623,22 @@ fn ensure_php(st: &Arc<State>, site: &Site) -> Result<(), String> {
 }
 fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 fn serve_site(st: &Arc<State>, stream: &mut TcpStream, req: &Req, site: &Site, rel: &str, prefix: &str) {
+    // Routing admin WordPress: tautan admin kadang tiba di root
+    // (/update-core.php) padahal file aslinya di wp-admin/. Bila file
+    // .php tidak ada di root situs tapi ada di wp-admin/, alihkan ke
+    // jalur benar (query dipertahankan) alih-alih 404.
+    if site.kind == "php" {
+        let name = rel.trim_start_matches('/');
+        if !name.contains('/') && name.ends_with(".php")
+            && name.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c))
+            && !Path::new(&site.folder).join(name).exists()
+            && Path::new(&site.folder).join("wp-admin").join(name).exists() {
+            let qs = if req.qs.is_empty() { String::new() } else { format!("?{}", req.qs) };
+            respond(stream, 302, "text/plain", b"",
+                &format!("Location: {}/wp-admin/{}{}\r\n", prefix, name, qs));
+            return;
+        }
+    }
     match site.kind.as_str() {
         "php" => match ensure_wp_db(st, site).and_then(|_| ensure_php(st, site)) {
             Ok(()) => proxy(stream, req, site.port, if rel.is_empty() { "/" } else { rel }, prefix),
@@ -5339,6 +5355,56 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 Err(e) => { elog(st, &format!("PERINGATAN tes koneksi database eksternal {}:{} gagal", choice.host, choice.port));
                             err(stream, 502, &e); }
             }
+        }
+        ("POST", "/api/wordpress/admin-login") => {
+            // Login sebagai Admin WordPress sekali klik dari panel:
+            // token acak sekali pakai (5 menit) ditulis sebagai hash ke
+            // mu-plugin; plugin menghapus dirinya sesudah dipakai/gagal.
+            // Hanya bisa dibuat dari panel yang sudah login (authed di atas).
+            let w = st.wp.lock().unwrap().clone();
+            if w.site.is_empty() { err(stream, 404, "WordPress belum terpasang"); return; }
+            let site = st.sites.lock().unwrap().iter().find(|s| s.name == w.site)
+                .map(|s| Site { name: s.name.clone(), folder: s.folder.clone(), kind: s.kind.clone(), port: s.port, domain: s.domain.clone(), primary: s.primary });
+            let site = match site { Some(s) => s, None => { err(stream, 404, "Situs WordPress tidak ada"); return; } };
+            // Pastikan PHP+DB jalan supaya login langsung berhasil.
+            let start_r = if w.external() { ensure_php(st, &site) }
+                else { ensure_mariadb(st).and_then(|_| ensure_php(st, &site)) };
+            if let Err(e) = start_r { err(stream, 502, &format!("WordPress tidak bisa dijalankan: {}", e)); return; }
+            let token = rand_token();
+            let hash = hex(&sha256(token.as_bytes()));
+            let expiry = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs()).unwrap_or(0) + 300;
+            let dir = Path::new(&site.folder).join("wp-content").join("mu-plugins");
+            if let Err(e) = fs::create_dir_all(&dir) {
+                err(stream, 500, &format!("Folder mu-plugins tidak bisa dibuat: {}", e)); return;
+            }
+            let php = format!(r#"<?php
+// Hozin Panel: login admin sekali pakai. File ini menghapus dirinya
+// sesudah dipakai atau kedaluwarsa. Jangan dibagikan.
+add_action('init', function () {{
+    if (!isset($_GET['hozin_login'])) return;
+    $file = __FILE__;
+    $ok = time() <= {expiry}
+        && hash_equals('{hash}', hash('sha256', (string) $_GET['hozin_login']));
+    @unlink($file);
+    if (!$ok) return;
+    $admins = get_users(['role' => 'administrator', 'number' => 1, 'orderby' => 'ID']);
+    if (!$admins) {{ wp_safe_redirect(admin_url('install.php')); exit; }}
+    wp_set_current_user($admins[0]->ID);
+    wp_set_auth_cookie($admins[0]->ID, true);
+    wp_safe_redirect(admin_url());
+    exit;
+}});
+"#, expiry = expiry, hash = hash);
+            let path = dir.join("hozin-panel-login.php");
+            let tmp = dir.join(".hozin-panel-login.tmp");
+            if let Err(e) = fs::write(&tmp, php).and_then(|_| fs::rename(&tmp, &path)) {
+                err(stream, 500, &format!("Plugin login tidak bisa ditulis: {}", e)); return;
+            }
+            { use std::os::unix::fs::PermissionsExt;
+              let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
+            elog(st, "tautan login admin WordPress sekali pakai dibuat dari panel (berlaku 5 menit)");
+            json(stream, 200, format!("{{\"ok\":true,\"url\":\"/?hozin_login={}\",\"msg\":\"Tautan login admin sekali pakai, berlaku 5 menit\"}}", token));
         }
         ("POST", "/api/wordpress/action") => {
             let action = f.get("action").cloned().unwrap_or_default();
