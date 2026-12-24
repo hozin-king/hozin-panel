@@ -1684,6 +1684,44 @@ fn bakso_send_event(body: &str) -> Result<(), String> {
     if resp.contains("\"ok\":true") { Ok(()) }
     else { Err("aplikasi tidak menjawab event".into()) }
 }
+// Mode Uji Ramai otomatis sekali sesudah update (v1.0.62): penanda
+// versi terakhir yang sudah dihidupkan otomatis disimpan persisten,
+// jadi restart panel/game/sandbox TIDAK mengulanginya, dan Kas yang
+// menekan Matikan Uji Ramai tidak dilawan supervisor. Versi panel
+// berikutnya (penanda != VERSION) menghidupkannya sekali lagi.
+fn bakso_uji_auto_path(st: &Arc<State>) -> PathBuf { st.home.join("bakso-uji-auto.conf") }
+fn bakso_uji_auto_done(st: &Arc<State>) -> bool {
+    fs::read_to_string(bakso_uji_auto_path(st))
+        .map(|t| t.trim() == VERSION).unwrap_or(false)
+}
+fn bakso_uji_auto_mark(st: &Arc<State>) -> Result<(), String> {
+    let path = bakso_uji_auto_path(st);
+    let tmp = st.home.join(format!(".bakso-uji-auto.tmp-{}", std::process::id()));
+    let r = fs::write(&tmp, format!("{}\n", VERSION))
+        .and_then(|_| fs::rename(&tmp, &path));
+    if r.is_err() { let _ = fs::remove_file(&tmp); }
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
+    r.map_err(|e| e.to_string())
+}
+fn bakso_uji_apply(st: &Arc<State>, on: bool, log_msg: &str) -> Result<(), String> {
+    // Payload juga membawa name/text Panel supaya handler game lama
+    // (sebelum hot-reload selesai) tetap meneruskannya sebagai event
+    // yang dikenali scene baru.
+    let event = if on {
+        "{\"kind\":\"uji_ramai\",\"on\":true,\"name\":\"Panel\",\"text\":\"uji ramai on\"}"
+    } else {
+        "{\"kind\":\"uji_ramai\",\"on\":false,\"name\":\"Panel\",\"text\":\"uji ramai off\"}"
+    };
+    if proc_running(st, &format!("app:{}", BAKSO_APP)) {
+        bakso_send_event(event)?;
+    } else if on {
+        return Err("Warung Bakso belum jalan. Tekan Start dulu, baru Uji Ramai.".into());
+    }
+    *st.bakso_uji_until.lock().unwrap() = if on { now() + 600 } else { 0 };
+    elog(st, log_msg);
+    Ok(())
+}
 
 // ---------- Pratinjau stream langsung (panel + publik /live) ----------
 // Game menyediakan JPEG kecil 288x512 di 127.0.0.1:8765/preview.jpg
@@ -2420,6 +2458,8 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut started: Option<Instant> = None;
     let mut was_running = false;
     let mut hot_pending: Option<Instant> = None; // main.py baru ditulis, menunggu ack hot-reload game
+    let mut uji_auto_done = bakso_uji_auto_done(&st); // Uji Ramai otomatis versi ini sudah jalan?
+    let mut uji_auto_next = Instant::now(); // jeda percobaan otomatis (game belum siap menerima event)
     let mut flush_tick: u32 = 0;
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
@@ -2494,6 +2534,38 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                         let _ = stop_proc(&st, &key);
                         was_running = false; started = None; next = Instant::now();
                         continue;
+                    }
+                }
+            }
+            // Uji Ramai otomatis SEKALI sesudah update masuk: hanya
+            // sesudah main.py versi panel ini benar-benar terpasang
+            // (cur == tertanam) dan hot-reload selesai diputuskan
+            // (ack berhasil/gagal, atau frame segar). Penanda versi
+            // persisten membuat restart panel/game tidak mengulang,
+            // dan tombol Matikan dari Kas tetap menang. Game belum
+            // siap menerima event -> coba lagi tiap 2 detik, penanda
+            // baru ditulis sesudah event benar-benar terkirim.
+            if !uji_auto_done && hot_pending.is_none() && cur == BAKSO_MAIN_PY
+                && Instant::now() >= uji_auto_next {
+                if *st.bakso_uji_until.lock().unwrap() > now() {
+                    // Sudah hidup manual sebelum otomatis sempat jalan:
+                    // tandai selesai supaya mematikannya nanti tidak
+                    // dihidupkan lagi oleh supervisor.
+                    uji_auto_done = true;
+                    if let Err(e) = bakso_uji_auto_mark(&st) {
+                        elog(&st, &format!("PERINGATAN penanda Uji Ramai otomatis gagal disimpan: {}", e));
+                    }
+                    elog(&st, "Uji Ramai sudah hidup manual; otomatis sesudah update ditandai selesai untuk versi ini");
+                } else {
+                    match bakso_uji_apply(&st, true,
+                        "mode Uji Ramai Warung Bakso dihidupkan OTOMATIS sekali sesudah update (10 menit, data asli aman, bisa dimatikan dari panel)") {
+                        Ok(()) => {
+                            uji_auto_done = true;
+                            if let Err(e) = bakso_uji_auto_mark(&st) {
+                                elog(&st, &format!("PERINGATAN penanda Uji Ramai otomatis gagal disimpan: {}; tidak diulang selama panel ini jalan", e));
+                            }
+                        }
+                        Err(_) => { uji_auto_next = Instant::now() + Duration::from_secs(2); }
                     }
                 }
             }
@@ -4206,11 +4278,11 @@ fn is_secret(st: &Arc<State>, p: &str) -> bool {
     let canon = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     canon == st.home.join("password.hash") || canon == st.home.join("telegram.conf")
         || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf") || canon == st.home.join("bakso.conf")
-        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("github-webhook.conf") || canon == st.home.join("network-totals.conf") || canon == st.home.join("sandbox-uptime.conf") || canon == st.home.join("saweria-pending.jsonl") || canon == st.home.join("bakso-viewers.db") || canon == st.home.join("bakso-viewers.db-wal") || canon == st.home.join("bakso-viewers.db-shm")
+        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("github-webhook.conf") || canon == st.home.join("network-totals.conf") || canon == st.home.join("sandbox-uptime.conf") || canon == st.home.join("saweria-pending.jsonl") || canon == st.home.join("bakso-uji-auto.conf") || canon == st.home.join("bakso-viewers.db") || canon == st.home.join("bakso-viewers.db-wal") || canon == st.home.join("bakso-viewers.db-shm")
         || canon.starts_with(st.home.join("mariadb-data"))
         || p.ends_with("password.hash") || p.ends_with("telegram.conf")
         || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf") || p.ends_with("bakso.conf")
-        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("github-webhook.conf") || p.ends_with("network-totals.conf") || p.ends_with("sandbox-uptime.conf") || p.ends_with("saweria-pending.jsonl") || p.ends_with("bakso-viewers.db") || p.ends_with("bakso-viewers.db-wal") || p.ends_with("bakso-viewers.db-shm")
+        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("github-webhook.conf") || p.ends_with("network-totals.conf") || p.ends_with("sandbox-uptime.conf") || p.ends_with("saweria-pending.jsonl") || p.ends_with("bakso-uji-auto.conf") || p.ends_with("bakso-viewers.db") || p.ends_with("bakso-viewers.db-wal") || p.ends_with("bakso-viewers.db-shm")
         || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
 }
 
@@ -4247,7 +4319,7 @@ fn run_zip_python(mode: &str, src: &Path, dst: &Path) -> Result<String, String> 
     let script = r#"
 import os, sys, zipfile, stat
 mode, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
-SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","network-totals.conf","sandbox-uptime.conf","saweria-pending.jsonl","bakso-viewers.db","bakso-viewers.db-wal","bakso-viewers.db-shm","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
+SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","network-totals.conf","sandbox-uptime.conf","saweria-pending.jsonl","bakso-uji-auto.conf","bakso-viewers.db","bakso-viewers.db-wal","bakso-viewers.db-shm","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
 MAXU = 1024*1024*1024
 if mode == "zip":
     parent = os.path.dirname(src.rstrip("/")) or "/"
@@ -4993,23 +5065,11 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             // Panel supaya handler game lama (sebelum hot-reload selesai)
             // tetap meneruskannya sebagai event yang dikenali scene baru.
             let on = f.get("on").map(|v| v == "1").unwrap_or(false);
-            if on && !proc_running(st, &format!("app:{}", BAKSO_APP)) {
-                err(stream, 400, "Warung Bakso belum jalan. Tekan Start dulu, baru Uji Ramai.");
-                return;
+            if let Err(e) = bakso_uji_apply(st, on,
+                if on { "mode Uji Ramai Warung Bakso dihidupkan dari panel (10 menit, data asli aman)" }
+                else { "mode Uji Ramai Warung Bakso dimatikan dari panel" }) {
+                err(stream, 400, &e); return;
             }
-            let event = if on {
-                "{\"kind\":\"uji_ramai\",\"on\":true,\"name\":\"Panel\",\"text\":\"uji ramai on\"}"
-            } else {
-                "{\"kind\":\"uji_ramai\",\"on\":false,\"name\":\"Panel\",\"text\":\"uji ramai off\"}"
-            };
-            if proc_running(st, &format!("app:{}", BAKSO_APP)) {
-                if let Err(e) = bakso_send_event(event) {
-                    err(stream, 400, &e); return;
-                }
-            }
-            *st.bakso_uji_until.lock().unwrap() = if on { now() + 600 } else { 0 };
-            elog(st, if on { "mode Uji Ramai Warung Bakso dihidupkan dari panel (10 menit, data asli aman)" }
-                     else { "mode Uji Ramai Warung Bakso dimatikan dari panel" });
             json(stream, 200, format!("{{\"ok\":true,\"uji_ramai\":{},\"uji_sisa_detik\":{},\"msg\":\"{}\"}}",
                 on, if on { 600 } else { 0 },
                 if on { "Uji Ramai hidup: live langsung sangat ramai dengan pelanggan contoh berlabel (uji). Uang, poin, dan data penonton asli tidak berubah. Mati otomatis 10 menit, atau tekan tombolnya lagi untuk mematikan." }

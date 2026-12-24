@@ -70,6 +70,13 @@ state tersimpan (restart saat uji = uji hilang, data asli utuh).
 Pesanan penonton asli didahulukan dari daftar tunggu uji.
 SESSION_VERSION tetap 7 (hot-reload; event panel memakai jalur
 teks Panel yang juga dikenali handler lama).
+v1.0.62: panel menghidupkan mode Uji Ramai otomatis SEKALI tiap
+versi panel baru masuk (penanda versi persisten di panel, jadi
+restart panel/game tidak mengulanginya dan tombol Matikan Uji
+Ramai tetap menang), supaya Kas langsung melihat live sangat
+ramai sesudah update tanpa mencari tombol. Tetap mati otomatis
+10 menit dan data asli tetap tidak disentuh pelanggan uji.
+SESSION_VERSION tetap 7 (hot-reload).
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
