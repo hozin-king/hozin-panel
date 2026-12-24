@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Warung Bakso Live — live interaktif YouTube Shorts.
 
-Mode anti-buffering ketat: render logis 720x1280 diskalakan tajam ke 480x854 15fps,
-bitrate adaptif 350-1000k (mulai 800k, turun otomatis bila speed ffmpeg <0,9x,
-naik perlahan bila stabil), keyframe 1 detik, tune zerolatency, kunci file satu
+Titik tengah stabil+tajam: keluaran 540x960 20fps, bitrate adaptif
+350-3000k (mulai 2500k; turun bertingkat cepat bila speed ffmpeg <0,9x dua
+statistik berturut supaya tidak buffering, naik perlahan bila stabil),
+keyframe 2 detik, tune zerolatency, kunci file satu
 instance, proses yatim dibersihkan sebelum start, watchdog restart ffmpeg dengan
 backoff (tidak beruntun) bila mati/stall.
 RAM ditukar untuk CPU: siklus frame latar animasi, sprite pelanggan semua
@@ -19,8 +20,8 @@ import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-W, H, FPS = 720, 1280, 15  # 15fps: CPU ditekan, gerakan tetap cukup mulus
-OUT_W, OUT_H = 480, 854  # anti-buffering: keluaran kecil, render diskalakan tajam
+W, H, FPS = 720, 1280, 20  # 20fps: mulus, CPU masih dijaga cache RAM
+OUT_W, OUT_H = 540, 960  # titik tengah: tajam di Shorts, CPU sandbox sanggup stabil
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
 def extract_video_id(value):
@@ -719,7 +720,7 @@ class Scene:
     def _layer_frame(self, t):
         """Frame layer animasi dari cache siklus (salinan siap ditimpa
         pelanggan/efek), atau render + simpan bila belum ada."""
-        idx = int(t * FPS) % self._layer_cycle
+        idx = int(t * FPS / 2) % self._layer_cycle  # layer 10fps, hemat render
         if t >= self._layer_disabled_until:
             hit = self._layer_cache.get(idx)
             if hit is not None:
@@ -1514,30 +1515,36 @@ class AdaptiveBitrate:
     """Bitrate adaptif anti-buffering: speed ffmpeg <0,9x = pengiriman
     tertinggal dari realtime -> turun satu tingkat. Stabil >=0,98x selama
     30 statistik berturut (statistik tiap 2 dtk = 60 dtk) -> tingkat
-    berikutnya dicatat untuk sesi ffmpeg BERIKUTNYA saja, maksimal 1000k.
+    berikutnya dicatat untuk sesi ffmpeg BERIKUTNYA saja, maksimal 3000k.
+    Prioritas stabil/tidak burik/lancar/tidak buffering di atas angka upload. Turun butuh 2 statistik rendah berturut
+    (4 dtk) supaya satu statistik jelek sesaat tidak menurunkan kualitas,
+    lalu jeda 10 dtk antar penurunan.
     Naik bitrate TIDAK PERNAH me-restart ffmpeg (live tidak boleh putus
     hanya demi kualitas); hanya turun bitrate yang restart sesi."""
-    LEVELS = [350, 500, 650, 800, 1000]
-    def __init__(self, start_kbps=800):
+    LEVELS = [350, 500, 800, 1200, 1800, 2500, 3000]
+    def __init__(self, start_kbps=2500):
         self.idx = self.LEVELS.index(start_kbps)
         self.stable = 0
+        self.low_streak = 0
         self.last_change = -1e18
         self.pending_reason = ""
     @property
     def kbps(self):
         return self.LEVELS[self.idx]
     def force_min(self):
-        self.idx = 0; self.stable = 0
+        self.idx = 0; self.stable = 0; self.low_streak = 0
     def on_stats(self, speed, now=None):
         now = time.monotonic() if now is None else now
         if speed < 0.9:
             self.stable = 0
-            if self.idx > 0 and now - self.last_change >= 20:
-                self.idx -= 1; self.last_change = now
+            self.low_streak += 1
+            if self.idx > 0 and self.low_streak >= 2 and now - self.last_change >= 10:
+                self.idx -= 1; self.last_change = now; self.low_streak = 0
                 self.pending_reason = (f"bitrate adaptif turun ke {self.kbps}k "
                                        f"(speed ffmpeg {speed:.2f}x < 0,90x)")
                 return self.kbps
             return None
+        self.low_streak = 0
         if speed >= 0.98:
             self.stable += 1
             if (self.idx < len(self.LEVELS) - 1 and self.stable >= 30
@@ -1559,7 +1566,7 @@ def restart_delay(consecutive, recent_restarts):
     cepat tersambung lagi; jeda panjang hanya membuat penonton menunggu."""
     return min(10, 1 << min(consecutive, 4))
 
-def ffmpeg_cmd(live, audio_fd, bitrate_kbps=800):
+def ffmpeg_cmd(live, audio_fd, bitrate_kbps=2500):
     # Pacing realtime dilakukan penulis frame di Python (lihat main):
     # frame terakhir dikirim tepat 20x/detik wallclock, diduplikasi bila
     # render lambat. Rawvideo "-r 20" memberi timestamp frame/20, yang
@@ -1582,8 +1589,8 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=800):
             "-b:v", f"{bitrate_kbps}k", "-minrate", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
             "-bufsize", f"{max(175, bitrate_kbps // 2)}k", "-threads", "1",
-            "-g", str(FPS), "-keyint_min", str(FPS), "-sc_threshold", "0",
-            "-x264-params", f"nal-hrd=cbr:force-cfr=1:keyint={FPS}:min-keyint={FPS}",
+            "-g", str(FPS * 2), "-keyint_min", str(FPS * 2), "-sc_threshold", "0",
+            "-x264-params", f"nal-hrd=cbr:force-cfr=1:keyint={FPS * 2}:min-keyint={FPS * 2}",
             # Statistik lewat -progress pipe:1 (key=value, newline, flush
             # berkala). Statistik stderr lama (-stats) memakai \r tanpa
             # newline, jadi iterasi baris Python tidak pernah membacanya
@@ -1593,7 +1600,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=800):
             _fps_mode_opt(), "cfr", "-r", str(FPS),
             # Keluaran audio standar YouTube: AAC 44,1 kHz stereo.
             # Sebelumnya mono 22050 Hz; sebagian pemutar/ingest membisukannya.
-            "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2"]
+            "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2"]
     if not live:
         cmd += ["-shortest"]
     if has_mp3:
@@ -1737,7 +1744,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     global audio
     audio = AudioMixer(music=not os.path.exists(AUDIO))
     threading.Thread(target=audio.run, daemon=True).start()
-    kbps = adaptive.kbps if adaptive else 800
+    kbps = adaptive.kbps if adaptive else 2500
     if live:
         print(f"anti-buffering: sesi ffmpeg bitrate {kbps}k restart={restart_count}", flush=True)
     proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps), stdin=subprocess.PIPE,
@@ -1750,7 +1757,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
         watchdog.note_stats(stats)
         # Abaikan statistik awal sesi (startup) untuk adaptif.
         if (live and adaptive and stats["speed"] is not None
-                and time.monotonic() - watchdog.started > 15):
+                and time.monotonic() - watchdog.started > 6):
             if adaptive.on_stats(stats["speed"]):
                 print(f"anti-buffering: {adaptive.pending_reason}", flush=True)
         # Progress tiba tiap 2 dtk untuk watchdog; log diringkas 10 dtk.
@@ -1884,7 +1891,7 @@ def main():
     if Image is None:
         print("Pillow belum terpasang: pip install Pillow", file=sys.stderr); return 1
     live = bool(KEY)
-    print("Mode LIVE YouTube anti-buffering ketat 480x854 15fps bitrate adaptif 350-1000k" if live
+    print("Mode LIVE YouTube 540x960 20fps bitrate adaptif 350-3000k (mulai 2500k, stabil+tajam)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
@@ -1901,7 +1908,7 @@ def main():
     restarts = 0
     consecutive = 0
     restart_times = []
-    adaptive = AdaptiveBitrate(800)
+    adaptive = AdaptiveBitrate(2500)
     while True:
         session_start = time.monotonic()
         reason = _run_session(True, scene, start, fired, restarts, adaptive)

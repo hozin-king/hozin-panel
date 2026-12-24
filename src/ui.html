@@ -24,6 +24,9 @@ a{color:#7fb0ff;cursor:pointer}.muted{color:#8fa3c4;font-size:13px}.ok{color:#4a
 .skel-line{height:14px;margin:10px 0}.skel-big{height:34px;width:55%;margin:12px 0}
 #live{font-size:13px}.live-on{color:#4ade80}.live-off{color:#f87171}
 .bar i{transition:width .6s ease}
+.net-legend{display:flex;gap:16px;flex-wrap:wrap;font-size:14px;margin:6px 0}
+.net-rx{color:#4ade80}.net-tx{color:#60a5fa}
+#net-chart{width:100%;height:120px;display:block}
 .upd-badge{display:none;background:#e11d48;color:#fff;border-radius:999px;padding:1px 8px;margin-left:7px;font-size:11px;font-weight:700;vertical-align:2px}
 .upd-badge.show{display:inline-block;animation:updpulse 1.2s infinite}
 @keyframes updpulse{0%,100%{opacity:1}50%{opacity:.45}}
@@ -310,6 +313,29 @@ function fillStatus(s){
     ?'Sandbox/container tidak punya uptime sendiri; ini umur host node, restart sandbox tidak meresetnya.'
     :'Sejak server ini menyala.');
   set('st-up',fmtUp(s.panel_uptime??s.uptime));
+  fillNet(s);
+}
+
+function fmtRate(kbps){kbps=kbps||0;return kbps>=1024?(kbps/1024).toFixed(2)+' MB/s':kbps.toFixed(1)+' KB/s'}
+function fillNet(s){
+  const set=(id,v)=>{const e=$(id);if(e)e.textContent=v};
+  set('st-net-rx','↓ Masuk '+fmtRate(s.net_rx_kbps));
+  set('st-net-tx','↑ Keluar '+fmtRate(s.net_tx_kbps));
+  set('st-net-total','Total tercatat: masuk '+fmt(s.net_rx_total||0)+' · keluar '+fmt(s.net_tx_total||0)+' (tersimpan terus, tidak reset saat restart)');
+  drawNet(s.net_rx_hist||[],s.net_tx_hist||[]);
+}
+function drawNet(rx,tx){
+  const c=$('net-chart');if(!c)return;
+  const dpr=window.devicePixelRatio||1,w=c.clientWidth||600,hh=120;
+  if(c.width!==Math.round(w*dpr)){c.width=Math.round(w*dpr);c.height=Math.round(hh*dpr)}
+  const x=c.getContext('2d');x.setTransform(dpr,0,0,dpr,0,0);x.clearRect(0,0,w,hh);
+  const max=Math.max(10,...rx,...tx)*1.15;
+  x.strokeStyle='rgba(143,163,196,.25)';x.lineWidth=1;
+  for(let i=1;i<4;i++){const y=hh*i/4;x.beginPath();x.moveTo(0,y);x.lineTo(w,y);x.stroke()}
+  x.fillStyle='#8fa3c4';x.font='11px system-ui';x.fillText(fmtRate(max/1.15),4,12);
+  const line=(data,color)=>{if(data.length<2)return;x.strokeStyle=color;x.lineWidth=2;x.beginPath();
+    data.forEach((v,i)=>{const px=w*i/239,py=hh-4-(v/max)*(hh-18);i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()};
+  line(rx,'#4ade80');line(tx,'#60a5fa');
 }
 async function beranda(){
   skeleton(5);
@@ -323,7 +349,11 @@ async function beranda(){
       <p class="muted" id="st-srvup-note"></p></div>`
     +`<div class="card"><div class="muted">Uptime panel</div><h2 id="st-up"></h2>
       <p class="muted">Statistik diperbarui otomatis real-time (500 ms).</p></div>`
-    +`</div><div class="card"><b>Cara pakai cepat</b><p class="muted">Pasang aplikasi dari menu Pasang Aplikasi. Buat situs di menu Situs Web (statis, PHP, atau proxy ke app lokal), lalu buka lewat alamat /s/nama-situs/ atau domain yang diarahkan ke server ini. Proses lama (bot, server game) jalankan dari menu Aplikasi supaya tetap jalan dan log-nya tercatat.</p></div>`;
+    +`</div><div class="card"><div class="muted">Jaringan (real-time)</div>
+      <div class="net-legend"><b class="net-rx" id="st-net-rx"></b><b class="net-tx" id="st-net-tx"></b></div>
+      <canvas id="net-chart" height="120"></canvas>
+      <p class="muted" id="st-net-total"></p></div>`
+    +`<div class="card"><b>Cara pakai cepat</b><p class="muted">Pasang aplikasi dari menu Pasang Aplikasi. Buat situs di menu Situs Web (statis, PHP, atau proxy ke app lokal), lalu buka lewat alamat /s/nama-situs/ atau domain yang diarahkan ke server ini. Proses lama (bot, server game) jalankan dari menu Aplikasi supaya tetap jalan dan log-nya tercatat.</p></div>`;
   lastWarn='\u0000';
   fillStatus(s);
   poll();

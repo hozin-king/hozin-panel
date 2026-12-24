@@ -92,6 +92,7 @@ struct State {
     otp_pending: Mutex<HashMap<String, OtpPending>>,
     bakso: Mutex<Bakso>,
     stats_cache: Mutex<Option<(Instant, SysStats)>>,
+    net: Mutex<NetState>,
 }
 #[derive(Clone, Default)]
 struct UpdateInfo { checked: u64, latest: String, notes: String, url: String, checksum_url: String, available: bool, state: String, error: String, progress: u32, stage: String, etag: String }
@@ -502,6 +503,9 @@ pub struct SysStats {
     pub cpu: f64, pub cpu_cores: f64, pub cpu_scope: &'static str,
     pub mem_total: u64, pub mem_used: u64, pub mem_scope: &'static str,
     pub disk_total: u64, pub disk_used: u64, pub disk_scope: &'static str,
+    pub net_rx_kbps: f64, pub net_tx_kbps: f64,
+    pub net_rx_total: u64, pub net_tx_total: u64,
+    pub net_rx_hist: Vec<f64>, pub net_tx_hist: Vec<f64>,
 }
 /// Statistik jujur: kuota container (cgroup) bila terbaca; kalau tidak,
 /// angka host node ditandai scope "host" supaya UI tidak menampilkannya
@@ -537,7 +541,137 @@ fn sys_stats(home: &Path) -> SysStats {
     SysStats {
         cpu: cpu_pct(cores_quota), cpu_cores, cpu_scope,
         mem_total, mem_used, mem_scope, disk_total, disk_used, disk_scope,
+        net_rx_kbps: 0.0, net_tx_kbps: 0.0, net_rx_total: 0, net_tx_total: 0,
+        net_rx_hist: Vec::new(), net_tx_hist: Vec::new(),
     }
+}
+
+// ---------- Jaringan: laju KB/s + total persisten ----------
+// Sumber /proc/net/dev (netns container/sandbox). Total masuk/keluar
+// disimpan di network-totals.conf dan TIDAK reset saat panel/sandbox
+// restart: counter kernel yang reset terdeteksi (cur < last) lalu
+// hitungan dilanjutkan dari counter baru, total lama dipertahankan.
+#[derive(Clone, Default)]
+struct NetState {
+    total_rx: u64, total_tx: u64,       // total tercatat panel (persisten)
+    last_rx: u64, last_tx: u64,         // counter kernel terakhir terbaca
+    last_at: Option<Instant>,
+    rx_kbps: f64, tx_kbps: f64,
+    hist_rx: Vec<f64>, hist_tx: Vec<f64>, // KB/s, maks 240 sampel (60 dtk)
+    last_save: Option<Instant>,
+    loaded: bool,
+}
+fn net_conf_path(home: &Path) -> PathBuf { home.join("network-totals.conf") }
+fn net_load(home: &Path) -> NetState {
+    let mut n = NetState::default();
+    for line in fs::read_to_string(net_conf_path(home)).unwrap_or_default().lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let val: u64 = v.trim().parse().unwrap_or(0);
+            match k.trim() {
+                "total_rx" => n.total_rx = val,
+                "total_tx" => n.total_tx = val,
+                "last_rx" => n.last_rx = val,
+                "last_tx" => n.last_tx = val,
+                _ => {}
+            }
+        }
+    }
+    n.loaded = net_conf_path(home).exists();
+    n
+}
+fn net_save(home: &Path, n: &NetState) {
+    let txt = format!("total_rx={}\ntotal_tx={}\nlast_rx={}\nlast_tx={}\n",
+        n.total_rx, n.total_tx, n.last_rx, n.last_tx);
+    let tmp = home.join("network-totals.conf.tmp");
+    if fs::write(&tmp, txt).is_ok() {
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)); }
+        let _ = fs::rename(&tmp, net_conf_path(home));
+    }
+}
+/// Baca counter byte masuk/keluar dari /proc/net/dev. Loopback dilewati;
+/// interface virtual (docker/veth/bridge) dilewati bila ada interface
+/// nyata, supaya tidak dobel hitung di host. PANEL_NET_DEV_FILE untuk tes.
+fn net_counters() -> Option<(u64, u64)> {
+    let path = std::env::var("PANEL_NET_DEV_FILE").ok()
+        .filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "/proc/net/dev".into());
+    let t = fs::read_to_string(&path).ok()?;
+    net_parse(&t)
+}
+fn net_parse(t: &str) -> Option<(u64, u64)> {
+    let mut real = (0u64, 0u64); let mut any = (0u64, 0u64); let mut found = false;
+    for line in t.lines() {
+        let Some((iface, rest)) = line.split_once(':') else { continue };
+        let iface = iface.trim();
+        if iface.is_empty() || iface == "lo" { continue; }
+        let v: Vec<u64> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        if v.len() < 16 { continue; }
+        found = true;
+        any.0 += v[0]; any.1 += v[8];
+        let virtual_iface = ["docker", "veth", "br-", "virbr", "cni", "flannel"]
+            .iter().any(|p| iface.starts_with(p));
+        if !virtual_iface { real.0 += v[0]; real.1 += v[8]; }
+    }
+    if !found { None } else if real != (0, 0) { Some(real) } else { Some(any) }
+}
+/// Delta counter: normal cur-last; counter reset (restart sandbox/
+/// interface) -> seluruh counter baru dihitung, total tidak mundur.
+fn net_delta(cur: u64, last: u64) -> u64 { if cur >= last { cur - last } else { cur } }
+/// Sampel jaringan: perbarui laju, riwayat grafik, total persisten.
+/// Dipanggil sampler latar tiap 250 ms; simpan ke disk maks 1x/detik.
+fn net_sample(st: &Arc<State>) -> (f64, f64, u64, u64, Vec<f64>, Vec<f64>) {
+    let mut n = st.net.lock().unwrap();
+    if let Some((cur_rx, cur_tx)) = net_counters() {
+        let now_i = Instant::now();
+        if !n.loaded {
+            // Pertama kali v1.0.33 jalan: total mulai dari counter
+            // container saat ini (full sejak sandbox menyala), lalu
+            // diakumulasi terus dan disimpan.
+            n.total_rx = cur_rx; n.total_tx = cur_tx;
+            n.last_rx = cur_rx; n.last_tx = cur_tx;
+            n.loaded = true;
+            net_save(&st.home, &n);
+            n.last_save = Some(now_i);
+        } else if let Some(prev) = n.last_at {
+            let dt = now_i.duration_since(prev).as_secs_f64();
+            if dt >= 0.05 {
+                let drx = net_delta(cur_rx, n.last_rx);
+                let dtx = net_delta(cur_tx, n.last_tx);
+                n.total_rx = n.total_rx.saturating_add(drx);
+                n.total_tx = n.total_tx.saturating_add(dtx);
+                n.rx_kbps = drx as f64 / dt / 1024.0;
+                n.tx_kbps = dtx as f64 / dt / 1024.0;
+                let hrx = (n.rx_kbps * 10.0).round() / 10.0;
+                let htx = (n.tx_kbps * 10.0).round() / 10.0;
+                n.hist_rx.push(hrx);
+                n.hist_tx.push(htx);
+                if n.hist_rx.len() > 240 { let ex = n.hist_rx.len() - 240; n.hist_rx.drain(..ex); }
+                if n.hist_tx.len() > 240 { let ex = n.hist_tx.len() - 240; n.hist_tx.drain(..ex); }
+                n.last_rx = cur_rx; n.last_tx = cur_tx;
+                if n.last_save.map(|t| now_i.duration_since(t) >= Duration::from_secs(1)).unwrap_or(true) {
+                    net_save(&st.home, &n);
+                    n.last_save = Some(now_i);
+                }
+            }
+        } else {
+            // Sampel pertama setelah panel restart: selisih sejak panel
+            // mati tetap masuk total (counter kernel terus jalan),
+            // laju belum diketahui -> 0 sampai sampel berikutnya.
+            n.total_rx = n.total_rx.saturating_add(net_delta(cur_rx, n.last_rx));
+            n.total_tx = n.total_tx.saturating_add(net_delta(cur_tx, n.last_tx));
+            n.last_rx = cur_rx; n.last_tx = cur_tx;
+            net_save(&st.home, &n);
+            n.last_save = Some(now_i);
+        }
+        n.last_at = Some(now_i);
+    }
+    (n.rx_kbps, n.tx_kbps, n.total_rx, n.total_tx, n.hist_rx.clone(), n.hist_tx.clone())
+}
+fn net_apply(st: &Arc<State>, ss: &mut SysStats) {
+    let (rx, tx, trx, ttx, hrx, htx) = net_sample(st);
+    ss.net_rx_kbps = rx; ss.net_tx_kbps = tx;
+    ss.net_rx_total = trx; ss.net_tx_total = ttx;
+    ss.net_rx_hist = hrx; ss.net_tx_hist = htx;
 }
 /// Statistik dari cache sampler latar (diperbarui tiap 250 ms):
 /// /api/status menjawab dari RAM dalam <1 ms, polling cepat UI tidak
@@ -549,20 +683,24 @@ fn stats_cached(st: &Arc<State>) -> SysStats {
             if t.elapsed() < Duration::from_secs(2) { return ss.clone(); }
         }
     }
-    let ss = sys_stats(&st.home);
+    let mut ss = sys_stats(&st.home);
+    net_apply(st, &mut ss);
     *st.stats_cache.lock().unwrap() = Some((Instant::now(), ss.clone()));
     ss
 }
 fn stats_sampler(st: Arc<State>) {
     loop {
-        let ss = sys_stats(&st.home);
+        let mut ss = sys_stats(&st.home);
+        net_apply(&st, &mut ss);
         *st.stats_cache.lock().unwrap() = Some((Instant::now(), ss));
         std::thread::sleep(Duration::from_millis(250));
     }
 }
 fn stats_json(s: &SysStats) -> String {
-    format!("\"cpu\":{:.1},\"cpu_cores\":{:.2},\"cpu_scope\":\"{}\",\"mem_total\":{},\"mem_used\":{},\"mem_scope\":\"{}\",\"disk_total\":{},\"disk_used\":{},\"disk_scope\":\"{}\"",
-        s.cpu, s.cpu_cores, s.cpu_scope, s.mem_total, s.mem_used, s.mem_scope, s.disk_total, s.disk_used, s.disk_scope)
+    let hist = |v: &Vec<f64>| v.iter().map(|x| format!("{:.1}", x)).collect::<Vec<_>>().join(",");
+    format!("\"cpu\":{:.1},\"cpu_cores\":{:.2},\"cpu_scope\":\"{}\",\"mem_total\":{},\"mem_used\":{},\"mem_scope\":\"{}\",\"disk_total\":{},\"disk_used\":{},\"disk_scope\":\"{}\",\"net_rx_kbps\":{:.1},\"net_tx_kbps\":{:.1},\"net_rx_total\":{},\"net_tx_total\":{},\"net_rx_hist\":[{}],\"net_tx_hist\":[{}]",
+        s.cpu, s.cpu_cores, s.cpu_scope, s.mem_total, s.mem_used, s.mem_scope, s.disk_total, s.disk_used, s.disk_scope,
+        s.net_rx_kbps, s.net_tx_kbps, s.net_rx_total, s.net_tx_total, hist(&s.net_rx_hist), hist(&s.net_tx_hist))
 }
 /// Uptime dari /proc/uptime. Di container/sandbox angka ini umur kernel
 /// HOST node (restart sandbox tidak meresetnya), jadi scope-nya jujur
@@ -2625,7 +2763,7 @@ fn agent_path(st: &Arc<State>, p: &str) -> Result<PathBuf, String> {
     if !norm.starts_with(&base) { return Err("Agen hanya boleh mengakses folder panel".into()); }
     if norm.ends_with("password.hash") || norm.ends_with("telegram.conf") || norm.ends_with("agent.conf")
         || norm.ends_with("wordpress.conf") || norm.ends_with("otp.conf") || norm.ends_with("bakso.conf") || norm.ends_with("wp-config.php")
-        || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.to_string_lossy().contains("/mariadb-data/") {
+        || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.ends_with("network-totals.conf") || norm.to_string_lossy().contains("/mariadb-data/") {
         return Err("File rahasia panel tidak bisa diakses agen".into());
     }
     Ok(norm)
@@ -2820,11 +2958,11 @@ fn is_secret(st: &Arc<State>, p: &str) -> bool {
     let canon = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     canon == st.home.join("password.hash") || canon == st.home.join("telegram.conf")
         || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf") || canon == st.home.join("bakso.conf")
-        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf")
+        || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("network-totals.conf")
         || canon.starts_with(st.home.join("mariadb-data"))
         || p.ends_with("password.hash") || p.ends_with("telegram.conf")
         || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf") || p.ends_with("bakso.conf")
-        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf")
+        || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("network-totals.conf")
         || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
 }
 
@@ -2861,7 +2999,7 @@ fn run_zip_python(mode: &str, src: &Path, dst: &Path) -> Result<String, String> 
     let script = r#"
 import os, sys, zipfile, stat
 mode, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
-SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
+SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","network-totals.conf","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
 MAXU = 1024*1024*1024
 if mode == "zip":
     parent = os.path.dirname(src.rstrip("/")) or "/"
@@ -3984,6 +4122,7 @@ fn main() {
     let st = Arc::new(State {
         sites: Mutex::new(load_sites(&home)),
         apps: Mutex::new(load_apps(&home)),
+        net: Mutex::new(net_load(&home)),
         home, pass_hash,
         sessions: Mutex::new(HashMap::new()),
         procs: Mutex::new(HashMap::new()),
