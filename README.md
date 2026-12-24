@@ -32,8 +32,11 @@ UI bahasa Indonesia.
   live chat, tekan **Pasang & Start**. Panel memasang Python/FFmpeg/
   Pillow/pytchat lewat antrean install dengan progres, menulis aplikasi
   warung bakso (tertanam di binary panel), mendaftarkannya auto-start
-  dengan stream key sebagai env, lalu menjalankannya. Start/Stop/Log dan
-  status live real-time dari kartunya. Komentar penonton jadi pelanggan,
+  dengan stream key sebagai env, lalu menjalankannya. Setiap Start
+  (termasuk auto-start) panel menulis ulang `main.py` dari salinan tertanam
+  di binary panel, jadi update panel langsung mengganti game lama tanpa
+  Pasang ulang; `backsound.mp3`/`events.txt` tidak ditimpa. Start/Stop/Log
+  dan status live real-time dari kartunya. Komentar penonton jadi pelanggan,
   LIKE = kuah ngebul, SUBSCRIBE = lampu nyala, Super Chat = hujan bakso.
 - **WordPress sekali klik** — dari menu Pasang Aplikasi: PHP + ekstensi,
   WordPress resmi terbaru (checksum SHA-1 diverifikasi), `wp-config.php`
