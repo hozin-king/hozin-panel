@@ -49,6 +49,11 @@ UI bahasa Indonesia.
   pernah me-restart ffmpeg; bitrate lebih tinggi hanya dicatat untuk sesi
   berikutnya. Komentar penonton jadi pelanggan,
   LIKE = kuah ngebul, SUBSCRIBE = lampu nyala, Super Chat = hujan bakso.
+  **RAM ditukar untuk CPU:** siklus frame latar animasi, sprite pelanggan
+  semua varian, teks, audio/TTS di-cache di RAM dengan budget dari kuota
+  cgroup (target total pemakaian <=70% kuota 4 GB, cadangan aman, eviksi
+  otomatis anti-OOM bila pemakaian naik; log anti-buffering menunjukkan
+  cache_ram terpakai/budget).
   Penonton bisa pesan menu lewat chat (bakso urat/mercon/beranak/telur,
   mie ayam, es teh, es jeruk, kerupuk) dengan skor uang, ada leaderboard
   Pelanggan Setia top 3, warung naik level tiap target terlayani, dan
@@ -111,7 +116,8 @@ UI bahasa Indonesia.
   (dari `/proc/uptime`; di container/sandbox angka ini umur host node dan
   diberi label jujur "host node", restart sandbox tidak meresetnya) dan
   **Uptime panel** terpisah, semuanya diperbarui otomatis
-  tiap 2 detik tanpa refresh (skeleton loading maksimal 100ms, setelah itu data terakhir/kerangka konten asli yang tampil + indikator
+  tiap 500 ms tanpa refresh dari cache sampler server (respons <100 ms,
+  CPU tidak terbebani polling; skeleton loading maksimal 100ms, setelah itu data terakhir/kerangka konten asli yang tampil + indikator
   langsung/terputus), log kejadian panel ikut ter-update sendiri,
   peringatan RAM/disk penuh, gagal login berulang, backup gagal.
   Statistik membaca **kuota container** dari cgroup (`memory.max`,
