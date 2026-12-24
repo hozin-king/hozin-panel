@@ -83,8 +83,11 @@ UI bahasa Indonesia.
   sampai 2035) — dekorasi, banner, menu spesial lewat chat (Bakso
   Natal/Tahun Baru/Ketupat, Kolak Takjil, Bakso Merah Putih/Labu/Hoki),
   kostum pelanggan/penjual (topi Santa dll), efek salju/kembang api/
-  lentera/bunting/kelelawar/koin emas, backsound melodi Natal/Tahun
-  Baru hasil sintesis sendiri; berganti tengah malam WIB tanpa restart.
+  lentera/bunting/kelelawar/koin emas, backsound lagu Natal buatan Kas tertanam di panel (Tahun Baru
+  melodi sintesis sendiri), backsound biasa lagu Bakso Tycoon buatan
+  Kas tertanam juga; keduanya loop mulus dan otomatis mengecil
+  (ducking ke 15%) saat TTS/pemberitahuan/Saweria bicara, lalu naik
+  mulus; berganti tengah malam WIB tanpa restart.
   **Tidak boleh mati >5 detik:** supervisor cek 500ms menghidupkan lagi
   panel (watchdog eksternal), Warung Bakso, ffmpeg (jeda restart maks
   2 detik), pembaca live chat (reconnect 2–5 detik), WordPress
@@ -148,9 +151,15 @@ UI bahasa Indonesia.
   restart tidak perlu env ulang. Saat panel menyala, ia otomatis
   menjalankan WordPress (MariaDB lokal bila mode lokal + PHP situsnya)
   dan aplikasi yang ditandai auto-start.
-- **Status & peringatan real-time** — CPU/RAM/disk, **grafik jaringan masuk/keluar KB/s** (canvas ringan, riwayat 60 detik dari `/proc/net/dev`, total masuk/keluar tersimpan terus di `network-totals.conf` dan tidak reset saat panel/sandbox restart), **Uptime server**
-  (dari `/proc/uptime`; di container/sandbox angka ini umur host node dan
-  diberi label jujur "host node", restart sandbox tidak meresetnya) dan
+- **Status & peringatan real-time** — CPU/RAM/disk, **grafik jaringan masuk/keluar KB/s** (canvas ringan, riwayat 60 detik dari `/proc/net/dev`, total masuk/keluar tersimpan terus di `network-totals.conf` dan tidak reset saat panel/sandbox restart), **Uptime VPS/sandbox**
+  (sejak pertama dibuat/dinyalakan sejauh yang bisa diketahui panel:
+  saat pertama dicatat dihitung mundur dari umur proses init sandbox,
+  lalu disimpan persisten di `sandbox-uptime.conf` dan tidak pernah
+  direset oleh panel restart/update maupun sandbox restart, termasuk
+  waktu mati saat restart; uptime sesi sandbox yang sedang berjalan
+  dan jumlah restart terdeteksi — dari identitas namespace/cgroup/
+  PID 1 container — ditampilkan di catatan kartu yang sama, bukan
+  umur host node) dan
   **Uptime panel** terpisah, semuanya diperbarui otomatis
   tiap 500 ms tanpa refresh dari cache sampler server (respons <100 ms,
   CPU tidak terbebani polling; skeleton loading maksimal 100ms, setelah itu data terakhir/kerangka konten asli yang tampil + indikator
