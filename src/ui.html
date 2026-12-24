@@ -580,7 +580,18 @@ async function pasang(){
   const wpCard=wp.installed?`<div class="card"><b>WordPress</b>
     <p>situs <b>${esc(wp.site)}</b> · database ${ext?'MySQL eksternal '+esc(wp.db_host)+':'+wp.db_port+(wp.db_ssl?' · TLS':''):'MariaDB lokal'} (${esc(wp.db)})</p>
     <p><span id="wp-db-st">${wp.db_running?`<span class="ok">● Database ${ext?'eksternal terjangkau':'MariaDB jalan'}</span>`:`<span class="bad">○ Database ${ext?'eksternal tidak terjangkau':'MariaDB berhenti'}</span>`}</span>
-    <span id="wp-php-st">${wp.php_running?'<span class="ok">● PHP jalan</span>':'<span class="muted">○ PHP berhenti</span>'}</span></p>
+    <span id="wp-php-st">${wp.php_running?'<span class="ok">● PHP jalan</span>':'<span class="muted">○ PHP berhenti</span>'}</span>
+    ${wp.wp_secrets_key?'<span class="ok">● WP_SECRETS_KEY aktif</span>':'<span class="muted">○ WP_SECRETS_KEY dibuat otomatis saat situs dibuka</span>'}</p>
+    <p class="muted">Enkripsi API key WordPress AI: <b>WP_SECRETS_KEY</b> dibuat panel otomatis
+    (acak 32 byte, tersimpan mode 600 di wp-config, tidak ditampilkan). Key lama yang layak
+    tidak pernah diganti, termasuk saat pasang ulang. Muat ulang halaman WordPress AI sesudah
+    update panel — peringatan key hilang dan API key terenkripsi pada muatan berikutnya.</p>
+    <p class="muted"><b>Konektor Stella:</b> Stella tidak muncul di Settings → Connectors karena
+    halaman itu khusus provider model dengan API key (Anthropic, Google, OpenAI). Stella tidak
+    punya API key/endpoint model untuk dimasukkan ke sana; jalur Stella adalah menu
+    <b>Agen Stella</b> di panel ini untuk mengatur server. Untuk fitur AI WordPress, pasang salah
+    satu konektor provider itu lalu isi API key provider-nya — key-nya yang dienkripsi
+    WP_SECRETS_KEY di atas.</p>
     ${wp.pass?`<p><b>Password database lokal (tampil sekali, simpan sekarang):</b><br><code>${esc(wp.pass)}</code></p>`:''}
     <div class="row">
     <button onclick="window.open('/','_blank')">Buka situs</button>

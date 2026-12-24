@@ -58,6 +58,27 @@ fn rand_token() -> String {
     if let Ok(mut f) = File::open("/dev/urandom") { let _ = f.read_exact(&mut buf); }
     hex(&buf)
 }
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 { T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[(b[2] & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+/// WP_SECRETS_KEY baru: base64 dari 32 byte acak kriptografis (format
+/// resmi WordPress AI Key Encryption). Gagal baca /dev/urandom = error,
+/// tidak pernah memakai nilai lemah/nol.
+fn wp_secrets_key_new() -> Result<String, String> {
+    let mut buf = [0u8; 32];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut buf))
+        .map_err(|e| format!("tidak bisa membuat WP_SECRETS_KEY acak aman: {}", e))?;
+    Ok(base64_encode(&buf))
+}
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn panel_started() -> Instant {
@@ -1545,41 +1566,146 @@ if ( $wp_host !== '' && ! defined( 'WP_HOME' ) ) {
 // END hozin-panel https
 "#
 }
-/// Perbaiki wp-config.php yang sudah ada: ganti blok HTTPS lama panel
-/// (termasuk blok versi lama tanpa penanda) dengan blok terbaru, sisipkan
-/// sebelum wp-settings dimuat. Rahasia/DB di file tidak disentuh selain
-/// blok itu. Idempoten; true bila file berubah.
+/// Cari define( 'NAMA', ... ) pertama. Hasil: (awal isi literal, akhir
+/// isi literal, nilai literal). Nilai None = bukan literal string
+/// (mis. getenv()/konstanta lain) — dikelola pemilik, jangan disentuh.
+fn wp_define_literal(text: &str, name: &str) -> Option<(usize, usize, Option<String>)> {
+    let bytes = text.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = text[from..].find("define") {
+        let start = from + rel;
+        let mut i = start + 6;
+        let skip_ws = |mut j: usize| { while j < bytes.len() && bytes[j].is_ascii_whitespace() { j += 1; } j };
+        i = skip_ws(i);
+        if i >= bytes.len() || bytes[i] != b'(' { from = start + 6; continue; }
+        i = skip_ws(i + 1);
+        if i >= bytes.len() || (bytes[i] != b'\'' && bytes[i] != b'"') { from = start + 6; continue; }
+        let q = bytes[i];
+        let name_start = i + 1;
+        let Some(name_end_rel) = text[name_start..].find(q as char) else { return None };
+        let name_end = name_start + name_end_rel;
+        if &text[name_start..name_end] != name { from = name_end + 1; continue; }
+        i = skip_ws(name_end + 1);
+        if i >= bytes.len() || bytes[i] != b',' { return Some((i, i, None)); }
+        i = skip_ws(i + 1);
+        if i >= bytes.len() || (bytes[i] != b'\'' && bytes[i] != b'"') {
+            return Some((i, i, None));
+        }
+        let q2 = bytes[i];
+        let val_start = i + 1;
+        let mut j = val_start;
+        let mut val = String::new();
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\\' if j + 1 < bytes.len() => {
+                    let n = bytes[j + 1];
+                    if n == q2 || n == b'\\' { val.push(n as char); j += 2; }
+                    else { val.push('\\'); j += 1; }
+                }
+                c if c == q2 => return Some((val_start, j, Some(val))),
+                c => {
+                    // salin satu char UTF-8 utuh
+                    let ch_len = text[j..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
+                    val.push_str(&text[j..j + ch_len.min(bytes.len() - j)]);
+                    j += ch_len.max(1);
+                    let _ = c;
+                }
+            }
+        }
+        return Some((val_start, j, None)); // literal tidak tertutup: jangan sentuh
+    }
+    None
+}
+fn wp_salt_values(text: &str) -> Vec<String> {
+    ["AUTH_KEY", "SECURE_AUTH_KEY", "LOGGED_IN_KEY", "NONCE_KEY",
+     "AUTH_SALT", "SECURE_AUTH_SALT", "LOGGED_IN_SALT", "NONCE_SALT"]
+        .iter().filter_map(|n| wp_define_literal(text, n).and_then(|(_, _, v)| v)).collect()
+}
+/// Key layak menurut WordPress AI Key Encryption: tidak kosong, bukan
+/// placeholder wp-config-sample, bukan salinan salt/key autentikasi.
+fn wp_secrets_key_usable(text: &str, value: &str) -> bool {
+    let v = value.trim();
+    !v.is_empty() && v != "put your unique phrase here"
+        && !wp_salt_values(text).iter().any(|s| s == v)
+}
+/// Status untuk panel (tanpa pernah mengekspos nilainya).
+fn wp_secrets_key_ready(text: &str) -> bool {
+    match wp_define_literal(text, "WP_SECRETS_KEY") {
+        Some((_, _, Some(v))) => wp_secrets_key_usable(text, &v),
+        Some((_, _, None)) => true, // ekspresi milik pemilik (mis. getenv)
+        None => false,
+    }
+}
+/// Pastikan WP_SECRETS_KEY ada dan layak di teks wp-config.
+/// KEAMANAN: key layak yang sudah ada TIDAK PERNAH diganti/di-rotate —
+/// menggantinya membuat secret terenkripsi tidak terbaca. Hanya nilai
+/// kosong/placeholder/salinan salt (yang ditolak WordPress, jadi belum
+/// ada secret yang terenkripsi dengannya) yang diganti key acak baru.
+/// True bila teks berubah.
+fn ensure_wp_secrets_key(text: &mut String) -> Result<bool, String> {
+    match wp_define_literal(text, "WP_SECRETS_KEY") {
+        Some((_, _, Some(v))) if wp_secrets_key_usable(text, &v) => Ok(false),
+        Some((a, b, Some(_))) => {
+            let key = wp_secrets_key_new()?;
+            text.replace_range(a..b, &key);
+            Ok(true)
+        }
+        Some((_, _, None)) => Ok(false),
+        None => {
+            let key = wp_secrets_key_new()?;
+            let line = format!(
+                "// Ditulis Hozin Panel: kunci enkripsi API key WordPress AI.\n\
+                 // JANGAN diganti/dihapus sesudah API key tersimpan terenkripsi.\n\
+                 define( 'WP_SECRETS_KEY', '{}' );\n", key);
+            let insert_at = text.find(WP_HTTPS_BEGIN)
+                .or_else(|| text.find("if ( ! defined( 'ABSPATH' ) )"))
+                .or_else(|| text.find("require_once ABSPATH"))
+                .or_else(|| text.find("require_once( ABSPATH"))
+                .unwrap_or(text.len());
+            text.insert_str(insert_at, &line);
+            Ok(true)
+        }
+    }
+}
+/// Perbaiki wp-config.php yang sudah ada: blok HTTPS panel terbaru +
+/// WP_SECRETS_KEY otomatis (key layak lama dipertahankan persis).
+/// Rahasia/DB lain tidak disentuh. Idempoten; true bila file berubah.
 fn repair_wp_config(folder: &Path) -> Result<bool, String> {
+    // Request bersamaan tidak boleh menulis file tmp yang sama.
+    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
+    let _guard = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
     let path = folder.join("wp-config.php");
     let old = match fs::read_to_string(&path) {
         Ok(t) => t,
         Err(_) => return Ok(false), // bukan WordPress / belum ada config
     };
     let block = wp_https_block();
-    if old.contains(block) { return Ok(false); }
     let mut text = old.clone();
-    // Buang blok berpenanda versi sebelumnya.
-    if let (Some(a), Some(b)) = (text.find(WP_HTTPS_BEGIN), text.find(WP_HTTPS_END)) {
-        if b > a {
-            let end = b + WP_HTTPS_END.len();
-            let end = if text[end..].starts_with('\n') { end + 1 } else { end };
-            text.replace_range(a..end, "");
+    if !text.contains(block) {
+        // Buang blok berpenanda versi sebelumnya.
+        if let (Some(a), Some(b)) = (text.find(WP_HTTPS_BEGIN), text.find(WP_HTTPS_END)) {
+            if b > a {
+                let end = b + WP_HTTPS_END.len();
+                let end = if text[end..].starts_with('\n') { end + 1 } else { end };
+                text.replace_range(a..end, "");
+            }
         }
+        // Buang blok lama tanpa penanda (template install <= v1.0.65): dari
+        // komentar pembukanya sampai sebelum ABSPATH/wp-settings.
+        if let Some(a) = text.find("// Di belakang HTTPS Altare") {
+            let tail = &text[a..];
+            let cut = tail.find("if ( ! defined( 'ABSPATH' ) )")
+                .or_else(|| tail.find("require_once ABSPATH"));
+            if let Some(c) = cut { text.replace_range(a..a + c, ""); }
+        }
+        // Sisipkan blok baru sebelum wp-settings dimuat.
+        let insert_at = text.find("if ( ! defined( 'ABSPATH' ) )")
+            .or_else(|| text.find("require_once ABSPATH"))
+            .or_else(|| text.find("require_once( ABSPATH"))
+            .unwrap_or(text.len());
+        text.insert_str(insert_at, block);
     }
-    // Buang blok lama tanpa penanda (template install <= v1.0.65): dari
-    // komentar pembukanya sampai sebelum ABSPATH/wp-settings.
-    if let Some(a) = text.find("// Di belakang HTTPS Altare") {
-        let tail = &text[a..];
-        let cut = tail.find("if ( ! defined( 'ABSPATH' ) )")
-            .or_else(|| tail.find("require_once ABSPATH"));
-        if let Some(c) = cut { text.replace_range(a..a + c, ""); }
-    }
-    // Sisipkan blok baru sebelum wp-settings dimuat.
-    let insert_at = text.find("if ( ! defined( 'ABSPATH' ) )")
-        .or_else(|| text.find("require_once ABSPATH"))
-        .or_else(|| text.find("require_once( ABSPATH"))
-        .unwrap_or(text.len());
-    text.insert_str(insert_at, block);
+    ensure_wp_secrets_key(&mut text)?;
     if text == old { return Ok(false); }
     // Tulis atomik + cek sintaks PHP dulu; config rusak tidak boleh lolos.
     let tmp = folder.join("wp-config.php.tmp-panel");
@@ -1603,9 +1729,10 @@ fn repair_wp_config(folder: &Path) -> Result<bool, String> {
     Ok(true)
 }
 fn ensure_php(st: &Arc<State>, site: &Site) -> Result<(), String> {
-    // WordPress lama: paksa HTTPS di wp-config (anti CSS polos/mixed-content).
+    // WordPress lama: paksa HTTPS + WP_SECRETS_KEY di wp-config
+    // (anti CSS polos/mixed-content; enkripsi API key WordPress AI).
     match repair_wp_config(Path::new(&site.folder)) {
-        Ok(true) => elog(st, &format!("wp-config situs '{}' diperbaiki: paksa HTTPS (anti mixed-content)", site.name)),
+        Ok(true) => elog(st, &format!("wp-config situs '{}' diperbaiki: paksa HTTPS + WP_SECRETS_KEY (nilai tidak dicatat)", site.name)),
         Ok(false) => {}
         Err(e) => elog(st, &format!("PERINGATAN perbaikan wp-config situs '{}': {}", site.name, e)),
     }
@@ -3217,6 +3344,15 @@ fn wp_install(st: Arc<State>, name: String, choice: WpDbChoice) {
             wp_log(&st, "File WordPress sudah ada, lewati unduh.");
         }
         // 4) wp-config.php (salt acak, mode 600; SSL eksternal bila diminta)
+        // WP_SECRETS_KEY: pasang ulang WAJIB memakai key lama yang layak —
+        // key baru membuat API key terenkripsi tidak terbaca lagi.
+        let secrets_key = {
+            let old_cfg = fs::read_to_string(folder.join("wp-config.php")).unwrap_or_default();
+            match wp_define_literal(&old_cfg, "WP_SECRETS_KEY") {
+                Some((_, _, Some(v))) if wp_secrets_key_usable(&old_cfg, &v) => v,
+                _ => wp_secrets_key_new()?,
+            }
+        };
         let salt = || format!("{}{}", rand_token(), rand_token());
         let host_port = if db_host.contains(':') && !db_host.starts_with('[') {
             format!("[{}]:{}", db_host, db_port)
@@ -3251,6 +3387,9 @@ define( 'AUTH_SALT', '{s5}' );
 define( 'SECURE_AUTH_SALT', '{s6}' );
 define( 'LOGGED_IN_SALT', '{s7}' );
 define( 'NONCE_SALT', '{s8}' );
+// Kunci enkripsi API key WordPress AI. JANGAN diganti/dihapus sesudah
+// API key tersimpan terenkripsi, atau secret tidak terbaca lagi.
+define( 'WP_SECRETS_KEY', '{secrets_key}' );
 $table_prefix = 'wp_';
 define( 'FS_METHOD', 'direct' );
 define( 'DISALLOW_FILE_EDIT', true );
@@ -3260,7 +3399,8 @@ require_once ABSPATH . 'wp-settings.php';
             db = php_sq(&db), user = php_sq(&user), pass = php_sq(&pass),
             host_port = php_sq(&host_port), ssl_block = ssl_block, https_block = wp_https_block(),
             s1 = salt(), s2 = salt(), s3 = salt(), s4 = salt(),
-            s5 = salt(), s6 = salt(), s7 = salt(), s8 = salt());
+            s5 = salt(), s6 = salt(), s7 = salt(), s8 = salt(),
+            secrets_key = php_sq(&secrets_key));
         fs::write(folder.join("wp-config.php"), cfg).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         { use std::os::unix::fs::PermissionsExt;
@@ -5321,12 +5461,20 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let show = { let mut s = st.wp_show_pass.lock().unwrap(); let v = *s; if v { *s = false; } v };
             // password eksternal tidak pernah ditampilkan; password acak lokal sekali saja
             let pass = if show && !w.external() { jesc(&w.pass) } else { String::new() };
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"site\":\"{}\",\"db\":\"{}\",\"user\":\"{}\",\"pass\":\"{}\",\"state\":\"{}\",\"db_mode\":\"{}\",\"db_host\":\"{}\",\"db_port\":{},\"db_ssl\":{},\"db_ssl_ca\":{},\"db_running\":{},\"mariadb_running\":{},\"php_running\":{},\"ext_host\":\"{}\",\"ext_port\":{},\"ext_db\":\"{}\",\"ext_user\":\"{}\",\"ext_ssl\":{}}}",
+            // Status WP_SECRETS_KEY saja; nilainya tidak pernah keluar panel.
+            let secrets_ready = {
+                let folder = st.sites.lock().unwrap().iter()
+                    .find(|s| s.name == w.site).map(|s| s.folder.clone());
+                folder.map(|f| fs::read_to_string(Path::new(&f).join("wp-config.php"))
+                    .map(|t| wp_secrets_key_ready(&t)).unwrap_or(false)).unwrap_or(false)
+            };
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"site\":\"{}\",\"db\":\"{}\",\"user\":\"{}\",\"pass\":\"{}\",\"state\":\"{}\",\"db_mode\":\"{}\",\"db_host\":\"{}\",\"db_port\":{},\"db_ssl\":{},\"db_ssl_ca\":{},\"db_running\":{},\"mariadb_running\":{},\"php_running\":{},\"ext_host\":\"{}\",\"ext_port\":{},\"ext_db\":\"{}\",\"ext_user\":\"{}\",\"ext_ssl\":{},\"wp_secrets_key\":{}}}",
                 !w.site.is_empty(), jesc(&w.site), jesc(&w.db), jesc(&w.user), pass, state,
                 w.db_mode, jesc(&w.db_host), w.db_port, w.db_ssl, w.db_ssl_ca,
                 wp_db_running(st), mariadb_running(),
                 !w.site.is_empty() && proc_running(st, &format!("php:{}", w.site)),
-                jesc(&w.ext_host), w.ext_port, jesc(&w.ext_db), jesc(&w.ext_user), w.ext_ssl));
+                jesc(&w.ext_host), w.ext_port, jesc(&w.ext_db), jesc(&w.ext_user), w.ext_ssl,
+                secrets_ready));
         }
         ("POST", "/api/wordpress/test-db") => {
             // Tes saja, tidak menyimpan apa pun (password/CA tidak disimpan di sini).
