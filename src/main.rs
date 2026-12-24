@@ -91,7 +91,7 @@ struct State {
     otp_pending: Mutex<HashMap<String, OtpPending>>,
 }
 #[derive(Clone, Default)]
-struct UpdateInfo { checked: u64, latest: String, notes: String, url: String, checksum_url: String, available: bool, state: String, error: String }
+struct UpdateInfo { checked: u64, latest: String, notes: String, url: String, checksum_url: String, available: bool, state: String, error: String, progress: u32, stage: String }
 #[derive(Clone)]
 struct Wp { site: String, db: String, user: String, pass: String,
             db_mode: String, db_host: String, db_port: u16,
@@ -1644,18 +1644,21 @@ fn check_update(st: &Arc<State>) -> Result<UpdateInfo, String> {
     }
     let latest = tag.trim_start_matches('v').to_string();
     let info = UpdateInfo { checked: now(), available: ver_newer(&latest, VERSION),
-        latest, notes, url, checksum_url, state: "idle".into(), error: String::new() };
+        latest, notes, url, checksum_url, state: "idle".into(), error: String::new(), progress: 0, stage: String::new() };
     *st.update.lock().unwrap() = info.clone();
     if info.available { elog(st, &format!("update tersedia: v{} (sekarang v{})", info.latest, VERSION)); }
     Ok(info)
 }
 fn update_json(info: &UpdateInfo) -> String {
-    format!("{{\"ok\":true,\"version\":\"{}\",\"latest\":\"{}\",\"available\":{},\"notes\":\"{}\",\"checked\":{},\"state\":\"{}\",\"error\":\"{}\"}}",
-        VERSION, jesc(&info.latest), info.available, jesc(&info.notes), info.checked, jesc(&info.state), jesc(&info.error))
+    format!("{{\"ok\":true,\"version\":\"{}\",\"latest\":\"{}\",\"available\":{},\"notes\":\"{}\",\"checked\":{},\"state\":\"{}\",\"error\":\"{}\",\"progress\":{},\"stage\":\"{}\"}}",
+        VERSION, jesc(&info.latest), info.available, jesc(&info.notes), info.checked, jesc(&info.state), jesc(&info.error), info.progress, jesc(&info.stage))
 }
 fn sh_quote(p: &Path) -> String { format!("'{}'", p.display().to_string().replace('\'', "'\\''")) }
 // Unduh + verifikasi checksum, lalu jadwalkan ganti binary + restart + rollback.
 // Mengembalikan pesan; proses panel lama akan berhenti, script yang mengambil alih.
+fn set_progress(st: &Arc<State>, pct: u32, stage: &str) {
+    let mut u = st.update.lock().unwrap(); u.progress = pct; u.stage = stage.into();
+}
 fn apply_update(st: &Arc<State>) -> Result<String, String> {
     let info = {
         let cur = st.update.lock().unwrap().clone();
@@ -1666,7 +1669,7 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
     {
         let mut u = st.update.lock().unwrap();
         if u.state == "running" { return Err("Update sedang berjalan".into()); }
-        u.state = "running".into(); u.error = String::new();
+        u.state = "running".into(); u.error = String::new(); u.progress = 5; u.stage = "Menyiapkan update".into();
     }
     let fail = |st: &Arc<State>, e: String| -> String {
         let mut u = st.update.lock().unwrap(); u.state = "error".into(); u.error = e.clone();
@@ -1675,11 +1678,14 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
     let dir = st.home.join("update");
     let _ = fs::create_dir_all(&dir);
     let newbin = dir.join("hozin-panel.new");
+    set_progress(st, 20, "Mengunduh binary baru dari GitHub");
     let dl = Command::new("curl").args(["-fsSL", "--max-time", "300", "-o"]).arg(&newbin).arg(&info.url).output()
         .map_err(|e| fail(st, e.to_string()))?;
     if !dl.status.success() { return Err(fail(st, format!("unduh binary gagal: {}", String::from_utf8_lossy(&dl.stderr).trim()))); }
+    set_progress(st, 60, "Mengunduh checksum");
     let sumtxt = curl_get(&info.checksum_url).map_err(|e| fail(st, format!("unduh checksum gagal: {}", e)))?;
     let expected = sumtxt.split_whitespace().next().unwrap_or("").to_lowercase();
+    set_progress(st, 75, "Memverifikasi checksum SHA-256");
     let data = fs::read(&newbin).map_err(|e| fail(st, e.to_string()))?;
     let actual = hex(&sha256(&data));
     if expected.len() != 64 || actual != expected {
@@ -1688,6 +1694,8 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
     }
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&newbin, fs::Permissions::from_mode(0o755)); }
+    set_progress(st, 90, "Checksum cocok, menyiapkan restart");
+    set_progress(st, 90, "Checksum cocok, menyiapkan restart");
     let exe = std::env::current_exe().map_err(|e| fail(st, e.to_string()))?;
     let script = dir.join("apply-update.sh");
     let logf = st.home.join("panel.log");
@@ -1718,6 +1726,7 @@ fi
         exe = sh_quote(&exe), new = sh_quote(&newbin), home = sh_quote(&st.home),
         port = st.port, log = sh_quote(&logf));
     fs::write(&script, body).map_err(|e| fail(st, e.to_string()))?;
+    set_progress(st, 100, "Restart panel dengan versi baru");
     elog(st, &format!("update ke v{}: checksum cocok, mengganti binary dan restart panel", info.latest));
     Command::new("sh").arg(&script).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .spawn().map_err(|e| fail(st, e.to_string()))?;
@@ -2603,10 +2612,9 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             }
         }
         ("POST", "/api/update/apply") => {
-            match apply_update(st) {
-                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
-                Err(e) => err(stream, 400, &e),
-            }
+            let st2 = st.clone();
+            std::thread::spawn(move || { let _ = apply_update(&st2); });
+            json(stream, 200, "{\"ok\":true,\"msg\":\"Update dimulai\"}".into());
         }
         ("GET", "/api/agent-settings") => {
             let a = st.agent.lock().unwrap().clone();

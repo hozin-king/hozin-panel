@@ -489,8 +489,19 @@ async function cekUpdate(){$('umsg').textContent='Mengecek GitHub…';try{await 
 async function updateNow(){
   if(!confirm('Update panel sekarang? Panel restart sebentar, situs/app yang jalan dari panel ikut berhenti dan perlu distart lagi.'))return;
   $('umsg').textContent='Mengunduh & memverifikasi…';
-  try{const j=await apiJ('POST','/api/update/apply');$('umsg').textContent=j.msg;
-    setTimeout(()=>location.reload(),12000);
+  try{await apiJ('POST','/api/update/apply');
+    const bar=document.createElement('div');
+    bar.innerHTML='<div style="height:14px;background:#1e293b;border-radius:7px;overflow:hidden;margin:10px 0"><div id="ubar" style="height:100%;width:0%;background:#2563eb;transition:width .4s"></div></div><div id="ustage" class="muted">Menyiapkan…</div>';
+    $('umsg').after(bar);
+    let gagal=0;
+    const iv=setInterval(async()=>{
+      try{const u=await apiJ('GET','/api/update');gagal=0;
+        $('ubar').style.width=(u.progress||0)+'%';
+        $('ustage').textContent=(u.progress||0)+'% — '+(u.stage||u.state);
+        if(u.state==='error'){clearInterval(iv);$('ustage').innerHTML='<span class="bad">Gagal: '+esc(u.error)+'</span>'}
+        if((u.progress||0)>=100){clearInterval(iv);$('ustage').textContent='100% — panel restart, memuat ulang…';setTimeout(()=>location.reload(),6000)}
+      }catch(e){gagal++;if(gagal>=3){clearInterval(iv);$('ustage').textContent='Panel sedang restart, memuat ulang…';setTimeout(()=>location.reload(),5000)}}
+    },700);
   }catch(e){$('umsg').textContent=e.message}
 }
 // ---- Log ----
