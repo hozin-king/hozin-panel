@@ -10,7 +10,7 @@ UI bahasa Indonesia.
 ## Fitur
 
 - **Login aman** — password di-hash SHA-256 100.000 iterasi + salt,
-  session cookie HttpOnly + SameSite=Strict (+ Secure di HTTPS),
+  session cookie HttpOnly + SameSite=Lax (+ Secure di HTTPS; v1.0.63: balasan HTML gateway 502 saat panel restart tidak lagi tampil sebagai error JSON mentah — login dan cek sesi mencoba lagi otomatis, form login hanya tampil bila panel sendiri menjawab 401, sesi disimpan atomik, watchdog me-restart panel yang hidup tapi tidak menjawab HTTP),
   rate-limit: 5× gagal login → IP dikunci 5 menit. Sesi persisten 90 hari
   (diperpanjang saat dipakai, tersimpan sebagai hash di `sessions.conf`
   mode 600): perangkat tetap masuk walau panel restart/update, sampai
