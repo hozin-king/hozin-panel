@@ -26,7 +26,7 @@ UI bahasa Indonesia.
   dst. — proses panel dari start.sh sering ber-PATH sempit) dan diperbarui
   real-time tanpa refresh; setelah pasang, binary diverifikasi benar-benar
   ketemu, kalau tidak statusnya gagal, bukan "belum terpasang" diam-diam.
-- **Warung Bakso Live (YouTube Shorts + TikTok)** — 720x1280 30fps (anti-black-screen v1.0.57: exception render/event tidak mematikan live, frame hitam diganti frame bagus terakhir, hot-reload gagal/ack hilang tidak me-restart game selama frame segar, penurunan bitrate tidak restart untuk speed rendah sesaat, halaman web menampilkan gambar terakhir selama menyambung ulang; papan stok/ruko di fasad gerobak digambar sebelum pelanggan sejak v1.0.56: papan tidak lagi menutupi pelanggan yang antre/duduk; audit CPU v1.0.55: 60fps membuat CPU sandbox 98,1% dari kuota 1,25 core -> buffering; 30fps unik + konversi warna ffmpeg sekali sebelum split RTMP/web + cache RAM besar untuk sprite/teks/HUD/TTS menurunkan CPU jauh tanpa burik, SSIM main 0,992), bitrate adaptif 500-2500k mulai 2500k (stabil anti-buffering, tidak pernah naik di atas 2500k, turun hanya bila speed ffmpeg tidak berkelanjutan (<0,8x 10 detik atau <0,6x 3 detik)); dari menu Pasang Aplikasi: isi
+- **Warung Bakso Live (YouTube Shorts + TikTok)** — 720x1280 30fps (anti-black-screen v1.0.57: exception render/event tidak mematikan live, frame hitam diganti frame bagus terakhir, hot-reload gagal/ack hilang tidak me-restart game selama frame segar, penurunan bitrate tidak restart untuk speed rendah sesaat, halaman web menampilkan gambar terakhir selama menyambung ulang; papan stok/ruko di fasad gerobak digambar sebelum pelanggan sejak v1.0.56: papan tidak lagi menutupi pelanggan yang antre/duduk; audit CPU v1.0.55: 60fps membuat CPU sandbox 98,1% dari kuota 1,25 core -> buffering; 30fps unik + konversi warna ffmpeg sekali sebelum split RTMP/web + cache RAM besar untuk sprite/teks/HUD/TTS menurunkan CPU jauh tanpa burik, SSIM main 0,992), bitrate adaptif 500-2800k mulai 2800k (v1.0.64 audit burik: veryfast/tune animation/profile High/VBV 1,5 detik/rc-lookahead 10, SSIM frame ramai Natal 0,931 -> 0,952; bitrate web turun 850k -> 550k supaya total uplink tetap sama, warna BT.709; pembaca chat supervisor kesehatan + reconnect otomatis sesudah restart/live pindah video ID; stabil anti-buffering, tidak pernah naik di atas 2800k, turun hanya bila speed ffmpeg tidak berkelanjutan (<0,8x 10 detik atau <0,6x 3 detik)); dari menu Pasang Aplikasi: isi
   stream key YouTube (tersimpan mode 600 di `bakso.conf`, tidak ditampilkan
   lagi, tidak masuk log/file manager/API agen) + video ID opsional untuk
   live chat, tekan **Pasang & Start**. Panel memasang Python/FFmpeg/
@@ -48,7 +48,7 @@ UI bahasa Indonesia.
   tanpa memutus live, atau restart game sekali otomatis bila kode
   sesi/ffmpeg/pembaca chat berubah (dengan transisi animasi crossfade + pil "Warung diperbarui" saat hot-reload, dan running LED nama channel di bawah papan Ruko Sendiri). Cek update tiap 60 detik lewat redirect halaman rilis GitHub (tanpa kuota API; cek API tiap 15 detik dulu kena HTTP 403 batas 60/jam tanpa token) dan
   versi baru langsung dipasang (auto-update aktif). Bitrate tidak
-  pernah naik di atas 2500k. Komentar penonton jadi pelanggan,
+  pernah naik di atas 2800k. Komentar penonton jadi pelanggan,
   LIKE = kuah ngebul, SUBSCRIBE = lampu nyala, Super Chat = hujan bakso.
   **TikTok juga:** isi server RTMP + stream key TikTok (dari TikTok LIVE
   Studio / Cast to PC, key bisa berganti tiap sesi) + username TikTok di
@@ -424,7 +424,7 @@ password acak dan mencetaknya sekali di log. Bila password sudah tersimpan,
   tawaran; pelanggan menerima menu tawaran itu.
 - **Live web publik + pratinjau panel**: halaman tontonan publik
   tanpa login di `https://domain-panel-kamu/live` (alias `/tonton`)
-  menampilkan video HLS fMP4 540x960 30fps veryfast maks 850k +
+  menampilkan video HLS fMP4 540x960 30fps veryfast maks 550k +
   suara AAC 48k dari render yang sama, dengan tombol
   **Nyalakan suara** (browser melarang autoplay bersuara) dan
   **Layar penuh**. Maksimal 4 penonton HLS bersamaan; bitrate web
