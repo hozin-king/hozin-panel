@@ -1247,6 +1247,14 @@ fn autostart_all(st: Arc<State>) {
                 else { start_proc(&st, &format!("app:{}", a.name), &a.command, &a.cwd) };
         match r {
             Ok(()) => elog(&st, &format!("auto-start aplikasi '{}' jalan", a.name)),
+            // Race supervisor brutal vs auto-start: aplikasi (Warung
+            // Bakso) keburu dihidupkan jalur lain di antara cek
+            // proc_running dan start di sini. Sudah jalan = hasil yang
+            // diinginkan (satu instance), bukan kegagalan; jangan
+            // menulis PERINGATAN gagal yang menyesatkan (log 25 Des 2026).
+            Err(e) if e.to_lowercase().contains("sudah jalan") => {
+                elog(&st, &format!("auto-start aplikasi '{}': sudah jalan (satu instance), tidak distart ulang", a.name));
+            }
             Err(e) => elog(&st, &format!("PERINGATAN auto-start aplikasi '{}' gagal: {}", a.name, e)),
         }
     }
@@ -4006,7 +4014,15 @@ fn elog(st: &Arc<State>, msg: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(st.home.join("panel.log")) {
         let _ = f.write_all(line.as_bytes());
     }
-    println!("{}", line.trim());
+    // Cetak ke stdout HANYA bila stdout terminal sungguhan. Launcher
+    // produksi (install.sh/autostart/watchdog) menjalankan panel dengan
+    // stdout+stderr diarahkan ke panel.log yang sama; mencetak juga ke
+    // stdout membuat setiap baris log tertulis dua kali persis di file
+    // (bukti log sandbox 25 Des 2026, semua baris [timestamp] ganda).
+    use std::io::IsTerminal;
+    if std::io::stdout().is_terminal() {
+        println!("{}", line.trim());
+    }
 }
 fn warnings(st: &Arc<State>) -> Vec<String> {
     let mut w = Vec::new();
