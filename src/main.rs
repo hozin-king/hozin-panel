@@ -1404,19 +1404,71 @@ fn stop_proc(st: &Arc<State>, key: &str) -> Result<(), String> {
         None => Err("Tidak jalan".into()),
     }
 }
+/// Satu baris alasan kematian ke log aplikasi itu sendiri (v1.0.74).
+/// Dulu proses yang mati setelah berjam-jam (tersangka OOM/kill) tidak
+/// meninggalkan alasan apa pun di log: sesi baru mulai begitu saja dan
+/// broadcast lama berakhir tanpa diagnosis. Sekali per kematian:
+/// pemanggil membuang entri tracked sebelum/bersamaan menulis baris ini.
+fn log_proc_death(st: &Arc<State>, key: &str, reason: &str) {
+    let logdir = st.home.join("logs");
+    let _ = fs::create_dir_all(&logdir);
+    let logname = key.replace(':', "-").replace('/', "_");
+    if let Ok(f) = OpenOptions::new().create(true).append(true)
+        .open(logdir.join(format!("{}.log", logname))) {
+        let _ = writeln!(&f, "=== proses mati {} : {} {} ===", now(), key, reason);
+    }
+    elog(st, &format!("proses '{}' mati: {}", key, reason));
+}
+fn exit_reason(status: &std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            let name = match sig {
+                2 => "SIGINT", 6 => "SIGABRT", 9 => "SIGKILL (tersangka OOM/kill paksa)",
+                11 => "SIGSEGV", 15 => "SIGTERM", _ => "",
+            };
+            return if name.is_empty() { format!("dibunuh sinyal {}", sig) }
+                   else { format!("dibunuh sinyal {} {}", sig, name) };
+        }
+    }
+    match status.code() {
+        Some(code) => format!("kode keluar {}", code),
+        None => "alasan keluar tidak terbaca".into(),
+    }
+}
 fn proc_running(st: &Arc<State>, key: &str) -> bool {
     {
         let mut p = st.procs.lock().unwrap();
         if let Some(c) = p.get_mut(key) {
-            if c.try_wait().map(|s| s.is_none()).unwrap_or(false) { return true; }
+            match c.try_wait() {
+                Ok(None) => return true,
+                Ok(Some(status)) => {
+                    // Mati: buang entri (sekali saja) + catat alasannya
+                    // ke log aplikasi itu, supaya kematian berikutnya
+                    // terdiagnosis (kode keluar vs sinyal OOM/kill).
+                    let pid = c.id();
+                    p.remove(key);
+                    drop(p);
+                    let _ = fs::remove_file(proc_pid_path(&st.home, key));
+                    log_proc_death(st, key,
+                        &format!("pid {} {}", pid, exit_reason(&status)));
+                    return false;
+                }
+                Err(_) => {}
+            }
         }
     }
     let pid = st.adopted.lock().unwrap().get(key).copied();
     match pid {
         Some(pid) if pid_alive(pid) => true,
-        Some(_) => {
+        Some(pid) => {
             st.adopted.lock().unwrap().remove(key);
             let _ = fs::remove_file(proc_pid_path(&st.home, key));
+            // Proses adopsi bukan anak panel: kode/sinyal tidak bisa
+            // dibaca, tapi kematiannya tetap dicatat sekali.
+            log_proc_death(st, key, &format!(
+                "pid {} (adopsi) hilang; kode/sinyal tidak terbaca karena bukan anak panel", pid));
             false
         }
         None => false,
