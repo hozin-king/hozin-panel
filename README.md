@@ -194,6 +194,18 @@ UI bahasa Indonesia.
   `WP_SECRETS_KEY`.
 - **Manajer proses** — start/stop/restart aplikasi (bot, server game, dll)
   lengkap dengan log, plus tanda **auto-start** per aplikasi.
+- **Log tidak ganda + auto-start idempotent (v1.0.75)** — bukti log
+  sandbox 25 Des 2026: setiap baris log panel tertulis dua kali
+  persis karena `elog()` menulis ke `panel.log` dan mencetak ke
+  stdout, padahal launcher mengarahkan stdout ke file yang sama.
+  Sekarang stdout hanya dicetak bila terminal sungguhan. Race
+  supervisor brutal vs auto-start Warung Bakso sesudah restart
+  sandbox juga tidak lagi menulis "PERINGATAN auto-start gagal:
+  sudah jalan"; sudah jalan (satu instance) dicatat sebagai info.
+  Dari log yang sama terbukti: backup Telegram terbelah 2 bagian
+  berhasil, banjir OTP berhenti sesudah v1.0.72, auto-update
+  berurutan tanpa mematikan aplikasi, dan panel + Warung Bakso
+  hidup lagi otomatis sesudah sandbox restart.
 - **Anti live berhenti setelah berjam-jam (v1.0.74)** — bukti log
   sandbox 25 Des 2026: cache RAM Warung Bakso menetap 1440MB/2048MB
   berjam-jam (speed tetap 1.00x), lalu proses mati tanpa alasan
