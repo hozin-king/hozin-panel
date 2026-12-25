@@ -149,7 +149,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 24  # v1.0.68: 24fps unik; 30fps+encode ganda tetap buffering di sandbox Kas (CPU sandbox jauh lebih lambat dari VM uji), 24fps memotong render+encode 20%
-SESSION_VERSION = 12  # pacing/ffmpeg/pembaca chat: berubah = game wajib restart sekali, hot-reload scene saja tidak mengganti ffmpeg/pembaca chat lama
+SESSION_VERSION = 13  # v1.0.74: budget cache RAM dipangkas + log rss/kontainer; berubah = game wajib restart sekali supaya budget baru benar-benar aktif, hot-reload scene saja tidak mengganti loop sesi lama
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -347,12 +347,16 @@ def seasonal_event(now=None):
     return None
 
 # ---------- budget cache RAM (tukar RAM untuk CPU, anti-OOM) ----------
-# Kuota sandbox 4 GB, RAM longgar, CPU sempit: cache boleh besar asal
-# total pemakaian container tetap <=~70% kuota. Budget dihitung dari
-# cgroup saat start (target 70% - pemakaian sekarang - cadangan 256 MB
-# untuk panel/WordPress/ffmpeg), dibatasi maks 2 GB. Tanpa kuota cgroup
-# terbaca, budget 1 GB (sandbox 4 GB, RAM longgar). BAKSO_RAM_CACHE_MB
-# menimpa manual. RAM ditukar untuk CPU: cache sebesar mungkin.
+# v1.0.74: budget maks 768 MB (dulu 2 GB). Bukti log sandbox Kas
+# 25 Des 2026: cache menetap 1440MB/2048MB berjam-jam lalu proses mati
+# tanpa alasan tercatat dan broadcast YouTube berakhir (tersangka
+# OOM/kill: cache sprite 1,44 GB + fragmentasi Python + panel/
+# WordPress/MariaDB di sandbox 4 GB). Cache besar memang menukar RAM
+# untuk CPU, tapi 1,44 GB terlalu rakus untuk tetangga secontainer.
+# Budget dihitung dari cgroup saat start (target 70% - pemakaian
+# sekarang - cadangan 256 MB), dibatasi maks 768 MB. Tanpa kuota
+# cgroup terbaca, budget 768 MB. BAKSO_RAM_CACHE_MB menimpa manual
+# dan tetap menang atas batas ini.
 def _cgroup_mem():
     """(kuota, terpakai) byte dari cgroup v2/v1, atau (0,0)."""
     for lim_p, cur_p in (("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
@@ -376,8 +380,8 @@ def _cache_budget():
     quota, current = _cgroup_mem()
     if quota:
         budget = int(quota * 0.70) - current - 256 * 1024 * 1024
-        return max(128 * 1024 * 1024, min(budget, 2048 * 1024 * 1024))
-    return 1024 * 1024 * 1024
+        return max(128 * 1024 * 1024, min(budget, 768 * 1024 * 1024))
+    return 768 * 1024 * 1024
 
 CACHE_BUDGET = _cache_budget()
 # Layer statis kini hanya 1 frame, jadi jatah RAM terbesar untuk sprite
@@ -410,11 +414,50 @@ class ByteLRU:
         return value
     def clear(self):
         self.map.clear(); self.bytes = 0
+    def trim(self, frac):
+        """Buang entri LRU sampai sisa byte <= frac dari byte sekarang.
+        Dipakai pangkas berkala: cache yang menetap penuh berjam-jam
+        (plus fragmentasi allocator) menaikkan RSS sampai OOM."""
+        target = int(self.bytes * max(0.0, min(1.0, frac)))
+        while self.bytes > target and self.map:
+            _k, (_v, sz) = self.map.popitem(last=False)
+            self.bytes -= sz
+        return self.bytes
     def __len__(self):
         return len(self.map)
 
 def _img_bytes(img):
     return img.width * img.height * len(img.getbands())
+
+def _rss_mb():
+    """RSS proses ini (MB) dari /proc/self/status, 0 bila tak terbaca."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+def _container_pct():
+    """Pemakaian memori container (% kuota cgroup), 0 bila tak terbaca."""
+    quota, current = _cgroup_mem()
+    return int(current * 100 / quota) if quota else 0
+
+def _release_ram():
+    """Kembalikan memori bebas ke OS sesudah cache dibuang/dipangkas:
+    gc + malloc_trim, supaya RSS benar-benar turun, bukan hanya
+    berpindah ke arena bebas Python (fragmentasi berjam-jam)."""
+    try:
+        import gc; gc.collect()
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 # Antrean chat dibatasi + digabung supaya banjir penonton tidak menaikkan
 # CPU: like/share/subscribe massal tidak antre satu-satu, melainkan
@@ -3050,6 +3093,7 @@ class Scene:
         self._static_key = None
         self._layer_bytes = 0
         self._mem_check_at = 0
+        self._cache_trim_at = 1800  # pangkas cache pertama di menit 30
         print(f"cache RAM: budget {CACHE_BUDGET // 1048576}MB "
               f"(layer statis 1 frame, sprite {SPRITE_BUDGET // 1048576}MB, "
               f"teks {TEXT_BUDGET // 1048576}MB, TTS {TTS_BUDGET // 1048576}MB) "
@@ -3186,8 +3230,21 @@ class Scene:
                 + _TTS_CACHE.bytes) // 1048576
 
     def _memory_guard(self, t):
-        """Anti-OOM: pemakaian container melewati 78% kuota -> buang
-        cache sprite/teks (layer statis hanya 1 frame, dipertahankan)."""
+        """Anti-OOM + anti-penumpukan berjam-jam (v1.0.74):
+        - tiap 30 menit cache sprite/teks dipangkas ke 50% (LRU tertua
+          dibuang) lalu RAM bebas dikembalikan ke OS, supaya RSS tidak
+          merayap naik sampai proses dibunuh setelah berjam-jam;
+        - pemakaian container melewati 70% kuota -> buang cache
+          sprite/teks seluruhnya (layer statis 1 frame dipertahankan)."""
+        if t >= getattr(self, "_cache_trim_at", 1800):
+            self._cache_trim_at = t + 1800
+            before = (_SPRITE_CACHE.bytes + _TEXT_SPRITE.bytes) // 1048576
+            _SPRITE_CACHE.trim(0.5); _TEXT_SPRITE.trim(0.5)
+            _release_ram()
+            after = (_SPRITE_CACHE.bytes + _TEXT_SPRITE.bytes) // 1048576
+            print(f"cache RAM: pangkas berkala 30 menit sprite/teks "
+                  f"{before}MB -> {after}MB, rss={_rss_mb()}MB "
+                  f"kontainer={_container_pct()}%", flush=True)
         if t < self._mem_check_at:
             return
         self._mem_check_at = t + 5
@@ -3195,8 +3252,9 @@ class Scene:
         if not quota:
             return
         frac = current / quota
-        if frac > 0.78 and (_SPRITE_CACHE.bytes or _TEXT_SPRITE.bytes):
+        if frac > 0.70 and (_SPRITE_CACHE.bytes or _TEXT_SPRITE.bytes):
             _SPRITE_CACHE.clear(); _TEXT_SPRITE.clear()
+            _release_ram()
             print(f"cache RAM: pemakaian {frac:.0%} kuota, cache sprite/teks "
                   "dibuang (anti-OOM)", flush=True)
 
@@ -7096,7 +7154,8 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                   f"bitrate={stats['bitrate_kbps']:.0f}kbps speed={spd}x "
                   f"pacer_sent={pacer.sent if pacer else '-'} "
                   f"duplikat={pacer.duplicated if pacer else '-'} restart={restart_count} "
-                  f"cache_ram={scene.cache_mb()}MB/{CACHE_BUDGET // 1048576}MB",
+                  f"cache_ram={scene.cache_mb()}MB/{CACHE_BUDGET // 1048576}MB "
+                  f"rss={_rss_mb()}MB kontainer={_container_pct()}%",
                   flush=True)
     def _ffmpeg_progress():
         # -progress pipe:1 -> blok key=value diakhiri progress=continue/end,
