@@ -194,6 +194,23 @@ UI bahasa Indonesia.
   `WP_SECRETS_KEY`.
 - **Manajer proses** — start/stop/restart aplikasi (bot, server game, dll)
   lengkap dengan log, plus tanda **auto-start** per aplikasi.
+- **Anti live berhenti setelah berjam-jam (v1.0.74)** — bukti log
+  sandbox 25 Des 2026: cache RAM Warung Bakso menetap 1440MB/2048MB
+  berjam-jam (speed tetap 1.00x), lalu proses mati tanpa alasan
+  tercatat dan broadcast YouTube berakhir, encoder menyambung jadi
+  broadcast baru (YouTube tidak punya batas 7 jam; tersangka utama
+  OOM/kill: cache sprite 1,44 GB + fragmentasi Python + panel/
+  WordPress/MariaDB di sandbox 4 GB). Sekarang budget cache maks
+  **768 MB** (`BAKSO_RAM_CACHE_MB` tetap menang), penjaga memori
+  membuang cache sprite/teks di atas 70% kuota container, cache
+  sprite/teks dipangkas ke 50% tiap 30 menit dan RAM bebas
+  dikembalikan ke OS, baris log anti-buffering menampilkan
+  `rss=` dan `kontainer=` persen kuota, dan panel menulis satu baris
+  alasan kematian (kode keluar atau sinyal, mis. SIGKILL tersangka
+  OOM) ke log aplikasi saat proses tracked terdeteksi mati.
+  `SESSION_VERSION` 12->13: game restart sekali sesudah update supaya
+  budget baru benar-benar aktif. Belum terbukti live >7 jam di
+  sandbox sampai benar-benar dilewati.
 - **Backup 6 jam, pecah 50 MB, restore (v1.0.73)** — auto backup
   bawaan tiap 6 jam (pengaturan lama 24 jam dimigrasi sekali), arsip
   di atas batas bot Telegram 50 MB dipecah per 45 MB, dump database
