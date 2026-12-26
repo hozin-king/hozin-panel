@@ -7,6 +7,16 @@ tapi jalan di Linux x86_64 mana pun.
 
 UI bahasa Indonesia.
 
+**v1.0.76:** menu **Katalog Live** (Warung Bakso Live, Toko Kelontong
+Live, Akuarium Penonton, Klinik Curhat Live, Gerbang Uji Nyali,
+Avatar AI Live, Panggung Kutipan — semua berfungsi, satu live pada
+satu waktu, mode Uji demo penonton simulasi), **multi stream key**
+(daftar tujuan live maks 6, satu render tee ke semua tujuan aktif,
+pengaturan YouTube/TikTok lama otomatis menjadi tujuan), dan UI
+**glassmorphism** ringan khusus panel. Scene katalog render 540x960
+20fps, encoder superfast 1200k tetap; terukur lokal CPU ±23% satu
+core, RAM ±124 MB.
+
 ## Fitur
 
 - **Login aman** — password di-hash SHA-256 100.000 iterasi + salt,
