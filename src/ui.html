@@ -49,6 +49,7 @@ nav button:hover:not(:disabled){box-shadow:none}
 .grid .card,#login{will-change:transform}
 .reveal{opacity:0}
 .reveal.in{animation:revealIn .5s ease both}
+.reveal.static{opacity:1;animation:none}
 @keyframes revealIn{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
 .usermenu{position:relative}
 .dropdown{position:absolute;right:0;top:calc(100% + 8px);min-width:170px;background:#161e30;border:1px solid #2c3d63;
@@ -98,6 +99,14 @@ button.alt{background:rgba(42,58,96,.55);border:1px solid rgba(160,190,255,.2);b
 @media(prefers-reduced-transparency:reduce){
  header,nav,.card,.dropdown{backdrop-filter:none;-webkit-backdrop-filter:none;background:#161e30}
 }
+/* Layar sentuh (HP): blur per kartu + latar fixed membuat Chrome Android
+   menggambar ulang semua kartu tiap polling 500 ms/2 dtk = berkedip
+   seperti refresh. Kaca tetap terasa dari latar tembus + border;
+   blur hanya header/nav yang kecil. */
+@media(hover:none){
+ body{background-attachment:scroll}
+ .card{backdrop-filter:none;-webkit-backdrop-filter:none;background:rgba(24,34,58,.92)}
+}
 </style></head><body>
 <div id="login" class="card">
 <h2>Panel Server</h2><p class="muted">Masuk dengan password panel.</p>
@@ -124,6 +133,11 @@ button.alt{background:rgba(42,58,96,.55);border:1px solid rgba(160,190,255,.2);b
 </div>
 <script>
 const $=id=>document.getElementById(id);
+// Tulis DOM hanya bila isi benar-benar berubah: innerHTML/textContent
+// yang sama tetap mengganti node, memicu MutationObserver + repaint
+// kartu kaca tiap polling = halaman berkedip seperti refresh.
+function setHtml(el,html){if(el&&el.innerHTML!==html)el.innerHTML=html}
+function setText(el,txt){if(el&&el.textContent!==txt)el.textContent=txt}
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(msg){let t=$('toast');if(!t){t=document.createElement('div');t.id='toast';t.style.cssText='position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#14532d;color:#fff;padding:10px 18px;border-radius:10px;z-index:9999;box-shadow:0 4px 16px rgba(0,0,0,.4);font-size:14px';document.body.appendChild(t)}t.textContent=msg;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',2200)}
 async function copyLog(btn){const pre=btn.closest('.card').querySelector('pre');const text=pre?pre.textContent:'';try{await navigator.clipboard.writeText(text);toast('Log tersalin')}catch(e){const ta=document.createElement('textarea');ta.value=text;ta.style.cssText='position:fixed;opacity:0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');toast('Log tersalin')}catch(_){toast('Gagal menyalin log')}ta.remove()}}
@@ -183,7 +197,8 @@ async function logout(){await api('POST','/api/logout');setLive(false);showLogin
 const TABS=[['beranda','Beranda'],['katalog','Katalog Live'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
 let cur='';
 let updAvail=false,updLatest='';
-function tab(t){cur=t;viewKey=t;rememberTab();$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}${x[0]==='sistem'?`<span id="upd-badge" class="upd-badge${updAvail?' show':''}" title="Update panel tersedia">● baru</span>`:''}</button>`).join('');
+let fxSeenTabs=new Set(),fxTabAt=0,fxFirstVisit=true;
+function tab(t){cur=t;viewKey=t;fxFirstVisit=!fxSeenTabs.has(t);fxSeenTabs.add(t);fxTabAt=performance.now();rememberTab();$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}${x[0]==='sistem'?`<span id="upd-badge" class="upd-badge${updAvail?' show':''}" title="Update panel tersedia">● baru</span>`:''}</button>`).join('');
   ({beranda,katalog,file,terminal,pasang,situs,aplikasi,backup,agen,sistem,log}[t])();
   restoreScroll(t);restoreOpenLog(t)}
 // ---- update tanpa refresh halaman sama sekali ----
@@ -281,6 +296,9 @@ function saveViewCache(){
   const clone=main.cloneNode(true);
   // Jangan cache isi editor/log/token sekali tampil.
   clone.querySelectorAll('#editor,#atoken,#ilog,#alog,#slog').forEach(e=>e.remove());
+  // Kelas animasi jangan ikut cache: kartu pulihan tidak boleh
+  // memutar animasi muncul lagi setiap tab dibuka kembali.
+  clone.querySelectorAll('.card').forEach(c=>c.classList.remove('fx-init','reveal','in','static'));
   viewCache[viewKey]=clone.innerHTML;
 }
 function skeleton(cards,key){
@@ -298,8 +316,8 @@ function skeleton(cards,key){
 // ---- akhir skeleton maksimal 100ms ----
 function setLive(on){
   const el=$('live');if(!el)return;
-  el.textContent=on?'● langsung':'● terputus';
-  el.className=on?'live-on':'live-off';
+  setText(el,on?'● langsung':'● terputus');
+  const cls=on?'live-on':'live-off';if(el.className!==cls)el.className=cls;
 }
 // Refresh data real-time: polling tiap 500 ms, server menjawab dari
 // cache sampler (<100 ms, biasanya <5 ms) jadi CPU tidak terbebani.
@@ -317,7 +335,7 @@ async function poll(){
     const [s,u,w]=await Promise.all(jobs);
     notePanelVersion(s.version);
     setLive(true);
-    $('host').textContent=s.host;
+    setText($('host'),s.host);
     if(cur==='beranda'){fillStatus(s);fillBanners(w||{items:[]},u)}
     setUpdBadge(u);
     if(cur==='pasang')pollPasang();
@@ -351,8 +369,8 @@ function scopeLabel(scope){return scope==='container'?'kuota container':'host no
 function fmtUp(sec){sec=Math.max(0,Math.floor(sec||0));const d=Math.floor(sec/86400),h=Math.floor(sec%86400/3600),m=Math.floor(sec%3600/60);
   return (d?d+' hari ':'')+h+' jam '+m+' menit'}
 function fillStatus(s){
-  const set=(id,v)=>{const e=$(id);if(e)e.textContent=v};
-  const bar=(id,p)=>{const e=$(id);if(e)e.style.width=Math.min(100,p)+'%'};
+  const set=(id,v)=>setText($(id),v);
+  const bar=(id,p)=>{const e=$(id);if(!e)return;const w=Math.min(100,p).toFixed(1)+'%';if(e.style.width!==w)e.style.width=w};
   set('st-cpu-t','CPU ('+s.cpu_cores+' core · '+scopeLabel(s.cpu_scope)+')');
   set('st-cpu',s.cpu.toFixed(1)+'%');bar('st-cpu-bar',s.cpu);
   set('st-ram-t','RAM ('+scopeLabel(s.mem_scope)+')');
@@ -367,16 +385,16 @@ function fillStatus(s){
   set('st-up',fmtUp(s.panel_uptime??s.uptime));
   const ka=s.keepalive,ke=$('st-keepalive');
   if(ke){ if(ka&&ka.results){const up=ka.results.filter(r=>r.status>=200&&r.status<400).length;
-      ke.innerHTML='<b>'+(ka.ok?'● Semua hidup':'● Ada yang mati')+'</b> '+up+'/'+ka.results.length+' target · ping Cloudflare tiap 1 menit<br>'
+      setHtml(ke,'<b>'+(ka.ok?'● Semua hidup':'● Ada yang mati')+'</b> '+up+'/'+ka.results.length+' target · ping Cloudflare tiap 1 menit<br>'
         +ka.results.map(r=>esc(r.label)+': '+(r.status||'gagal')+' · '+r.ms+' ms').join('<br>')
-        +'<br><span class="muted">Terakhir dicek '+esc(new Date(ka.at).toLocaleTimeString('id-ID'))+' WIB</span>';
-    } else ke.textContent='Ping keepalive belum terbaca.'; }
+        +'<br><span class="muted">Terakhir dicek '+esc(new Date(ka.at).toLocaleTimeString('id-ID'))+' WIB</span>');
+    } else setText(ke,'Ping keepalive belum terbaca.'); }
   fillNet(s);
 }
 
 function fmtRate(kbps){kbps=kbps||0;return kbps>=1024?(kbps/1024).toFixed(2)+' MB/s':kbps.toFixed(1)+' KB/s'}
 function fillNet(s){
-  const set=(id,v)=>{const e=$(id);if(e)e.textContent=v};
+  const set=(id,v)=>setText($(id),v);
   set('st-net-rx','↓ Masuk '+fmtRate(s.net_rx_kbps));
   set('st-net-tx','↑ Keluar '+fmtRate(s.net_tx_kbps));
   set('st-net-total','Total tercatat: masuk '+fmt(s.net_rx_total||0)+' · keluar '+fmt(s.net_tx_total||0)+' (tersimpan terus, tidak reset saat restart)');
@@ -397,7 +415,7 @@ function drawNet(rx,tx){
 }
 async function beranda(){
   skeleton(5);
-  const s=await apiJ('GET','/api/status');if(cur!=='beranda')return;$('host').textContent=s.host;
+  const s=await apiJ('GET','/api/status');if(cur!=='beranda')return;setText($('host'),s.host);
   const card=(tid,vid,bid)=>`<div class="card"><div class="muted" id="${tid}"></div><h2 id="${vid}"></h2><div class="bar"><i id="${bid}"></i></div></div>`;
   $('main').innerHTML='<div id="banners"></div><div class="grid">'
     +card('st-cpu-t','st-cpu','st-cpu-bar')
@@ -579,7 +597,7 @@ const KATALOG=[
  ['gerbang','Gerbang Uji Nyali','Klaim penonton diuji penjaga gerbang, gift membuka jalur VIP.'],
  ['avatar','Avatar AI Live','Avatar bereaksi dan menjawab komentar serta gift penonton.'],
  ['kutipan','Panggung Kutipan','Kutipan penonton tampil bergantian di panggung.']];
-let katalogTimer=null;
+let katalogTimer=null,lastKatalogHtml='';
 function fmtSisa(d){d=Math.max(0,Math.round(d));const m=Math.floor(d/60),x=d%60;
   return m>=60?Math.floor(m/60)+' jam '+(m%60)+' menit':m+' menit '+String(x).padStart(2,'0')+' detik'}
 async function katalog(){
@@ -590,7 +608,7 @@ async function katalog(){
   const jalan=id=>id==='bakso'?!!bk.running:(bk.scene_running&&aktif===id);
   const sisa=bk.scene_sisa_detik||0;
   const durPilih=window._sceneDur||'0';
-  $('main').innerHTML=`<div class="card"><b>Katalog Live Interaktif</b>
+  const html=`<div class="card"><b>Katalog Live Interaktif</b>
     <p class="muted">Pindah langsung antar aplikasi: tekan <b>Pindah ke sini</b>, live lama berhenti
     bersih dan aplikasi baru jalan, tanpa Stop dulu. <b>Warung Bakso adalah default</b>:
     sesudah update/restart, scene stuck/gagal, atau durasi habis, live otomatis balik ke Warung Bakso.
@@ -606,7 +624,7 @@ async function katalog(){
     <div class="grid">${KATALOG.map(([id,nama,desc])=>`<div class="card"><b>${esc(nama)}${id==='bakso'?' <span class="muted">(default)</span>':''}</b>
       <p class="muted">${esc(desc)}</p>
       <p>${jalan(id)?'<span class="ok">● Sedang live</span>':'<span class="muted">○ Berhenti</span>'}
-      ${jalan(id)&&id!=='bakso'?(sisa>0?` <span class="muted">· balik ke Warung Bakso dalam ${fmtSisa(sisa)}</span>`:' <span class="muted">· sampai dihentikan</span>'):''}</p>
+      ${jalan(id)&&id!=='bakso'?` <span class="muted" id="kat-sisa-${id}"></span>`:''}</p>
       <div class="row">
       ${id==='bakso'
         ?`<button onclick="tab('pasang')">Pengaturan</button>
@@ -621,6 +639,14 @@ async function katalog(){
     <div class="card"><p class="muted"><b>Uji demo</b> menjalankan aplikasi dengan penonton simulasi,
     tetap dikirim ke tujuan live aktif. Durasi berlaku untuk Start dan Uji demo;
     habis durasi live otomatis kembali ke Warung Bakso.</p></div>`;
+  // Jangan bangun ulang seluruh halaman tiap 2 detik (berkedip seperti
+  // refresh + pilihan durasi/fokus hilang): hanya bila struktur berubah
+  // dan pengguna tidak sedang menyentuh isian di halaman ini.
+  const ae=document.activeElement;
+  const menyentuh=ae&&$('main').contains(ae)&&/INPUT|SELECT|TEXTAREA/.test(ae.tagName);
+  if(html!==lastKatalogHtml&&!menyentuh){lastKatalogHtml=html;$('main').innerHTML=html}
+  KATALOG.forEach(([id])=>{const e=$('kat-sisa-'+id);
+    if(e)setText(e,jalan(id)&&id!=='bakso'?(sisa>0?'· balik ke Warung Bakso dalam '+fmtSisa(sisa):'· sampai dihentikan'):'')});
   if(!katalogTimer)katalogTimer=setInterval(()=>{if(cur==='katalog')katalog();
     else{clearInterval(katalogTimer);katalogTimer=null}},2000);
 }
@@ -859,14 +885,14 @@ async function pollPasang(){
       if(r.id==='wordpress'){wpRunning=r.state==='running';continue}
       if(r.id==='bakso')continue
       const st=$('st-'+r.id),btn=$('btn-'+r.id);
-      if(st)st.innerHTML=recipeStatus(r);
-      if(btn){btn.disabled=r.state==='running';btn.textContent=r.installed?'Pasang ulang':'Pasang'}
+      setHtml(st,recipeStatus(r));
+      if(btn){const dis=r.state==='running';if(btn.disabled!==dis)btn.disabled=dis;setText(btn,r.installed?'Pasang ulang':'Pasang')}
     }
     if($('bakso-st')){
       const bk=await apiJ('GET','/api/bakso').catch(()=>null);
-      if(bk){$('bakso-st').innerHTML=baksoStatus(bk);
+      if(bk){setHtml($('bakso-st'),baksoStatus(bk));
         const bb=$('btn-bakso');if(bb)bb.disabled=bk.state==='running';
-        const setSt=(id,html)=>{const e=$(id);if(e)e.innerHTML=html};
+        const setSt=(id,html)=>setHtml($(id),html);
         setSt('bk-yt-st',bkSaved(bk.has_key,'Stream key YouTube tersimpan','Stream key YouTube belum diisi')
           +(bk.video_id?' · video tersimpan: <code>'+esc(bk.video_id)+'</code>':' · video: deteksi otomatis')
           +(bk.handle?' · handle tersimpan: <code>@'+esc(bk.handle)+'</code>':' · handle: default hozinwate'));
@@ -878,15 +904,15 @@ async function pollPasang(){
           +(bk.saweria_qr?' · QR tersimpan: <code>saweria.co/'+esc(bk.saweria_qr)+'</code>':' · QR donasi belum diisi'));
         setSt('bk-voice-st',bkSaved(true,'Narator tersimpan: '+bkVoiceLabel(bk.tts_voice),''));
         setSt('bk-uji-st',bkUjiLabel(bk));setSt('bk-chat-st',bkChatLabel(bk));
-        const bu=$('btn-uji');if(bu){bu.dataset.on=bk.uji_ramai?'1':'0';
-          bu.textContent=bk.uji_ramai?'Matikan Uji Ramai':'Uji Ramai (10 menit)';}}
+        const bu=$('btn-uji');if(bu){const on=bk.uji_ramai?'1':'0';if(bu.dataset.on!==on)bu.dataset.on=on;
+          setText(bu,bk.uji_ramai?'Matikan Uji Ramai':'Uji Ramai (10 menit)');}}
     }
     if(wpRunning||$('wp-db-st')){
       const wp=await apiJ('GET','/api/wordpress').catch(()=>null);
       if(wp&&$('wp-db-st')){
         const ext=wp.db_mode==='external';
-        $('wp-db-st').innerHTML=wp.db_running?`<span class="ok">● Database ${ext?'eksternal terjangkau':'MariaDB jalan'}</span>`:`<span class="bad">○ Database ${ext?'eksternal tidak terjangkau':'MariaDB berhenti'}</span>`;
-        $('wp-php-st').innerHTML=wp.php_running?'<span class="ok">● PHP jalan</span>':'<span class="muted">○ PHP berhenti</span>';
+        setHtml($('wp-db-st'),wp.db_running?`<span class="ok">● Database ${ext?'eksternal terjangkau':'MariaDB jalan'}</span>`:`<span class="bad">○ Database ${ext?'eksternal tidak terjangkau':'MariaDB berhenti'}</span>`);
+        setHtml($('wp-php-st'),wp.php_running?'<span class="ok">● PHP jalan</span>':'<span class="muted">○ PHP berhenti</span>');
       }
     }
   }catch(e){}
@@ -927,7 +953,7 @@ async function installLog(id,keep){rememberOpenLog('install',id);
   const label={running:'⏳ memasang…',done:'<span class="ok">● berhasil</span>',error:'<span class="bad">● gagal</span>'};
   const show=async()=>{const j=await apiJ('GET','/api/install-log?id='+id);
     const box=$('ilog');if(!box){clearInterval(logTimer);return}
-    box.innerHTML=`<div class="card"><b>Log pasang ${esc(id)}</b> ${label[j.state]||''} ${copyBtn}<pre>${esc(j.log)}</pre></div>`;
+    setHtml(box,`<div class="card"><b>Log pasang ${esc(id)}</b> ${label[j.state]||''} ${copyBtn}<pre>${esc(j.log)}</pre></div>`);
     if(j.state!=='running'){
       clearInterval(logTimer);
       if(cur==='pasang')pollPasang();
@@ -1197,13 +1223,20 @@ addEventListener('scroll',()=>{
 // scroll reveal sekali per kartu (kartu baru dari render/polling ikut terdaftar)
 const fxIO=fxReduced?null:new IntersectionObserver(es=>{for(const e of es)if(e.isIntersecting){e.target.classList.add('in');fxIO.unobserve(e.target)}},{threshold:.08});
 function fxScan(root){
+  // Animasi muncul hanya render pertama kunjungan pertama tab.
+  // Kartu hasil render ulang polling (katalog 2 dtk, status 500 ms)
+  // langsung tampil statis, tidak memudar/melayang lagi tiap update.
+  const animasi=fxFirstVisit&&(performance.now()-fxTabAt<900);
   (root||document).querySelectorAll('.card:not(.fx-init)').forEach(c=>{
     c.classList.add('fx-init');
-    if(fxReduced||!fxIO){c.classList.add('reveal','in')}
+    if(fxReduced||!fxIO||!animasi){c.classList.add('reveal','static')}
     else{c.classList.add('reveal');fxIO.observe(c)}
   });
 }
-new MutationObserver(()=>{fxScan($('main'));saveViewCache()}).observe($('main'),{childList:true,subtree:true});
+let viewCacheT=null;
+new MutationObserver(()=>{fxScan($('main'));
+  clearTimeout(viewCacheT);viewCacheT=setTimeout(saveViewCache,800);
+}).observe($('main'),{childList:true,subtree:true});
 fxScan(document);
 if(fxFine&&!fxReduced){
   // spotlight + tilt halus (desktop saja) dan magnetic button utama
