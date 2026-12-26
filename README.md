@@ -7,6 +7,8 @@ tapi jalan di Linux x86_64 mana pun.
 
 UI bahasa Indonesia.
 
+**v1.0.77:** scene katalog area aman (tidak terpotong UI live), chat Innertube sama Warung Bakso + deteksi handle, folder scene otomatis, watchdog auto balik Warung Bakso bila scene gagal/stuck/chat mati.
+
 **v1.0.76:** menu **Katalog Live** (Warung Bakso Live, Toko Kelontong
 Live, Akuarium Penonton, Klinik Curhat Live, Gerbang Uji Nyali,
 Avatar AI Live, Panggung Kutipan — semua berfungsi, satu live pada
