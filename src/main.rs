@@ -2373,8 +2373,23 @@ fn live_scene_old_pids(st: &Arc<State>) -> Vec<u32> {
             let cmd = fs::read(e.path().join("cmdline")).unwrap_or_default();
             if cmd.is_empty() { continue; }
             let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
-            if cmd.contains("live_scenes.py") && (cmd.contains(&dir) || cmd.contains("apps/live-scenes")) {
+            // Cmdline scene hanya "python3 live_scenes.py" (cwd tidak
+            // ikut cmdline): syarat path folder membuat proses lama
+            // tidak pernah terdeteksi di sandbox (bukti Kas v1.0.78).
+            let _ = &dir;
+            if cmd.contains("live_scenes.py") {
                 out.push(pid);
+            }
+            // ffmpeg scene yatim yang tetap memegang RTMP: tee flv
+            // tanpa induk scene hidup. Cmdline mengandung stream key:
+            // hanya dicocokkan, tidak pernah dicatat.
+            if cmd.contains("ffmpeg") && cmd.contains("tee") && cmd.contains("flv") {
+                let stat = fs::read_to_string(e.path().join("stat")).unwrap_or_default();
+                let ppid: u32 = stat.rsplit(") ").next().unwrap_or("")
+                    .split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                if ppid <= 1 || !Path::new(&format!("/proc/{}", ppid)).exists() {
+                    out.push(pid);
+                }
             }
         }
     }
@@ -2394,6 +2409,21 @@ fn live_scene_cleanup_old(st: &Arc<State>) {
         for pid in live_scene_old_pids(st) { kill_group(pid, "KILL"); }
         std::thread::sleep(Duration::from_millis(400));
     }
+}
+/// PAKSA balik Warung Bakso setiap panel menyala (update/restart):
+/// active_live dipaksa bakso, semua proses scene katalog + ffmpeg
+/// scene dibunuh, Warung Bakso dijalankan supervisor. Scene katalog
+/// hanya jalan bila Kas menekan Start sesudah panel menyala. Ini
+/// jalur paling paksa dan sederhana sesudah v1.0.77/v1.0.78 terbukti
+/// tidak cukup di sandbox Kas: layar scene lama stuck melewati update.
+fn force_bakso_on_panel_start(st: &Arc<State>) {
+    let lama = st.bakso.lock().unwrap().active_live.clone();
+    { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+    bakso_save(st);
+    live_scene_cleanup_old(st);
+    let _ = fs::remove_file(proc_pid_path(&st.home, &format!("app:{}", LIVE_SCENE_APP)));
+    st.adopted.lock().unwrap().remove(&format!("app:{}", LIVE_SCENE_APP));
+    elog(st, &format!("panel v{} menyala: active_live dipaksa bakso (sebelumnya '{}'), scene katalog lama dibersihkan, Warung Bakso Live dijalankan", VERSION, lama));
 }
 fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), String> {
     if !LIVE_SCENE_IDS.contains(&scene) { return Err("Aplikasi katalog tidak dikenal".into()); }
@@ -3344,6 +3374,13 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
         flush_tick += 1;
         if flush_tick % 10 == 0 { saweria_flush_pending(&st); }
         let b = st.bakso.lock().unwrap().clone();
+        // Penjaga yatim: active bakso tetapi proses scene katalog
+        // masih hidup (warisan update/ffmpeg memegang RTMP) -> bunuh.
+        if !LIVE_SCENE_IDS.contains(&b.active_live.as_str())
+            && !live_scene_old_pids(&st).is_empty() {
+            elog(&st, "watchdog: proses scene katalog yatim saat active_live bakso, dibersihkan paksa");
+            live_scene_cleanup_old(&st);
+        }
         if bakso_active_destinations(&b).is_empty() { was_running = false; started = None; continue; }
         // Satu live pada satu waktu: bila aplikasi katalog yang aktif,
         // supervisor menjaga scene itu, bukan memaksa Warung Bakso.
@@ -7185,6 +7222,7 @@ fn main() {
     }
     elog(&st, &format!("panel v{} mulai di port {}", VERSION, port));
     adopt_procs(&st);
+    force_bakso_on_panel_start(&st);
     { let st5 = st.clone(); std::thread::spawn(move || autostart_all(st5)); }
     ensure_panel_watchdog(&st);
     { let st6 = st.clone(); std::thread::spawn(move || bakso_brutal_supervisor(st6)); }
