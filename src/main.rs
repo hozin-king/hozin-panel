@@ -3540,6 +3540,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut last_ffmpeg_frame: i64 = -1;
     let mut last_ffmpeg_frame_at = Instant::now();
     let mut scene_conn_bad_since: Option<Instant> = None;
+    let mut health_good_since: Option<Instant> = None;
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
         std::thread::sleep(Duration::from_millis(500));
@@ -3568,6 +3569,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
         // Satu live pada satu waktu: bila aplikasi katalog yang aktif,
         // supervisor menjaga scene itu, bukan memaksa Warung Bakso.
         if LIVE_SCENE_IDS.contains(&b.active_live.as_str()) {
+            health_bad_since = None; health_good_since = None;
             // Watchdog scene: gagal start / proses mati berulang /
             // denyut macet / pembaca chat tidak sehat >2 menit ->
             // otomatis kembali ke Warung Bakso, sebabnya di log.
@@ -3656,7 +3658,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     kill_extra_live_ffmpeg(&st, &b.active_live);
                     let want = bakso_active_destinations(&b).len();
                     let got = rtmp_conn_count(&dest_ports(&b));
-                    if want > 0 && got < want {
+                    if want > 0 && (got == 0 || got > want) {
                         let since = *scene_conn_bad_since.get_or_insert(Instant::now());
                         if since.elapsed() > Duration::from_secs(30) {
                             fallback = format!("koneksi RTMP scene {}/{} tujuan aktif", got, want);
@@ -3723,13 +3725,14 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                 && started.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(false) {
                 kill_extra_live_ffmpeg(&st, "bakso");
                 let mut sebab = String::new();
+                let umur_proses = started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                 match bakso_status(&st) {
                     Some((umur, hitam, ff)) => {
                         if ff != last_ffmpeg_frame {
                             last_ffmpeg_frame = ff;
                             last_ffmpeg_frame_at = Instant::now();
                         }
-                        if umur > 20.0 {
+                        if umur > 20.0 && umur_proses > 180 {
                             sebab = format!("denyut Warung Bakso basi {:.0} detik", umur);
                         } else if hitam {
                             sebab = "frame keluaran Warung Bakso hitam".into();
@@ -3739,23 +3742,45 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                         }
                     }
                     None => {
-                        sebab = "denyut status Warung Bakso tidak ada".into();
+                        // Proses baru (prewarm lambat di sandbox) atau
+                        // kode lama warisan: beri 180 detik sebelum
+                        // denyut hilang dianggap bukti mati.
+                        if umur_proses > 180 {
+                            sebab = "denyut status Warung Bakso tidak ada".into();
+                        }
                     }
                 }
                 if sebab.is_empty() {
                     let want = bakso_active_destinations(&b).len();
                     let got = rtmp_conn_count(&dest_ports(&b));
-                    if want > 0 && got < want {
+                    if want > 0 && (got == 0 || got > want) {
                         sebab = format!("koneksi RTMP {}/{} tujuan aktif (kaki ingest mati/berebut)", got, want);
+                    } else if want > 1 && got < want && flush_tick % 120 == 0 {
+                        // Satu tujuan sekunder mati tidak boleh
+                        // mematikan live utama yang sehat.
+                        elog(&st, &format!("peringatan keluaran: koneksi RTMP {}/{} tujuan aktif; live utama tidak direstart", got, want));
                     }
                 }
                 if sebab.is_empty() {
-                    health_bad_since = None;
+                    // Sebab berkedip (flapping) tidak boleh mereset
+                    // konfirmasi: reset hanya sesudah sehat 60 detik.
+                    let good = *health_good_since.get_or_insert(Instant::now());
+                    if good.elapsed() > Duration::from_secs(60) {
+                        health_bad_since = None;
+                    }
                 } else {
+                    health_good_since = None;
+                    if health_bad_since.is_none() {
+                        elog(&st, &format!("watchdog keluaran: terdeteksi tidak sehat ({}); menunggu 30 detik sebelum restart", sebab));
+                    }
                     let since = *health_bad_since.get_or_insert(Instant::now());
                     if since.elapsed() > Duration::from_secs(30) {
                         health_restarts.retain(|t| t.elapsed() < Duration::from_secs(600));
-                        if health_restarts.len() < 3 {
+                        // Batas anti-loop, tetapi tidak pernah
+                        // menyerah permanen: sesudah 5 menit tanpa
+                        // restart pengaman, satu restart lagi boleh.
+                        if health_restarts.len() < 3
+                            || health_restarts.last().map(|t| t.elapsed() > Duration::from_secs(300)).unwrap_or(true) {
                             health_restarts.push(Instant::now());
                             elog(&st, &format!("watchdog keluaran: {}; Warung Bakso direstart bersih supaya live tampil lagi", sebab));
                             health_bad_since = None;
@@ -3825,7 +3850,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             // 10 menit, CPU jenuh, dan chat penonton asli tenggelam
             // banner pelanggan uji. Sekarang manual dari tombol saja.
             let _ = (&uji_auto_done, &uji_auto_next);
-            if !was_running { was_running = true; started = Some(Instant::now()); }
+            if !was_running { was_running = true; started = Some(Instant::now()); health_bad_since = None; health_good_since = None; last_ffmpeg_frame = -1; last_ffmpeg_frame_at = Instant::now(); scene_conn_bad_since = None; }
             if started.map(|s| s.elapsed() > Duration::from_secs(60)).unwrap_or(false) { fails = 0; }
             continue;
         }
@@ -3834,7 +3859,12 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             let lived = started.map(|s| s.elapsed()).unwrap_or(Duration::ZERO);
             started = None;
             if lived < Duration::from_secs(60) { fails += 1; } else { fails = 0; }
-            next = Instant::now();
+            // Crash-loop tidak dihidupkan tiap 500ms tanpa jeda
+            // (CPU jenuh, log membengkak): jeda naik maks 30 detik
+            // hanya untuk kematian beruntun <60 detik.
+            next = if fails > 1 {
+                Instant::now() + Duration::from_secs((1u64 << fails.min(5)).min(30))
+            } else { Instant::now() };
             elog(&st, "mode brutal: Warung Bakso berhenti, dihidupkan lagi sekarang");
         }
         if Instant::now() < next { continue; }

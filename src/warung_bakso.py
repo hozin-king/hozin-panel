@@ -149,7 +149,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 24  # v1.0.68: 24fps unik; 30fps+encode ganda tetap buffering di sandbox Kas (CPU sandbox jauh lebih lambat dari VM uji), 24fps memotong render+encode 20%
-SESSION_VERSION = 14  # v1.0.81: denyut status keluaran (.bakso-status.json) untuk pengaman layar hitam panel; berubah = game wajib restart sekali supaya loop sesi baru benar-benar aktif
+SESSION_VERSION = 15  # v1.0.82: denyut berbasis waktu dinding, eskalasi kegagalan slave tee, tutup fd audio; berubah = game wajib restart sekali
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -712,6 +712,7 @@ class AudioMixer:
         self._duck_attack = 1 - math.exp(-1 / (SR * 0.12))   # turun ~120ms
         self._duck_release = 1 - math.exp(-1 / (SR * 0.90))  # naik ~0,9 dtk
         self.rfd, self.wfd = os.pipe()
+        self.stop = False
         for kind in ("comment", "welcome", "like", "subscribe", "share", "superchat", "klunting"):
             if kind not in _SFX_PCM: _SFX_PCM[kind] = _to_pcm(_sfx(kind))
     def set_music(self, key):
@@ -744,7 +745,7 @@ class AudioMixer:
         chunk = 512; nbytes = chunk * 2
         deadline = time.monotonic()
         try:
-            while True:
+            while not self.stop:
                 deadline += chunk / SR
                 delay = deadline - time.monotonic()
                 if delay > 0:
@@ -807,6 +808,15 @@ class AudioMixer:
                 os.write(self.wfd, mix.tobytes())
         except (BrokenPipeError, OSError, ValueError):
             pass
+    def close(self):
+        # v1.0.82: tanpa ini tiap restart sesi membocorkan thread+2 fd
+        # (parent memegang rfd sehingga write tidak pernah EPIPE).
+        self.stop = True
+        for fd in (self.rfd, self.wfd):
+            if fd is not None and fd >= 0:
+                try: os.close(fd)
+                except OSError: pass
+        self.rfd = self.wfd = -1
 audio = None
 
 # ---------- TTS sapaan/donasi: narator Indonesia natural ----------
@@ -7151,9 +7161,13 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     kbps = adaptive.kbps if adaptive else 1600
     if live:
         print(f"anti-buffering: sesi ffmpeg bitrate {kbps}k restart={restart_count}", flush=True)
+    if adaptive: adaptive.pending_reason = ""
     proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                             pass_fds=(audio.rfd,))
+    try: os.close(audio.rfd)  # ujung baca milik ffmpeg sekarang
+    except OSError: pass
+    audio.rfd = -1
     watchdog = FfmpegWatchdog()
     epoch = time.monotonic()
     pacer = FramePacer(proc.stdin, epoch) if live else None
@@ -7167,12 +7181,21 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             seed = seed_img.tobytes()
         pacer.update(seed)
     _last_stats_print = [0.0]
+    _inst = {"frame": None, "at": 0.0}
+    _slave_fails = []
     def _on_stats(stats):
         watchdog.note_stats(stats)
+        # Speed sesaat dari delta frame: speed -progress kumulatif
+        # sejak sesi mulai, sesudah berjam-jam tidak pernah turun
+        # di bawah ambang adaptif walau throughput jatuh.
+        _now = time.monotonic(); _inst_speed = None
+        if _inst["frame"] is not None and _now > _inst["at"]:
+            _inst_speed = max(0.0, (stats["frame"] - _inst["frame"]) / FPS / (_now - _inst["at"]))
+        _inst["frame"] = stats["frame"]; _inst["at"] = _now
         # Abaikan statistik awal sesi (startup) untuk adaptif.
-        if (live and adaptive and stats["speed"] is not None
+        if (live and adaptive and _inst_speed is not None
                 and time.monotonic() - watchdog.started > 6):
-            if adaptive.on_stats(stats["speed"]):
+            if adaptive.on_stats(_inst_speed):
                 print(f"anti-buffering: {adaptive.pending_reason}", flush=True)
         # Progress tiba tiap 2 dtk untuk watchdog; log diringkas 10 dtk.
         now = time.monotonic()
@@ -7240,6 +7263,21 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                     stats = parse_ffmpeg_stats(line)
                     if stats:
                         _on_stats(stats)
+                    # v1.0.82: slave tee mati diam (onfail=ignore)
+                    # tidak terlihat watchdog frame. Kegagalan
+                    # slave/koneksi berulang = restart sesi.
+                    _low = line.lower()
+                    if live and adaptive and ("failed to open slave" in _low
+                            or "slave muxer" in _low
+                            or ("error opening" in _low and "rtmp" in _low)
+                            or "connection refused" in _low
+                            or "connection timed out" in _low):
+                        _t = time.monotonic()
+                        _slave_fails[:] = [x for x in _slave_fails if _t - x < 60]
+                        _slave_fails.append(_t)
+                        if len(_slave_fails) >= 5 and not adaptive.pending_reason:
+                            adaptive.pending_reason = "kaki RTMP tujuan gagal berulang (slave tee), restart sesi supaya menyambung lagi"
+                            print(f"Watchdog: {adaptive.pending_reason}", flush=True)
                     elif ("error" in line.lower() or "failed" in line.lower()
                           or "invalid" in line.lower() or "connection" in line.lower()):
                         print("ffmpeg:", line, flush=True)
@@ -7250,6 +7288,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     if pacer:
         threading.Thread(target=pacer.run, daemon=True).start()
     frame = 0
+    _last_status_at = [0.0]
     reason = ""
     render_deadline = epoch - 0.5 / FPS  # render selesai sebelum tick pacer yang sama
     last_agg_flush = time.monotonic() if live else 0
@@ -7294,7 +7333,8 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                 scene = _try_hot_reload(scene, t)
             _frame_img = _safe_draw(scene, t)
             _set_preview_frame(_frame_img)
-            if live and frame % (FPS * 2) == 0:
+            if live and time.monotonic() - _last_status_at[0] >= 2:
+                _last_status_at[0] = time.monotonic()
                 _write_bakso_status(_frame_img, watchdog.last_frame)
             frame_bytes = _frame_img.tobytes()
             frame += 1
@@ -7319,6 +7359,8 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
         reason = "pipa ffmpeg putus" if live else ""
     finally:
         if pacer: pacer.stop = True
+        try: audio.close()
+        except Exception: pass
         try: proc.stdin.close()
         except Exception: pass
         if live and reason:
@@ -7328,7 +7370,10 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
         except subprocess.TimeoutExpired:
             proc.terminate()
             try: proc.wait(timeout=5)
-            except subprocess.TimeoutExpired: proc.kill()
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try: proc.wait(timeout=5)
+                except Exception: pass
     return reason
 
 def main():
@@ -7350,6 +7395,7 @@ def main():
         # Pembaca chat YouTube selalu start saat live (handle selalu
         # ada): sesudah restart, chat tidak boleh bergantung pada
         # tujuan RTMP mana yang aktif.
+        _write_bakso_status(_emergency_frame(), -1)
         readers.append(yt_chat)
         if TIKTOK_USER:
             readers.append(tiktok_chat)
@@ -7367,7 +7413,14 @@ def main():
     adaptive = AdaptiveBitrate(1600)
     while True:
         session_start = time.monotonic()
-        reason = _run_session(True, scene, start, fired, restarts, adaptive)
+        try:
+            reason = _run_session(True, scene, start, fired, restarts, adaptive)
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            # Satu exception sesi tidak boleh membunuh live permanen.
+            print(f"Watchdog: sesi ffmpeg gagal ({e}); restart otomatis.", flush=True)
+            reason = f"sesi gagal: {e}"
         lasted = time.monotonic() - session_start
         restarts += 1
         if lasted > 120:

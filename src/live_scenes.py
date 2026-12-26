@@ -90,11 +90,12 @@ _msgs = [0]
 def _write_status():
     if DEMO: _chat_ok[0] = time.time()
     try:
-        with open(".scene-status.tmp", "w") as f:
+        _dir = os.path.dirname(os.path.abspath(__file__))
+        with open(os.path.join(_dir, ".scene-status.tmp"), "w") as f:
             json.dump({"scene": SCENE, "demo": DEMO,
                        "chat_ok": _chat_ok[0], "msgs": _msgs[0],
                        "ts": time.time()}, f)
-        os.replace(".scene-status.tmp", "scene-status.json")
+        os.replace(os.path.join(_dir, ".scene-status.tmp"), os.path.join(_dir, "scene-status.json"))
     except Exception:
         pass
 def _status_thread():
@@ -683,7 +684,10 @@ def main():
         while True:
             if DEMO_SECONDS and time.monotonic() - start >= DEMO_SECONDS:
                 break
-            while True:
+            if proc.poll() is not None:
+                print(f"ffmpeg scene berhenti (kode {proc.returncode}); supervisor panel menghidupkan lagi.", flush=True)
+                break
+            for _ in range(30):
                 try:
                     kind, name, text = events.get_nowait()
                 except queue.Empty:
