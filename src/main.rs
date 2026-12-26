@@ -1355,13 +1355,26 @@ fn bakso_old_pids(st: &Arc<State>) -> Vec<u32> {
             let cmd = fs::read(e.path().join("cmdline")).unwrap_or_default();
             if cmd.is_empty() { continue; }
             let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
-            let is_bakso_py = cmd.contains("main.py") && (cmd.contains(&dir) || cmd.contains("apps/warung-bakso"));
-            let is_orphan_ffmpeg = cmd.contains("ffmpeg") && (cmd.contains("a.rtmp.youtube.com") || cmd.contains("tiktokcdn") || (cmd.contains("tee") && cmd.contains("flv"))) && {
-                // yatim: ppid 1 atau induknya bukan python warung-bakso hidup
+            // Cmdline bakso hanya "python3 main.py" (cwd terpisah):
+            // syarat path di cmdline membuat instance lama tidak
+            // pernah terdeteksi (bug sama scene v1.0.78). Cocokkan cwd.
+            let cwd = fs::read_link(e.path().join("cwd"))
+                .map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let is_bakso_py = cmd.contains("main.py") && cmd.contains("python")
+                && (cwd == dir || cmd.contains(&dir));
+            let is_orphan_ffmpeg = cmd.contains("ffmpeg") && (cmd.contains("-f flv") || cmd.contains("-f tee")) && {
                 let stat = fs::read_to_string(e.path().join("stat")).unwrap_or_default();
                 let ppid: u32 = stat.rsplit(") ").next().unwrap_or("")
                     .split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-                ppid <= 1 || !Path::new(&format!("/proc/{}", ppid)).exists()
+                // Yatim: induk mati, atau induk bukan python live
+                // (bakso/scene) yang sah. ffmpeg ekstra yang induknya
+                // panel/shell lain tetap memegang stream key.
+                if ppid <= 1 || !Path::new(&format!("/proc/{}", ppid)).exists() { true }
+                else {
+                    let pcmd = fs::read(format!("/proc/{}/cmdline", ppid)).unwrap_or_default();
+                    let pcmd = String::from_utf8_lossy(&pcmd).replace('\0', " ");
+                    !(pcmd.contains("main.py") || pcmd.contains("live_scenes.py"))
+                }
             };
             if is_bakso_py || is_orphan_ffmpeg { out.push(pid); }
         }
@@ -2108,11 +2121,13 @@ fn bakso_dest_clean(v: &str) -> String {
 fn bakso_migrate_destinations(b: &mut Bakso) {
     // Pengaturan lama YouTube/TikTok menjadi tujuan live; tidak ada
     // yang hilang. Tujuan yang sudah ada tidak diduplikasi.
-    if !b.key.is_empty() && !b.destinations.iter().any(|d| d.id == "youtube") {
+    if !b.key.is_empty() && !b.destinations.iter().any(|d| d.id == "youtube"
+        || (d.server.trim_end_matches('/') == "rtmp://a.rtmp.youtube.com/live2" && d.key == b.key)) {
         b.destinations.insert(0, LiveDest { id: "youtube".into(), name: "YouTube".into(),
             server: "rtmp://a.rtmp.youtube.com/live2".into(), key: b.key.clone(), enabled: true });
     }
-    if bakso_tiktok_ready(b) && !b.destinations.iter().any(|d| d.id == "tiktok") {
+    if bakso_tiktok_ready(b) && !b.destinations.iter().any(|d| d.id == "tiktok"
+        || (d.server.trim_end_matches('/') == b.tiktok_server.trim_end_matches('/') && d.key == b.tiktok_key)) {
         b.destinations.push(LiveDest { id: "tiktok".into(), name: "TikTok".into(),
             server: b.tiktok_server.clone(), key: b.tiktok_key.clone(), enabled: true });
     }
@@ -2137,8 +2152,28 @@ fn bakso_upsert_dest(b: &mut Bakso, id: &str, name: &str, server: &str, key: &st
     bakso_sync_legacy(b);
 }
 fn bakso_active_destinations(b: &Bakso) -> Vec<LiveDest> {
-    b.destinations.iter().filter(|d| d.enabled && !d.key.is_empty()
-        && bakso_tiktok_server_ok(&d.server)).cloned().collect()
+    // Dedupe server+key: dua koneksi RTMP dengan stream key sama
+    // saling menendang di ingest (layar hitam/flapping) walau render
+    // dan HLS lokal normal (bukti Kas 26 Des 2026 v1.0.80).
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut out = Vec::new();
+    for d in b.destinations.iter().filter(|d| d.enabled && !d.key.is_empty()
+        && bakso_tiktok_server_ok(&d.server)) {
+        // a.rtmp.youtube.com vs b.rtmp.youtube.com vs rtmps:443
+        // dengan key sama adalah ingest yang sama.
+        let srv = d.server.trim().trim_end_matches('/');
+        let host = srv.split("://").nth(1).unwrap_or(srv)
+            .split('/').next().unwrap_or("").split(':').next().unwrap_or("")
+            .to_ascii_lowercase();
+        let canon = if host.ends_with(".rtmp.youtube.com") {
+            "youtube".to_string()
+        } else { srv.to_string() };
+        let sig = (canon, d.key.clone());
+        if seen.contains(&sig) { continue; }
+        seen.push(sig);
+        out.push(d.clone());
+    }
+    out
 }
 fn bakso_destinations_json(b: &Bakso) -> String {
     // Publik ke panel: nama/server/status saja, key TIDAK pernah ikut.
@@ -2388,7 +2423,12 @@ fn live_scene_old_pids(st: &Arc<State>) -> Vec<u32> {
                 let stat = fs::read_to_string(e.path().join("stat")).unwrap_or_default();
                 let ppid: u32 = stat.rsplit(") ").next().unwrap_or("")
                     .split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-                if ppid <= 1 || !Path::new(&format!("/proc/{}", ppid)).exists() {
+                let induk_sah = if ppid > 1 {
+                    let pcmd = fs::read(format!("/proc/{}/cmdline", ppid)).unwrap_or_default();
+                    let pcmd = String::from_utf8_lossy(&pcmd).replace('\0', " ");
+                    pcmd.contains("main.py") || pcmd.contains("live_scenes.py")
+                } else { false };
+                if !induk_sah {
                     out.push(pid);
                 }
             }
@@ -2790,8 +2830,14 @@ fn handle_web_live_file(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     // Playlist harus segar (game hidup); segmen boleh lebih tua
     // selama masih di jendela playlist 10 segmen (20 detik) plus
     // kelonggaran penonton yang sempat tertinggal.
-    let fresh_limit = if is_playlist { 25 } else { 60 };
-    let fresh = fs::metadata(&path)
+    // init.mp4 ditulis sekali saat ffmpeg mulai: batas umur berkas
+    // membuatnya 503 sesudah 60 detik dan pemutar /live hitam.
+    // Gerbangnya kesegaran playlist, bukan umur init.
+    let fresh_path = if name == "init.mp4" {
+        bakso_dir(st).join("web-live").join("stream.m3u8")
+    } else { path.clone() };
+    let fresh_limit = if is_playlist || name == "init.mp4" { 25 } else { 60 };
+    let fresh = fs::metadata(&fresh_path)
         .and_then(|m| m.modified())
         .map(|t| t.elapsed().map(|d| d < Duration::from_secs(fresh_limit)).unwrap_or(false))
         .unwrap_or(false);
@@ -3364,6 +3410,117 @@ fn autostart_supervisor(st: Arc<State>) {
 /// manual, habis update/restart panel/sandbox, entri aplikasi terhapus,
 /// auto-start dimatikan) dengan jeda maks 2 detik (tidak boleh mati >5 detik). Satu-satunya
 /// cara menghentikannya permanen: kosongkan stream key / hapus bakso.conf.
+
+// ---------- Pengaman keluaran live (v1.0.81 layar hitam) ----------
+// Bukti Kas 26 Des 2026: YouTube hitam total padahal pratinjau
+// Warung Bakso berwarna, segmen HLS maju, chat masuk. Render sehat,
+// kaki RTMP mati/berebut, supervisor lama hanya mengecek shell hidup
+// sehingga keadaan itu menetap berjam-jam. Pengaman ini mengecek
+// denyut status game (frame hitam/basi), frame ffmpeg maju, jumlah
+// ffmpeg live, dan koneksi TCP RTMP milik ffmpeg.
+fn proc_cmdline(pid: u32) -> String {
+    let raw = fs::read(format!("/proc/{}/cmdline", pid)).unwrap_or_default();
+    String::from_utf8_lossy(&raw).replace('\0', " ")
+}
+fn proc_ppid(pid: u32) -> u32 {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).unwrap_or_default();
+    stat.rsplit(") ").next().unwrap_or("")
+        .split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+/// Pid ffmpeg live (RTMP/tee flv). Cmdline mengandung stream key:
+/// hanya dicocokkan, tidak pernah dicatat ke log.
+fn live_ffmpeg_pids() -> Vec<u32> {
+    let self_pid = std::process::id();
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+            if pid == self_pid { continue; }
+            let cmd = proc_cmdline(pid);
+            // Hanya ffmpeg KELUARAN live (-f flv / -f tee), bukan
+            // ffmpeg penerima/input RTMP.
+            if cmd.contains("ffmpeg")
+                && (cmd.contains("-f flv") || cmd.contains("-f tee")) {
+                out.push(pid);
+            }
+        }
+    }
+    out
+}
+/// Bunuh ffmpeg live ekstra: induknya bukan python live sah, atau
+/// milik aplikasi yang sedang tidak aktif (scene saat bakso aktif
+/// dan sebaliknya). Satu live = satu ffmpeg.
+fn kill_extra_live_ffmpeg(st: &Arc<State>, active: &str) {
+    for pid in live_ffmpeg_pids() {
+        let ppid = proc_ppid(pid);
+        let pcmd = if ppid > 1 { proc_cmdline(ppid) } else { String::new() };
+        let milik_bakso = pcmd.contains("main.py");
+        let milik_scene = pcmd.contains("live_scenes.py");
+        let ekstra = if active == "bakso" { !milik_bakso } else { !milik_scene };
+        if ekstra {
+            elog(st, &format!("watchdog: ffmpeg live ekstra pid {} dibunuh (berebut stream key, active={})", pid, active));
+            kill_group(pid, "TERM");
+            std::thread::sleep(Duration::from_millis(400));
+            if pid_alive(pid) { kill_group(pid, "KILL"); }
+        }
+    }
+}
+fn dest_ports(b: &Bakso) -> Vec<u16> {
+    bakso_active_destinations(b).iter().map(|d| {
+        let srv = d.server.trim();
+        let hostport = srv.split("://").nth(1).unwrap_or(srv)
+            .split('/').next().unwrap_or("");
+        hostport.rsplit(':').next()
+            .and_then(|v| if hostport.contains(':') { v.parse::<u16>().ok() } else { None })
+            .unwrap_or(if srv.starts_with("rtmps://") { 443 } else { 1935 })
+    }).collect()
+}
+/// Jumlah koneksi TCP ESTABLISHED ke port tujuan RTMP milik pid
+/// ffmpeg live, lewat /proc/net/tcp{,6} + fd socket ffmpeg.
+fn rtmp_conn_count(ports: &[u16]) -> usize {
+    if ports.is_empty() { return 0; }
+    let mut inodes: Vec<String> = Vec::new();
+    for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(txt) = fs::read_to_string(f) else { continue };
+        for line in txt.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 || cols[3] != "01" { continue; } // ESTABLISHED
+            let Some(rport) = cols[2].rsplit(':').next()
+                .and_then(|h| u16::from_str_radix(h, 16).ok()) else { continue };
+            if ports.contains(&rport) { inodes.push(cols[9].to_string()); }
+        }
+    }
+    if inodes.is_empty() { return 0; }
+    let mut count = 0;
+    for pid in live_ffmpeg_pids() {
+        if let Ok(rd) = fs::read_dir(format!("/proc/{}/fd", pid)) {
+            for e in rd.flatten() {
+                if let Ok(target) = fs::read_link(e.path()) {
+                    let t = target.to_string_lossy();
+                    if let Some(inode) = t.strip_prefix("socket:[")
+                        .and_then(|v| v.strip_suffix(']')) {
+                        if inodes.iter().any(|i| i == inode) { count += 1; }
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+/// Baca denyut status Warung Bakso (.bakso-status.json ditulis game
+/// tiap ~2 detik): (umur detik, frame hitam, frame ffmpeg).
+fn bakso_status(st: &Arc<State>) -> Option<(f64, bool, i64)> {
+    let txt = fs::read_to_string(bakso_dir(st).join(".bakso-status.json")).ok()?;
+    let num = |k: &str| txt.split(&format!("\"{}\":", k)).nth(1)
+        .and_then(|t| t.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).next())
+        .and_then(|t| t.parse::<f64>().ok());
+    let ts = num("ts")?;
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    Some((now_s - ts, num("black").unwrap_or(0.0) > 0.0,
+          num("ffmpeg_frame").unwrap_or(-1.0) as i64))
+}
+
 fn bakso_brutal_supervisor(st: Arc<State>) {
     let key = format!("app:{}", BAKSO_APP);
     let mut fails: u32 = 0;
@@ -3378,6 +3535,11 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut scene_since: Option<Instant> = None;
     let mut scene_name = String::new();
     let mut scene_old_checked = false; // scene warisan update/restart sudah diperiksa?
+    let mut health_bad_since: Option<Instant> = None; // keluaran bakso tidak sehat sejak
+    let mut health_restarts: Vec<Instant> = Vec::new(); // batas restart pengaman
+    let mut last_ffmpeg_frame: i64 = -1;
+    let mut last_ffmpeg_frame_at = Instant::now();
+    let mut scene_conn_bad_since: Option<Instant> = None;
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
         std::thread::sleep(Duration::from_millis(500));
@@ -3488,6 +3650,21 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     fallback = "chat scene tidak pernah terhubung dalam 2 menit".into();
                 }
                 if fallback.is_empty() && umur > 60 { scene_fails = 0; }
+                // Kaki RTMP scene mati diam-diam (tee onfail=ignore):
+                // koneksi kurang dari tujuan aktif >30 detik -> bakso.
+                if fallback.is_empty() && umur > 60 {
+                    kill_extra_live_ffmpeg(&st, &b.active_live);
+                    let want = bakso_active_destinations(&b).len();
+                    let got = rtmp_conn_count(&dest_ports(&b));
+                    if want > 0 && got < want {
+                        let since = *scene_conn_bad_since.get_or_insert(Instant::now());
+                        if since.elapsed() > Duration::from_secs(30) {
+                            fallback = format!("koneksi RTMP scene {}/{} tujuan aktif", got, want);
+                        }
+                    } else {
+                        scene_conn_bad_since = None;
+                    }
+                }
             } else {
                 let now_active = st.bakso.lock().unwrap().active_live.clone();
                 if now_active == b.active_live {
@@ -3538,6 +3715,62 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             }
         }
         if proc_running(&st, &key) {
+            // Pengaman keluaran v1.0.81: shell hidup bukan bukti live
+            // sehat. Denyut basi/hitam, frame ffmpeg macet, atau
+            // koneksi RTMP kurang dari tujuan aktif >30 detik =
+            // restart Warung Bakso bersih (batas 3x/10 menit).
+            if flush_tick % 10 == 0
+                && started.map(|t| t.elapsed() > Duration::from_secs(60)).unwrap_or(false) {
+                kill_extra_live_ffmpeg(&st, "bakso");
+                let mut sebab = String::new();
+                match bakso_status(&st) {
+                    Some((umur, hitam, ff)) => {
+                        if ff != last_ffmpeg_frame {
+                            last_ffmpeg_frame = ff;
+                            last_ffmpeg_frame_at = Instant::now();
+                        }
+                        if umur > 20.0 {
+                            sebab = format!("denyut Warung Bakso basi {:.0} detik", umur);
+                        } else if hitam {
+                            sebab = "frame keluaran Warung Bakso hitam".into();
+                        } else if ff >= 0
+                            && last_ffmpeg_frame_at.elapsed() > Duration::from_secs(30) {
+                            sebab = "frame ffmpeg Warung Bakso macet >30 detik".into();
+                        }
+                    }
+                    None => {
+                        sebab = "denyut status Warung Bakso tidak ada".into();
+                    }
+                }
+                if sebab.is_empty() {
+                    let want = bakso_active_destinations(&b).len();
+                    let got = rtmp_conn_count(&dest_ports(&b));
+                    if want > 0 && got < want {
+                        sebab = format!("koneksi RTMP {}/{} tujuan aktif (kaki ingest mati/berebut)", got, want);
+                    }
+                }
+                if sebab.is_empty() {
+                    health_bad_since = None;
+                } else {
+                    let since = *health_bad_since.get_or_insert(Instant::now());
+                    if since.elapsed() > Duration::from_secs(30) {
+                        health_restarts.retain(|t| t.elapsed() < Duration::from_secs(600));
+                        if health_restarts.len() < 3 {
+                            health_restarts.push(Instant::now());
+                            elog(&st, &format!("watchdog keluaran: {}; Warung Bakso direstart bersih supaya live tampil lagi", sebab));
+                            health_bad_since = None;
+                            last_ffmpeg_frame = -1;
+                            last_ffmpeg_frame_at = Instant::now();
+                            bakso_cleanup_old(&st);
+                            kill_extra_live_ffmpeg(&st, "bakso");
+                            was_running = false; started = None; next = Instant::now();
+                            continue;
+                        } else if flush_tick % 120 == 0 {
+                            elog(&st, &format!("watchdog keluaran: {} tetapi batas restart 3x/10 menit tercapai; menunggu", sebab));
+                        }
+                    }
+                }
+            }
             // FULL AUTO: main.py versi panel ini ditulis atomik; game yang
             // sedang live hot-reload sendiri (ffmpeg tidak putus, state
             // lanjut) dan menulis ack hash. Ack tidak datang 10 detik
@@ -6334,6 +6567,11 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                         }
                         if b.destinations.len() >= 6 {
                             err(stream, 400, "Maksimal 6 tujuan live"); return;
+                        }
+                        if b.destinations.iter().any(|d|
+                            d.server.trim_end_matches('/') == server.trim_end_matches('/')
+                            && d.key == dkey) {
+                            err(stream, 400, "Tujuan dengan server dan stream key yang sama sudah ada; dua koneksi key sama membuat live hitam/berebut"); return;
                         }
                         let new_id = format!("tujuan-{}", now());
                         b.destinations.push(LiveDest { id: new_id, name: name.clone(),

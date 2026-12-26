@@ -116,8 +116,11 @@ def destinations():
         for d in json.loads(os.environ.get("BAKSO_LIVE_DESTINATIONS", "[]")):
             server = (d.get("server") or "").strip().rstrip("/")
             key = (d.get("key") or "").strip().lstrip("/")
-            if re.match(r"rtmps?://[^\s]+$", server) and key:
-                out.append(((d.get("name") or "Tujuan")[:32], f"{server}/{key}"))
+            url = f"{server}/{key}"
+            # Dedupe URL persis: key sama dua koneksi = live hitam.
+            if re.match(r"rtmps?://[^\s]+$", server) and key \
+                    and all(url != u for _n, u in out):
+                out.append(((d.get("name") or "Tujuan")[:32], url))
     except Exception:
         pass
     return out

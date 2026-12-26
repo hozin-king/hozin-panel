@@ -149,7 +149,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 24  # v1.0.68: 24fps unik; 30fps+encode ganda tetap buffering di sandbox Kas (CPU sandbox jauh lebih lambat dari VM uji), 24fps memotong render+encode 20%
-SESSION_VERSION = 13  # v1.0.74: budget cache RAM dipangkas + log rss/kontainer; berubah = game wajib restart sekali supaya budget baru benar-benar aktif, hot-reload scene saja tidak mengganti loop sesi lama
+SESSION_VERSION = 14  # v1.0.81: denyut status keluaran (.bakso-status.json) untuk pengaman layar hitam panel; berubah = game wajib restart sekali supaya loop sesi baru benar-benar aktif
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -176,7 +176,9 @@ def live_destinations():
     try:
         for d in json.loads(os.environ.get("BAKSO_LIVE_DESTINATIONS", "[]")):
             url = _rtmp_join(d.get("server") or "", d.get("key") or "")
-            if url:
+            # Dedupe URL persis: dua koneksi stream key sama saling
+            # menendang di ingest (layar hitam) walau render normal.
+            if url and all(url != u for _n, u in out):
                 out.append(((d.get("name") or "Tujuan")[:32], url))
     except Exception:
         out = []
@@ -6530,6 +6532,21 @@ def _frame_is_black(img):
         return mean < 8
     except Exception:
         return True
+def _write_bakso_status(img, ffmpeg_frame):
+    # Denyut keluaran untuk pengaman panel v1.0.81: supervisor
+    # membacanya tiap ~5 detik; basi/hitam/frame ffmpeg macet =
+    # Warung Bakso direstart bersih, layar hitam tidak menetap.
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                            ".bakso-status.json")
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"ts": time.time(),
+                       "black": 1 if _frame_is_black(img) else 0,
+                       "ffmpeg_frame": int(ffmpeg_frame)}, f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
 def _safe_draw(scene, t):
     global _LAST_GOOD_FRAME, _LAST_GOOD_BYTES, _RENDER_ERROR_AT
     try:
@@ -7277,6 +7294,8 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                 scene = _try_hot_reload(scene, t)
             _frame_img = _safe_draw(scene, t)
             _set_preview_frame(_frame_img)
+            if live and frame % (FPS * 2) == 0:
+                _write_bakso_status(_frame_img, watchdog.last_frame)
             frame_bytes = _frame_img.tobytes()
             frame += 1
             if pacer:
