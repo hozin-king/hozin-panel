@@ -7,6 +7,16 @@ tapi jalan di Linux x86_64 mana pun.
 
 UI bahasa Indonesia.
 
+**v1.0.80:** pindah langsung antar aplikasi Katalog Live tanpa Stop dulu
+(tombol **Pindah ke sini**), tombol jelas **Kembali ke Warung Bakso
+(Default)**, pilihan durasi scene 15/30/60 menit atau sampai dihentikan
+dengan hitung mundur di kartu aktif; habis durasi otomatis balik
+Warung Bakso. Warung Bakso tetap default sesudah update/restart dan
+bila scene stuck/gagal.
+
+**v1.0.79:** paksa balik Warung Bakso setiap panel menyala; deteksi
+proses scene lama diperbaiki.
+
 **v1.0.77:** scene katalog area aman (tidak terpotong UI live), chat Innertube sama Warung Bakso + deteksi handle, folder scene otomatis, watchdog auto balik Warung Bakso bila scene gagal/stuck/chat mati.
 
 **v1.0.76:** menu **Katalog Live** (Warung Bakso Live, Toko Kelontong
