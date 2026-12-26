@@ -7,6 +7,19 @@ tapi jalan di Linux x86_64 mana pun.
 
 UI bahasa Indonesia.
 
+**v1.0.82:** audit regresi watchdog v1.0.81 sesudah live berhenti
+tidak lama sesudah layar hitam diperbaiki. Satu tujuan sekunder mati
+tidak lagi merestart live utama (restart hanya bila semua koneksi
+RTMP mati), denyut hilang/basi diberi tenggang 180 detik untuk
+proses baru, batas restart pengaman tidak menyerah permanen
+(sesudah 5 menit boleh satu restart lagi), sebab terdeteksi dicatat
+ke log sejak awal, denyut Warung Bakso berbasis waktu dinding,
+kegagalan slave tee berulang mengeskalasi restart sesi, speed
+adaptif memakai kecepatan sesaat (bukan kumulatif berjam-jam),
+fd/thread audio ditutup tiap restart sesi, exception sesi tidak
+membunuh live, dan scene katalog mengecek ffmpeg mati + antrean
+event dibatasi.
+
 **v1.0.81:** perbaikan layar live hitam. Pengaman keluaran supervisor:
 denyut status Warung Bakso (frame hitam/basi, frame ffmpeg macet) dan
 jumlah koneksi RTMP ffmpeg dicek berkala; kaki ingest mati/berebut
