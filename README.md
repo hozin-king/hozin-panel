@@ -7,6 +7,16 @@ tapi jalan di Linux x86_64 mana pun.
 
 UI bahasa Indonesia.
 
+**v1.0.83:** perbaikan UI panel berkedip seperti refresh di semua
+halaman (bukti video Kas 26 Des 2026). Katalog Live tidak lagi
+membangun ulang seluruh halaman tiap 2 detik (hanya bila struktur
+berubah, hitung mundur diperbarui di tempat), polling status
+500 ms hanya menulis DOM bila isi berubah, animasi kartu muncul
+hanya kunjungan pertama tab, cache tampilan tidak lagi di-clone
+tiap mutasi polling, dan blur kaca per kartu dimatikan di layar
+sentuh (penyebab repaint berkedip di Chrome Android; header/nav
+tetap blur). Data tetap real-time tanpa refresh halaman.
+
 **v1.0.82:** audit regresi watchdog v1.0.81 sesudah live berhenti
 tidak lama sesudah layar hitam diperbaiki. Satu tujuan sekunder mati
 tidak lagi merestart live utama (restart hanya bila semua koneksi
