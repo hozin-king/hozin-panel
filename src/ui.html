@@ -579,36 +579,54 @@ const KATALOG=[
  ['gerbang','Gerbang Uji Nyali','Klaim penonton diuji penjaga gerbang, gift membuka jalur VIP.'],
  ['avatar','Avatar AI Live','Avatar bereaksi dan menjawab komentar serta gift penonton.'],
  ['kutipan','Panggung Kutipan','Kutipan penonton tampil bergantian di panggung.']];
+let katalogTimer=null;
+function fmtSisa(d){d=Math.max(0,Math.round(d));const m=Math.floor(d/60),x=d%60;
+  return m>=60?Math.floor(m/60)+' jam '+(m%60)+' menit':m+' menit '+String(x).padStart(2,'0')+' detik'}
 async function katalog(){
-  skeleton(4);
-  const bk=await apiJ('GET','/api/bakso').catch(()=>({destinations:[],active_live:'bakso',scene_running:false,running:false}));
-  if(cur!=='katalog')return;
+  const bk=await apiJ('GET','/api/bakso').catch(()=>({destinations:[],active_live:'bakso',scene_running:false,running:false,scene_sisa_detik:0}));
+  if(cur!=='katalog'){if(katalogTimer){clearInterval(katalogTimer);katalogTimer=null}return}
   const dests=(bk.destinations||[]).filter(d=>d.enabled&&d.has_key);
   const aktif=bk.active_live||'bakso';
   const jalan=id=>id==='bakso'?!!bk.running:(bk.scene_running&&aktif===id);
+  const sisa=bk.scene_sisa_detik||0;
+  const durPilih=window._sceneDur||'0';
   $('main').innerHTML=`<div class="card"><b>Katalog Live Interaktif</b>
-    <p class="muted">Satu aplikasi live berjalan pada satu waktu karena server ini 1,25 core;
-    menjalankan dua live bersamaan membuat semuanya patah-patah dan buffering.
-    Satu live yang berjalan dikirim ke semua tujuan aktif sekaligus
-    (${dests.length?esc(dests.map(d=>d.name).join(', ')):'belum ada tujuan aktif — isi di menu Pasang Aplikasi'}).
-    Menjalankan aplikasi lain menghentikan live yang sedang jalan.</p></div>
-    <div class="grid">${KATALOG.map(([id,nama,desc])=>`<div class="card"><b>${esc(nama)}</b>
+    <p class="muted">Pindah langsung antar aplikasi: tekan <b>Pindah ke sini</b>, live lama berhenti
+    bersih dan aplikasi baru jalan, tanpa Stop dulu. <b>Warung Bakso adalah default</b>:
+    sesudah update/restart, scene stuck/gagal, atau durasi habis, live otomatis balik ke Warung Bakso.
+    Satu live berjalan pada satu waktu (server 1,25 core) dan dikirim ke semua tujuan aktif sekaligus
+    (${dests.length?esc(dests.map(d=>d.name).join(', ')):'belum ada tujuan aktif — isi di menu Pasang Aplikasi'}).</p>
+    <div class="row"><label class="muted">Durasi aplikasi katalog
+      <select id="scenedur" onchange="window._sceneDur=this.value">
+        ${[['0','Sampai dihentikan'],['900','15 menit'],['1800','30 menit'],['3600','60 menit']]
+          .map(([v,t])=>`<option value="${v}"${v===durPilih?' selected':''}>${t}</option>`).join('')}
+      </select></label>
+    ${aktif!=='bakso'?`<button onclick="sceneAct('bakso','default')">Kembali ke Warung Bakso (Default)</button>`:''}
+    </div></div>
+    <div class="grid">${KATALOG.map(([id,nama,desc])=>`<div class="card"><b>${esc(nama)}${id==='bakso'?' <span class="muted">(default)</span>':''}</b>
       <p class="muted">${esc(desc)}</p>
-      <p>${jalan(id)?'<span class="ok">● Sedang live</span>':'<span class="muted">○ Berhenti</span>'}</p>
+      <p>${jalan(id)?'<span class="ok">● Sedang live</span>':'<span class="muted">○ Berhenti</span>'}
+      ${jalan(id)&&id!=='bakso'?(sisa>0?` <span class="muted">· balik ke Warung Bakso dalam ${fmtSisa(sisa)}</span>`:' <span class="muted">· sampai dihentikan</span>'):''}</p>
       <div class="row">
       ${id==='bakso'
         ?`<button onclick="tab('pasang')">Pengaturan</button>
-          <button class="alt" onclick="baksoAct('start')">Start</button>`
-        :`<button onclick="sceneAct('${id}','start')">Start</button>
-          <button class="alt" onclick="sceneAct('${id}','demo')">Uji demo</button>
-          <button class="alt" onclick="sceneAct('${id}','stop')">Stop</button>`}
+          ${aktif==='bakso'
+            ?`<button class="alt" onclick="baksoAct('start')">Start</button>`
+            :`<button onclick="sceneAct('bakso','default')">Kembali ke Warung Bakso (Default)</button>`}`
+        :`${jalan(id)
+            ?`<button class="alt" onclick="sceneAct('${id}','stop')">Stop, balik Warung Bakso</button>`
+            :`<button onclick="sceneAct('${id}','start')">${aktif==='bakso'?'Start':'Pindah ke sini'}</button>
+              <button class="alt" onclick="sceneAct('${id}','demo')">Uji demo</button>`}`}
       </div></div>`).join('')}</div>
     <div class="card"><p class="muted"><b>Uji demo</b> menjalankan aplikasi dengan penonton simulasi,
-    tetap dikirim ke tujuan live aktif, supaya kelihatan jalan tanpa menunggu penonton asli.
-    <b>Stop</b> pada aplikasi katalog mengembalikan live ke Warung Bakso otomatis.</p></div>`;
+    tetap dikirim ke tujuan live aktif. Durasi berlaku untuk Start dan Uji demo;
+    habis durasi live otomatis kembali ke Warung Bakso.</p></div>`;
+  if(!katalogTimer)katalogTimer=setInterval(()=>{if(cur==='katalog')katalog();
+    else{clearInterval(katalogTimer);katalogTimer=null}},2000);
 }
 async function sceneAct(scene,action){
-  try{const j=await apiJ('POST','/api/live-scene',{scene,action});toast(j.msg||'Berhasil')}
+  const duration_sec=(action==='start'||action==='demo')?Number(window._sceneDur||0):0;
+  try{const j=await apiJ('POST','/api/live-scene',{scene,action,duration_sec});toast(j.msg||'Berhasil')}
   catch(e){alert(e.message)}
   if(cur==='katalog')katalog();
 }

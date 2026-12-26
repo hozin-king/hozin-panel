@@ -147,7 +147,7 @@ impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enable
 #[derive(Clone, Default)]
 struct LiveDest { id: String, name: String, server: String, key: String, enabled: bool }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64 }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -2074,6 +2074,7 @@ fn bakso_load(st: &Arc<State>) {
                       "saweria_token" => b.saweria_token = v.into(), "saweria_qr" => b.saweria_qr = bakso_saweria_qr(v),
                       "tiktok_server" => b.tiktok_server = v.into(), "tiktok_key" => b.tiktok_key = v.into(),
                       "active_live" => b.active_live = v.into(),
+                      "scene_until" => b.scene_until = v.parse().unwrap_or(0),
                       "dest" => { let f: Vec<&str> = v.split('\t').collect();
                           if f.len() == 5 { b.destinations.push(LiveDest {
                               id: f[0].into(), name: f[1].into(), server: f[2].into(),
@@ -2155,7 +2156,7 @@ fn bakso_destinations_env(b: &Bakso) -> String {
 }
 fn bakso_save(st: &Arc<State>) {
     let b = st.bakso.lock().unwrap().clone();
-    let mut txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\nmenu_prices={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\ntts_voice={}\nactive_live={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_text(&b), b.tiktok_server, b.tiktok_key, b.tiktok_user, bakso_tts_voice(&b.tts_voice), if b.active_live.is_empty() { "bakso" } else { &b.active_live });
+    let mut txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\nmenu_prices={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\ntts_voice={}\nactive_live={}\nscene_until={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_text(&b), b.tiktok_server, b.tiktok_key, b.tiktok_user, bakso_tts_voice(&b.tts_voice), if b.active_live.is_empty() { "bakso" } else { &b.active_live }, b.scene_until);
     for d in &b.destinations {
         txt.push_str(&format!("dest={}\t{}\t{}\t{}\t{}\n", bakso_dest_clean(&d.id),
             bakso_dest_clean(&d.name), bakso_dest_clean(&d.server),
@@ -2271,7 +2272,7 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     // Satu live pada satu waktu (sandbox 1,25 core). active_live
     // diganti DULU supaya supervisor tidak menghidupkan scene lagi
     // di tengah proses stop.
-    { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+    { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
     bakso_save(st);
     live_scene_cleanup_old(st);
     if !b.installed { return Err("Warung Bakso belum terpasang, tekan Pasang & Start".into()); }
@@ -2418,7 +2419,7 @@ fn live_scene_cleanup_old(st: &Arc<State>) {
 /// tidak cukup di sandbox Kas: layar scene lama stuck melewati update.
 fn force_bakso_on_panel_start(st: &Arc<State>) {
     let lama = st.bakso.lock().unwrap().active_live.clone();
-    { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+    { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
     bakso_save(st);
     live_scene_cleanup_old(st);
     let _ = fs::remove_file(proc_pid_path(&st.home, &format!("app:{}", LIVE_SCENE_APP)));
@@ -2426,6 +2427,14 @@ fn force_bakso_on_panel_start(st: &Arc<State>) {
     elog(st, &format!("panel v{} menyala: active_live dipaksa bakso (sebelumnya '{}'), scene katalog lama dibersihkan, Warung Bakso Live dijalankan", VERSION, lama));
 }
 fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), String> {
+    live_scene_start_dur(st, scene, demo, None)
+}
+/// Pindah langsung antar aplikasi katalog: live lama (bakso/scene)
+/// berhenti bersih, aplikasi baru jalan, tanpa Stop dulu. duration:
+/// Some(detik>0) = habis durasi otomatis balik Warung Bakso;
+/// Some(0) = sampai dihentikan; None = pertahankan batas yang ada
+/// (restart supervisor/destinasi tidak menggeser hitung mundur).
+fn live_scene_start_dur(st: &Arc<State>, scene: &str, demo: bool, duration: Option<u64>) -> Result<(), String> {
     if !LIVE_SCENE_IDS.contains(&scene) { return Err("Aplikasi katalog tidak dikenal".into()); }
     let b = st.bakso.lock().unwrap().clone();
     if !demo && bakso_active_destinations(&b).is_empty() {
@@ -2433,7 +2442,8 @@ fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), Stri
     }
     // Satu live pada satu waktu. active_live diganti DULU supaya
     // supervisor tidak menghidupkan live lama di tengah stop.
-    { let mut bb = st.bakso.lock().unwrap(); bb.active_live = scene.into(); }
+    { let mut bb = st.bakso.lock().unwrap(); bb.active_live = scene.into();
+      if let Some(d) = duration { bb.scene_until = if d > 0 { now() + d } else { 0 }; } }
     bakso_save(st);
     if proc_running(st, &format!("app:{}", BAKSO_APP)) { let _ = bakso_stop(st); }
     // Scene lama/yatim dari versi panel sebelumnya wajib mati dulu:
@@ -2441,7 +2451,7 @@ fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), Stri
     live_scene_cleanup_old(st);
     let dir = live_scene_dir(st);
     if let Err(e) = write_app_file(&dir, "live_scenes.py", LIVE_SCENES_PY) {
-        { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+        { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
         bakso_save(st);
         elog(st, &format!("scene katalog '{}' gagal start: {}; kembali ke Warung Bakso", scene, e));
         return Err(e);
@@ -2456,14 +2466,14 @@ fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), Stri
     let r = start_proc_env(st, &format!("app:{}", LIVE_SCENE_APP), "python3 live_scenes.py",
                    &dir.to_string_lossy(), &envs);
     if let Err(e) = &r {
-        { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+        { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
         bakso_save(st);
         elog(st, &format!("scene katalog '{}' gagal start: {}; kembali ke Warung Bakso", scene, e));
     }
     r
 }
 fn live_scene_stop(st: &Arc<State>) -> Result<(), String> {
-    { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+    { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
     bakso_save(st);
     live_scene_cleanup_old(st);
     Ok(())
@@ -3381,6 +3391,17 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             elog(&st, "watchdog: proses scene katalog yatim saat active_live bakso, dibersihkan paksa");
             live_scene_cleanup_old(&st);
         }
+        // Durasi scene habis: otomatis balik Warung Bakso (default),
+        // diperiksa sebelum syarat destinasi supaya mode demo pun balik.
+        if LIVE_SCENE_IDS.contains(&b.active_live.as_str()) && b.scene_until > 0 && now() >= b.scene_until {
+            elog(&st, &format!("durasi scene '{}' habis, otomatis kembali ke Warung Bakso Live", b.active_live));
+            live_scene_cleanup_old(&st);
+            { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
+            bakso_save(&st);
+            scene_fails = 0; scene_since = None; scene_name.clear();
+            was_running = false; started = None; next = Instant::now();
+            continue;
+        }
         if bakso_active_destinations(&b).is_empty() { was_running = false; started = None; continue; }
         // Satu live pada satu waktu: bila aplikasi katalog yang aktif,
         // supervisor menjaga scene itu, bukan memaksa Warung Bakso.
@@ -3436,7 +3457,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                             elog(&st, &format!("watchdog: scene '{}' gagal diganti kode baru ({}), otomatis kembali ke Warung Bakso Live",
                                               b.active_live, e));
                             live_scene_cleanup_old(&st);
-                            { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+                            { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
                             bakso_save(&st);
                             scene_fails = 0; scene_since = None; scene_name.clear();
                             was_running = false; started = None; next = Instant::now();
@@ -3489,7 +3510,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                 elog(&st, &format!("watchdog: scene '{}' {}, otomatis kembali ke Warung Bakso Live",
                                   b.active_live, fallback));
                 live_scene_cleanup_old(&st);
-                { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+                { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
                 bakso_save(&st);
                 scene_fails = 0; scene_since = None; scene_name.clear();
                 was_running = false; started = None; next = Instant::now();
@@ -6132,14 +6153,15 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
             let uji_sisa = (*st.bakso_uji_until.lock().unwrap()).saturating_sub(now());
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{}}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
                 !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_json(&b),
                 jesc(&b.tiktok_server), !b.tiktok_key.is_empty(), jesc(&b.tiktok_user),
                 bakso_tts_voice(&b.tts_voice), uji_sisa > 0, uji_sisa, bakso_chat_status(),
                 bakso_destinations_json(&b), jesc(&b.active_live),
-                proc_running(st, &format!("app:{}", LIVE_SCENE_APP))));
+                proc_running(st, &format!("app:{}", LIVE_SCENE_APP)),
+                b.scene_until, b.scene_until.saturating_sub(now())));
         }
         ("GET", "/api/bakso/preview.mjpg") => {
             handle_bakso_preview(st, stream, 250); // panel ~4fps: MJPEG tidak merebut uplink RTMP
@@ -6361,10 +6383,13 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             // Katalog Live: satu aplikasi berjalan pada satu waktu.
             let scene = f.get("scene").cloned().unwrap_or_default();
             let action = f.get("action").cloned().unwrap_or_default();
+            // Durasi opsional: duration_sec (0 = sampai dihentikan).
+            let dur: u64 = f.get("duration_sec").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let dur = dur.min(24 * 3600);
             let r = match action.as_str() {
-                "start" => live_scene_start(st, &scene, false),
-                "demo" => live_scene_start(st, &scene, true),
-                "stop" => live_scene_stop(st),
+                "start" => live_scene_start_dur(st, &scene, false, Some(dur)),
+                "demo" => live_scene_start_dur(st, &scene, true, Some(dur)),
+                "stop" | "bakso" | "default" => live_scene_stop(st),
                 _ => Err("Aksi katalog tidak dikenal".into()),
             };
             match r {
@@ -6372,7 +6397,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                     elog(st, &format!("katalog live: {} {}", scene, action));
                     json(stream, 200, format!("{{\"ok\":true,\"active_live\":\"{}\",\"msg\":\"{}\"}}",
                         jesc(&st.bakso.lock().unwrap().active_live),
-                        if action == "stop" { "Aplikasi katalog berhenti. Warung Bakso jalan lagi otomatis." }
+                        if action == "stop" || action == "bakso" || action == "default" { "Kembali ke Warung Bakso (default). Warung Bakso jalan lagi otomatis." }
                         else if action == "demo" { "Mode uji jalan: penonton simulasi, tetap dikirim ke tujuan live aktif." }
                         else { "Aplikasi katalog jalan, dikirim ke semua tujuan live aktif." }));
                 }
