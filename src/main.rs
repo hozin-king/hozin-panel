@@ -2306,6 +2306,58 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
                    &bakso_dir(st).to_string_lossy(), &envs)
 }
 
+fn ensure_dir(path: &Path) -> Result<(), String> {
+    // Folder aplikasi mungkin belum ada sama sekali di sandbox baru,
+    // atau tertinggal sebagai berkas/symlink rusak dari pemasangan lama.
+    // Buat otomatis; penghalang bukan-folder dipindah ke samping,
+    // tidak dihapus, supaya Start tidak gagal "No such file".
+    for _ in 0..3 {
+        match fs::create_dir_all(path) {
+            Ok(()) if path.is_dir() => return Ok(()),
+            _ => {
+                if path.exists() && !path.is_dir() {
+                    let aside = path.with_extension(format!("lama-{}", std::process::id()));
+                    let _ = fs::rename(path, &aside);
+                }
+                if let Some(parent) = path.parent() {
+                    if parent.exists() && !parent.is_dir() {
+                        let aside = parent.with_extension(format!("lama-{}", std::process::id()));
+                        let _ = fs::rename(parent, &aside);
+                    }
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+        }
+    }
+    if path.is_dir() { Ok(()) } else {
+        Err(format!("Folder aplikasi {} tidak bisa dibuat. Periksa ruang disk sandbox, lalu tekan Start lagi.", path.display()))
+    }
+}
+fn write_app_file(dir: &Path, name: &str, isi: &str) -> Result<(), String> {
+    // Tulis atomik dengan percobaan ulang: folder dibuat ulang tiap
+    // percobaan (bisa terhapus proses lain di tengah), target yang
+    // tertinggal sebagai folder dipindah ke samping.
+    let target = dir.join(name);
+    let mut last = String::new();
+    for _ in 0..3 {
+        ensure_dir(dir)?;
+        if target.exists() && !target.is_file() {
+            let aside = dir.join(format!("{}.lama-{}", name, std::process::id()));
+            let _ = fs::rename(&target, &aside);
+        }
+        let tmp = dir.join(format!(".{}.tmp-{}", name, std::process::id()));
+        match fs::write(&tmp, isi).and_then(|_| fs::rename(&tmp, &target)) {
+            Ok(()) if target.is_file() => return Ok(()),
+            Ok(()) => last = "berkas tidak muncul sesudah ditulis".into(),
+            Err(e) => { last = e.to_string(); let _ = fs::remove_file(&tmp);
+                        // Cadangan: tulis langsung tanpa rename.
+                        if fs::write(&target, isi).is_ok() && target.is_file() {
+                            return Ok(());
+                        } }
+        }
+    }
+    Err(format!("Berkas {} tidak bisa ditulis ({last}). Periksa ruang disk sandbox, lalu tekan Start lagi.", target.display()))
+}
 fn live_scene_dir(st: &Arc<State>) -> PathBuf { st.home.join("apps").join(LIVE_SCENE_APP) }
 fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), String> {
     if !LIVE_SCENE_IDS.contains(&scene) { return Err("Aplikasi katalog tidak dikenal".into()); }
@@ -2322,10 +2374,12 @@ fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), Stri
         let _ = stop_proc(st, &format!("app:{}", LIVE_SCENE_APP));
     }
     let dir = live_scene_dir(st);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join(format!(".live_scenes.py.tmp-{}", std::process::id()));
-    fs::write(&tmp, LIVE_SCENES_PY).and_then(|_| fs::rename(&tmp, dir.join("live_scenes.py")))
-        .map_err(|e| format!("gagal menulis scene live: {}", e))?;
+    if let Err(e) = write_app_file(&dir, "live_scenes.py", LIVE_SCENES_PY) {
+        { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+        bakso_save(st);
+        elog(st, &format!("scene katalog '{}' gagal start: {}; kembali ke Warung Bakso", scene, e));
+        return Err(e);
+    }
     let handle = if b.handle.is_empty() { "hozinwate".to_string() } else { b.handle.clone() };
     let envs = vec![("LIVE_SCENE".to_string(), scene.to_string()),
                     ("LIVE_DEMO".to_string(), if demo { "1".into() } else { "0".into() }),
@@ -2333,8 +2387,14 @@ fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), Stri
                     ("YT_VIDEO_ID".to_string(), bakso_parse_video_id(&b.video_id)),
                     ("YT_HANDLE".to_string(), handle),
                     ("TIKTOK_USERNAME".to_string(), b.tiktok_user.clone())];
-    start_proc_env(st, &format!("app:{}", LIVE_SCENE_APP), "python3 live_scenes.py",
-                   &dir.to_string_lossy(), &envs)
+    let r = start_proc_env(st, &format!("app:{}", LIVE_SCENE_APP), "python3 live_scenes.py",
+                   &dir.to_string_lossy(), &envs);
+    if let Err(e) = &r {
+        { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+        bakso_save(st);
+        elog(st, &format!("scene katalog '{}' gagal start: {}; kembali ke Warung Bakso", scene, e));
+    }
+    r
 }
 fn live_scene_stop(st: &Arc<State>) -> Result<(), String> {
     { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
@@ -3237,6 +3297,9 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let uji_auto_done = bakso_uji_auto_done(&st); // Uji Ramai otomatis versi ini sudah jalan?
     let uji_auto_next = Instant::now(); // jeda percobaan otomatis (game belum siap menerima event)
     let mut flush_tick: u32 = 0;
+    let mut scene_fails: u32 = 0;
+    let mut scene_since: Option<Instant> = None;
+    let mut scene_name = String::new();
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
         std::thread::sleep(Duration::from_millis(500));
@@ -3247,15 +3310,63 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
         // Satu live pada satu waktu: bila aplikasi katalog yang aktif,
         // supervisor menjaga scene itu, bukan memaksa Warung Bakso.
         if LIVE_SCENE_IDS.contains(&b.active_live.as_str()) {
-            // Baca ulang tepat sebelum start: stop dari panel bisa
-            // mengubah active_live sesudah salinan b diambil.
-            let now_active = st.bakso.lock().unwrap().active_live.clone();
-            if now_active == b.active_live
-                && !proc_running(&st, &format!("app:{}", LIVE_SCENE_APP)) {
-                match live_scene_start(&st, &b.active_live.clone(), false) {
-                    Ok(()) => elog(&st, &format!("supervisor: scene katalog '{}' dihidupkan lagi", b.active_live)),
-                    Err(e) => elog(&st, &format!("PERINGATAN supervisor scene '{}' gagal: {}", b.active_live, e)),
+            // Watchdog scene: gagal start / proses mati berulang /
+            // denyut macet / pembaca chat tidak sehat >2 menit ->
+            // otomatis kembali ke Warung Bakso, sebabnya di log.
+            // Layar kosong menunggu selamanya tidak dibiarkan.
+            if scene_name != b.active_live {
+                scene_name = b.active_live.clone();
+                scene_fails = 0; scene_since = Some(Instant::now());
+            }
+            let running = proc_running(&st, &format!("app:{}", LIVE_SCENE_APP));
+            let mut fallback = String::new();
+            if running {
+                let status = fs::read_to_string(
+                    live_scene_dir(&st).join("scene-status.json"))
+                    .unwrap_or_default();
+                let num = |k: &str| status.split(&format!("\"{}\":", k)).nth(1)
+                    .and_then(|t| t.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.')).next())
+                    .and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                let umur = scene_since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                if umur > 45 && now_s - num("ts") > 30.0 {
+                    fallback = "denyut scene macet >30 detik".into();
+                } else if umur > 120 && num("chat_ok") > 0.0
+                    && now_s - num("chat_ok") > 90.0 {
+                    fallback = "pembaca chat scene tidak sehat >90 detik".into();
+                } else if umur > 120 && num("chat_ok") == 0.0 {
+                    fallback = "chat scene tidak pernah terhubung dalam 2 menit".into();
                 }
+                if fallback.is_empty() && umur > 60 { scene_fails = 0; }
+            } else {
+                let now_active = st.bakso.lock().unwrap().active_live.clone();
+                if now_active == b.active_live {
+                    match live_scene_start(&st, &b.active_live.clone(), false) {
+                        Ok(()) => {
+                            scene_since = Some(Instant::now());
+                            elog(&st, &format!("supervisor: scene katalog '{}' dihidupkan lagi", b.active_live));
+                        }
+                        Err(e) => {
+                            scene_fails += 1;
+                            elog(&st, &format!("PERINGATAN supervisor scene '{}' gagal ({}x): {}", b.active_live, scene_fails, e));
+                            if scene_fails >= 3 {
+                                fallback = format!("gagal start {}x: {}", scene_fails, e);
+                            }
+                        }
+                    }
+                }
+            }
+            if !fallback.is_empty() {
+                elog(&st, &format!("watchdog: scene '{}' {}, otomatis kembali ke Warung Bakso Live",
+                                  b.active_live, fallback));
+                let _ = stop_proc(&st, &format!("app:{}", LIVE_SCENE_APP));
+                { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+                bakso_save(&st);
+                scene_fails = 0; scene_since = None; scene_name.clear();
+                was_running = false; started = None; next = Instant::now();
+                continue;
             }
             was_running = false; started = None; continue;
         }
