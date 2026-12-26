@@ -2273,9 +2273,7 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     // di tengah proses stop.
     { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
     bakso_save(st);
-    if proc_running(st, &format!("app:{}", LIVE_SCENE_APP)) {
-        let _ = stop_proc(st, &format!("app:{}", LIVE_SCENE_APP));
-    }
+    live_scene_cleanup_old(st);
     if !b.installed { return Err("Warung Bakso belum terpasang, tekan Pasang & Start".into()); }
     // Setiap Start (manual, restart, auto-start panel, selesai Pasang)
     // menulis ulang main.py dari salinan tertanam di binary panel ini,
@@ -2359,6 +2357,44 @@ fn write_app_file(dir: &Path, name: &str, isi: &str) -> Result<(), String> {
     Err(format!("Berkas {} tidak bisa ditulis ({last}). Periksa ruang disk sandbox, lalu tekan Start lagi.", target.display()))
 }
 fn live_scene_dir(st: &Arc<State>) -> PathBuf { st.home.join("apps").join(LIVE_SCENE_APP) }
+/// Pid proses scene katalog lama/yatim: python live_scenes.py di folder
+/// scene. Update panel mengadopsi proses lama tanpa mengganti kodenya,
+/// jadi scene versi lama bisa stuck di layar live melewati update
+/// (bukti Kas 26 Des 2026: panel sudah v1.0.77, layar masih scene
+/// v1.0.76 terpotong antrean 0). Cmdline tidak pernah dicatat ke log.
+fn live_scene_old_pids(st: &Arc<State>) -> Vec<u32> {
+    let dir = live_scene_dir(st).to_string_lossy().into_owned();
+    let self_pid = std::process::id();
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+            if pid == self_pid { continue; }
+            let cmd = fs::read(e.path().join("cmdline")).unwrap_or_default();
+            if cmd.is_empty() { continue; }
+            let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+            if cmd.contains("live_scenes.py") && (cmd.contains(&dir) || cmd.contains("apps/live-scenes")) {
+                out.push(pid);
+            }
+        }
+    }
+    out
+}
+/// Hentikan scene katalog lama sampai mati: tracked, adopsi update,
+/// dan yatim. Dipanggil sebelum scene baru start dan saat watchdog
+/// mengembalikan live ke Warung Bakso.
+fn live_scene_cleanup_old(st: &Arc<State>) {
+    let _ = stop_proc(st, &format!("app:{}", LIVE_SCENE_APP));
+    for _ in 0..3 {
+        let pids = live_scene_old_pids(st);
+        if pids.is_empty() { return; }
+        elog(st, &format!("membersihkan {} proses scene katalog lama (pid {:?})", pids.len(), pids));
+        for pid in &pids { kill_group(*pid, "TERM"); }
+        std::thread::sleep(Duration::from_millis(800));
+        for pid in live_scene_old_pids(st) { kill_group(pid, "KILL"); }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+}
 fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), String> {
     if !LIVE_SCENE_IDS.contains(&scene) { return Err("Aplikasi katalog tidak dikenal".into()); }
     let b = st.bakso.lock().unwrap().clone();
@@ -2370,9 +2406,9 @@ fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), Stri
     { let mut bb = st.bakso.lock().unwrap(); bb.active_live = scene.into(); }
     bakso_save(st);
     if proc_running(st, &format!("app:{}", BAKSO_APP)) { let _ = bakso_stop(st); }
-    if proc_running(st, &format!("app:{}", LIVE_SCENE_APP)) {
-        let _ = stop_proc(st, &format!("app:{}", LIVE_SCENE_APP));
-    }
+    // Scene lama/yatim dari versi panel sebelumnya wajib mati dulu:
+    // start baru tidak boleh meninggalkan layar versi lama di live.
+    live_scene_cleanup_old(st);
     let dir = live_scene_dir(st);
     if let Err(e) = write_app_file(&dir, "live_scenes.py", LIVE_SCENES_PY) {
         { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
@@ -2399,7 +2435,8 @@ fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), Stri
 fn live_scene_stop(st: &Arc<State>) -> Result<(), String> {
     { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
     bakso_save(st);
-    stop_proc(st, &format!("app:{}", LIVE_SCENE_APP))
+    live_scene_cleanup_old(st);
+    Ok(())
 }
 
 // ---------- Webhook donasi Saweria ----------
@@ -3300,6 +3337,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut scene_fails: u32 = 0;
     let mut scene_since: Option<Instant> = None;
     let mut scene_name = String::new();
+    let mut scene_old_checked = false; // scene warisan update/restart sudah diperiksa?
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
         std::thread::sleep(Duration::from_millis(500));
@@ -3317,6 +3355,58 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             if scene_name != b.active_live {
                 scene_name = b.active_live.clone();
                 scene_fails = 0; scene_since = Some(Instant::now());
+            }
+            // Scene warisan update/restart panel: proses lama diadopsi
+            // tanpa ganti kode, jadi periksa pada putaran pertama.
+            // Adopsi, berkas scene beda versi, atau denyut tidak
+            // ada/basi = scene lama wajib diganti kode baru sekarang,
+            // bukan ditunggu masa tenggang watchdog. Gagal start
+            // scene baru -> kembali ke Warung Bakso (jalur fallback).
+            if !scene_old_checked {
+                scene_old_checked = true;
+                let key_scene = format!("app:{}", LIVE_SCENE_APP);
+                let adopted = st.adopted.lock().unwrap().contains_key(&key_scene);
+                let disk = fs::read_to_string(live_scene_dir(&st).join("live_scenes.py"))
+                    .unwrap_or_default();
+                let status = fs::read_to_string(
+                    live_scene_dir(&st).join("scene-status.json"))
+                    .unwrap_or_default();
+                let ts = status.split("\"ts\":").nth(1)
+                    .and_then(|t| t.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.')).next())
+                    .and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64()).unwrap_or(0.0);
+                let running_old = proc_running(&st, &key_scene)
+                    || !live_scene_old_pids(&st).is_empty();
+                let sebab = if adopted {
+                    "proses scene lama diadopsi update panel"
+                } else if running_old && disk != LIVE_SCENES_PY {
+                    "berkas scene beda versi dari panel ini"
+                } else if running_old && (ts == 0.0 || now_s - ts > 30.0) {
+                    "denyut scene warisan tidak ada/basi"
+                } else { "" };
+                if !sebab.is_empty() {
+                    elog(&st, &format!("watchdog: scene '{}' warisan update/restart ({}), diganti kode panel v{} sekarang",
+                                      b.active_live, sebab, VERSION));
+                    live_scene_cleanup_old(&st);
+                    match live_scene_start(&st, &b.active_live.clone(), false) {
+                        Ok(()) => {
+                            scene_since = Some(Instant::now()); scene_fails = 0;
+                            elog(&st, &format!("supervisor: scene katalog '{}' jalan dengan kode baru sesudah update", b.active_live));
+                        }
+                        Err(e) => {
+                            elog(&st, &format!("watchdog: scene '{}' gagal diganti kode baru ({}), otomatis kembali ke Warung Bakso Live",
+                                              b.active_live, e));
+                            live_scene_cleanup_old(&st);
+                            { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+                            bakso_save(&st);
+                            scene_fails = 0; scene_since = None; scene_name.clear();
+                            was_running = false; started = None; next = Instant::now();
+                            continue;
+                        }
+                    }
+                }
             }
             let running = proc_running(&st, &format!("app:{}", LIVE_SCENE_APP));
             let mut fallback = String::new();
@@ -3361,7 +3451,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             if !fallback.is_empty() {
                 elog(&st, &format!("watchdog: scene '{}' {}, otomatis kembali ke Warung Bakso Live",
                                   b.active_live, fallback));
-                let _ = stop_proc(&st, &format!("app:{}", LIVE_SCENE_APP));
+                live_scene_cleanup_old(&st);
                 { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
                 bakso_save(&st);
                 scene_fails = 0; scene_since = None; scene_name.clear();
