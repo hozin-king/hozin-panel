@@ -168,9 +168,20 @@ def _rtmp_join(server, key):
         return ""
     return f"{server}/{key}"
 def live_destinations():
-    """[(nama, url_rtmp)] tujuan live aktif. URL mengandung stream
-    key: hanya untuk argumen ffmpeg, tidak pernah dicatat ke log."""
+    """[(nama, url_rtmp)] tujuan live aktif (multi stream key dari
+    panel). URL mengandung stream key: hanya untuk argumen ffmpeg,
+    tidak pernah dicatat ke log. Env lama YouTube/TikTok tetap
+    diterima sebagai cadangan."""
     out = []
+    try:
+        for d in json.loads(os.environ.get("BAKSO_LIVE_DESTINATIONS", "[]")):
+            url = _rtmp_join(d.get("server") or "", d.get("key") or "")
+            if url:
+                out.append(((d.get("name") or "Tujuan")[:32], url))
+    except Exception:
+        out = []
+    if out:
+        return out
     if KEY:
         out.append(("YouTube", f"rtmp://a.rtmp.youtube.com/live2/{KEY}"))
     tt = _rtmp_join(TIKTOK_SERVER, TIKTOK_KEY)
@@ -6938,16 +6949,17 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
         cmd += ["-rtmp_buffer", "1000", "-tcp_nodelay", "1",
                 "-f", "flv", dests[0][1]]
     else:
-        # YouTube+TikTok: SATU encode utama, tee muxer menyalin paket
-        # yang sama ke dua RTMP. TikTok onfail=ignore + fifo drop:
-        # server TikTok menolak/macet tidak mematikan YouTube.
+        # Multi stream key: SATU encode utama, tee muxer menyalin
+        # paket yang sama ke semua tujuan RTMP aktif. Semua tujuan
+        # onfail=ignore + fifo drop: satu tujuan menolak/macet tidak
+        # menjatuhkan tujuan lain.
         def _esc(u):
             return (u.replace("\\", "\\\\").replace(":", "\\:")
                      .replace("|", "\\|").replace("[", "\\[")
                      .replace("]", "\\]"))
         slaves = "|".join(
             f"[f=flv:rtmp_buffer=1000:tcp_nodelay=1:"
-            f"onfail={'abort' if name == 'YouTube' else 'ignore'}]"
+            f"onfail=ignore]"
             f"{_esc(url)}" for name, url in dests)
         cmd += ["-use_fifo", "1",
                 "-fifo_options",
@@ -7197,7 +7209,14 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                         continue
                     # Sensor SEMUA stream key + URL tujuan utuh:
                     # log tee/fifo ffmpeg mencetak URL slave.
-                    for secret in (KEY, TIKTOK_KEY,
+                    _dest_keys = []
+                    try:
+                        _dest_keys = [d.get("key") or "" for d in
+                                      json.loads(os.environ.get(
+                                          "BAKSO_LIVE_DESTINATIONS", "[]"))]
+                    except Exception:
+                        pass
+                    for secret in (KEY, TIKTOK_KEY, *_dest_keys,
                                    *[u for _n, u in live_destinations()]):
                         if secret:
                             line = line.replace(secret, "***")

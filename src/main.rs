@@ -145,7 +145,9 @@ struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)>, 
 impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enabled: false, devices: Vec::new(),
     smtp_host: String::new(), smtp_port: 587, smtp_user: String::new(), smtp_pass: String::new(), smtp_from: String::new() } } }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String }
+struct LiveDest { id: String, name: String, server: String, key: String, enabled: bool }
+#[derive(Clone, Default)]
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -2034,6 +2036,9 @@ fn serve_site(st: &Arc<State>, stream: &mut TcpStream, req: &Req, site: &Site, r
 // (mode 600, rahasia) dan diteruskan sebagai env saat proses start —
 // tidak masuk apps.tsv, UI, atau log.
 const BAKSO_MAIN_PY: &str = include_str!("warung_bakso.py");
+const LIVE_SCENES_PY: &str = include_str!("live_scenes.py");
+const LIVE_SCENE_IDS: &[&str] = &["toko", "akuarium", "klinik", "gerbang", "avatar", "kutipan"];
+const LIVE_SCENE_APP: &str = "live-scenes";
 // Lagu buatan Kas (Bakso Tycoon) tertanam sebagai backsound non-event;
 // event Natal/Tahun Baru tetap tema sintesis / backsound-<event>.mp3.
 const BAKSO_SONG: &[u8] = include_bytes!("backsound-kas.ogg");
@@ -2068,6 +2073,11 @@ fn bakso_load(st: &Arc<State>) {
                       "installed" => b.installed = v == "1",
                       "saweria_token" => b.saweria_token = v.into(), "saweria_qr" => b.saweria_qr = bakso_saweria_qr(v),
                       "tiktok_server" => b.tiktok_server = v.into(), "tiktok_key" => b.tiktok_key = v.into(),
+                      "active_live" => b.active_live = v.into(),
+                      "dest" => { let f: Vec<&str> = v.split('\t').collect();
+                          if f.len() == 5 { b.destinations.push(LiveDest {
+                              id: f[0].into(), name: f[1].into(), server: f[2].into(),
+                              key: f[3].into(), enabled: f[4] == "1" }); } },
                       "tiktok_user" => b.tiktok_user = v.trim_start_matches('@').into(),
                       "tts_voice" => b.tts_voice = bakso_tts_voice(v),
                       "price" => b.price = v.parse().unwrap_or(10000),
@@ -2085,11 +2095,72 @@ fn bakso_load(st: &Arc<State>) {
     b.price = b.menu_prices["bakso-biasa"];
     b.video_id = bakso_parse_video_id(&b.video_id); // ID lama invalid dibuang
     if b.installed && !bakso_dir(st).join("main.py").exists() { b.installed = false; }
+    bakso_migrate_destinations(&mut b);
+    if b.active_live != "bakso" && !LIVE_SCENE_IDS.contains(&b.active_live.as_str()) {
+        b.active_live = "bakso".into();
+    }
     *st.bakso.lock().unwrap() = b;
+}
+fn bakso_dest_clean(v: &str) -> String {
+    v.chars().filter(|c| *c != '\t' && *c != '\n' && *c != '\r').collect::<String>().trim().to_string()
+}
+fn bakso_migrate_destinations(b: &mut Bakso) {
+    // Pengaturan lama YouTube/TikTok menjadi tujuan live; tidak ada
+    // yang hilang. Tujuan yang sudah ada tidak diduplikasi.
+    if !b.key.is_empty() && !b.destinations.iter().any(|d| d.id == "youtube") {
+        b.destinations.insert(0, LiveDest { id: "youtube".into(), name: "YouTube".into(),
+            server: "rtmp://a.rtmp.youtube.com/live2".into(), key: b.key.clone(), enabled: true });
+    }
+    if bakso_tiktok_ready(b) && !b.destinations.iter().any(|d| d.id == "tiktok") {
+        b.destinations.push(LiveDest { id: "tiktok".into(), name: "TikTok".into(),
+            server: b.tiktok_server.clone(), key: b.tiktok_key.clone(), enabled: true });
+    }
+    bakso_sync_legacy(b);
+}
+fn bakso_sync_legacy(b: &mut Bakso) {
+    // Kolom lama tetap sinkron supaya turun versi tidak kehilangan key.
+    if let Some(d) = b.destinations.iter().find(|d| d.id == "youtube") { b.key = d.key.clone(); }
+    if let Some(d) = b.destinations.iter().find(|d| d.id == "tiktok") {
+        b.tiktok_server = d.server.clone(); b.tiktok_key = d.key.clone();
+    }
+}
+fn bakso_upsert_dest(b: &mut Bakso, id: &str, name: &str, server: &str, key: &str) {
+    match b.destinations.iter_mut().find(|d| d.id == id) {
+        Some(d) => { d.name = name.into();
+                     if !server.is_empty() { d.server = server.into(); }
+                     if !key.is_empty() { d.key = key.into(); }
+                     d.enabled = true; }
+        None => b.destinations.push(LiveDest { id: id.into(), name: name.into(),
+            server: server.into(), key: key.into(), enabled: true }),
+    }
+    bakso_sync_legacy(b);
+}
+fn bakso_active_destinations(b: &Bakso) -> Vec<LiveDest> {
+    b.destinations.iter().filter(|d| d.enabled && !d.key.is_empty()
+        && bakso_tiktok_server_ok(&d.server)).cloned().collect()
+}
+fn bakso_destinations_json(b: &Bakso) -> String {
+    // Publik ke panel: nama/server/status saja, key TIDAK pernah ikut.
+    let items: Vec<String> = b.destinations.iter().map(|d| format!(
+        "{{\"id\":\"{}\",\"name\":\"{}\",\"server\":\"{}\",\"enabled\":{},\"has_key\":{}}}",
+        jesc(&d.id), jesc(&d.name), jesc(&d.server), d.enabled, !d.key.is_empty())).collect();
+    format!("[{}]", items.join(","))
+}
+fn bakso_destinations_env(b: &Bakso) -> String {
+    // Hanya lewat env proses game/scene; tidak masuk log/respons API.
+    let items: Vec<String> = bakso_active_destinations(b).iter().map(|d| format!(
+        "{{\"name\":\"{}\",\"server\":\"{}\",\"key\":\"{}\"}}",
+        jesc(&d.name), jesc(&d.server), jesc(&d.key))).collect();
+    format!("[{}]", items.join(","))
 }
 fn bakso_save(st: &Arc<State>) {
     let b = st.bakso.lock().unwrap().clone();
-    let txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\nmenu_prices={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\ntts_voice={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_text(&b), b.tiktok_server, b.tiktok_key, b.tiktok_user, bakso_tts_voice(&b.tts_voice));
+    let mut txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\nmenu_prices={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\ntts_voice={}\nactive_live={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_text(&b), b.tiktok_server, b.tiktok_key, b.tiktok_user, bakso_tts_voice(&b.tts_voice), if b.active_live.is_empty() { "bakso" } else { &b.active_live });
+    for d in &b.destinations {
+        txt.push_str(&format!("dest={}\t{}\t{}\t{}\t{}\n", bakso_dest_clean(&d.id),
+            bakso_dest_clean(&d.name), bakso_dest_clean(&d.server),
+            bakso_dest_clean(&d.key), if d.enabled { 1 } else { 0 }));
+    }
     let _ = fs::write(bakso_conf_path(st), txt);
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(bakso_conf_path(st), fs::Permissions::from_mode(0o600)); }
@@ -2196,7 +2267,15 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     }
     bakso_cleanup_old(st);
     let b = st.bakso.lock().unwrap().clone();
-    if b.key.is_empty() && !bakso_tiktok_ready(&b) { return Err("Stream key YouTube atau server+key TikTok belum diisi".into()); }
+    if bakso_active_destinations(&b).is_empty() { return Err("Belum ada tujuan live aktif; isi stream key YouTube/TikTok atau tambah tujuan live di panel".into()); }
+    // Satu live pada satu waktu (sandbox 1,25 core). active_live
+    // diganti DULU supaya supervisor tidak menghidupkan scene lagi
+    // di tengah proses stop.
+    { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+    bakso_save(st);
+    if proc_running(st, &format!("app:{}", LIVE_SCENE_APP)) {
+        let _ = stop_proc(st, &format!("app:{}", LIVE_SCENE_APP));
+    }
     if !b.installed { return Err("Warung Bakso belum terpasang, tekan Pasang & Start".into()); }
     // Setiap Start (manual, restart, auto-start panel, selesai Pasang)
     // menulis ulang main.py dari salinan tertanam di binary panel ini,
@@ -2205,7 +2284,7 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     let handle = if b.handle.is_empty() { "hozinwate".to_string() } else { b.handle.clone() };
     let envs = vec![("BAKSO_PRICE".to_string(), bakso_menu_prices(&b)["bakso-biasa"].to_string()),
                     ("BAKSO_MENU_PRICES".to_string(), bakso_menu_prices_text(&b)),
-                    ("YT_STREAM_KEY".to_string(), b.key),
+                    ("YT_STREAM_KEY".to_string(), b.key.clone()),
                     ("YT_VIDEO_ID".to_string(), bakso_parse_video_id(&b.video_id)),
                     ("YT_HANDLE".to_string(), handle),
                     // QR Saweria: link publik saja; token diteruskan hanya
@@ -2221,9 +2300,46 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
                     ("BAKSO_TTS_VOICE".to_string(), bakso_tts_voice(&b.tts_voice)),
                     // Port panel untuk sinkron harga dari perintah chat
                     // pemilik ("harga naik 1rb") ke bakso.conf.
-                    ("PANEL_PORT".to_string(), st.port.to_string())];
+                    ("PANEL_PORT".to_string(), st.port.to_string()),
+                    ("BAKSO_LIVE_DESTINATIONS".to_string(), bakso_destinations_env(&b))];
     start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
                    &bakso_dir(st).to_string_lossy(), &envs)
+}
+
+fn live_scene_dir(st: &Arc<State>) -> PathBuf { st.home.join("apps").join(LIVE_SCENE_APP) }
+fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), String> {
+    if !LIVE_SCENE_IDS.contains(&scene) { return Err("Aplikasi katalog tidak dikenal".into()); }
+    let b = st.bakso.lock().unwrap().clone();
+    if !demo && bakso_active_destinations(&b).is_empty() {
+        return Err("Belum ada tujuan live aktif; isi tujuan live (multi stream key) di menu Pasang Aplikasi dulu, atau tekan Uji demo".into());
+    }
+    // Satu live pada satu waktu. active_live diganti DULU supaya
+    // supervisor tidak menghidupkan live lama di tengah stop.
+    { let mut bb = st.bakso.lock().unwrap(); bb.active_live = scene.into(); }
+    bakso_save(st);
+    if proc_running(st, &format!("app:{}", BAKSO_APP)) { let _ = bakso_stop(st); }
+    if proc_running(st, &format!("app:{}", LIVE_SCENE_APP)) {
+        let _ = stop_proc(st, &format!("app:{}", LIVE_SCENE_APP));
+    }
+    let dir = live_scene_dir(st);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join(format!(".live_scenes.py.tmp-{}", std::process::id()));
+    fs::write(&tmp, LIVE_SCENES_PY).and_then(|_| fs::rename(&tmp, dir.join("live_scenes.py")))
+        .map_err(|e| format!("gagal menulis scene live: {}", e))?;
+    let handle = if b.handle.is_empty() { "hozinwate".to_string() } else { b.handle.clone() };
+    let envs = vec![("LIVE_SCENE".to_string(), scene.to_string()),
+                    ("LIVE_DEMO".to_string(), if demo { "1".into() } else { "0".into() }),
+                    ("BAKSO_LIVE_DESTINATIONS".to_string(), bakso_destinations_env(&b)),
+                    ("YT_VIDEO_ID".to_string(), bakso_parse_video_id(&b.video_id)),
+                    ("YT_HANDLE".to_string(), handle),
+                    ("TIKTOK_USERNAME".to_string(), b.tiktok_user.clone())];
+    start_proc_env(st, &format!("app:{}", LIVE_SCENE_APP), "python3 live_scenes.py",
+                   &dir.to_string_lossy(), &envs)
+}
+fn live_scene_stop(st: &Arc<State>) -> Result<(), String> {
+    { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); }
+    bakso_save(st);
+    stop_proc(st, &format!("app:{}", LIVE_SCENE_APP))
 }
 
 // ---------- Webhook donasi Saweria ----------
@@ -3127,7 +3243,22 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
         flush_tick += 1;
         if flush_tick % 10 == 0 { saweria_flush_pending(&st); }
         let b = st.bakso.lock().unwrap().clone();
-        if b.key.is_empty() && !bakso_tiktok_ready(&b) { was_running = false; started = None; continue; }
+        if bakso_active_destinations(&b).is_empty() { was_running = false; started = None; continue; }
+        // Satu live pada satu waktu: bila aplikasi katalog yang aktif,
+        // supervisor menjaga scene itu, bukan memaksa Warung Bakso.
+        if LIVE_SCENE_IDS.contains(&b.active_live.as_str()) {
+            // Baca ulang tepat sebelum start: stop dari panel bisa
+            // mengubah active_live sesudah salinan b diambil.
+            let now_active = st.bakso.lock().unwrap().active_live.clone();
+            if now_active == b.active_live
+                && !proc_running(&st, &format!("app:{}", LIVE_SCENE_APP)) {
+                match live_scene_start(&st, &b.active_live.clone(), false) {
+                    Ok(()) => elog(&st, &format!("supervisor: scene katalog '{}' dihidupkan lagi", b.active_live)),
+                    Err(e) => elog(&st, &format!("PERINGATAN supervisor scene '{}' gagal: {}", b.active_live, e)),
+                }
+            }
+            was_running = false; started = None; continue;
+        }
         // Paksa entri aplikasi ada dan auto-start selalu aktif.
         {
             let mut apps = st.apps.lock().unwrap();
@@ -5652,13 +5783,19 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 }
                 {
                     let mut b = st.bakso.lock().unwrap();
-                    if !key.is_empty() { b.key = key; } // kosong = pakai tersimpan
+                    if !key.is_empty() { b.key = key.clone();
+                        bakso_upsert_dest(&mut b, "youtube", "YouTube",
+                            "rtmp://a.rtmp.youtube.com/live2", &key); } // kosong = pakai tersimpan
                     b.video_id = vid;
                     b.handle = handle;
-                    if !tt_server.is_empty() { b.tiktok_server = tt_server; }
-                    if !tt_key.is_empty() { b.tiktok_key = tt_key; }
+                    if !tt_server.is_empty() { b.tiktok_server = tt_server.clone(); }
+                    if !tt_key.is_empty() { b.tiktok_key = tt_key.clone(); }
+                    if bakso_tiktok_ready(&b) {
+                        let (srv, k) = (b.tiktok_server.clone(), b.tiktok_key.clone());
+                        bakso_upsert_dest(&mut b, "tiktok", "TikTok", &srv, &k);
+                    }
                     b.tiktok_user = tt_user;
-                    if b.key.is_empty() && !bakso_tiktok_ready(&b) {
+                    if bakso_active_destinations(&b).is_empty() {
                         err(stream, 400, "Isi stream key YouTube (YouTube Studio > Go Live) atau server+key TikTok dulu"); return;
                     }
                 }
@@ -5757,12 +5894,14 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
             let uji_sisa = (*st.bakso_uji_until.lock().unwrap()).saturating_sub(now());
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{}}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
                 !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_json(&b),
                 jesc(&b.tiktok_server), !b.tiktok_key.is_empty(), jesc(&b.tiktok_user),
-                bakso_tts_voice(&b.tts_voice), uji_sisa > 0, uji_sisa, bakso_chat_status()));
+                bakso_tts_voice(&b.tts_voice), uji_sisa > 0, uji_sisa, bakso_chat_status(),
+                bakso_destinations_json(&b), jesc(&b.active_live),
+                proc_running(st, &format!("app:{}", LIVE_SCENE_APP))));
         }
         ("GET", "/api/bakso/preview.mjpg") => {
             handle_bakso_preview(st, stream, 250); // panel ~4fps: MJPEG tidak merebut uplink RTMP
@@ -5789,9 +5928,14 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 let mut b = st.bakso.lock().unwrap();
                 if clear {
                     b.tiktok_server.clear(); b.tiktok_key.clear();
+                    b.destinations.retain(|d| d.id != "tiktok");
                 } else {
                     if !server.is_empty() { b.tiktok_server = server; }
                     if !tt_key.is_empty() { b.tiktok_key = tt_key; }
+                    if bakso_tiktok_ready(&b) {
+                        let (srv, k) = (b.tiktok_server.clone(), b.tiktok_key.clone());
+                        bakso_upsert_dest(&mut b, "tiktok", "TikTok", &srv, &k);
+                    }
                 }
                 b.tiktok_user = tt_user;
             }
@@ -5905,6 +6049,97 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             json(stream, 200, format!("{{\"ok\":true,\"price\":{},\"menu_prices\":{},\"msg\":\"Harga tiap menu tersimpan{}.\"}}",
                 prices["bakso-biasa"], bakso_menu_prices_json(&b),
                 if live { " dan langsung berlaku di live" } else { ", berlaku saat live start" }));
+        }
+        ("POST", "/api/bakso/destinations") => {
+            // Multi stream key: tambah/ubah/hapus/aktifkan tujuan live.
+            // Key tidak pernah ditampilkan lagi / masuk log. Satu render
+            // disalin ke semua tujuan aktif; perubahan berlaku sesudah
+            // live direstart sekali (otomatis bila sedang jalan).
+            let action = f.get("action").cloned().unwrap_or_default();
+            let id = bakso_dest_clean(&f.get("id").cloned().unwrap_or_default());
+            let name = bakso_dest_clean(&f.get("name").cloned().unwrap_or_default());
+            let server = f.get("server").cloned().unwrap_or_default().trim().trim_end_matches('/').to_string();
+            let dkey = f.get("key").cloned().unwrap_or_default().trim().to_string();
+            if dkey.contains(char::is_whitespace) { err(stream, 400, "Stream key tidak boleh mengandung spasi"); return; }
+            if !server.is_empty() && !bakso_tiktok_server_ok(&server) {
+                err(stream, 400, "Server harus rtmp://... tanpa key/query (key di kolom sebelahnya)"); return;
+            }
+            let mut msg = String::new();
+            {
+                let mut b = st.bakso.lock().unwrap();
+                match action.as_str() {
+                    "add" => {
+                        if name.is_empty() || server.is_empty() || dkey.is_empty() {
+                            err(stream, 400, "Isi nama tujuan, server RTMP, dan stream key"); return;
+                        }
+                        if b.destinations.len() >= 6 {
+                            err(stream, 400, "Maksimal 6 tujuan live"); return;
+                        }
+                        let new_id = format!("tujuan-{}", now());
+                        b.destinations.push(LiveDest { id: new_id, name: name.clone(),
+                            server, key: dkey, enabled: true });
+                        msg = format!("Tujuan {} ditambahkan dan aktif.", name);
+                    }
+                    "toggle" => {
+                        match b.destinations.iter_mut().find(|d| d.id == id) {
+                            Some(d) => { d.enabled = !d.enabled;
+                                msg = format!("Tujuan {} {}.", d.name,
+                                    if d.enabled { "diaktifkan" } else { "dimatikan" }); }
+                            None => { err(stream, 400, "Tujuan tidak ditemukan"); return; }
+                        }
+                    }
+                    "delete" => {
+                        let before = b.destinations.len();
+                        b.destinations.retain(|d| d.id != id);
+                        if b.destinations.len() == before {
+                            err(stream, 400, "Tujuan tidak ditemukan"); return;
+                        }
+                        if id == "youtube" { b.key.clear(); }
+                        if id == "tiktok" { b.tiktok_server.clear(); b.tiktok_key.clear(); }
+                        msg = "Tujuan live dihapus.".into();
+                    }
+                    _ => { err(stream, 400, "Aksi tujuan tidak dikenal"); return; }
+                }
+                bakso_sync_legacy(&mut b);
+            }
+            bakso_save(st);
+            elog(st, "daftar tujuan live (multi stream key) diperbarui dari panel");
+            // Terapkan langsung: restart live yang sedang jalan sekali.
+            let b = st.bakso.lock().unwrap().clone();
+            let mut restarted = false;
+            if LIVE_SCENE_IDS.contains(&b.active_live.as_str())
+                && proc_running(st, &format!("app:{}", LIVE_SCENE_APP)) {
+                restarted = live_scene_start(st, &b.active_live.clone(), false).is_ok();
+            } else if proc_running(st, &format!("app:{}", BAKSO_APP)) {
+                let _ = bakso_stop(st);
+                restarted = bakso_start(st).is_ok();
+            }
+            if restarted { msg.push_str(" Live direstart sekali, sekarang kirim ke semua tujuan aktif."); }
+            let b = st.bakso.lock().unwrap().clone();
+            json(stream, 200, format!("{{\"ok\":true,\"destinations\":{},\"msg\":\"{}\"}}",
+                bakso_destinations_json(&b), jesc(&msg)));
+        }
+        ("POST", "/api/live-scene") => {
+            // Katalog Live: satu aplikasi berjalan pada satu waktu.
+            let scene = f.get("scene").cloned().unwrap_or_default();
+            let action = f.get("action").cloned().unwrap_or_default();
+            let r = match action.as_str() {
+                "start" => live_scene_start(st, &scene, false),
+                "demo" => live_scene_start(st, &scene, true),
+                "stop" => live_scene_stop(st),
+                _ => Err("Aksi katalog tidak dikenal".into()),
+            };
+            match r {
+                Ok(()) => {
+                    elog(st, &format!("katalog live: {} {}", scene, action));
+                    json(stream, 200, format!("{{\"ok\":true,\"active_live\":\"{}\",\"msg\":\"{}\"}}",
+                        jesc(&st.bakso.lock().unwrap().active_live),
+                        if action == "stop" { "Aplikasi katalog berhenti. Warung Bakso jalan lagi otomatis." }
+                        else if action == "demo" { "Mode uji jalan: penonton simulasi, tetap dikirim ke tujuan live aktif." }
+                        else { "Aplikasi katalog jalan, dikirim ke semua tujuan live aktif." }));
+                }
+                Err(e) => err(stream, 400, &e),
+            }
         }
         ("POST", "/api/bakso/action") => {
             let action = f.get("action").cloned().unwrap_or_default();

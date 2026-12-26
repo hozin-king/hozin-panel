@@ -71,6 +71,33 @@ nav button:hover:not(:disabled){box-shadow:none}
  .reveal{opacity:1}
  #cursor-ring{display:none!important}
 }
+
+/* ---- glassmorphism v1.0.76: kaca buram ringan, hanya UI panel.
+   Blur dibatasi header/nav/kartu; tanpa animasi latar berat supaya
+   CPU sandbox tetap untuk live. Fallback pekat bila blur tidak ada. ---- */
+body{background:radial-gradient(900px 520px at 12% -8%,#1d3a6e 0%,transparent 60%),
+ radial-gradient(760px 480px at 96% 4%,#3b2a63 0%,transparent 58%),#0c1120;background-attachment:fixed}
+header{background:rgba(18,26,46,.72);backdrop-filter:blur(14px) saturate(1.3);
+ -webkit-backdrop-filter:blur(14px) saturate(1.3);border-bottom:1px solid rgba(160,190,255,.18)}
+nav{background:rgba(14,21,38,.6);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+ border-bottom:1px solid rgba(160,190,255,.12)}
+nav button{background:rgba(38,54,92,.45);border:1px solid rgba(160,190,255,.2)}
+nav button.on{background:rgba(47,111,237,.85);border-color:rgba(190,214,255,.55);
+ box-shadow:0 4px 16px rgba(47,111,237,.35)}
+.card{background:rgba(24,34,58,.55);border:1px solid rgba(170,200,255,.18);
+ backdrop-filter:blur(14px) saturate(1.25);-webkit-backdrop-filter:blur(14px) saturate(1.25);
+ box-shadow:0 10px 32px rgba(2,6,18,.42),inset 0 1px 0 rgba(255,255,255,.07);border-radius:16px}
+input,select,textarea{background:rgba(10,16,30,.62);border:1px solid rgba(160,190,255,.22)}
+button{box-shadow:0 4px 14px rgba(47,111,237,.28)}
+button.alt{background:rgba(42,58,96,.55);border:1px solid rgba(160,190,255,.2);box-shadow:none}
+.dropdown{background:rgba(20,29,50,.88);backdrop-filter:blur(16px);
+ -webkit-backdrop-filter:blur(16px);border:1px solid rgba(170,200,255,.2)}
+@supports not (backdrop-filter:blur(1px)){
+ header,nav,.card,.dropdown{background:#161e30}
+}
+@media(prefers-reduced-transparency:reduce){
+ header,nav,.card,.dropdown{backdrop-filter:none;-webkit-backdrop-filter:none;background:#161e30}
+}
 </style></head><body>
 <div id="login" class="card">
 <h2>Panel Server</h2><p class="muted">Masuk dengan password panel.</p>
@@ -153,11 +180,11 @@ async function loginOtp(){
   catch(e){$('lerr').textContent=e.message}
 }
 async function logout(){await api('POST','/api/logout');setLive(false);showLogin()}
-const TABS=[['beranda','Beranda'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
+const TABS=[['beranda','Beranda'],['katalog','Katalog Live'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
 let cur='';
 let updAvail=false,updLatest='';
 function tab(t){cur=t;viewKey=t;rememberTab();$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}${x[0]==='sistem'?`<span id="upd-badge" class="upd-badge${updAvail?' show':''}" title="Update panel tersedia">● baru</span>`:''}</button>`).join('');
-  ({beranda,file,terminal,pasang,situs,aplikasi,backup,agen,sistem,log}[t])();
+  ({beranda,katalog,file,terminal,pasang,situs,aplikasi,backup,agen,sistem,log}[t])();
   restoreScroll(t);restoreOpenLog(t)}
 // ---- update tanpa refresh halaman sama sekali ----
 // Polling versi tiap 2 detik (di poll()). Bila panel restart dengan versi
@@ -544,6 +571,54 @@ async function baksoLog(){rememberOpenLog('bakso');
   const j=await apiJ('GET','/api/apps/log?name=warung-bakso').catch(e=>({log:'error: '+e.message}));
   const box=$('ilog');if(box)box.innerHTML='<div class="card"><b>Log Warung Bakso Live</b> '+copyBtn+'<pre>'+esc(j.log||'(kosong)')+'</pre></div>';
 }
+const KATALOG=[
+ ['bakso','Warung Bakso Live','Komentar penonton jadi pelanggan warung, LIKE bikin kuah ngebul, gift hujan bakso.'],
+ ['toko','Toko Kelontong Live','Penonton belanja lewat komentar, gift dan LIKE menaikkan level toko.'],
+ ['akuarium','Akuarium Penonton','Penonton berubah jadi ikan, LIKE jadi makanan yang jatuh ke air.'],
+ ['klinik','Klinik Curhat Live','Antrean curhat penonton dijawab dokter dengan jawaban nyeleneh.'],
+ ['gerbang','Gerbang Uji Nyali','Klaim penonton diuji penjaga gerbang, gift membuka jalur VIP.'],
+ ['avatar','Avatar AI Live','Avatar bereaksi dan menjawab komentar serta gift penonton.'],
+ ['kutipan','Panggung Kutipan','Kutipan penonton tampil bergantian di panggung.']];
+async function katalog(){
+  skeleton(4);
+  const bk=await apiJ('GET','/api/bakso').catch(()=>({destinations:[],active_live:'bakso',scene_running:false,running:false}));
+  if(cur!=='katalog')return;
+  const dests=(bk.destinations||[]).filter(d=>d.enabled&&d.has_key);
+  const aktif=bk.active_live||'bakso';
+  const jalan=id=>id==='bakso'?!!bk.running:(bk.scene_running&&aktif===id);
+  $('main').innerHTML=`<div class="card"><b>Katalog Live Interaktif</b>
+    <p class="muted">Satu aplikasi live berjalan pada satu waktu karena server ini 1,25 core;
+    menjalankan dua live bersamaan membuat semuanya patah-patah dan buffering.
+    Satu live yang berjalan dikirim ke semua tujuan aktif sekaligus
+    (${dests.length?esc(dests.map(d=>d.name).join(', ')):'belum ada tujuan aktif — isi di menu Pasang Aplikasi'}).
+    Menjalankan aplikasi lain menghentikan live yang sedang jalan.</p></div>
+    <div class="grid">${KATALOG.map(([id,nama,desc])=>`<div class="card"><b>${esc(nama)}</b>
+      <p class="muted">${esc(desc)}</p>
+      <p>${jalan(id)?'<span class="ok">● Sedang live</span>':'<span class="muted">○ Berhenti</span>'}</p>
+      <div class="row">
+      ${id==='bakso'
+        ?`<button onclick="tab('pasang')">Pengaturan</button>
+          <button class="alt" onclick="baksoAct('start')">Start</button>`
+        :`<button onclick="sceneAct('${id}','start')">Start</button>
+          <button class="alt" onclick="sceneAct('${id}','demo')">Uji demo</button>
+          <button class="alt" onclick="sceneAct('${id}','stop')">Stop</button>`}
+      </div></div>`).join('')}</div>
+    <div class="card"><p class="muted"><b>Uji demo</b> menjalankan aplikasi dengan penonton simulasi,
+    tetap dikirim ke tujuan live aktif, supaya kelihatan jalan tanpa menunggu penonton asli.
+    <b>Stop</b> pada aplikasi katalog mengembalikan live ke Warung Bakso otomatis.</p></div>`;
+}
+async function sceneAct(scene,action){
+  try{const j=await apiJ('POST','/api/live-scene',{scene,action});toast(j.msg||'Berhasil')}
+  catch(e){alert(e.message)}
+  if(cur==='katalog')katalog();
+}
+async function destAct(action,id){
+  const body={action,id:id||''};
+  if(action==='add'){body.name=$('destname').value;body.server=$('destserver').value;body.key=$('destkey').value}
+  try{const j=await apiJ('POST','/api/bakso/destinations',body);toast(j.msg||'Tersimpan')}
+  catch(e){alert(e.message);return}
+  pasang();
+}
 async function pasang(){
   skeleton(6);
   const j=await apiJ('GET','/api/recipes');
@@ -678,6 +753,25 @@ async function pasang(){
         <button class="alt" onclick="tiktokSave(false)">Simpan TikTok</button>
         <button class="alt" onclick="tiktokSave(true)">Matikan TikTok</button>
       </div>
+    </div>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>3b. Tujuan live (multi stream key)</b>
+      <p class="muted">Satu render dikirim ke semua tujuan aktif sekaligus: YouTube, TikTok, dan tujuan lain
+      (akun kedua, Facebook, Twitch, dan sebagainya). Satu tujuan gagal tidak menjatuhkan tujuan lain.
+      Stream key tersimpan aman dan tidak pernah ditampilkan lagi. Pengaturan YouTube/TikTok di atas
+      otomatis menjadi tujuan di daftar ini. Perubahan me-restart live yang sedang jalan sekali.</p>
+      ${(bk.destinations||[]).map(d=>`<div class="row" style="justify-content:space-between;border-top:1px solid #243354;padding:8px 0">
+        <span><b>${esc(d.name)}</b> <span class="muted">${esc(d.server)}</span>
+        ${d.enabled?'<span class="ok">● aktif</span>':'<span class="muted">○ mati</span>'}
+        ${d.has_key?'':'<span class="bad">key belum diisi</span>'}</span>
+        <span class="row"><button class="alt" onclick="destAct('toggle','${esc(d.id)}')">${d.enabled?'Matikan':'Aktifkan'}</button>
+        <button class="danger" onclick="if(confirm('Hapus tujuan ${esc(d.name)}?'))destAct('delete','${esc(d.id)}')">Hapus</button></span></div>`).join('')
+        ||'<p class="muted">Belum ada tujuan. Isi stream key YouTube atau TikTok di atas, atau tambah tujuan di bawah.</p>'}
+      <div class="grid" style="margin-top:10px">
+        <input id="destname" placeholder="nama tujuan (contoh: YouTube kedua)">
+        <input id="destserver" placeholder="server RTMP (rtmp://...)">
+        <input id="destkey" type="password" autocomplete="new-password" placeholder="stream key tujuan">
+      </div>
+      <div class="row"><button class="alt" onclick="destAct('add')">Tambah tujuan live</button></div>
     </div>
     <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>4. Donasi Saweria</b>
       <p id="bk-sw-st">${bkSaved(bk.has_saweria_token,'Token Saweria tersimpan — webhook aktif','Token Saweria belum diisi')}
