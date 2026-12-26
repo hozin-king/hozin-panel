@@ -7,6 +7,15 @@ tapi jalan di Linux x86_64 mana pun.
 
 UI bahasa Indonesia.
 
+**v1.0.81:** perbaikan layar live hitam. Pengaman keluaran supervisor:
+denyut status Warung Bakso (frame hitam/basi, frame ffmpeg macet) dan
+jumlah koneksi RTMP ffmpeg dicek berkala; kaki ingest mati/berebut
+atau keluaran hitam >30 detik = Warung Bakso direstart bersih
+(batas 3x/10 menit), ffmpeg live ekstra berebut stream key dibunuh,
+tujuan live duplikat server+key ditolak/didedupe di panel dan kedua
+program live, deteksi instance Warung Bakso lama memakai cwd, dan
+`init.mp4` HLS web tidak lagi 503 sesudah 60 detik.
+
 **v1.0.80:** pindah langsung antar aplikasi Katalog Live tanpa Stop dulu
 (tombol **Pindah ke sini**), tombol jelas **Kembali ke Warung Bakso
 (Default)**, pilihan durasi scene 15/30/60 menit atau sampai dihentikan
