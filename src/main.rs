@@ -53,10 +53,17 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 fn hex(b: &[u8]) -> String { b.iter().map(|x| format!("{:02x}", x)).collect() }
-fn rand_token() -> String {
+/// Isi buf dari /dev/urandom. Gagal = Err (fail-closed): pemanggil
+/// wajib menggagalkan operasi, tidak pernah memakai byte nol/lemah
+/// sebagai token, salt, password, atau OTP.
+fn fill_random(buf: &mut [u8]) -> Result<(), String> {
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(buf))
+        .map_err(|e| format!("tidak bisa membaca /dev/urandom: {}", e))
+}
+fn rand_token() -> Result<String, String> {
     let mut buf = [0u8; 24];
-    if let Ok(mut f) = File::open("/dev/urandom") { let _ = f.read_exact(&mut buf); }
-    hex(&buf)
+    fill_random(&mut buf)?;
+    Ok(hex(&buf))
 }
 fn base64_encode(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2979,6 +2986,52 @@ impl Drop for WebDownloadGuard {
         *n = n.saturating_sub(1);
     }
 }
+/// Parse header Range untuk berkas HLS sepanjang `len` byte.
+/// None = unit bukan bytes (abaikan, balas 200 utuh);
+/// Some(None) = range bytes tidak valid / tidak terpenuhi (416);
+/// Some(Some((start, end))) = 206 dengan start < end <= len.
+/// Semua hitungan checked/saturating: input musuh seperti
+/// bytes=100-50 atau bytes=0-18446744073709551615 tidak boleh panic
+/// (panic=abort mematikan seluruh panel publik).
+fn parse_http_range(header: &str, len: usize) -> Option<Option<(usize, usize)>> {
+    let head = header.as_bytes().get(..6)?;
+    if !head.eq_ignore_ascii_case(b"bytes=") { return None; }
+    // 6 byte pertama ASCII "bytes=", jadi batas char di indeks 6 aman.
+    let spec = header[6..].trim();
+    let invalid = Some(None);
+    // Satu range saja; multi-range (koma) ditolak 416, bukan ditebak.
+    if spec.contains(',') { return invalid; }
+    let Some((a, b)) = spec.split_once('-') else { return invalid; };
+    if b.contains('-') { return invalid; }
+    let (a, b) = (a.trim(), b.trim());
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+    // Parse saturating: angka raksasa dijepit ke usize::MAX, bukan
+    // overflow/panic; validasi terhadap len sesudahnya yang menolak.
+    let parse_sat = |s: &str| s.bytes().fold(0usize,
+        |v, c| v.saturating_mul(10).saturating_add((c - b'0') as usize));
+    let (start, end) = if a.is_empty() {
+        // Suffix range bytes=-N: N byte terakhir (N > len = utuh).
+        if !digits(b) { return invalid; }
+        let n = parse_sat(b);
+        if n == 0 || len == 0 { return invalid; }
+        (len.saturating_sub(n), len)
+    } else {
+        if !digits(a) { return invalid; }
+        let start = parse_sat(a);
+        if start >= len { return invalid; }
+        let end = if b.is_empty() {
+            len
+        } else {
+            if !digits(b) { return invalid; }
+            let last = parse_sat(b);
+            if last < start { return invalid; }
+            // last = usize::MAX: checked_add gagal -> jepit ke len.
+            last.checked_add(1).map(|v| v.min(len)).unwrap_or(len)
+        };
+        (start, end)
+    };
+    if start < end && end <= len { Some(Some((start, end))) } else { invalid }
+}
 fn handle_web_live_file(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     let Some(name) = web_live_file_name(&req.path) else {
         respond(stream, 404, "text/plain; charset=utf-8", b"Tidak ditemukan",
@@ -3043,36 +3096,22 @@ fn handle_web_live_file(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         else if name == "init.mp4" { "video/mp4" }
         else { "video/iso.segment" };
     // Range sederhana untuk pemutar native; MSE mengambil utuh.
+    // parse_http_range menjamin start < end <= len atau 416:
+    // header musuh tidak boleh membuat slice panic (panic=abort).
     let (mut code, mut start, mut end) = (200u16, 0usize, data.len());
     let mut range_head = String::new();
     if let Some(range) = req.headers.get("range") {
-        if let Some(spec) = range.strip_prefix("bytes=") {
-            if let Some((a, b)) = spec.split_once('-') {
-                let from = if a.is_empty() { None } else { a.parse::<usize>().ok() };
-                let to = if b.is_empty() { None } else { b.parse::<usize>().ok() };
-                match (from, to) {
-                    (Some(a), b) if a < data.len() => {
-                        start = a;
-                        end = b.map(|v| (v + 1).min(data.len())).unwrap_or(data.len());
-                        if end > start {
-                            code = 206;
-                            range_head = format!("Content-Range: bytes {}-{}/{}\r\n",
-                                start, end - 1, data.len());
-                        }
-                    }
-                    (None, Some(n)) if n > 0 && !data.is_empty() => {
-                        start = data.len().saturating_sub(n);
-                        code = 206;
-                        range_head = format!("Content-Range: bytes {}-{}/{}\r\n",
-                            start, end - 1, data.len());
-                    }
-                    _ => {
-                        respond(stream, 416, "text/plain; charset=utf-8", b"Range tidak valid",
-                            &format!("Content-Range: bytes */{}\r\nCache-Control: no-store\r\n", data.len()));
-                        return;
-                    }
-                }
+        match parse_http_range(range, data.len()) {
+            Some(Some((s, e))) => {
+                code = 206; start = s; end = e;
+                range_head = format!("Content-Range: bytes {}-{}/{}\r\n", s, e - 1, data.len());
             }
+            Some(None) => {
+                respond(stream, 416, "text/plain; charset=utf-8", b"Range tidak valid",
+                    &format!("Content-Range: bytes */{}\r\nCache-Control: no-store\r\n", data.len()));
+                return;
+            }
+            None => {} // unit range bukan bytes: abaikan, balas utuh
         }
     }
     let body = &data[start..end];
@@ -4550,8 +4589,10 @@ fn wp_install(st: Arc<State>, name: String, choice: WpDbChoice) {
                 (existing.db.clone(), existing.user.clone(), existing.pass.clone())
             } else {
                 let suffix: String = name.chars().map(|c| if c == '-' { '_' } else { c }).collect();
-                (format!("wp_{}", suffix), format!("wp_{}", suffix.chars().take(28).collect::<String>()),
-                 rand_token()[..32].to_string())
+                // Password DB acak wajib dari urandom; gagal = pasang gagal,
+                // bukan password nol yang bisa ditebak.
+                let pass = rand_token()?.chars().take(32).collect::<String>();
+                (format!("wp_{}", suffix), format!("wp_{}", suffix.chars().take(28).collect::<String>()), pass)
             };
             let sql = "CREATE DATABASE IF NOT EXISTS $WP_DB CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; \
                        CREATE USER IF NOT EXISTS '$WP_USER'@'127.0.0.1' IDENTIFIED BY '$WP_PASS'; \
@@ -4591,7 +4632,10 @@ fn wp_install(st: Arc<State>, name: String, choice: WpDbChoice) {
                 _ => wp_secrets_key_new()?,
             }
         };
-        let salt = || format!("{}{}", rand_token(), rand_token());
+        // 8 salt wp-config dibuat di muka: gagal urandom = pasang gagal
+        // sebelum wp-config tertulis, bukan salt nol.
+        let mut salts: Vec<String> = Vec::with_capacity(8);
+        for _ in 0..8 { salts.push(format!("{}{}", rand_token()?, rand_token()?)); }
         let host_port = if db_host.contains(':') && !db_host.starts_with('[') {
             format!("[{}]:{}", db_host, db_port)
         } else { format!("{}:{}", db_host, db_port) };
@@ -4636,8 +4680,8 @@ require_once ABSPATH . 'wp-settings.php';
 "#,
             db = php_sq(&db), user = php_sq(&user), pass = php_sq(&pass),
             host_port = php_sq(&host_port), ssl_block = ssl_block, https_block = wp_https_block(),
-            s1 = salt(), s2 = salt(), s3 = salt(), s4 = salt(),
-            s5 = salt(), s6 = salt(), s7 = salt(), s8 = salt(),
+            s1 = &salts[0], s2 = &salts[1], s3 = &salts[2], s4 = &salts[3],
+            s5 = &salts[4], s6 = &salts[5], s7 = &salts[6], s8 = &salts[7],
             secrets_key = php_sq(&secrets_key));
         fs::write(folder.join("wp-config.php"), cfg).map_err(|e| e.to_string())?;
         #[cfg(unix)]
@@ -4755,9 +4799,13 @@ fn device_known(st: &Arc<State>, req: &Req) -> bool {
         true
     } else { false }
 }
-fn register_device(st: &Arc<State>, req: &Req) -> String {
-    // pakai cookie perangkat yang ada bila ada, selain itu buat baru
-    let tok = device_token(req).filter(|t| !t.is_empty()).unwrap_or_else(rand_token);
+fn register_device(st: &Arc<State>, req: &Req) -> Result<String, String> {
+    // Pakai cookie perangkat yang ada bila ada, selain itu buat baru;
+    // gagal urandom = Err, perangkat tidak didaftarkan token nol.
+    let tok = match device_token(req).filter(|t| !t.is_empty()) {
+        Some(t) => t,
+        None => rand_token()?,
+    };
     let h = hex(&sha256(tok.as_bytes()));
     {
         let mut o = st.otp.lock().unwrap();
@@ -4765,7 +4813,7 @@ fn register_device(st: &Arc<State>, req: &Req) -> String {
         o.devices.push((h, now() + 90 * 24 * 3600, req.ip.clone()));
     }
     otp_save(st);
-    tok
+    Ok(tok)
 }
 fn smtp_read(stream: &mut TcpStream) -> Result<String, String> {
     let mut buf = Vec::new(); let mut tmp = [0u8; 1024];
@@ -4943,10 +4991,10 @@ fn send_email_via(host: &str, port: u16, hostname: &str, from: &str, to: &str, s
     let _ = smtp_cmd(&mut stream, "QUIT", "221");
     Ok(())
 }
-fn otp_code() -> String {
+fn otp_code() -> Result<String, String> {
     let mut buf = [0u8; 4];
-    if let Ok(mut f) = File::open("/dev/urandom") { let _ = f.read_exact(&mut buf); }
-    format!("{:06}", u32::from_be_bytes(buf) % 1_000_000)
+    fill_random(&mut buf)?;
+    Ok(format!("{:06}", u32::from_be_bytes(buf) % 1_000_000))
 }
 // Sesi login persisten: tetap masuk walau panel restart/update. Yang disimpan
 // di sessions.conf (mode 600) hanya hash SHA-256 token + kedaluwarsa, bukan
@@ -4978,13 +5026,15 @@ fn sessions_load(st: &Arc<State>) {
         }
     }
 }
-fn make_session(st: &Arc<State>, req: &Req) -> (String, String) {
-    let tok = rand_token();
+fn make_session(st: &Arc<State>, req: &Req) -> Result<(String, String), String> {
+    // Token sesi + perangkat dibuat dulu: gagal urandom = login gagal,
+    // tidak ada sesi setengah jadi yang tersimpan.
+    let tok = rand_token()?;
+    let dev = register_device(st, req)?;
     let h = hex(&sha256(tok.as_bytes()));
     st.sessions.lock().unwrap().insert(h, (now() + SESSION_TTL, "/root".into()));
     sessions_save(st);
-    let dev = register_device(st, req);
-    (tok, dev)
+    Ok((tok, dev))
 }
 /// Tanggal Expires cookie (RFC 1123 GMT) dari unix time, tanpa crate.
 fn cookie_expires(unix: u64) -> String {
@@ -6119,9 +6169,10 @@ fn hash_pass(salt: &str, pass: &str, iter: u32) -> String {
     for _ in 1..iter { h = sha256(&h); }
     hex(&h)
 }
-fn make_pass_hash(pass: &str) -> String {
-    let salt = &rand_token()[..16];
-    format!("{}:100000:{}", salt, hash_pass(salt, pass, 100000))
+fn make_pass_hash(pass: &str) -> Result<String, String> {
+    let token = rand_token()?;
+    let salt = &token[..16];
+    Ok(format!("{}:100000:{}", salt, hash_pass(salt, pass, 100000)))
 }
 fn check_pass(st: &State, pass: &str) -> bool {
     let parts: Vec<&str> = st.pass_hash.split(':').collect();
@@ -6358,8 +6409,16 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             }
             if otp_cfg.enabled && !otp_cfg.email.is_empty() && !otp_cfg.smtp_host.trim().is_empty() && !device_known(st, req) {
                 // perangkat baru: kirim OTP 6 digit, kedaluwarsa 10 menit
-                let code = otp_code();
-                let challenge = rand_token();
+                // OTP + challenge wajib acak aman; gagal urandom = login
+                // ditolak (fail-closed), bukan OTP 000000/challenge nol.
+                let (code, challenge) = match (otp_code(), rand_token()) {
+                    (Ok(c), Ok(ch)) => (c, ch),
+                    (Err(e), _) | (_, Err(e)) => {
+                        elog(st, &format!("PERINGATAN OTP tidak bisa dibuat dari {}: {}", req.ip, e));
+                        err(stream, 502, "OTP tidak bisa dibuat (sumber acak server gagal). Perangkat yang sudah dikenal tetap bisa login. Jalan darurat lewat SSH/console server: jalankan binary panel dengan --reset-otp untuk mematikan OTP.");
+                        return;
+                    }
+                };
                 {
                     let mut p = st.otp_pending.lock().unwrap();
                     p.retain(|_, v| v.expiry > Instant::now());
@@ -6399,8 +6458,15 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 }
                 return;
             }
+            let (tok, dev) = match make_session(st, req) {
+                Ok(v) => v,
+                Err(e) => {
+                    elog(st, &format!("PERINGATAN login gagal membuat sesi dari {}: {}", req.ip, e));
+                    err(stream, 500, "Login gagal: server tidak bisa membuat sesi aman. Coba lagi sebentar lagi.");
+                    return;
+                }
+            };
             elog(st, &format!("login berhasil dari {}", req.ip));
-            let (tok, dev) = make_session(st, req);
             if f.contains_key("form") {
                 respond(stream, 303, "text/plain", b"",
                     &format!("Location: /admin\r\n{}", session_cookies(req, &tok, &dev)));
@@ -6447,8 +6513,15 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 } else if hex(&sha256(code.trim().as_bytes())) == p.code_hash {
                     pending.remove(&challenge);
                     drop(pending);
+                    let (tok, dev) = match make_session(st, req) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            elog(st, &format!("PERINGATAN login OTP gagal membuat sesi dari {}: {}", req.ip, e));
+                            err(stream, 500, "Login gagal: server tidak bisa membuat sesi aman. Login lagi untuk kode OTP baru.");
+                            return;
+                        }
+                    };
                     elog(st, &format!("login OTP berhasil dari {}", req.ip));
-                    let (tok, dev) = make_session(st, req);
                     if f.contains_key("form") {
                         respond(stream, 303, "text/plain", b"",
                             &format!("Location: /admin\r\n{}", session_cookies(req, &tok, &dev)));
@@ -6486,6 +6559,13 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             }
             if !sf.is_empty() && !sf.contains('@') { err(stream, 400, "Email pengirim harus alamat email valid"); return; }
             if spass.chars().any(|c| c == '\n' || c == '\r') { err(stream, 400, "Password relay tidak boleh mengandung baris baru"); return; }
+            // Perangkat yang sedang dipakai ini langsung dikenal (jangan
+            // kunci pemilik keluar). Dibuat sebelum pengaturan disimpan:
+            // gagal urandom = operasi batal, pengaturan lama utuh.
+            let dev = match register_device(st, req) {
+                Ok(d) => d,
+                Err(e) => { err(stream, 500, &format!("Perangkat tidak bisa didaftarkan: {}", e)); return; }
+            };
             {
                 let mut o = st.otp.lock().unwrap();
                 o.email = email; o.enabled = enabled;
@@ -6495,8 +6575,6 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 if o.smtp_host.is_empty() { o.smtp_pass.clear(); }
             }
             otp_save(st);
-            // perangkat yang sedang dipakai ini langsung dikenal (jangan kunci pemilik keluar)
-            let dev = register_device(st, req);
             elog(st, &format!("pengaturan OTP diubah: {}", if enabled {"aktif"} else {"mati"}));
             respond(stream, 200, "application/json", b"{\"ok\":true}",
                 &format!("Set-Cookie: panel_device={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=7776000{}\r\n",
@@ -7238,7 +7316,10 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let start_r = if w.external() { ensure_php(st, &site) }
                 else { ensure_mariadb(st).and_then(|_| ensure_php(st, &site)) };
             if let Err(e) = start_r { err(stream, 502, &format!("WordPress tidak bisa dijalankan: {}", e)); return; }
-            let token = rand_token();
+            let token = match rand_token() {
+                Ok(t) => t,
+                Err(e) => { err(stream, 500, &format!("Token login WordPress tidak bisa dibuat: {}", e)); return; }
+            };
             let hash = hex(&sha256(token.as_bytes()));
             let expiry = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs()).unwrap_or(0) + 300;
@@ -7490,7 +7571,7 @@ add_action('init', function () {{
         }
         ("GET", "/api/telegram") => {
             let tg = st.telegram.lock().unwrap().clone();
-            let masked = if tg.token.len() > 8 { format!("{}…{}", &tg.token[..4], &tg.token[tg.token.len()-4..]) } else if tg.token.is_empty() { String::new() } else { "…".into() };
+            let masked = mask_token(&tg.token);
             json(stream, 200, format!("{{\"ok\":true,\"token_masked\":\"{}\",\"chat_id\":\"{}\",\"interval_hours\":{},\"enabled\":{},\"last_backup\":{},\"last_result\":\"{}\"}}",
                 jesc(&masked), jesc(&tg.chat_id), tg.interval_hours, tg.enabled, tg.last_backup, jesc(&tg.last_result)));
         }
@@ -7575,7 +7656,11 @@ add_action('init', function () {{
             // Secret dibuat panel, tampil SEKALI untuk ditempel ke
             // GitHub repo Settings > Webhooks; sesudah itu tidak
             // pernah ditampilkan lagi (tersimpan mode 600, tersembunyi).
-            let secret = rand_token();
+            // Gagal urandom = secret lama tetap berlaku, tidak diganti nol.
+            let secret = match rand_token() {
+                Ok(s) => s,
+                Err(e) => { err(stream, 500, &format!("Secret webhook tidak bisa dibuat: {}", e)); return; }
+            };
             github_webhook_secret_save(st, &secret);
             elog(st, "secret webhook GitHub dibuat/diganti (secret lama tidak berlaku)");
             json(stream, 200, format!("{{\"ok\":true,\"secret\":\"{}\"}}", secret));
@@ -7598,7 +7683,11 @@ add_action('init', function () {{
             json(stream, 200, "{\"ok\":true}".into());
         }
         ("POST", "/api/agent-token") => {
-            let token = format!("hzn_{}", rand_token());
+            // Gagal urandom = token agen lama tetap berlaku.
+            let token = match rand_token() {
+                Ok(t) => format!("hzn_{}", t),
+                Err(e) => { err(stream, 500, &format!("Token agen tidak bisa dibuat: {}", e)); return; }
+            };
             st.agent.lock().unwrap().token_hash = hex(&sha256(token.as_bytes()));
             agent_save(st);
             elog(st, "token agen baru dibuat (token lama tidak berlaku)");
@@ -7613,38 +7702,120 @@ add_action('init', function () {{
         _ => err(stream, 404, "Endpoint tidak dikenal"),
     }
 }
+/// Potong string ke maks `max_bytes` byte tanpa membelah karakter
+/// UTF-8 (String::truncate panic bila batasnya di tengah karakter,
+/// dan panic=abort mematikan panel).
+fn truncate_utf8(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes { return; }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) { end -= 1; }
+    s.truncate(end);
+}
+/// Samarkan token untuk ditampilkan: 4 karakter pertama + 4 terakhir.
+/// Berbasis karakter, bukan byte: token berisi karakter multibyte
+/// tidak boleh membuat slice panic.
+fn mask_token(token: &str) -> String {
+    let chars: Vec<char> = token.chars().collect();
+    if chars.is_empty() { return String::new(); }
+    if chars.len() <= 8 { return "…".into(); }
+    let head: String = chars[..4].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{}…{}", head, tail)
+}
 fn run_timeout(cmd: &str, cwd: &str, secs: u64) -> String {
+    // 1 byte ekstra dari batas tampil 200_000 sebagai penanda dipotong.
+    const KEEP: usize = 200_001;
     let mut child = match Command::new("sh").arg("-c").arg(cmd)
         .current_dir(cwd).stdin(Stdio::null())
         .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c, Err(e) => return format!("gagal jalan: {}", e),
     };
-    let start = Instant::now();
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let timeout_msg = format!("[perintah dihentikan, lebih dari {} detik. Untuk proses lama pakai menu Aplikasi]", secs);
+    let kill_tree = |pid: u32| {
+        let _ = Command::new("sh").arg("-c")
+            .arg(format!("pkill -KILL -P {} 2>/dev/null; kill -KILL {}", pid, pid)).status();
+    };
+    // Kuras stdout+stderr konkuren di thread sendiri sejak awal:
+    // output > ukuran pipe (~64 KB, apalagi >1 MB) tidak deadlock
+    // menunggu proses selesai. Yang disimpan dibatasi KEEP byte per
+    // stream; sisanya tetap dikuras dan dibuang.
+    let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    let mut readers = 0usize;
+    let pipes: [(bool, Option<Box<dyn Read + Send>>); 2] = [
+        (true, child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>)),
+        (false, child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>)),
+    ];
+    for (is_stdout, pipe) in pipes {
+        if let Some(mut pipe) = pipe {
+            readers += 1;
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if buf.len() < KEEP {
+                                let take = (KEEP - buf.len()).min(n);
+                                buf.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let _ = tx.send((is_stdout, buf));
+            });
+        }
+    }
+    drop(tx);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
-                if start.elapsed() > Duration::from_secs(secs) {
-                    let pid = child.id();
-                    let _ = Command::new("sh").arg("-c").arg(format!("pkill -KILL -P {} 2>/dev/null; kill -KILL {}", pid, pid)).status();
+                if Instant::now() >= deadline {
+                    kill_tree(pid);
+                    let _ = child.kill();
                     let _ = child.wait();
-                    return format!("[perintah dihentikan, lebih dari {} detik. Untuk proses lama pakai menu Aplikasi]", secs);
+                    // Thread pembaca ditinggal (detach): pipe tertutup
+                    // saat proses mati, thread selesai sendiri.
+                    return timeout_msg;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => return format!("error: {}", e),
         }
     }
-    match child.wait_with_output() {
-        Ok(o) => {
-            let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
-            let e = String::from_utf8_lossy(&o.stderr).into_owned();
-            if !e.is_empty() { if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); } s.push_str(&e); }
-            if s.len() > 200_000 { s.truncate(200_000); s.push_str("\n[output dipotong]"); }
-            s
+    // Proses selesai; tunggu kedua pipe EOF tapi tetap dalam batas
+    // waktu (anak latar yang menahan pipe tidak menggantung panel).
+    let mut out_bytes: Vec<u8> = Vec::new();
+    let mut err_bytes: Vec<u8> = Vec::new();
+    let mut got = 0usize;
+    while got < readers {
+        match rx.try_recv() {
+            Ok((true, b)) => { out_bytes = b; got += 1; continue; }
+            Ok((false, b)) => { err_bytes = b; got += 1; continue; }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
-        Err(e) => format!("error: {}", e),
+        if Instant::now() >= deadline {
+            kill_tree(pid);
+            return timeout_msg;
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok((true, b)) => { out_bytes = b; got += 1; }
+            Ok((false, b)) => { err_bytes = b; got += 1; }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
     }
+    let mut s = String::from_utf8_lossy(&out_bytes).into_owned();
+    let e = String::from_utf8_lossy(&err_bytes).into_owned();
+    if !e.is_empty() { if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); } s.push_str(&e); }
+    if s.len() > 200_000 { truncate_utf8(&mut s, 200_000); s.push_str("\n[output dipotong]"); }
+    s
 }
 
 // ---------- Routing & main ----------
@@ -7895,7 +8066,10 @@ fn main() {
     let force = std::env::var("PANEL_PASSWORD_FORCE").map(|v| v == "1").unwrap_or(false);
     let pass_hash = if let Ok(p) = std::env::var("PANEL_PASSWORD") {
         if !p.is_empty() && (!existing.contains(':') || force) {
-            let h = make_pass_hash(&p);
+            let h = match make_pass_hash(&p) {
+                Ok(h) => h,
+                Err(e) => { eprintln!("Password panel tidak bisa dibuat aman: {}", e); std::process::exit(1); }
+            };
             let _ = fs::write(&passfile, &h);
             #[cfg(unix)]
             { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&passfile, fs::Permissions::from_mode(0o600)); }
@@ -7909,12 +8083,19 @@ fn main() {
         }
     } else { existing };
     let pass_hash = if pass_hash.contains(':') { pass_hash } else {
-        let p = &rand_token()[..12];
+        let token = match rand_token() {
+            Ok(t) => t,
+            Err(e) => { eprintln!("Password panel acak tidak bisa dibuat aman: {}", e); std::process::exit(1); }
+        };
+        let p = &token[..12];
         println!("==================================================");
         println!("Password panel dibuat acak: {}", p);
         println!("Simpan baik-baik. Ganti lewat PANEL_PASSWORD=... saat menjalankan.");
         println!("==================================================");
-        let h = make_pass_hash(p);
+        let h = match make_pass_hash(p) {
+            Ok(h) => h,
+            Err(e) => { eprintln!("Password panel tidak bisa dibuat aman: {}", e); std::process::exit(1); }
+        };
         let _ = fs::write(&passfile, &h);
         h
     };
@@ -8049,4 +8230,134 @@ fn main() {
     // Accept loop sudah jalan di thread sendiri (di atas); thread
     // utama parkir supaya proses panel tetap hidup.
     loop { std::thread::sleep(Duration::from_secs(3600)); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_valid_dan_suffix() {
+        assert_eq!(parse_http_range("bytes=0-99", 1000), Some(Some((0, 100))));
+        assert_eq!(parse_http_range("bytes=900-", 1000), Some(Some((900, 1000))));
+        assert_eq!(parse_http_range("bytes=999-999", 1000), Some(Some((999, 1000))));
+        assert_eq!(parse_http_range("bytes=-100", 1000), Some(Some((900, 1000))));
+        assert_eq!(parse_http_range("bytes=-1", 1000), Some(Some((999, 1000))));
+        // Suffix lebih besar dari berkas = seluruh berkas.
+        assert_eq!(parse_http_range("bytes=-1000", 1000), Some(Some((0, 1000))));
+        assert_eq!(parse_http_range("bytes=-2000", 1000), Some(Some((0, 1000))));
+        // Ujung dijepit ke len, termasuk usize::MAX dan overflow digit.
+        assert_eq!(parse_http_range("bytes=0-999999", 1000), Some(Some((0, 1000))));
+        assert_eq!(parse_http_range("bytes=0-18446744073709551615", 1000), Some(Some((0, 1000))));
+        assert_eq!(parse_http_range("bytes=0-99999999999999999999999999", 1000), Some(Some((0, 1000))));
+        assert_eq!(parse_http_range("bytes=-99999999999999999999999999", 1000), Some(Some((0, 1000))));
+        assert_eq!(parse_http_range("Bytes=0-9", 1000), Some(Some((0, 10))));
+    }
+
+    #[test]
+    fn range_tidak_valid_416() {
+        for h in ["bytes=100-50", "bytes=1000-1000", "bytes=1000-", "bytes=-0",
+                  "bytes=-", "bytes=", "bytes=abc-def", "bytes=1-2,4-5",
+                  "bytes=5-9-11", "bytes=+5-9", "bytes=99999999999999999999999999-"] {
+            assert_eq!(parse_http_range(h, 1000), Some(None), "header {}", h);
+        }
+        // Berkas kosong: semua range bytes tidak terpenuhi.
+        for h in ["bytes=0-0", "bytes=0-", "bytes=-1", "bytes=-0"] {
+            assert_eq!(parse_http_range(h, 0), Some(None), "header {}", h);
+        }
+        // Unit bukan bytes diabaikan (balas 200 utuh), bukan 416.
+        assert_eq!(parse_http_range("items=0-5", 1000), None);
+        assert_eq!(parse_http_range("garbage", 1000), None);
+        assert_eq!(parse_http_range("", 1000), None);
+    }
+
+    #[test]
+    fn range_invariant_start_end_len() {
+        for len in [0usize, 1, 10, 1000] {
+            for h in ["bytes=0-0", "bytes=0-", "bytes=-1", "bytes=5-3",
+                      "bytes=0-18446744073709551615", "bytes=-18446744073709551615"] {
+                if let Some(Some((s, e))) = parse_http_range(h, len) {
+                    assert!(s < e && e <= len, "{} len {} -> {}..{}", h, len, s, e);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncate_utf8_tidak_membelah_karakter() {
+        let mut s = String::from("hello");
+        truncate_utf8(&mut s, 10);
+        assert_eq!(s, "hello");
+        truncate_utf8(&mut s, 3);
+        assert_eq!(s, "hel");
+        // é = 2 byte: batas di tengahnya mundur ke sebelum é.
+        let mut s = String::from("a\u{e9}bc");
+        truncate_utf8(&mut s, 2);
+        assert_eq!(s, "a");
+        let mut s = String::from("a\u{e9}bc");
+        truncate_utf8(&mut s, 3);
+        assert_eq!(s, "a\u{e9}");
+        // Emoji 4 byte.
+        let mut s = String::from("\u{1f600}\u{1f600}");
+        truncate_utf8(&mut s, 5);
+        assert_eq!(s, "\u{1f600}");
+        let mut s = String::from("\u{1f600}");
+        truncate_utf8(&mut s, 3);
+        assert_eq!(s, "");
+        let mut s = String::from("abc");
+        truncate_utf8(&mut s, 0);
+        assert_eq!(s, "");
+    }
+
+    #[test]
+    fn mask_token_berbasis_karakter() {
+        assert_eq!(mask_token(""), "");
+        assert_eq!(mask_token("abc"), "…");
+        assert_eq!(mask_token("12345678"), "…");
+        assert_eq!(mask_token("123456789"), "1234…6789");
+        // Multibyte tidak boleh panic (slice byte lama panic di sini).
+        assert_eq!(mask_token("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"),
+                   "\u{e9}\u{e9}\u{e9}\u{e9}…\u{e9}\u{e9}\u{e9}\u{e9}");
+        assert_eq!(mask_token("\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}\u{1f600}"),
+                   "\u{1f600}\u{1f600}\u{1f600}\u{1f600}…\u{1f600}\u{1f600}\u{1f600}\u{1f600}");
+    }
+
+    #[test]
+    fn token_dan_otp_bentuk_benar() {
+        let t = rand_token().expect("urandom tersedia di mesin uji");
+        assert_eq!(t.len(), 48);
+        assert!(t.bytes().all(|c| c.is_ascii_hexdigit()));
+        let o = otp_code().expect("urandom tersedia di mesin uji");
+        assert_eq!(o.len(), 6);
+        assert!(o.bytes().all(|c| c.is_ascii_digit()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_timeout_output_besar_tidak_deadlock() {
+        // >1 MB di stdout DAN stderr: pipe penuh tidak boleh menggantung.
+        let out = run_timeout(
+            r#"head -c 1500000 /dev/zero | tr '\0' 'a'; head -c 1500000 /dev/zero | tr '\0' 'b' >&2"#,
+            "/tmp", 30);
+        assert!(out.starts_with('a'), "awal output: {:.40}", out);
+        assert!(out.contains("[output dipotong]"));
+        assert!(out.len() <= 200_000 + "\n[output dipotong]".len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_timeout_bunuh_proses_lewat_batas() {
+        let t0 = Instant::now();
+        let out = run_timeout("sleep 5", "/tmp", 1);
+        assert!(out.contains("dihentikan"), "output: {}", out);
+        assert!(t0.elapsed() < Duration::from_secs(4), "elapsed {:?}", t0.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_timeout_stdout_dan_stderr() {
+        let out = run_timeout("echo halo; echo galat >&2", "/tmp", 10);
+        assert!(out.contains("halo"), "output: {}", out);
+        assert!(out.contains("galat"), "output: {}", out);
+    }
 }

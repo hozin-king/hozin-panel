@@ -298,7 +298,19 @@ const fmt=n=>{if(!n)return'0 B';const u=['B','KB','MB','GB','TB'];let i=0;while(
 async function api(method,path,body,raw){
   const o={method,headers:{},cache:'no-store',credentials:'same-origin'};
   if(body!==undefined){if(raw){o.body=body}else{o.headers['Content-Type']='application/x-www-form-urlencoded';o.body=new URLSearchParams(body)}}
-  const r=await fetch(path,o);
+  // T22: fetch tanpa timeout yang menggantung mengunci pollBusy
+  // selamanya. Batas 15 detik; terminal (server maks 60 detik) dan
+  // unggahan diberi 60 detik. Timer sengaja tidak dibersihkan saat
+  // header tiba supaya badan respons yang menggantung ikut terputus
+  // saat pemanggil membacanya; abort sesudah respons selesai = no-op.
+  const lama=path==='/api/term'||path.startsWith('/api/upload?')||path.startsWith('/api/telegram/restore-upload?');
+  const ctl=new AbortController();o.signal=ctl.signal;
+  setTimeout(()=>ctl.abort(),lama?60000:15000);
+  let r;
+  try{r=await fetch(path,o)}catch(e){
+    if(e&&e.name==='AbortError'){const err=new Error('Panel tidak merespons dalam '+(lama?60:15)+' detik. Coba lagi.');err.timeout=true;throw err}
+    throw e;
+  }
   // 401 HTML dari gateway (panel mati/restart) BUKAN berarti sesi habis:
   // jangan lempar ke form login. Hanya 401 JSON dari panel yang berarti itu.
   if(r.status===401&&path!=='/api/login'&&(r.headers.get('content-type')||'').includes('json')){showLogin();const e=new Error('belum login');e.auth=true;throw e}
@@ -609,7 +621,7 @@ async function file(path){
   <div class="card"><table><tr><th>Nama</th><th>Ukuran</th><th></th></tr>
   ${j.items.map(i=>`<tr><td>${i.dir?'📁':'📄'} <a onclick="${i.dir?`file(${jsArg(cwd+'/'+i.name)})`:`edit(${jsArg(cwd+'/'+i.name)})`}">${esc(i.name)}</a></td>
     <td>${i.dir?'-':fmt(i.size)}</td>
-    <td class="row">${i.dir?'':`<button class="alt" onclick="location='/api/download?path=${encodeURIComponent(cwd+'/'+i.name)}'">Unduh</button>`}
+    <td class="row">${i.dir?'':`<button class="alt" onclick="location=${jsArg('/api/download?path='+encodeURIComponent(cwd+'/'+i.name))}">Unduh</button>`}
     <button class="alt" onclick="zip_(${jsArg(cwd+'/'+i.name)})">Zip</button>
     ${(!i.dir&&i.name.toLowerCase().endsWith('.zip'))?`<button class="alt" onclick="unzip_(${jsArg(cwd+'/'+i.name)})">Unzip</button>`:''}
     <button class="alt" onclick="rename_(${jsArg(cwd+'/'+i.name)},${jsArg(i.name)})">Ganti nama</button>

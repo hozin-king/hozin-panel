@@ -245,6 +245,21 @@ melaporkan umur frame unik supaya panel bisa membedakan freeze
 dari live sehat.
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
+v1.0.101 (paket Muse Tahap 1, audit v1.0.100): T18 kind=bot_config
+dari panel kini benar-benar diteruskan Handler.do_POST ke Scene/BOT
+live (nyala/mati berlaku tanpa restart game sesudah versi ini aktif;
+status BOT juga diteruskan saat hot-reload, tidak balik ke env lama),
+kind tidak dikenal dibalas 400 (bukan ok:true palsu). T16 perintah
+harga hanya badge OWNER / channel_id pemilik terkonfigurasi / TikTok
+unique_id; nama tampil mirip handle tanpa badge ditolak. Menu dinamis
+chat dibatasi 50, yang tertua dieviksi. SESSION_VERSION 27 -> 28:
+handler HTTP lama tidak ikut hot-reload, jadi restart game SEKALI
+sesudah update supaya handler baru aktif; sesudah itu sakelar bot
+panel berlaku langsung di live. Aturan mutlak tidak berubah: render
+720x1280/20fps/bitrate tetap, backsound hanya Kas (gagal=diam), Bot
+Chat DEFAULT MATI dan tidak aktif otomatis sesudah update/restart,
+popup tepat 3,0 detik sekali per orang, NPC hysteresis >=6 mati
+<=2 selama 45 detik hidup.
 Stream key hanya dari env, tidak pernah ditulis ke log.
 """
 import array, fcntl, hashlib, importlib.util, io, json, math, os, queue, random, re, shutil, signal, sqlite3, struct, subprocess, sys, threading, time, wave
@@ -254,7 +269,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 27  # v1.0.100: lag lalu cepat sendiri (PTS cap saat masuk ffmpeg + stall I/O keluar render); termasuk v1.0.99 audio 128k + v1.0.98 marquee + v1.0.96 anti delay-ngebut
+SESSION_VERSION = 28  # v1.0.101: T18 bot_config diteruskan ke Scene/BOT + kind tak dikenal 400, T16 is_owner ketat, cap menu dinamis 50. Handler HTTP lama tidak hot-reload: restart game SEKALI sesudah update, sesudah itu sakelar bot panel berlaku tanpa restart live. (Basis v1.0.100 SESSION 27)
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -662,6 +677,10 @@ def _identity_key(name, identity):
     return "name:" + re.sub(r"\s+", " ", uname).lower()
 
 def push(kind, name="", text="", identity=None, extra=None):
+    """Antrekan event ke Scene. Return True bila benar-benar masuk
+    antrean/digabung, False bila dibuang karena antrean penuh --
+    pemanggil kontrol panel (bot_config) memakai ini supaya ack ke
+    panel jujur, bukan ok:true untuk event yang hilang."""
     global _dropped
     name = (name or "Penonton")[:24]
     identity = identity or {}
@@ -680,21 +699,26 @@ def push(kind, name="", text="", identity=None, extra=None):
                         "identity": identity, "pts": 0, "count": 0})
                 e["name"] = name; e["identity"] = identity
                 e["pts"] += pts * n; e["count"] += n
-        return
+        return True
     ev = {"kind": kind, "name": name, "text": text[:160], "identity": identity}
     if extra: ev.update(extra)
     try:
         events.put_nowait(ev)
+        return True
     except queue.Full:
-        if kind in ("superchat", "saweria", "gift"):
-            try: events.get_nowait()  # buang yang paling lama demi Super Chat/Saweria
+        # bot_config = perintah kontrol panel (nyala/mati Bot Chat):
+        # tidak boleh hilang diam-diam di banjir chat, sama seperti
+        # Super Chat/Saweria/gift. Buang event tertua demi dia.
+        if kind in ("superchat", "saweria", "gift", "bot_config"):
+            try: events.get_nowait()  # buang yang paling lama demi event prioritas
             except queue.Empty: pass
-            try: events.put_nowait(ev); return
+            try: events.put_nowait(ev); return True
             except queue.Full: pass
         _dropped += 1
         if _dropped % 100 == 1:
             print(f"chat banjir: antrean penuh, {_dropped} event dibuang "
                   "(efek massal tetap digabung)", flush=True)
+        return False
 
 def drain_aggregates():
     """Ambil gabungan like/share/subscribe yang terkumpul (reset)."""
@@ -1584,27 +1608,61 @@ def parse_orders(msg):
 # jadi tidak hilang saat game restart. Penonton biasa yang mengetik
 # perintah sama TIDAK mengubah harga.
 def is_owner(name, identity=None):
-    """Pemilik dikenali dari BADGE pemilik YouTube (authorBadges
-    OWNER / pytchat isOwner) lebih dulu: nama tampil pemilik bisa
-    berupa nama channel ("Hozin King"), bukan handle, dan pembaca
-    yang menang dedupe menentukan nama yang sampai ke sini -- itu
-    sebabnya pencocokan nama saja gagal di live asli. Cadangan:
-    handle YouTube (YT_HANDLE), username TikTok, BAKSO_OWNER
-    (boleh beberapa, pisah koma)."""
-    if isinstance(identity, dict) and identity.get("owner"):
+    """Pemilik HANYA dikenali dari bukti yang tidak bisa dipalsukan
+    penonton biasa (v1.0.101/T16):
+
+    1. Badge OWNER YouTube (authorBadges OWNER / pytchat isOwner)
+       -> identity["owner"].
+    2. channel_id yang sama persis dengan channel_id pemilik yang
+       dikonfigurasi eksplisit: env BAKSO_OWNER_CHANNEL_ID /
+       YT_OWNER_CHANNEL_ID (pisah koma), atau entri berbentuk
+       channel ID (UC...) / "tiktok:<id>" di BAKSO_OWNER.
+    3. TikTok unique_id (display_id) yang sama dengan username
+       TikTok pemilik terkonfigurasi (TIKTOK_USERNAME), dibuktikan
+       identity TikTok (channel_id "tiktok:..." + username/
+       unique_id), atau entri nama di BAKSO_OWNER dalam konteks
+       TikTok yang sama.
+
+    Nama tampil TIDAK PERNAH cukup: penonton bisa mengganti nama
+    tampil YouTube/TikTok jadi mirip handle pemilik ("@hozinwate",
+    "Hozin King") tanpa badge, dan itu wajib ditolak. Karena itu
+    parameter name sengaja tidak dipakai untuk keputusan ini, dan
+    handle YouTube (YT_HANDLE) tidak lagi memberi hak harga."""
+    if not isinstance(identity, dict):
+        return False
+    if identity.get("owner"):
         return True
     def _norm(v):
-        return re.sub(r"[^0-9a-z]+", "", str(v or "").strip().lstrip("@").lower())
-    owners = {_norm(HANDLE)}
-    if TIKTOK_USER:
-        owners.add(_norm(TIKTOK_USER))
+        return re.sub(r"[^0-9a-z._]+", "",
+                      str(v or "").strip().lstrip("@").lower())
+    cid = str(identity.get("channel_id") or "").strip()
+    # --- channel_id pemilik terkonfigurasi (cocok persis) ---
+    configured_ids = set()
+    for env_name in ("BAKSO_OWNER_CHANNEL_ID", "YT_OWNER_CHANNEL_ID"):
+        for part in os.environ.get(env_name, "").split(","):
+            if part.strip():
+                configured_ids.add(part.strip())
+    owner_names = set()  # entri nama BAKSO_OWNER: hanya konteks TikTok
     for extra in os.environ.get("BAKSO_OWNER", "").split(","):
-        if _norm(extra):
-            owners.add(_norm(extra))
-    cands = [str(name or "")]
-    if isinstance(identity, dict):
-        cands.append(str(identity.get("username") or ""))
-    return any(_norm(c) and _norm(c) in owners for c in cands)
+        extra = extra.strip()
+        if not extra:
+            continue
+        if extra.startswith("tiktok:") or re.fullmatch(
+                r"UC[0-9A-Za-z_-]{22}", extra):
+            configured_ids.add(extra)
+        elif _norm(extra):
+            owner_names.add(_norm(extra))
+    if cid and cid in configured_ids:
+        return True
+    # --- TikTok unique_id pemilik ---
+    if cid.startswith("tiktok:"):
+        unique = _norm(identity.get("unique_id")
+                       or identity.get("username") or "")
+        if unique and TIKTOK_USER and unique == _norm(TIKTOK_USER):
+            return True
+        if unique and unique in owner_names:
+            return True
+    return False
 
 def parse_owner_price_cmd(text):
     """(delta_rupiah, [label menu] | 'semua') atau None.
@@ -1673,7 +1731,14 @@ def sync_prices_to_panel():
 
 # Menu baru dari pesanan penonton yang belum ada: otomatis ditambahkan
 # dengan harga wajar menurut jenisnya, tersimpan di state game, lalu
-# bisa dipesan lagi seperti menu biasa.
+# bisa dipesan lagi seperti menu biasa. Dibatasi 50 (v1.0.101): chat
+# ramai/berniat jahat tidak bisa menumbuhkan MENU tanpa batas (biaya
+# _scan_menus per pesan + state tersimpan); menu dinamis tertua
+# dieviksi FIFO saat menu ke-51 masuk. Menu bawaan tidak pernah
+# dieviksi, dan pelanggan yang sedang memegang menu tereviksi tetap
+# dilayani dari tuple pesanannya (menu_by_label jatuh ke Bakso Biasa
+# hanya saat labelnya dicari ulang).
+DYNAMIC_MENU_MAX = 50
 DYNAMIC_MENUS = {}
 def _dynamic_price(label):
     m = _norm_order(label)
@@ -1691,14 +1756,23 @@ def register_dynamic_menu(label, price=None, kind=None):
     price = _clamp_price(price or _dynamic_price(label), _dynamic_price(label))
     kind = kind or ("esteh" if _norm_order(label).startswith("es ") or
                     any(w in _norm_order(label) for w in ("jus", "kopi", "susu", "soda", "boba")) else "bakso")
+    # Cap 50 + eviksi tertua (urutan sisip DYNAMIC_MENUS) sebelum
+    # menambah yang baru, supaya MENU dan state tidak tumbuh liar.
+    while len(DYNAMIC_MENUS) >= DYNAMIC_MENU_MAX:
+        oldest = next(iter(DYNAMIC_MENUS))
+        del DYNAMIC_MENUS[oldest]
+        MENU[:] = [m for m in MENU if m[1] != oldest]
     DYNAMIC_MENUS[label] = {"price": price, "kind": kind}
     MENU.insert(0, (_norm_order(label), label, price, kind))
     return label, price, kind
 def restore_dynamic_menus(raw):
     if isinstance(raw, dict):
-        for label, data in list(raw.items())[:100]:
-            if isinstance(data, dict):
-                register_dynamic_menu(label, data.get("price"), data.get("kind"))
+        # State lama bisa berisi >50: ambil 50 entri valid TERBARU
+        # (urutan sisip dipertahankan), jangan register semuanya.
+        valid = [(label, data) for label, data in raw.items()
+                 if isinstance(data, dict)][-DYNAMIC_MENU_MAX:]
+        for label, data in valid:
+            register_dynamic_menu(label, data.get("price"), data.get("kind"))
 def requested_new_menu(msg):
     """Nama makanan/minuman yang diminta tapi belum ada, atau None.
     Hanya pola pesanan jelas supaya komentar biasa tidak jadi menu."""
@@ -1845,37 +1919,81 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, OSError):
             pass
     def do_POST(self):
+        # Event panel (localhost 8765). Ack harus jujur (v1.0.101/T18):
+        # kind yang tidak dikenal dibalas 400 ok:false, BUKAN jatuh ke
+        # classify("Penonton","") lalu tetap ok:true seperti dulu --
+        # itu sebabnya sakelar Bot Chat panel terlihat berhasil padahal
+        # tidak pernah sampai ke Scene. Payload chat tes panel memang
+        # tanpa kind ({name,text}) dan tetap lewat classify.
+        status, body = 200, b'{"ok":true}'
         try:
-            data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-            if data.get("kind") == "tts":
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            if length < 0:
+                raise ValueError("Content-Length negatif")
+            data = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(data, dict):
+                raise ValueError("payload bukan objek JSON")
+            kind = str(data.get("kind") or "").strip()
+            if kind == "bot_config":
+                # Teruskan ke Scene live lewat antrean event bersama:
+                # Scene.handle -> bot_apply_config mengubah BOT modul
+                # scene yang sedang tampil (termasuk sesudah hot-reload,
+                # karena antrean diteruskan ke modul baru), jadi
+                # nyala/mati berlaku tanpa restart game. Jangan
+                # bot_apply_config langsung di sini: handler ini milik
+                # modul lama sesudah hot-reload, BOT-nya bukan BOT scene.
+                bot = data.get("bot")
+                if not isinstance(bot, dict):
+                    status = 400
+                    body = b'{"ok":false,"error":"bot_config tanpa objek bot"}'
+                elif not push("bot_config", "Panel", "", {},
+                              extra={"bot": bot}):
+                    status = 503
+                    body = b'{"ok":false,"error":"antrean event penuh, bot_config tidak terkirim"}'
+            elif kind == "tts":
                 push("tts", "Panel", "", {},
                      extra={"voice": str(data.get("voice", ""))[:20],
                             "test": bool(data.get("test"))})
-            elif data.get("kind") == "price":
+            elif kind == "price":
                 push("price", "Panel", "", {}, extra={"price": int(data.get("price", 0) or 0)})
-            elif data.get("kind") == "prices":
+            elif kind == "prices":
                 push("prices", "Panel", "", {},
                      extra={"prices": data.get("prices") if isinstance(data.get("prices"), dict) else {}})
-            elif data.get("kind") == "uji_ramai":
+            elif kind == "uji_ramai":
                 push("uji_ramai", "Panel",
                      "uji ramai on" if data.get("on") else "uji ramai off",
                      {}, extra={"on": bool(data.get("on"))})
-            elif data.get("kind") == "saweria":
+            elif kind == "saweria":
                 push("saweria", str(data.get("name", "Anonim"))[:40],
                      str(data.get("message", ""))[:160],
                      {"username": str(data.get("name", ""))},
                      extra={"amount": int(data.get("amount", 0) or 0),
                             "donation_id": str(data.get("donation_id", ""))[:80]})
+            elif kind == "":
+                # Chat tes panel {name,text}: identitas dari payload
+                # HTTP tidak dipercaya (T16) -- channel_id/username/
+                # owner karangan pengirim tidak boleh memberi hak
+                # perintah harga. Identitas asli hanya dari pembaca
+                # chat YouTube/TikTok di proses ini.
+                classify(str(data.get("name", "Penonton")),
+                         str(data.get("text", "")), {})
             else:
-                classify(str(data.get("name", "Penonton")), str(data.get("text", "")),
-                         {"channel_id": str(data.get("channel_id", "")),
-                          "username": str(data.get("username", ""))})
-            body = b'{"ok":true}'
+                status = 400
+                body = json.dumps(
+                    {"ok": False,
+                     "error": f"kind tidak dikenal: {kind[:40]}"}
+                ).encode()
+                print(f"event panel ditolak, kind tidak dikenal: "
+                      f"{kind[:40]}", flush=True)
         except Exception:
-            body = b'{"ok":false}'
-        self.send_response(200); self.send_header("Content-Type", "application/json")
+            status, body = 400, b'{"ok":false}'
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body))); self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, OSError):
+            pass
     def log_message(self, *a): pass
 
 class _ReuseHTTPServer(HTTPServer):
@@ -2477,7 +2595,11 @@ def _tt_user(event):
     uname = str(getattr(u, "display_id", "") or getattr(u, "unique_id", "")
                 or name)
     uid = str(getattr(u, "id", "") or getattr(u, "user_id", "") or uname)
-    return name[:24], {"channel_id": f"tiktok:{uid}", "username": uname}
+    # unique_id = display_id/unique_id TikTok (unik, tidak bisa
+    # ditiru penonton lain); nickname hanya nama tampil dan tidak
+    # pernah dipakai is_owner untuk hak perintah harga (T16).
+    return name[:24], {"channel_id": f"tiktok:{uid}", "username": uname,
+                       "unique_id": uname}
 
 def tiktok_chat():
     if not TIKTOK_USER:
@@ -5072,9 +5194,10 @@ class Scene:
         def banner(txt):
             self.set_banner("order", txt, t)  # interaktif langsung tampil
         # Perintah harga pemilik: "harga naik 1rb" / "harga turun 1rb"
-        # di live chat langsung mengubah harga. Hanya pemilik channel
-        # (handle YouTube / username TikTok di panel); penonton biasa
-        # tidak bisa mengubah harga.
+        # di live chat langsung mengubah harga. Hanya pemilik terbukti
+        # (badge OWNER / channel_id terkonfigurasi / TikTok unique_id,
+        # lihat is_owner); nama tampil mirip handle tanpa badge dan
+        # penonton biasa tidak bisa mengubah harga.
         price_cmd = parse_owner_price_cmd(text)
         if price_cmd:
             delta, targets = price_cmd
@@ -5082,6 +5205,7 @@ class Scene:
                 banner(f"{short_name(name)}, harga hanya bisa diubah pemilik warung ya")
                 print(f"perintah harga ditolak (bukan pemilik): "
                       f"{name} owner={bool((identity or {}).get('owner'))} "
+                      f"channel_id={(identity or {}).get('channel_id') or '-'} "
                       f"handle_panel=@{HANDLE}: {text[:60]}", flush=True)
                 return True
             labels = ([lab for _slug, lab, _p in MENU_ITEMS]
@@ -7520,6 +7644,15 @@ def _try_hot_reload(scene, t):
         # harga ke nilai saat game start.
         mod.apply_menu_prices(dict(MENU_PRICES))
         mod.restore_dynamic_menus(dict(DYNAMIC_MENUS))
+        # Status Bot Chat live diteruskan apa adanya (v1.0.101/T18):
+        # modul baru membaca env saat game start, jadi tanpa ini bot
+        # yang dinyalakan/dimatikan dari panel sesudah start akan
+        # balik ke env lama sesudah hot-reload. Default mati tetap
+        # mati -- ini hanya meneruskan keadaan sekarang, tidak pernah
+        # menghidupkan bot sendiri. custom disalin supaya modul lama
+        # dan baru tidak berbagi dict yang sama.
+        mod.BOT.update(BOT)
+        mod.BOT["custom"] = dict(BOT.get("custom") or {})
         mod._PREVIEW = _PREVIEW  # handler pratinjau lama tetap dapat frame baru
         mod._agg = _agg; mod._agg_lock = _agg_lock
         mod._TTS_QUEUE = _TTS_QUEUE; mod._TTS_PENDING = _TTS_PENDING
