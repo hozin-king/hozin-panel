@@ -120,6 +120,7 @@ struct State {
     otp_pending: Mutex<HashMap<String, OtpPending>>,
     bakso: Mutex<Bakso>,
     rain_action: Mutex<RainActionState>, // v1.0.144: job Start/Restart/Stop Hujan async, satu instance
+    rain_health: Mutex<RainHealth>, // v1.0.151: crash-loop/backoff/alasan terakhir Hujan
     bakso_uji_until: Mutex<u64>, // mode Uji Ramai hidup sampai unix ini (0 = mati); tidak persisten
     preview_viewers: Mutex<usize>, // penonton pratinjau MJPEG aktif (panel+publik)
     web_viewers: Mutex<HashMap<String, Instant>>, // penonton HLS publik aktif (id -> terakhir minta playlist)
@@ -155,7 +156,12 @@ struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)>, 
 impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enabled: false, devices: Vec::new(),
     smtp_host: String::new(), smtp_port: 587, smtp_user: String::new(), smtp_pass: String::new(), smtp_from: String::new() } } }
 #[derive(Clone, Default)]
-struct RainActionState { id: u64, action: String, state: String, message: String, started_at: u64, finished_at: u64 }
+struct RainActionState { id: u64, generation: u64, action: String, state: String, message: String,
+    stage: String, started_at: u64, stage_started_at: u64, deadline_at: u64,
+    timeout_secs: u64, finished_at: u64 }
+#[derive(Clone, Default)]
+struct RainHealth { fails: u32, next_attempt_at: u64, last_reason: String,
+    last_exit: String, last_started_at: u64, last_died_at: u64 }
 #[derive(Clone, Default)]
 struct RainSource { id: u64, name: String, info: String, enabled: bool }
 #[derive(Clone, Default)]
@@ -1685,6 +1691,11 @@ fn proc_running(st: &Arc<State>, key: &str) -> bool {
                     p.remove(key);
                     drop(p);
                     let _ = fs::remove_file(proc_pid_path(&st.home, key));
+                    if key == format!("app:{}", RAIN_APP) {
+                        let mut h = st.rain_health.lock().unwrap();
+                        h.last_exit = exit_reason(&status);
+                        h.last_died_at = now();
+                    }
                     log_proc_death(st, key,
                         &format!("pid {} {}", pid, exit_reason(&status)));
                     return false;
@@ -2669,7 +2680,11 @@ fn egress_budget_berikutnya(budget: u32, speed: f64, write_max_ms: f64,
                             sehat_detik: u64, terukur_kbps: f64,
                             terencana_kbps: u32) -> u32 {
     let budget = egress_budget_clamp(budget);
-    if speed < 0.85 || write_max_ms > 250.0 || unik_per_detik < 12.0 || slave_fails_60 >= 3 {
+    // v1.0.151: unik rendah sendiri tidak menurunkan anggaran;
+    // harus dikuatkan speed/write buruk (regresi unik 5,7/dtk
+    // palsu saat statistik sehat 19-20/dtk, speed 1,00x).
+    let unik_buruk = unik_per_detik < 12.0 && (speed < 0.95 || write_max_ms > 160.0);
+    if speed < 0.85 || write_max_ms > 250.0 || unik_buruk || slave_fails_60 >= 3 {
         return budget.saturating_sub(200).max(EGRESS_BUDGET_MIN_KBPS);
     }
     if sehat_detik >= 600 && speed >= 0.98 && write_max_ms <= 160.0
@@ -3207,6 +3222,26 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
             return Err("Warung Bakso sudah jalan (satu instance saja). Tekan Restart untuk memulai ulang.".into());
         }
     }
+    // v1.0.151: penjaga start persisten antar-panel. Start main.py
+    // berdekatan (23:24 dan 23:27) tidak boleh menimpa instance
+    // yang baru mulai; pid penjaga hidup = adopsi, bukan start lagi.
+    {
+        let guard = bakso_dir(st).join(".bakso-panel-start-guard");
+        if let Ok(txt) = fs::read_to_string(&guard) {
+            let mut it = txt.split_whitespace();
+            let gpid = it.next().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+            let gat = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            if gpid > 0 && now().saturating_sub(gat) < 180 && pid_alive(gpid) {
+                let cmd = proc_cmdline(gpid);
+                if cmd.contains("main.py") && cmd.contains("python") {
+                    let key = format!("app:{}", BAKSO_APP);
+                    st.adopted.lock().unwrap().insert(key.clone(), gpid);
+                    proc_pid_write(&st.home, &key, gpid);
+                    return Err("Warung Bakso sudah jalan (satu instance saja). Tekan Restart untuk memulai ulang.".into());
+                }
+            }
+        }
+    }
     // v1.0.110: tidak ada proses lama/yatim = tidak ada yang
     // dibersihkan. Cleanup lama memindai /proc berulang kali di
     // jalur pemulihan dan menunda RTMP menyambung lagi.
@@ -3256,8 +3291,16 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
                     ("BAKSO_BOT_CUSTOM".to_string(), bakso_bot_custom(&b.bot_custom)),
                     ("BAKSO_BITRATE_KBPS".to_string(), bakso_bitrate_awal(&b).to_string()),
                     ("BAKSO_LIVE_DESTINATIONS".to_string(), bakso_destinations_env(&b))];
-    start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
-                   &bakso_dir(st).to_string_lossy(), &envs)
+    let started = start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
+                   &bakso_dir(st).to_string_lossy(), &envs);
+    if started.is_ok() {
+        let pid = proc_pid(st, &format!("app:{}", BAKSO_APP));
+        if pid > 0 {
+            let _ = fs::write(bakso_dir(st).join(".bakso-panel-start-guard"),
+                              format!("{} {}\n", pid, now()));
+        }
+    }
+    started
 }
 
 fn ensure_dir(path: &Path) -> Result<(), String> {
@@ -3590,11 +3633,70 @@ fn rain_suara_seed(dst: &Path) -> u64 {
     }
     h % 900000 + 1000
 }
+
+/// v1.0.151: sidik jari ringan berkas sumber Hujan. Restart
+/// biasa tidak boleh ffprobe/normalisasi ulang playlist yang
+/// tidak berubah. Identitas = path + ukuran + mtime nanos +
+/// hash 64KiB pertama/terakhir; berubah salah satu = probe lagi.
+fn rain_file_fingerprint(path: &Path) -> Option<String> {
+    let m = fs::metadata(path).ok()?;
+    if !m.is_file() || m.len() == 0 { return None; }
+    let mt = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    let mut f = File::open(path).ok()?;
+    let mut head = vec![0u8; 65536.min(m.len() as usize)];
+    f.read_exact(&mut head).ok()?;
+    let mut tail = Vec::new();
+    if m.len() > 65536 {
+        tail = vec![0u8; 65536];
+        f.seek(SeekFrom::End(-65536)).ok()?;
+        f.read_exact(&mut tail).ok()?;
+    }
+    let mut material = head; material.extend_from_slice(&tail);
+    Some(format!("{}|{}|{}.{:09}|{}", path.to_string_lossy(), m.len(),
+        mt.as_secs(), mt.subsec_nanos(), hex(&sha256(&material))))
+}
+fn rain_cache_path(path: &Path) -> PathBuf {
+    path.parent().map(|d| d.join(".rain-source-cache.tsv"))
+        .unwrap_or_else(|| PathBuf::from(".rain-source-cache.tsv"))
+}
+fn rain_cache_get(path: &Path, kind: &str) -> Option<String> {
+    let fp = rain_file_fingerprint(path)?;
+    let txt = fs::read_to_string(rain_cache_path(path)).ok()?;
+    for line in txt.lines() {
+        let mut it = line.splitn(3, '\t');
+        if it.next() == Some(kind) && it.next() == Some(fp.as_str()) {
+            return it.next().map(|v| v.replace("\\n", "\n").replace("\\t", "\t"));
+        }
+    }
+    None
+}
+fn rain_cache_put(path: &Path, kind: &str, value: &str) {
+    let Some(fp) = rain_file_fingerprint(path) else { return };
+    let cache = rain_cache_path(path);
+    let mut lines: Vec<String> = fs::read_to_string(&cache).unwrap_or_default()
+        .lines().filter(|line| {
+            let mut it = line.splitn(3, '\t');
+            !(it.next() == Some(kind) && it.next() == Some(fp.as_str()))
+        }).map(|v| v.to_string()).collect();
+    lines.push(format!("{}\t{}\t{}", kind, fp,
+        value.replace('\t', "\\t").replace('\n', "\\n")));
+    if lines.len() > 200 { lines.drain(0..lines.len() - 200); }
+    let _ = fs::write(cache, lines.join("\n") + "\n");
+}
+fn rain_source_cache_valid(path: &Path) -> bool {
+    rain_cache_get(path, "probe").is_some()
+        || rain_cache_get(path, "normalized-v2").is_some()
+}
 fn rain_durasi(path: &Path) -> f64 {
+    if let Some(v) = rain_cache_get(path, "duration") {
+        if let Ok(d) = v.parse::<f64>() { return d; }
+    }
     let out = run_timeout(&format!(
         "ffprobe -v error -show_entries format=duration -of csv=p=0 {}",
         sh_quote(path)), "/root", 30);
-    out.trim().parse().unwrap_or(0.0)
+    let d = out.trim().parse().unwrap_or(0.0);
+    if d > 0.0 { rain_cache_put(path, "duration", &d.to_string()); }
+    d
 }
 /// Info sumber lama yang masih sunyi -> label suara hujan.
 fn rain_info_suara_hujan(info: &str) -> String {
@@ -3605,6 +3707,9 @@ fn rain_info_suara_hujan(info: &str) -> String {
 /// Normalkan satu MP4 ke format playlist. nice +10 + 1 thread:
 /// live utama selalu menang CPU selama unggahan diproses.
 fn rain_normalize(src: &Path, dst: &Path, ada_audio: bool) -> Result<(), String> {
+    if src == dst && rain_cache_get(dst, "normalized-v2").is_some() {
+        return Ok(());
+    }
     if !which("ffmpeg") { return Err("ffmpeg belum terpasang; pasang lewat menu Pasang Aplikasi".into()); }
     let tmp = dst.with_extension(format!("normalisasi-{}.mp4", std::process::id()));
     let _ = fs::remove_file(&tmp);
@@ -3620,15 +3725,21 @@ fn rain_normalize(src: &Path, dst: &Path, ada_audio: bool) -> Result<(), String>
             rain_suara_hujan_filter(rain_durasi(src)), sh_quote(&tmp))
     };
     let out = run_timeout(&cmd, "/root", 1500);
+    let probe_info = rain_probe_mp4_uncached(&tmp).ok();
     let ok = fs::metadata(&tmp).map(|m| m.len() > 1024).unwrap_or(false)
-        && rain_probe_mp4(&tmp).is_ok();
+        && probe_info.is_some();
     if !ok {
         let _ = fs::remove_file(&tmp);
         let sebab: String = out.lines().last().unwrap_or("").chars().take(200).collect();
         return Err(format!("gagal menormalkan MP4 sumber{}",
             if sebab.is_empty() { String::new() } else { format!(": {}", sebab) }));
     }
-    fs::rename(&tmp, dst).map_err(|e| format!("gagal memasang sumber MP4: {}", e))
+    fs::rename(&tmp, dst).map_err(|e| format!("gagal memasang sumber MP4: {}", e))?;
+    rain_cache_put(dst, "normalized-v2", "720x1280/20fps");
+    if let Some(info) = probe_info {
+        rain_cache_put(dst, "probe", &info);
+    }
+    Ok(())
 }
 /// Migrasi sumber tunggal lama (sumber-live.mp4) menjadi sumber
 /// 1 playlist, dinormalkan sekali. Dipanggil sebelum start /
@@ -3705,6 +3816,12 @@ fn rain_playlist_write(st: &Arc<State>, b: &Bakso) -> usize {
 /// wajib: sumber tanpa audio diberi suara hujan buatan panel
 /// yang sinkron (v1.0.132) supaya live kedua tidak bisu.
 fn rain_probe_mp4(path: &Path) -> Result<String, String> {
+    if let Some(info) = rain_cache_get(path, "probe") { return Ok(info); }
+    let info = rain_probe_mp4_uncached(path)?;
+    rain_cache_put(path, "probe", &info);
+    Ok(info)
+}
+fn rain_probe_mp4_uncached(path: &Path) -> Result<String, String> {
     if !which("ffprobe") { return Err("ffprobe belum terpasang; pasang lewat menu Pasang Aplikasi".into()); }
     let out = run_timeout(&format!(
         "ffprobe -v error -show_entries stream=codec_type,codec_name,width,height -show_entries format=duration -of default=noprint_wrappers=1 {}",
@@ -3758,18 +3875,22 @@ fn rain_validate(b: &Bakso) -> Result<(), String> {
             }
         }
     }
+    if let Some(e) = rain_duplicate_reason(b) { return Err(e); }
     Ok(())
 }
 fn rain_write_asset(st: &Arc<State>) -> Result<(), String> {
     let dir = rain_dir(st);
     ensure_dir(&dir)?;
     let target = dir.join("hujan-loop.mp4");
-    let same = fs::read(&target).map(|old| sha256(&old) == sha256(RAIN_LOOP)).unwrap_or(false);
+    let embedded_fp = format!("{}:{}", RAIN_LOOP.len(), hex(&sha256(RAIN_LOOP)));
+    let same = fs::metadata(&target).map(|m| m.len() as usize == RAIN_LOOP.len()).unwrap_or(false)
+        && rain_cache_get(&target, "embedded-loop").as_deref() == Some(embedded_fp.as_str());
     if !same {
         let tmp = dir.join(format!(".hujan-loop.mp4.tmp-{}", std::process::id()));
         let r = fs::write(&tmp, RAIN_LOOP).and_then(|_| fs::rename(&tmp, &target));
         if r.is_err() { let _ = fs::remove_file(&tmp); }
         r.map_err(|e| format!("gagal menulis aset loop Hujan ASMR: {}", e))?;
+        rain_cache_put(&target, "embedded-loop", &embedded_fp);
     }
     Ok(())
 }
@@ -3799,8 +3920,9 @@ const RAIN_AUDIO_CHAIN_VERSION: u64 = 2;
 /// Filter lapisan hujan tambahan stereo (dua seed, seperti
 /// filter baked v1.0.132) skala 0,30 dicampur ke audio sumber.
 /// Input: 0=sumber, 1=derau kiri, 2=derau kanan.
-fn rain_audio_chain_filter() -> &'static str {
-    "[0:a]aresample=44100:async=1:first_pts=0,apad[a0];[1:a]asplit=2[l1][l2];[2:a]asplit=2[r1][r2];[l1]highpass=f=220,lowpass=f=1500,volume=1.35[lb];[l2]highpass=f=1800,lowpass=f=6500,tremolo=f=11:d=0.35,volume=0.35[lp];[r1]highpass=f=220,lowpass=f=1500,volume=1.35[rb];[r2]highpass=f=1800,lowpass=f=6500,tremolo=f=13:d=0.35,volume=0.35[rp];[lb][lp]amix=inputs=2:normalize=0[L];[rb][rp]amix=inputs=2:normalize=0[R];[L][R]join=inputs=2:channel_layout=stereo,volume=0.30[rain];[a0][rain]amix=inputs=2:normalize=0,alimiter=limit=0.89[a]"
+fn rain_audio_chain_filter() -> String { rain_audio_chain_filter_input("[0:a]") }
+fn rain_audio_chain_filter_input(input: &str) -> String {
+    format!("{}aresample=44100:async=1:first_pts=0,apad[a0];[1:a]asplit=2[l1][l2];[2:a]asplit=2[r1][r2];[l1]highpass=f=220,lowpass=f=1500,volume=1.35[lb];[l2]highpass=f=1800,lowpass=f=6500,tremolo=f=11:d=0.35,volume=0.35[lp];[r1]highpass=f=220,lowpass=f=1500,volume=1.35[rb];[r2]highpass=f=1800,lowpass=f=6500,tremolo=f=13:d=0.35,volume=0.35[rp];[lb][lp]amix=inputs=2:normalize=0[L];[rb][rp]amix=inputs=2:normalize=0[R];[L][R]join=inputs=2:channel_layout=stereo,volume=0.30[rain];[a0][rain]amix=inputs=2:normalize=0,alimiter=limit=0.89[a]", input)
 }
 /// Cmdline ffmpeg/shell Hujan memakai rantai audio sekarang?
 /// Penanda: seed kedua + join stereo + skala 0,30. Rantai lama
@@ -3819,6 +3941,119 @@ fn rain_audio_chain_restart_needed(enabled: bool, manual_off: bool, running: boo
     if cmdline_current == Some(false) { return true; }
     applied != RAIN_AUDIO_CHAIN_VERSION && cmdline_current != Some(true)
 }
+
+/// v1.0.151: audit duplikasi tujuan Hujan/Bakso/Telegram.
+/// Key sama pada ingest sama (YouTube a/b dianggap sama) tidak
+/// boleh dipakai dua live; Telegram yang sumbernya Hujan tetap
+/// tujuan terpisah dan key-nya tidak boleh sama dengan key Hujan
+/// atau tujuan Bakso lain. Nilai key tidak pernah masuk pesan.
+fn rain_duplicate_reason(b: &Bakso) -> Option<String> {
+    let mut seen: Vec<(String, String, String)> = Vec::new(); // canon,key,label
+    let mut cek = |server: &str, key: &str, label: String| -> Option<String> {
+        if key.is_empty() { return None; }
+        let canon = ingest_canon(server);
+        if let Some((_, _, lama)) = seen.iter().find(|(c, k, _)| *c == canon && k == key) {
+            return Some(format!("Stream key yang sama dipakai {} dan {}; dua koneksi key sama saling menendang. Buat stream key berbeda untuk tiap live.", lama, label));
+        }
+        seen.push((canon, key.to_string(), label));
+        None
+    };
+    for d in b.destinations.iter().filter(|d| d.enabled && !d.key.is_empty()) {
+        let label = if d.id == "telegram" { "Telegram".to_string() }
+            else { format!("live utama tujuan \"{}\"", d.name) };
+        if let Some(e) = cek(&d.server, &d.key, label) { return Some(e); }
+    }
+    if !b.rain_key.is_empty() {
+        if let Some(e) = cek(&b.rain_server, &b.rain_key,
+            "live kedua Hujan ASMR".into()) { return Some(e); }
+    }
+    None
+}
+fn rain_backoff_secs(fails: u32) -> u64 {
+    match fails { 0 => 0, 1 => 10, 2 => 20, 3 => 40, 4 => 80, 5 => 160, _ => 300 }
+}
+/// Klasifikasi alasan ffmpeg Hujan mati dari log teredaksi.
+/// Header FLV duration/filesize hanya gejala penutupan, bukan akar.
+fn rain_failure_reason(log: &str, exit: &str) -> String {
+    let l = log.to_ascii_lowercase();
+    let kategori = if l.contains("invalid stream key") || l.contains("stream key")
+        && (l.contains("invalid") || l.contains("rejected") || l.contains("403")
+            || l.contains("401") || l.contains("unauthorized")) {
+        "server/key RTMP ditolak; periksa live kedua masih terbuka dan stream key Hujan benar"
+    } else if l.contains("403") || l.contains("401") || l.contains("unauthorized")
+        || l.contains("access denied") || l.contains("permission denied") {
+        "server RTMP menolak koneksi (kemungkinan key/broadcast tidak diterima)"
+    } else if l.contains("broadcast") && (l.contains("ended") || l.contains("not found")
+        || l.contains("inactive") || l.contains("complete")) {
+        "broadcast tujuan sudah berakhir/tidak aktif"
+    } else if l.contains("connection refused") || l.contains("connection reset")
+        || l.contains("connection timed out") || l.contains("network is unreachable")
+        || l.contains("temporary failure in name resolution")
+        || l.contains("broken pipe") || l.contains("input/output error") {
+        "koneksi RTMP putus/ditolak jaringan"
+    } else if l.contains("invalid data found") || l.contains("moov atom not found")
+        || l.contains("error opening input") || l.contains("no such file")
+        || l.contains("invalid argument") && l.contains("sumber") {
+        "sumber Hujan rusak/tidak terbaca"
+    } else if l.contains("failed to update header duration")
+        || l.contains("failed to update header filesize") {
+        "ffmpeg menutup keluaran FLV; penyebab RTMP tidak terbaca dari log terakhir"
+    } else if exit.contains("kode keluar 0") || exit == "0" {
+        "ffmpeg berhenti sendiri kode 0 tanpa error RTMP yang terbaca"
+    } else {
+        "ffmpeg Hujan mati; lihat log aplikasi hujan-asmr"
+    };
+    if exit.is_empty() { kategori.to_string() }
+    else { format!("{} ({})", kategori, exit) }
+}
+fn rain_health_reset(st: &Arc<State>, alasan: &str) {
+    let mut h = st.rain_health.lock().unwrap();
+    if h.fails > 0 || h.next_attempt_at > now() {
+        elog(st, &format!("circuit breaker Hujan direset: {}", alasan));
+    }
+    h.fails = 0; h.next_attempt_at = 0;
+}
+fn rain_health_record_death(st: &Arc<State>, uptime_secs: u64, exit: &str, log: &str) -> (u32, u64, String) {
+    let reason = rain_failure_reason(log, exit);
+    let mut h = st.rain_health.lock().unwrap();
+    h.last_reason = reason.clone();
+    h.last_exit = exit.to_string();
+    h.last_died_at = now();
+    if uptime_secs >= 60 {
+        h.fails = 0; h.next_attempt_at = 0;
+        return (0, 0, reason);
+    }
+    h.fails = h.fails.saturating_add(1);
+    let jeda = rain_backoff_secs(h.fails);
+    h.next_attempt_at = now() + jeda;
+    (h.fails, jeda, reason)
+}
+fn rain_log_tail(st: &Arc<State>, max_chars: usize) -> String {
+    let path = st.home.join("logs").join("app-hujan-asmr.log");
+    let txt = fs::read_to_string(path).unwrap_or_default();
+    let start = txt.len().saturating_sub(max_chars);
+    let mut start = start;
+    while start < txt.len() && !txt.is_char_boundary(start) { start += 1; }
+    txt[start..].to_string()
+}
+/// Cmdline proses Hujan yang jalan sesuai planner sekarang?
+/// Proses adopsi lama -c copy/anullsrc/source-live 1300k tidak
+/// lolos dan direstart sekali ke perintah planner 550k/700k.
+fn rain_cmdline_planner_current(cmd: &str, hujan_video_kbps: u32) -> bool {
+    if !rain_cmdline_audio_chain_current(cmd) { return false; }
+    if hujan_video_kbps >= 1300 {
+        cmd.contains("-c:v copy") || cmd.contains("-b:v 1300k")
+    } else {
+        cmd.contains(&format!("-b:v {}k", hujan_video_kbps))
+            && cmd.contains("scale=540:960")
+    }
+}
+/// Pipeline penyensor tidak boleh menutupi status ffmpeg:
+/// marker keluar dicetak shell, python meneruskannya sebagai
+/// kode keluar proses. Log tetap teredaksi dari env key.
+fn rain_ffmpeg_command(masukan: &str, keluaran: &str) -> String {
+    format!("{{ nice -n 10 ffmpeg -hide_banner -nostats -loglevel warning -threads 1 {} {}; echo __RAIN_FFMPEG_EXIT__:$?; }} 2>&1 | python3 -u -c 'import os,sys; ks=[os.environ.get(n,\"\") for n in (\"RAIN_STREAM_KEY\",\"TG_STREAM_KEY\")]; code=0\nfor l in sys.stdin:\n if l.startswith(\"__RAIN_FFMPEG_EXIT__:\"):\n  code=int(l.strip().rsplit(\":\",1)[1] or 0); continue\n for k in ks:\n  if k: l=l.replace(k,\"***\")\n print(l,end=\"\")\nprint(\"ffmpeg Hujan keluar dengan kode\",code,flush=True)\nsys.exit(code)'", masukan, keluaran)
+}
 fn rain_start(st: &Arc<State>) -> Result<(), String> {
     static RAIN_LOCK: Mutex<()> = Mutex::new(());
     let _guard = RAIN_LOCK.lock().unwrap();
@@ -3836,11 +4071,17 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
     let b = st.bakso.lock().unwrap().clone();
     rain_validate(&b)?;
     if !which("ffmpeg") { return Err("ffmpeg belum terpasang; pasang lewat menu Pasang Aplikasi".into()); }
-    rain_sources_migrate(st)?;
-    rain_sources_suara_hujan(st);
-    let b = st.bakso.lock().unwrap().clone();
+    // v1.0.151: restart biasa TIDAK migrasi/normalisasi/probe
+    // ulang. Playlist yang sudah dinormalkan saat upload langsung
+    // diputar; sumber tunggal lama sumber-live.mp4 diputar langsung
+    // lewat planner egress (bukan encode 1300k warisan); sumber
+    // sunyi tidak dinormalkan ulang karena rantai audio live sudah
+    // mencampur lapisan hujan stereo. Migrasi/normalisasi hanya
+    // jalur upload/ubah daftar yang memang mengubah sumber.
     let aktif = rain_playlist_write(st, &b);
-    let custom = aktif > 0;
+    let legacy = aktif == 0 && !b.rain_source_name.is_empty()
+        && fs::metadata(rain_legacy_path(st)).map(|m| m.len() > 0).unwrap_or(false);
+    let custom = aktif > 0 || legacy;
     if !custom { rain_write_asset(st)?; }
     // Keluaran: stream key kedua dan/atau Telegram (bila sumber
     // Telegram = Hujan ASMR). Dua keluaran = tee -c copy, tetap
@@ -3890,9 +4131,14 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
     // -c copy: loop pra-render dikirim apa adanya, tanpa encode.
     // Playlist unggahan sudah dinormalkan saat upload; loop
     // bawaan juga -c copy. nice +5: live utama menang CPU.
-    let sumber = if custom {
+    let legacy_tanpa_audio = legacy && (b.rain_source_info.contains("tanpa audio")
+        || rain_probe_mp4(&rain_legacy_path(st))
+            .map(|info| info.contains("tanpa audio")).unwrap_or(false));
+    let sumber = if aktif > 0 {
         // Playlist sumber aktif: berurutan lalu loop dari awal.
         "-stream_loop -1 -re -f concat -safe 0 -i daftar-sumber-hujan.txt".to_string()
+    } else if legacy {
+        "-stream_loop -1 -re -i sumber-live.mp4".to_string()
     } else {
         "-stream_loop -1 -re -i hujan-loop.mp4".to_string()
     };
@@ -3901,7 +4147,17 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
     // ultrafast (nice+10 di bawah) supaya Bakso naik dari 700k;
     // tanpa Bakso tetap -c:v copy 1300k. Audio stereo AAC128k
     // tidak diturunkan, suara hujan tidak dikorbankan.
-    let (filter, map_video, video_args) = if plan.hujan_video_kbps >= 1300 {
+    let (filter, map_video, video_args) = if legacy {
+        // Sumber lama belum tentu 720x1280/H.264: selalu encode
+        // mengikuti planner, tidak pernah 1300k melewati anggaran.
+        let (w, h) = if plan.hujan_video_kbps >= 1300 { (720, 1280) } else { (540, 960) };
+        (format!("[0:v]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},fps=20,setsar=1[v];{}",
+            w, h, w, h, rain_audio_chain_filter_input(
+                if legacy_tanpa_audio { "[3:a]" } else { "[0:a]" })),
+         "[v]".to_string(),
+         format!("-c:v libx264 -preset ultrafast -tune zerolatency -b:v {}k -maxrate {}k -bufsize {}k -pix_fmt yuv420p -bf 0 -g 40 -keyint_min 40 -sc_threshold 0",
+            plan.hujan_video_kbps, plan.hujan_video_kbps, plan.hujan_video_kbps))
+    } else if plan.hujan_video_kbps >= 1300 {
         (rain_audio_chain_filter().to_string(), "0:v".to_string(),
          "-c:v copy".to_string())
     } else {
@@ -3911,8 +4167,11 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
          format!("-c:v libx264 -preset ultrafast -tune zerolatency -b:v {}k -maxrate {}k -bufsize {}k -pix_fmt yuv420p -bf 0 -g 40 -keyint_min 40 -sc_threshold 0",
             plan.hujan_video_kbps, plan.hujan_video_kbps, plan.hujan_video_kbps))
     };
-    let masukan = format!("-fflags +genpts {} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=424242 -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=478563 -filter_complex \"{}\" -map {} -map \"[a]\" {} -c:a aac -b:a 128k -ar 44100 -ac 2 -max_muxing_queue_size 2048 -avoid_negative_ts make_zero", sumber, filter, map_video, video_args);
-    let cmd = format!("nice -n 10 ffmpeg -hide_banner -nostats -loglevel warning -threads 1 {} {} 2>&1 | python3 -u -c 'import os,sys; ks=[os.environ.get(n,\"\") for n in (\"RAIN_STREAM_KEY\",\"TG_STREAM_KEY\")]; [print(__import__(\"functools\").reduce(lambda a,k: a.replace(k,\"***\") if k else a, ks, l),end=\"\") for l in sys.stdin]'", masukan, keluaran);
+    let anull = if legacy_tanpa_audio {
+        " -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100"
+    } else { "" };
+    let masukan = format!("-fflags +genpts {} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=424242 -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=478563{} -filter_complex \"{}\" -map {} -map \"[a]\" {} -c:a aac -b:a 128k -ar 44100 -ac 2 -max_muxing_queue_size 2048 -avoid_negative_ts make_zero", sumber, anull, filter, map_video, video_args);
+    let cmd = rain_ffmpeg_command(&masukan, &keluaran);
     let r = start_proc_env(st, &format!("app:{}", RAIN_APP),
         // stderr ffmpeg disensor: pesan error RTMP mencetak URL
         // utuh termasuk stream key ke log aplikasi.
@@ -3928,19 +4187,60 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
             bb.rain_audio_chain_applied = RAIN_AUDIO_CHAIN_VERSION;
         }
         bakso_save(st);
+        {
+            let mut h = st.rain_health.lock().unwrap();
+            h.last_started_at = now();
+        }
         elog(st, &format!("Hujan ASMR start proses baru: rantai audio v{}, sumber {}, video {}k per keluaran (egress terencana {}k dari anggaran {}k, Bakso prioritas), lapisan hujan stereo dua seed skala 0,30 target mean sekitar -30,3 dB, AAC 128k",
             RAIN_AUDIO_CHAIN_VERSION,
-            if custom { "playlist unggahan" } else { "loop bawaan" },
+            if aktif > 0 { "playlist unggahan (cache, tanpa normalisasi ulang)" }
+            else if legacy { "sumber-live lama langsung lewat planner" }
+            else { "loop bawaan" },
             plan.hujan_video_kbps, plan.terencana_kbps, plan.budget_kbps));
     }
     r
 }
-fn rain_stop(st: &Arc<State>) {
-    let _ = stop_proc(st, &format!("app:{}", RAIN_APP));
-    // Sisa ffmpeg hujan yatim (induk shell mati duluan) ikut mati.
-    for pid in rain_ffmpeg_pids() { kill_group(pid, "TERM"); }
-    for _ in 0..16 { if rain_ffmpeg_pids().is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
-    for pid in rain_ffmpeg_pids() { kill_group(pid, "KILL"); }
+fn rain_stop(st: &Arc<State>) -> u64 {
+    let t0 = Instant::now();
+    let key = format!("app:{}", RAIN_APP);
+    st.supervisor_off.lock().unwrap().insert(key.clone());
+    // Ambil child/adopted keluar dari lock dulu: polling status
+    // tidak boleh ikut menggantung selama stop menunggu proses.
+    let mut child = st.procs.lock().unwrap().remove(&key);
+    let adopted = st.adopted.lock().unwrap().remove(&key);
+    let mut pids: Vec<u32> = Vec::new();
+    if let Some(c) = child.as_ref() { pids.push(c.id()); }
+    if let Some(pid) = adopted { if !pids.contains(&pid) { pids.push(pid); } }
+    for pid in rain_ffmpeg_pids() { if !pids.contains(&pid) { pids.push(pid); } }
+    for pid in &pids { kill_group(*pid, "TERM"); }
+    // Grace singkat terukur: ffmpeg RTMP normal mati <500ms.
+    for _ in 0..25 {
+        let child_done = child.as_mut().map(|c| c.try_wait().map(|v| v.is_some()).unwrap_or(true)).unwrap_or(true);
+        if child_done && rain_ffmpeg_pids().is_empty() { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut sisa = rain_ffmpeg_pids();
+    if let Some(c) = child.as_mut() {
+        if c.try_wait().map(|v| v.is_none()).unwrap_or(false) && !sisa.contains(&c.id()) {
+            sisa.push(c.id());
+        }
+    }
+    for pid in &sisa { kill_group(*pid, "KILL"); }
+    if let Some(c) = child.as_mut() {
+        let _ = c.kill();
+        for _ in 0..25 {
+            if c.try_wait().map(|v| v.is_some()).unwrap_or(true) { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    for _ in 0..25 {
+        if rain_ffmpeg_pids().is_empty() { break; }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = fs::remove_file(proc_pid_path(&st.home, &key));
+    let ms = t0.elapsed().as_millis() as u64;
+    elog(st, &format!("Hujan ASMR stop selesai dalam {} ms ({} pid ditangani)", ms, pids.len()));
+    ms
 }
 fn rain_json(st: &Arc<State>) -> String {
     let b = st.bakso.lock().unwrap().clone();
@@ -3993,57 +4293,128 @@ fn rain_app_json(st: &Arc<State>) -> String {
 /// rain_json/kartu Aplikasi dan log. Supervisor diam selama job
 /// berjalan supaya tidak balapan start/stop.
 fn rain_action_can_start(state: &str) -> bool { state != "running" }
+fn rain_action_timeout_secs(action: &str) -> u64 {
+    match action {
+        "source-upload" => 1800,
+        "source-toggle" | "source-move" | "source-delete" | "source-clear" => 60,
+        _ => 20, // start/restart/stop biasa harus cepat
+    }
+}
+fn rain_action_timed_out(state: &str, deadline_at: u64, at: u64) -> bool {
+    state == "running" && deadline_at > 0 && at >= deadline_at
+}
+fn rain_action_watchdog(st: &Arc<State>) -> bool {
+    let mut log_msg = String::new();
+    {
+        let mut a = st.rain_action.lock().unwrap();
+        if rain_action_timed_out(&a.state, a.deadline_at, now()) {
+            let elapsed = now().saturating_sub(a.started_at);
+            a.generation += 1; // worker lama tidak boleh menimpa hasil timeout
+            a.state = "error".into();
+            a.message = format!("Aksi Hujan '{}' melewati batas {} detik pada tahap '{}' (berjalan {} detik); job dilepas dan supervisor mengambil alih pemulihan.",
+                a.action, a.timeout_secs, a.stage, elapsed);
+            a.finished_at = now();
+            log_msg = a.message.clone();
+        }
+    }
+    if !log_msg.is_empty() {
+        elog(st, &format!("PERINGATAN {}", log_msg));
+        return true;
+    }
+    false
+}
 fn rain_action_snapshot(st: &Arc<State>) -> RainActionState {
+    rain_action_watchdog(st);
     st.rain_action.lock().unwrap().clone()
 }
 fn rain_action_running(st: &Arc<State>) -> bool {
+    rain_action_watchdog(st);
     st.rain_action.lock().unwrap().state == "running"
+}
+fn rain_action_set_stage(st: &Arc<State>, id: u64, generation: u64, stage: &str, message: &str) {
+    let mut a = st.rain_action.lock().unwrap();
+    if a.id == id && a.generation == generation && a.state == "running" {
+        a.stage = stage.into();
+        a.stage_started_at = now();
+        a.message = message.into();
+    }
+}
+fn rain_action_cancelled(st: &Arc<State>, id: u64, generation: u64) -> bool {
+    let a = st.rain_action.lock().unwrap();
+    a.id != id || a.generation != generation || a.state != "running"
 }
 fn rain_action_json_fields(st: &Arc<State>) -> String {
     let a = rain_action_snapshot(st);
-    format!("\"action_id\":{},\"action\":\"{}\",\"action_state\":\"{}\",\"action_message\":\"{}\",\"action_started_at\":{},\"action_finished_at\":{}",
+    let elapsed = if a.started_at > 0 {
+        (if a.state == "running" { now() } else if a.finished_at > 0 { a.finished_at } else { now() })
+            .saturating_sub(a.started_at)
+    } else { 0 };
+    let stage_elapsed = if a.stage_started_at > 0 {
+        (if a.state == "running" { now() } else if a.finished_at > 0 { a.finished_at } else { now() })
+            .saturating_sub(a.stage_started_at)
+    } else { 0 };
+    let h = st.rain_health.lock().unwrap().clone();
+    format!("\"action_id\":{},\"action\":\"{}\",\"action_state\":\"{}\",\"action_message\":\"{}\",\"action_stage\":\"{}\",\"action_elapsed_secs\":{},\"action_stage_elapsed_secs\":{},\"action_timeout_secs\":{},\"action_started_at\":{},\"action_finished_at\":{},\"health_fails\":{},\"health_last_reason\":\"{}\",\"health_last_exit\":\"{}\",\"health_next_attempt_at\":{},\"health_next_attempt_in_secs\":{}",
         a.id, jesc(&a.action),
         if a.state.is_empty() { "idle" } else { &a.state },
-        jesc(&a.message), a.started_at, a.finished_at)
+        jesc(&a.message), jesc(&a.stage), elapsed, stage_elapsed,
+        a.timeout_secs, a.started_at, a.finished_at,
+        h.fails, jesc(&h.last_reason), jesc(&h.last_exit),
+        h.next_attempt_at, h.next_attempt_at.saturating_sub(now()))
 }
 fn rain_enqueue<F>(st: &Arc<State>, action: &str, queued_msg: &str, work: F)
     -> Result<(u64, String), String>
-where F: FnOnce(&Arc<State>) -> Result<String, String> + Send + 'static {
-    let id = {
+where F: FnOnce(&Arc<State>, u64, u64) -> Result<String, String> + Send + 'static {
+    rain_action_watchdog(st);
+    let timeout = rain_action_timeout_secs(action);
+    let (id, generation) = {
         let mut a = st.rain_action.lock().unwrap();
         if !rain_action_can_start(&a.state) {
-            return Err(format!("Aksi Hujan ASMR '{}' masih berjalan: {}. Tunggu selesai, jangan tekan lagi.",
-                a.action, a.message));
+            return Err(format!("Aksi Hujan ASMR '{}' masih berjalan pada tahap '{}' ({} detik): {}. Tunggu selesai, jangan tekan lagi.",
+                a.action, a.stage, now().saturating_sub(a.started_at), a.message));
         }
         a.id += 1;
+        a.generation += 1;
         a.action = action.into();
         a.state = "running".into();
+        a.stage = "mengantre".into();
         a.message = queued_msg.into();
         a.started_at = now();
+        a.stage_started_at = a.started_at;
+        a.timeout_secs = timeout;
+        a.deadline_at = a.started_at + timeout;
         a.finished_at = 0;
-        a.id
+        (a.id, a.generation)
     };
-    elog(st, &format!("aksi Hujan ASMR '{}' diantre async (job {}): {}", action, id, queued_msg));
+    elog(st, &format!("aksi Hujan ASMR '{}' diantre async (job {}, batas {} detik): {}", action, id, timeout, queued_msg));
     let st2 = st.clone();
     let action2 = action.to_string();
     std::thread::spawn(move || {
-        let hasil = work(&st2);
+        let t0 = Instant::now();
+        let hasil = work(&st2, id, generation);
         let (state, message) = match &hasil {
             Ok(m) => ("done", m.clone()),
             Err(e) => ("error", e.clone()),
         };
+        let mut diterima = false;
         {
             let mut a = st2.rain_action.lock().unwrap();
-            if a.id == id {
+            if a.id == id && a.generation == generation && a.state == "running" {
                 a.state = state.into();
+                a.stage = if state == "done" { "selesai".into() } else { "gagal".into() };
                 a.message = message.clone();
                 a.finished_at = now();
+                diterima = true;
             }
         }
-        if state == "done" {
-            elog(&st2, &format!("aksi Hujan ASMR '{}' selesai (job {}): {}", action2, id, message));
+        if diterima {
+            if state == "done" {
+                elog(&st2, &format!("aksi Hujan ASMR '{}' selesai dalam {:.1} detik (job {}): {}", action2, t0.elapsed().as_secs_f64(), id, message));
+            } else {
+                elog(&st2, &format!("PERINGATAN aksi Hujan ASMR '{}' gagal dalam {:.1} detik (job {}): {}", action2, t0.elapsed().as_secs_f64(), id, message));
+            }
         } else {
-            elog(&st2, &format!("PERINGATAN aksi Hujan ASMR '{}' gagal (job {}): {}", action2, id, message));
+            elog(&st2, &format!("aksi Hujan ASMR '{}' job {} selesai terlambat sesudah timeout; hasil lama diabaikan", action2, id));
         }
     });
     Ok((id, queued_msg.to_string()))
@@ -4063,11 +4434,16 @@ fn rain_prepare_start(st: &Arc<State>) -> Result<(), String> {
 fn rain_enqueue_start(st: &Arc<State>, source: &str) -> Result<(u64, String), String> {
     if rain_action_running(st) {
         let a = rain_action_snapshot(st);
-        return Err(format!("Aksi Hujan ASMR '{}' masih berjalan: {}. Tunggu selesai, jangan tekan lagi.", a.action, a.message));
+        return Err(format!("Aksi Hujan ASMR '{}' masih berjalan pada tahap '{}': {}.", a.action, a.stage, a.message));
     }
     rain_prepare_start(st)?;
+    // Start manual memutus circuit breaker dan mencoba segera.
+    rain_health_reset(st, "Start manual");
     let source = source.to_string();
-    rain_enqueue(st, "start", "Start Hujan ASMR berjalan di latar belakang; status diperbarui otomatis.", move |st| {
+    rain_enqueue(st, "start", "Start Hujan ASMR: memeriksa sumber dari cache.", move |st, id, gen| {
+        rain_action_set_stage(st, id, gen, "memeriksa sumber", "Start Hujan ASMR: memeriksa sumber dari cache, tanpa normalisasi ulang.");
+        if rain_action_cancelled(st, id, gen) { return Err("job Start Hujan dibatalkan timeout".into()); }
+        rain_action_set_stage(st, id, gen, "memulai ffmpeg", "Start Hujan ASMR: memulai ffmpeg.");
         match rain_start(st) {
             Ok(()) => Ok(format!("Live kedua Hujan ASMR jalan ({}).", source)),
             Err(e) if e.contains("sudah jalan") => Ok("Hujan ASMR sudah jalan (satu instance).".into()),
@@ -4081,19 +4457,35 @@ fn rain_enqueue_start(st: &Arc<State>, source: &str) -> Result<(u64, String), St
 }
 fn rain_enqueue_restart(st: &Arc<State>, source: &str, repair_silent: bool)
     -> Result<(u64, String), String> {
+    rain_enqueue_restart_inner(st, source, repair_silent, true)
+}
+fn rain_enqueue_restart_inner(st: &Arc<State>, source: &str, repair_silent: bool,
+                              reset_health: bool)
+    -> Result<(u64, String), String> {
     if rain_action_running(st) {
         let a = rain_action_snapshot(st);
-        return Err(format!("Aksi Hujan ASMR '{}' masih berjalan: {}. Tunggu selesai, jangan tekan lagi.", a.action, a.message));
+        return Err(format!("Aksi Hujan ASMR '{}' masih berjalan pada tahap '{}': {}.", a.action, a.stage, a.message));
     }
     rain_prepare_start(st)?;
+    // Restart manual memutus backoff/circuit breaker; restart
+    // internal supervisor tidak ikut mereset hitungan crash.
+    if reset_health { rain_health_reset(st, "Restart manual"); }
     let source = source.to_string();
-    rain_enqueue(st, "restart", "Restart Hujan ASMR berjalan di latar belakang; panel tetap merespons.", move |st| {
-        rain_stop(st);
-        if repair_silent { rain_sources_suara_hujan(st); }
+    rain_enqueue(st, "restart", "Restart Hujan ASMR: menghentikan proses lama.", move |st, id, gen| {
+        let t0 = Instant::now();
+        rain_action_set_stage(st, id, gen, "menghentikan proses lama", "Restart Hujan ASMR: menghentikan proses lama.");
+        let stop_ms = rain_stop(st);
+        if rain_action_cancelled(st, id, gen) { return Err("job Restart Hujan dibatalkan timeout sesudah stop".into()); }
+        // repair_silent tidak lagi menormalisasi: rantai audio live
+        // sudah mencampur hujan stereo ke sumber sunyi.
+        let _ = repair_silent;
+        rain_action_set_stage(st, id, gen, "memeriksa sumber", "Restart Hujan ASMR: sumber valid dari cache, tanpa probe/normalisasi ulang.");
+        rain_action_set_stage(st, id, gen, "memulai ffmpeg", "Restart Hujan ASMR: memulai ffmpeg baru.");
         match rain_start(st) {
-            Ok(()) => Ok(format!("Live kedua Hujan ASMR direstart dan jalan ({}).", source)),
+            Ok(()) => Ok(format!("Live kedua Hujan ASMR direstart dan jalan ({}) dalam {:.1} detik (stop {} ms).",
+                source, t0.elapsed().as_secs_f64(), stop_ms)),
             Err(e) if e.contains("sudah jalan") => Ok("Hujan ASMR sudah jalan (satu instance).".into()),
-            Err(e) => Err(format!("Hujan ASMR belum jalan lagi: {}; supervisor mencoba lagi otomatis.", e)),
+            Err(e) => Err(format!("Hujan ASMR belum jalan lagi: {}; supervisor mencoba lagi dengan backoff.", e)),
         }
     })
 }
@@ -4101,7 +4493,7 @@ fn rain_enqueue_stop(st: &Arc<State>, clear_key: bool, source: &str)
     -> Result<(u64, String), String> {
     if rain_action_running(st) {
         let a = rain_action_snapshot(st);
-        return Err(format!("Aksi Hujan ASMR '{}' masih berjalan: {}. Tunggu selesai, jangan tekan lagi.", a.action, a.message));
+        return Err(format!("Aksi Hujan ASMR '{}' masih berjalan pada tahap '{}': {}.", a.action, a.stage, a.message));
     }
     // Niat berhenti dicatat SEBELUM job jalan: supervisor tidak
     // boleh menghidupkan lagi di tengah stop async.
@@ -4110,8 +4502,9 @@ fn rain_enqueue_stop(st: &Arc<State>, clear_key: bool, source: &str)
     manual_off_set(st, &format!("app:{}", RAIN_APP), true);
     let source = source.to_string();
     rain_enqueue(st, if clear_key { "clear" } else { "stop" },
-        "Stop Hujan ASMR berjalan di latar belakang; panel tetap merespons.", move |st| {
-        rain_stop(st);
+        "Stop Hujan ASMR: menghentikan proses.", move |st, id, gen| {
+        rain_action_set_stage(st, id, gen, "menghentikan proses", "Stop Hujan ASMR: menghentikan proses.");
+        let stop_ms = rain_stop(st);
         if clear_key {
             let mut b = st.bakso.lock().unwrap();
             b.rain_enabled = false;
@@ -4119,9 +4512,9 @@ fn rain_enqueue_stop(st: &Arc<State>, clear_key: bool, source: &str)
             b.rain_name.clear();
             drop(b);
             bakso_save(st);
-            Ok(format!("Stream key kedua dihapus dan Hujan ASMR berhenti ({}).", source))
+            Ok(format!("Stream key kedua dihapus dan Hujan ASMR berhenti ({}, stop {} ms).", source, stop_ms))
         } else {
-            Ok(format!("Hujan ASMR berhenti ({}). Live utama tetap jalan.", source))
+            Ok(format!("Hujan ASMR berhenti ({}, stop {} ms). Live utama tetap jalan.", source, stop_ms))
         }
     })
 }
@@ -4288,109 +4681,94 @@ fn rain_restart_decision(enabled: bool, manual_off: bool, running: bool,
 /// rain_enabled=0 = harus mati. Backoff supaya key salah/ingest
 /// menolak tidak jadi loop restart membakar CPU/log.
 fn rain_supervisor(st: Arc<State>) {
-    let mut fails: u32 = 0;
-    let mut next = Instant::now();
     let mut pertama = true;
-    // v1.0.124: kematian cepat (<30 detik sesudah start) dihitung
-    // gagal dengan backoff. Dulu start yang Ok langsung fails=0,
-    // jadi ffmpeg yang mati ±2 detik (ingest menolak) dinyalakan
-    // lagi tiap ±5 detik selamanya: status kedip, log membengkak,
-    // key yang sama ditendang berulang. fails hanya reset sesudah
-    // Hujan terbukti jalan stabil >=60 detik.
-    let mut mulai: Option<Instant> = None;
-    let mut kematian_dihitung = true;
-    // v1.0.138: alasan tidak restart dicatat SEKALI per episode,
-    // bukan diam (log Kas: pid adopsi mati 21:26, tidak ada log
-    // supervisor sampai panel menyala lagi 21:29) dan bukan spam
-    // tiap 2 detik. Reset begitu Hujan jalan/start berhasil.
     let mut alasan_tercatat = String::new();
     let mut pernah_jalan = false;
+    let mut was_running = false;
+    let mut observed_started_at: u64 = 0;
+    let mut planner_restart_pid: u32 = 0;
     loop {
-        // Pemeriksaan pertama langsung (panel baru menyala sesudah
-        // sandbox restart), putaran berikutnya tiap 2 detik.
         if pertama { pertama = false; } else {
             std::thread::sleep(Duration::from_secs(2));
         }
+        rain_action_watchdog(&st);
         let b = st.bakso.lock().unwrap().clone();
         let key = format!("app:{}", RAIN_APP);
         let running = proc_running(&st, &key);
         let manual_off = manual_off_contains(&st, &key);
         if running { pernah_jalan = true; }
-        // Job aksi Hujan async sedang memegang start/stop/restart:
-        // supervisor tidak ikut campur sampai hasil akhir tercatat.
-        if rain_action_running(&st) { continue; }
-        if !b.rain_enabled {
+        // Job manual/internal memegang stop/start: supervisor diam,
+        // kematian karena restart manual tidak dihitung crash.
+        if rain_action_running(&st) {
+            was_running = running;
+            if running && observed_started_at == 0 { observed_started_at = now(); }
+            continue;
+        }
+        if !b.rain_enabled || manual_off {
             if running || !rain_ffmpeg_pids().is_empty() {
-                elog(&st, "Hujan ASMR dimatikan (rain_enabled=0), proses dihentikan");
+                elog(&st, &format!("Hujan ASMR dimatikan (rain_enabled={}, manual_off={}), proses dihentikan",
+                    b.rain_enabled as u8, manual_off as u8));
                 rain_stop(&st);
-            } else if pernah_jalan && alasan_tercatat != "rain_enabled=0" {
-                elog(&st, "Hujan ASMR tidak direstart otomatis: rain_enabled=0");
-                alasan_tercatat = "rain_enabled=0".into();
+            } else if pernah_jalan {
+                let alasan = if manual_off { "manual_off=1 (Stop manual)" } else { "rain_enabled=0" };
+                if alasan_tercatat != alasan {
+                    elog(&st, &format!("Hujan ASMR tidak direstart otomatis: {}", alasan));
+                    alasan_tercatat = alasan.into();
+                }
             }
-            fails = 0;
-            mulai = None;
-            kematian_dihitung = true;
+            was_running = false;
+            observed_started_at = 0;
             continue;
         }
         if running {
+            if !was_running {
+                let h = st.rain_health.lock().unwrap().clone();
+                observed_started_at = if h.last_started_at > 0
+                    && now().saturating_sub(h.last_started_at) < 3600 {
+                    h.last_started_at
+                } else { now() };
+            }
+            was_running = true;
             alasan_tercatat.clear();
-            // v1.0.132: sumber aktif warisan yang masih sunyi
-            // diperbaiki sekali lalu Hujan direstart sekali,
-            // supaya suara hujan langsung terdengar sesudah
-            // update tanpa Kas stop/start manual. Sekali saja
-            // per umur panel: gagal tidak mengulang restart.
-            static SUARA_DICOBA: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            let sumber_sunyi = !SUARA_DICOBA.load(std::sync::atomic::Ordering::SeqCst)
-                && b.rain_sources.iter().any(|r| r.enabled && r.info.contains("diberi sunyi"));
-            // v1.0.141: proses Hujan adopsi lama bisa melewati
-            // update panel, jadi rantai audio baru tidak pernah
-            // aktif (Kas: suara tambahan tidak terdengar).
-            // Bila versi terpasang != versi kode atau cmdline
-            // proses yang jalan terbukti rantai lama, restart
-            // Hujan SEKALI dengan key sama; penanda persisten
-            // ditulis rain_start sesudah proses baru start.
+            let uptime = now().saturating_sub(observed_started_at);
+            if uptime >= 60 {
+                let mut h = st.rain_health.lock().unwrap();
+                if h.fails > 0 || h.next_attempt_at > 0 {
+                    elog(&st, "Hujan ASMR stabil 60 detik; circuit breaker direset");
+                }
+                h.fails = 0; h.next_attempt_at = 0;
+            }
             let pid_jalan = proc_pid(&st, &key);
+            let cmd = if pid_jalan > 0 { proc_cmdline(pid_jalan) } else { String::new() };
+            let plan = egress_plan_bakso(&b);
+            let planner_current = rain_cmdline_planner_current(&cmd, plan.hujan_video_kbps);
             let cmdline_current = if pid_jalan > 0 {
-                Some(rain_cmdline_audio_chain_current(&proc_cmdline(pid_jalan)))
+                Some(rain_cmdline_audio_chain_current(&cmd))
             } else { None };
             let rantai_lama = rain_audio_chain_restart_needed(
                 b.rain_enabled, manual_off, running,
                 b.rain_audio_chain_applied, cmdline_current);
-            if cmdline_current == Some(true)
+            if cmdline_current == Some(true) && planner_current
                 && b.rain_audio_chain_applied != RAIN_AUDIO_CHAIN_VERSION {
-                // Proses yang jalan sudah rantai sekarang (mis.
-                // penanda hilang): tandai tanpa restart.
                 st.bakso.lock().unwrap().rain_audio_chain_applied = RAIN_AUDIO_CHAIN_VERSION;
                 bakso_save(&st);
             }
-            if sumber_sunyi || rantai_lama {
-                if sumber_sunyi {
-                    elog(&st, "sumber Hujan aktif masih sunyi; diberi suara hujan sinkron lalu live kedua direstart sekali");
+            // Proses adopsi lama (-c copy/anullsrc/source-live
+            // 1300k) melewati planner 550k/700k dan rantai audio:
+            // restart sekali per pid ke perintah sekarang.
+            if (rantai_lama || !planner_current) && pid_jalan > 0
+                && planner_restart_pid != pid_jalan {
+                planner_restart_pid = pid_jalan;
+                elog(&st, &format!("proses Hujan pid {} masih perintah lama/melewati planner (target video {}k); direstart sekali ke perintah sekarang",
+                    pid_jalan, plan.hujan_video_kbps));
+                match rain_enqueue_restart_inner(&st, "perintah Hujan lama diganti planner sekarang", false, false) {
+                    Ok(_) => {}
+                    Err(e) => elog(&st, &format!("restart planner Hujan belum diantre: {}", e)),
                 }
-                if rantai_lama {
-                    elog(&st, &format!("rantai audio Hujan terpasang v{} belum v{} (proses adopsi lama pid {}); Hujan direstart sekali dengan key sama supaya lapisan hujan stereo terdengar",
-                        b.rain_audio_chain_applied, RAIN_AUDIO_CHAIN_VERSION, pid_jalan));
-                }
-                // Normalisasi sumber sunyi bisa lama: jangan blokir
-                // supervisor/request, antre sebagai job async yang
-                // sama dengan tombol Restart.
-                match rain_enqueue_restart(&st, "perbaikan sumber/rantai audio Hujan", sumber_sunyi) {
-                    Ok(_) => {
-                        if sumber_sunyi {
-                            SUARA_DICOBA.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    }
-                    Err(e) => elog(&st, &format!("restart perbaikan Hujan belum diantre: {}", e)),
-                }
-                mulai = None;
-                kematian_dihitung = true;
                 continue;
             }
-            // Duplikat ffmpeg hujan (warisan/race) berebut key kedua:
-            // sisakan satu yang tertua.
+            // Duplikat ffmpeg berebut key: sisakan tertua.
             let mut pids = rain_ffmpeg_pids();
-            // Sisakan yang tertua sungguhan (starttime), bukan urutan /proc.
             pids.sort_by_key(|pid| proc_starttime(*pid).parse::<u64>().unwrap_or(u64::MAX));
             if pids.len() > 1 {
                 for pid in &pids[1..] {
@@ -4398,15 +4776,25 @@ fn rain_supervisor(st: Arc<State>) {
                     kill_group(*pid, "TERM");
                 }
             }
-            if mulai.map(|t| t.elapsed() >= Duration::from_secs(60)).unwrap_or(false) {
-                fails = 0;
-            }
             continue;
         }
-        // Proses terkelola/adopsi mati. Keputusan eksplisit:
-        // manual_off menang atas rain_enabled (start_proc_env
-        // menghapus manual_off, jadi supervisor tidak boleh
-        // memanggil rain_start sebelum cek ini).
+        // Transisi jalan -> mati di luar job manual = crash,
+        // termasuk proses hasil Restart manual yang mati 4 detik.
+        if was_running {
+            let uptime = now().saturating_sub(observed_started_at);
+            let exit = st.rain_health.lock().unwrap().last_exit.clone();
+            let log = rain_log_tail(&st, 12000);
+            let (fails, jeda, reason) = rain_health_record_death(&st, uptime, &exit, &log);
+            if jeda > 0 {
+                elog(&st, &format!("PERINGATAN Hujan ASMR crash-loop: mati sesudah {} detik ({}x berturut): {}. Circuit breaker: percobaan berikutnya {} detik lagi; Restart manual memutus backoff dan mencoba segera.",
+                    uptime, fails, reason, jeda));
+                alasan_tercatat = format!("circuit breaker {} detik: {}", jeda, reason);
+            } else {
+                elog(&st, &format!("Hujan ASMR mati sesudah {} detik: {}; restart otomatis sekarang", uptime, reason));
+            }
+            was_running = false;
+            observed_started_at = 0;
+        }
         let ffmpeg_pids = rain_ffmpeg_pids();
         match rain_restart_decision(b.rain_enabled, manual_off, running, &ffmpeg_pids) {
             RainRestartDecision::Blocked(alasan) => {
@@ -4417,46 +4805,42 @@ fn rain_supervisor(st: Arc<State>) {
                 continue;
             }
             RainRestartDecision::AdoptExisting(pid) => {
-                let alasan = format!("ffmpeg Hujan lama masih terdeteksi pid {}; diadopsi, tidak start dobel", pid);
-                if alasan_tercatat != alasan {
-                    elog(&st, &format!("Hujan ASMR tidak distart ulang: {}", alasan));
-                    alasan_tercatat = alasan;
-                }
-                // rain_start mengadopsi pid itu ke pemantauan panel.
-                match rain_start(&st) {
-                    Err(e) if e.contains("sudah jalan") => { fails = 0; }
-                    Err(e) => {
-                        elog(&st, &format!("PERINGATAN Hujan ASMR gagal mengadopsi ffmpeg lama pid {}: {}", pid, e));
+                let cmd = proc_cmdline(pid);
+                let plan = egress_plan_bakso(&b);
+                if !rain_cmdline_planner_current(&cmd, plan.hujan_video_kbps) {
+                    elog(&st, &format!("ffmpeg Hujan adopsi lama pid {} melewati planner {}k; dihentikan lalu distart perintah sekarang", pid, plan.hujan_video_kbps));
+                    rain_stop(&st);
+                    // Jatuh ke start di bawah pada putaran ini.
+                } else {
+                    let alasan = format!("ffmpeg Hujan lama masih terdeteksi pid {}; diadopsi, tidak start dobel", pid);
+                    if alasan_tercatat != alasan {
+                        elog(&st, &format!("Hujan ASMR tidak distart ulang: {}", alasan));
+                        alasan_tercatat = alasan;
                     }
-                    Ok(()) => {
-                        elog(&st, "live kedua Hujan ASMR jalan (loop vertikal, stream key kedua)");
-                        mulai = Some(Instant::now());
-                        kematian_dihitung = false;
-                        alasan_tercatat.clear();
+                    match rain_start(&st) {
+                        Err(e) if e.contains("sudah jalan") => {
+                            was_running = true;
+                            observed_started_at = now();
+                        }
+                        Err(e) => elog(&st, &format!("PERINGATAN Hujan ASMR gagal mengadopsi ffmpeg lama pid {}: {}", pid, e)),
+                        Ok(()) => {
+                            was_running = true;
+                            observed_started_at = now();
+                            alasan_tercatat.clear();
+                        }
                     }
+                    continue;
                 }
-                continue;
             }
             RainRestartDecision::Start => {}
         }
-        if !kematian_dihitung {
-            kematian_dihitung = true;
-            let uptime = mulai.map(|t| t.elapsed().as_secs()).unwrap_or(0);
-            mulai = None;
-            if uptime < 30 {
-                fails += 1;
-                let jeda = (5u64 << fails.min(3)).min(60);
-                elog(&st, &format!("PERINGATAN Hujan ASMR mati cepat (jalan {} detik, {}x berturut); coba lagi {} detik. Cek log aplikasi hujan-asmr dan pastikan live kedua di YouTube Studio masih terbuka (auto-start nyala, auto-stop mati) dengan stream key kedua yang sama", uptime, fails, jeda));
-                next = Instant::now() + Duration::from_secs(jeda);
-            }
-        }
-        if Instant::now() < next {
-            let sisa = next.duration_since(Instant::now()).as_secs().max(1);
-            let alasan = format!("backoff restart Hujan, coba lagi sekitar {} detik", sisa);
-            // Kematian cepat/gagal start sudah mencatat jedanya;
-            // baris ini hanya untuk episode yang belum tercatat.
-            if alasan_tercatat.is_empty() {
-                elog(&st, &format!("Hujan ASMR belum direstart: {}", alasan));
+        let health = st.rain_health.lock().unwrap().clone();
+        if health.next_attempt_at > now() {
+            let sisa = health.next_attempt_at - now();
+            let alasan = format!("circuit breaker Hujan: {} ({}x crash); percobaan berikutnya {} detik lagi",
+                health.last_reason, health.fails, sisa);
+            if alasan_tercatat != alasan {
+                elog(&st, &alasan);
                 alasan_tercatat = alasan;
             }
             continue;
@@ -4464,26 +4848,24 @@ fn rain_supervisor(st: Arc<State>) {
         elog(&st, "supervisor Hujan ASMR: rain_enabled=1, manual_off=0, proses mati; restart otomatis sekarang");
         match rain_start(&st) {
             Ok(()) => {
-                elog(&st, "live kedua Hujan ASMR jalan (loop vertikal, stream key kedua)");
-                mulai = Some(Instant::now());
-                kematian_dihitung = false;
+                elog(&st, "live kedua Hujan ASMR jalan dengan perintah planner sekarang");
+                was_running = true;
+                observed_started_at = now();
                 alasan_tercatat.clear();
                 pernah_jalan = true;
-                next = Instant::now() + Duration::from_secs(5);
             }
             Err(e) if e.contains("sudah jalan") => {
                 if alasan_tercatat != e {
                     elog(&st, &format!("Hujan ASMR tidak distart ulang: {}", e));
                     alasan_tercatat = e;
                 }
-                fails = 0;
+                was_running = true;
+                observed_started_at = now();
             }
             Err(e) => {
-                fails += 1;
-                let jeda = (5u64 << fails.min(3)).min(60);
-                elog(&st, &format!("PERINGATAN Hujan ASMR gagal start ({}x): {}; coba lagi {} detik", fails, e, jeda));
-                alasan_tercatat = format!("gagal start: {}", e);
-                next = Instant::now() + Duration::from_secs(jeda);
+                let (fails, jeda, reason) = rain_health_record_death(&st, 0, "", &e);
+                elog(&st, &format!("PERINGATAN Hujan ASMR gagal start ({}x): {}; circuit breaker percobaan berikutnya {} detik lagi", fails, reason, jeda));
+                alasan_tercatat = format!("gagal start: {}", reason);
             }
         }
     }
@@ -5924,6 +6306,24 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                         // Satu tujuan sekunder mati tidak boleh
                         // mematikan live utama yang sehat.
                         elog(&st, &format!("peringatan keluaran: koneksi RTMP {}/{} tujuan aktif; live utama tidak direstart", got, want));
+                    }
+                }
+                // v1.0.151 audit main.py mulai 23:24 lalu 23:27:
+                // watchdog 120 dtk bisa me-restart live yang egress
+                // game-nya sehat (speed>=0,98 write<=160 unik>=17
+                // kaki 0) hanya dari salah baca RTMP/frame/denyut.
+                // Freeze unik terbukti tetap direstart; sebab lain
+                // dibatalkan selama egress sehat.
+                if !sebab.is_empty() && !sebab.contains("freeze gerakan") {
+                    if let Some((speed, write_ms, unik, fails)) = bakso_egress_health(&st) {
+                        if speed >= 0.98 && write_ms <= 160.0
+                            && (unik < 0.0 || unik >= 17.0) && fails == 0 {
+                            if flush_tick % 120 == 0 {
+                                elog(&st, &format!("watchdog keluaran: '{}' diabaikan, egress game sehat (speed {:.2}x write_max {:.0}ms unik {:.1}/dtk kaki_gagal {}); live tidak direstart", sebab, speed, write_ms, unik, fails));
+                            }
+                            sebab.clear();
+                            rtmp_zero_since = None;
+                        }
                     }
                 }
                 if sebab.is_empty() {
@@ -9673,7 +10073,8 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             }
             let body = req.body.clone();
             match rain_enqueue(st, "source-upload",
-                "Unggahan sumber Hujan diterima; normalisasi berjalan di latar belakang.", move |st| {
+                "Unggahan sumber Hujan diterima; memeriksa berkas.", move |st, id, gen| {
+                    rain_action_set_stage(st, id, gen, "probe/normalisasi sumber", "Unggahan sumber Hujan: probe lalu normalisasi sekali karena sumber baru/berubah.");
                     rain_source_upload_op(st, safe, body)
                 }) {
                 Ok((id, msg)) => json(stream, 200, format!("{{\"ok\":true,\"async\":true,\"action_id\":{},\"rain\":{},\"msg\":\"{}\"}}",
@@ -9685,7 +10086,8 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let id: u64 = f.get("id").and_then(|v| v.parse().ok()).unwrap_or(0);
             let enabled = f.get("enabled").map(|v| v == "1").unwrap_or(false);
             match rain_enqueue(st, "source-toggle",
-                "Perubahan sumber Hujan berjalan di latar belakang.", move |st| {
+                "Perubahan sumber Hujan berjalan di latar belakang.", move |st, job, gen| {
+                    rain_action_set_stage(st, job, gen, "mengubah daftar sumber", "Perubahan sumber Hujan: memperbarui daftar putar.");
                     rain_source_toggle_op(st, id, enabled)
                 }) {
                 Ok((id2, msg)) => json(stream, 200, format!("{{\"ok\":true,\"async\":true,\"action_id\":{},\"rain\":{},\"msg\":\"{}\"}}",
@@ -9697,7 +10099,8 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let id: u64 = f.get("id").and_then(|v| v.parse().ok()).unwrap_or(0);
             let naik = f.get("dir").map(|v| v == "naik").unwrap_or(false);
             match rain_enqueue(st, "source-move",
-                "Perubahan urutan sumber Hujan berjalan di latar belakang.", move |st| {
+                "Perubahan urutan sumber Hujan berjalan di latar belakang.", move |st, job, gen| {
+                    rain_action_set_stage(st, job, gen, "mengubah urutan sumber", "Perubahan urutan sumber Hujan: memperbarui daftar putar.");
                     rain_source_move_op(st, id, naik)
                 }) {
                 Ok((id2, msg)) => json(stream, 200, format!("{{\"ok\":true,\"async\":true,\"action_id\":{},\"rain\":{},\"msg\":\"{}\"}}",
@@ -9708,7 +10111,8 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         ("POST", "/api/rain-live/source-delete") => {
             let id: u64 = f.get("id").and_then(|v| v.parse().ok()).unwrap_or(0);
             match rain_enqueue(st, "source-delete",
-                "Penghapusan sumber Hujan berjalan di latar belakang.", move |st| {
+                "Penghapusan sumber Hujan berjalan di latar belakang.", move |st, job, gen| {
+                    rain_action_set_stage(st, job, gen, "menghapus sumber", "Penghapusan sumber Hujan: memperbarui daftar putar.");
                     rain_source_delete_op(st, id)
                 }) {
                 Ok((id2, msg)) => json(stream, 200, format!("{{\"ok\":true,\"async\":true,\"action_id\":{},\"rain\":{},\"msg\":\"{}\"}}",
@@ -9718,7 +10122,8 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         }
         ("POST", "/api/rain-live/source-clear") => {
             match rain_enqueue(st, "source-clear",
-                "Penghapusan semua sumber Hujan berjalan di latar belakang.", move |st| {
+                "Penghapusan semua sumber Hujan berjalan di latar belakang.", move |st, job, gen| {
+                    rain_action_set_stage(st, job, gen, "menghapus semua sumber", "Penghapusan semua sumber Hujan: kembali ke loop bawaan.");
                     rain_source_clear_op(st)
                 }) {
                 Ok((id, msg)) => json(stream, 200, format!("{{\"ok\":true,\"async\":true,\"action_id\":{},\"rain\":{},\"msg\":\"{}\"}}",
@@ -10821,6 +11226,7 @@ fn main() {
         otp_pending: Mutex::new(HashMap::new()),
         bakso: Mutex::new(Bakso::default()),
         rain_action: Mutex::new(RainActionState::default()),
+        rain_health: Mutex::new(RainHealth::default()),
         bakso_uji_until: Mutex::new(0),
         preview_viewers: Mutex::new(0),
         web_viewers: Mutex::new(HashMap::new()),
@@ -10970,8 +11376,8 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 47"),
-            "v1.0.150 kualitas gambar harus sesi 47 di atas egress v1.0.149 sesi 46");
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 48"),
+            "v1.0.150 kualitas gambar harus sesi 48 di atas egress v1.0.149 sesi 46");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
         assert!(src.contains("BAKSO_BITRATE_KBPS"),
@@ -10987,12 +11393,12 @@ mod tests {
         // 1 detik, render tidak turun, fallback preset hanya dari
         // sinyal CPU dan papan menu diperbesar.
         for wajib in [
-            "SESSION_VERSION = 47",
+            "SESSION_VERSION = 48",
             "ENCODER_PRESETS = (\"veryfast\", \"superfast\", \"ultrafast\")",
             "aq-mode=2:aq-strength=0.8:psy-rd=0.6",
             "deblock=-1,-1",
             "encoder_preset=\"veryfast\"",
-            "cpu_buruk = (speed < 0.9 and slave_fails_60 == 0",
+            "cpu_buruk = (self.idx <= self.MIN_IDX and speed < 0.9",
             "preset encoder turun ke {self.preset}",
             "d.rounded_rectangle([512, 600, 688, 750]",
             "fit_font(d, nm + \" \" + pr, 17, 152)",
@@ -11057,7 +11463,7 @@ mod tests {
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
         // Di pohon v1.0.150 sesi game adalah 47.
         for wajib in [
-            "SESSION_VERSION = 47",
+            "SESSION_VERSION = 48",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -11085,7 +11491,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 47",
+            "SESSION_VERSION = 48",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -11109,7 +11515,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 47",
+            "SESSION_VERSION = 48",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -11234,7 +11640,7 @@ mod tests {
         assert!(f.contains("volume=0.30"));
         assert!(f.contains("tremolo=f=11") && f.contains("tremolo=f=13"));
         assert!(!f.contains("volume=0.08"));
-        let cmd_baru = "ffmpeg -i hujan-loop.mp4 -f lavfi -i anoisesrc=seed=424242 -f lavfi -i anoisesrc=seed=478563 -filter_complex join=inputs=2:channel_layout=stereo,volume=0.30";
+        let cmd_baru = "ffmpeg -i hujan-loop.mp4 -f lavfi -i anoisesrc=seed=424242 -f lavfi -i anoisesrc=seed=478563{} -filter_complex join=inputs=2:channel_layout=stereo,volume=0.30";
         let cmd_lama = "ffmpeg -i hujan-loop.mp4 -f lavfi -i anoisesrc=seed=424242 -filter_complex volume=0.08,pan=stereo";
         assert!(rain_cmdline_audio_chain_current(cmd_baru));
         assert!(!rain_cmdline_audio_chain_current(cmd_lama));
@@ -11280,6 +11686,79 @@ mod tests {
         let ui = include_str!("ui.html");
         assert!(ui.contains("action_state==='running'"));
         assert!(ui.contains("pending:r.action_state==='running'"));
+    }
+
+    #[test]
+    fn restart_hujan_cepat_cache_timeout_crashloop() {
+        // Regresi Kas 23:24 WIB: Restart Hujan lama menggantung
+        // tanpa tahap, lalu log membuktikan crash-loop ~4 detik
+        // kode keluar 0 karena pipeline penyensor menutupi ffmpeg.
+        assert_eq!(rain_action_timeout_secs("restart"), 20);
+        assert_eq!(rain_action_timeout_secs("start"), 20);
+        assert_eq!(rain_action_timeout_secs("stop"), 20);
+        assert_eq!(rain_action_timeout_secs("source-upload"), 1800);
+        assert!(rain_action_timed_out("running", 100, 100));
+        assert!(!rain_action_timed_out("running", 100, 99));
+        assert!(!rain_action_timed_out("done", 100, 200));
+        // Backoff circuit breaker naik, bukan restart tiap 4 detik.
+        assert_eq!([1,2,3,4,5,6,20].map(rain_backoff_secs),
+                   [10,20,40,80,160,300,300]);
+        // Klasifikasi alasan, header FLV hanya gejala.
+        assert!(rain_failure_reason("403 Forbidden", "kode keluar 1")
+            .contains("menolak"));
+        assert!(rain_failure_reason("Connection reset by peer", "kode keluar 1")
+            .contains("putus"));
+        assert!(rain_failure_reason("Invalid data found when processing input", "kode keluar 1")
+            .contains("sumber Hujan rusak"));
+        assert!(rain_failure_reason("Failed to update header duration", "kode keluar 0")
+            .contains("gejala") || rain_failure_reason("Failed to update header duration", "kode keluar 0")
+            .contains("penyebab RTMP tidak terbaca"));
+        // Pipeline meneruskan status ffmpeg, bukan python penyensor.
+        let cmd = rain_ffmpeg_command("-i sumber-live.mp4", "-f tee x");
+        assert!(cmd.contains("__RAIN_FFMPEG_EXIT__:$?"));
+        assert!(cmd.contains("sys.exit(code)"));
+        assert!(cmd.contains("RAIN_STREAM_KEY"));
+        // Planner: perintah lama copy/anullsrc/source-live 1300k
+        // tidak lolos target 550k; perintah baru lolos.
+        let lama = "ffmpeg -stream_loop -1 -re -i sumber-live.mp4 -f lavfi -i anullsrc -c:v libx264 -b:v 1300k";
+        assert!(!rain_cmdline_planner_current(lama, 550));
+        let baru = "ffmpeg -i daftar-sumber-hujan.txt -i anoisesrc=seed=424242 -i anoisesrc=seed=478563{} -filter_complex [0:v]scale=540:960[v];join=inputs=2:channel_layout=stereo,volume=0.30 -b:v 550k";
+        assert!(rain_cmdline_planner_current(baru, 550));
+        // Duplikasi key Hujan/Bakso/Telegram ditolak tanpa key di pesan.
+        let mut b = Bakso::default();
+        b.rain_server = "rtmp://a.rtmp.youtube.com/live2".into();
+        b.rain_key = "KEY-RAHASIA-UJI".into();
+        b.destinations = vec![LiveDest { id: "youtube".into(), name: "YouTube".into(),
+            server: "rtmp://b.rtmp.youtube.com/live2".into(),
+            key: "KEY-RAHASIA-UJI".into(), enabled: true }];
+        let e = rain_duplicate_reason(&b).expect("duplikasi YouTube a/b");
+        assert!(!e.contains("KEY-RAHASIA-UJI"));
+        b.destinations[0].key = "key-lain".into();
+        b.destinations.push(LiveDest { id: "telegram".into(), name: "Telegram".into(),
+            server: "rtmps://dc5-1.rtmp.t.me/s".into(),
+            key: "KEY-RAHASIA-UJI".into(), enabled: true });
+        // Server beda = ingest beda, bukan duplikasi koneksi.
+        assert!(rain_duplicate_reason(&b).is_none());
+        b.destinations[1].server = "rtmp://a.rtmp.youtube.com/live2".into();
+        assert!(rain_duplicate_reason(&b).is_some());
+        // Cache fingerprint: file sama valid, berubah tidak valid.
+        let dir = std::env::temp_dir().join(format!("hozin-rain-cache-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let f = dir.join("sumber-1.mp4");
+        fs::write(&f, vec![7u8; 4096]).unwrap();
+        rain_cache_put(&f, "probe", "h264 720x1280");
+        assert!(rain_source_cache_valid(&f));
+        fs::write(&f, vec![8u8; 4096]).unwrap();
+        assert!(!rain_source_cache_valid(&f));
+        let _ = fs::remove_dir_all(&dir);
+        let src = include_str!("main.rs");
+        assert!(src.contains("restart biasa TIDAK migrasi/normalisasi/probe"));
+        assert!(src.contains("rain_health_reset(st, \"Restart manual\")"));
+        assert!(src.contains("circuit breaker Hujan"));
+        assert!(!src.contains("rain_sources_suara_hujan(st);\n    let b = st.bakso"));
+        let ui = include_str!("ui.html");
+        assert!(ui.contains("action_stage"));
+        assert!(ui.contains("health_next_attempt_in_secs"));
     }
 
     #[test]
@@ -11774,13 +12253,23 @@ mod tests {
         // sehat sesaat tahan, lantai/langit dihormati.
         assert_eq!(egress_budget_berikutnya(3100, 0.7, 100.0, 18.0, 0, 0, 2800.0, 2934), 2900);
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 300.0, 18.0, 0, 0, 2800.0, 2934), 2900);
-        assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 10.0, 0, 0, 2800.0, 2934), 2900);
+        assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 10.0, 0, 0, 2800.0, 2934), 3100); // unik sendiri tidak cukup
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 3, 0, 2800.0, 2934), 2900);
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 60, 2800.0, 2934), 3100);
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3200);
         assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
         assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 47"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 48"));
+        // Egress unik/detik: delta/dt nyata, sehat tidak turun,
+        // lantai 700k, masa tenang 120 dtk, watchdog veto sehat.
+        assert!(BAKSO_MAIN_PY.contains("/ (_now - _decision_unique_at[0])"));
+        assert!(BAKSO_MAIN_PY.contains("MIN_IDX = 3"));
+        assert!(BAKSO_MAIN_PY.contains("now - self.last_change >= 120"));
+        assert_eq!(egress_budget_berikutnya(3100, 1.01, 55.0, 5.8, 0, 0, 0.0, 2934), 3100);
+        assert_eq!(egress_budget_berikutnya(3100, 0.70, 400.0, 6.0, 0, 0, 0.0, 2934), 2900);
+        let src = include_str!("main.rs");
+        assert!(src.contains("egress game sehat"));
+        assert!(src.contains("bakso-panel-start-guard"));
         assert!(BAKSO_MAIN_PY.contains("egress adaptif"));
     }
     fn qr_saweria_username_dari_respons() {
@@ -11800,7 +12289,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 47",
+            "SESSION_VERSION = 48",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",

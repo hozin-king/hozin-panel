@@ -1125,13 +1125,16 @@ async function rainPilihKey(btn){
 function rainStatus(r){
   r=r||{};
   const key=r.has_key?'stream key kedua tersimpan':'stream key kedua belum diisi';
-  if(r.action_state==='running')return '<span class="warn">\u25d0 Aksi Hujan berjalan di latar belakang</span><span class="muted"> '+esc(r.action_message||r.action||'')+' \u00b7 '+key+'</span>';
+  if(r.action_state==='running')return '<span class="warn">\u25d0 Aksi Hujan: '+esc(r.action_stage||r.action||'berjalan')+' ('+(r.action_elapsed_secs||0)+' detik)</span><span class="muted"> '+esc(r.action_message||'')+' \u00b7 batas '+(r.action_timeout_secs||0)+' detik \u00b7 '+key+'</span>';
   if(r.action_state==='error')return '<span class="bad">\u25cf Aksi Hujan gagal</span><span class="muted"> '+esc(r.action_message||'')+' \u00b7 '+key+'</span>';
   if(r.action_state==='done'&&r.action_message)return '<span class="ok">\u25cf '+esc(r.action_message)+'</span><span class="muted"> \u00b7 '+key+'</span>';
   if(r.running){
     const sejak=r.started_at?' sejak '+new Date(r.started_at*1000).toLocaleString('id-ID'):'';
     const lama=r.uptime_detik>60?' \u00b7 sudah '+fmtUp(r.uptime_detik):'';
     return '<span class="ok">\u25cf Live kedua jalan</span><span class="muted">'+esc(sejak+lama)+' \u00b7 '+key+'</span>';
+  }
+  if(r.enabled&&r.health_next_attempt_in_secs>0){
+    return '<span class="bad">\u25cf Live kedua crash-loop, circuit breaker aktif</span><span class="muted"> '+esc(r.health_last_reason||'ffmpeg mati cepat')+' \u00b7 percobaan berikutnya '+(r.health_next_attempt_in_secs||0)+' detik lagi \u00b7 Restart manual mencoba segera \u00b7 '+key+'</span>';
   }
   if(r.enabled){
     // v1.0.124: Hujan diaktifkan tapi proses sesaat tidak terbaca
@@ -1254,8 +1257,8 @@ async function rainAct(action){
     const r=bk.rain||{};
     return {running:!!r.running,pending:r.action_state==='running',
       error:r.action_state==='error'?r.action_message:'',
-      extra:r.action_message||(r.running?'live kedua aktif':'live kedua berhenti')};
-  },action!=='stop',30*60*1000);
+      extra:(r.action_state==='running'?((r.action_stage||'berjalan')+' '+(r.action_elapsed_secs||0)+' detik — '+(r.action_message||'')):(r.health_next_attempt_in_secs>0?((r.health_last_reason||'crash-loop')+' · percobaan berikutnya '+r.health_next_attempt_in_secs+' detik lagi'):(r.action_message||(r.running?'live kedua aktif':'live kedua berhenti'))))};
+  },action!=='stop',25000);
   pollKeyTab();
 }
 async function rainHapus(){
@@ -1911,7 +1914,7 @@ async function aplikasi(){
   <p class="muted">Proses jalan di latar belakang, log tercatat. Yang ditandai auto-start dijalankan panel otomatis setelah restart sandbox/server. <b>Stop manual dihormati:</b> aplikasi tetap berhenti (termasuk Warung Bakso) sampai kamu tekan Start/Restart lagi. Matikan auto-start langsung berlaku dan tidak dipaksa aktif lagi; proses yang sedang jalan tidak ikut berhenti.</p></div>
   ${j.items.map((a,idx)=>`<div class="card"><b>${esc(a.label||a.name)}</b> ${a.running?'<span class="ok">● jalan</span>':'<span class="muted">○ berhenti</span>'} ${a.autostart?'<span class="ok">· auto-start</span>':''} ${a.manual_off&&!a.running?'<span style="color:#fbbf24">· dihentikan manual</span>':''}
     <p class="muted" style="font-family:monospace">${esc(a.command)}<br>di ${esc(a.cwd)}</p>
-    ${a.note?`<p class="muted">${esc(a.note)}</p>`:''}${a.action_state==='running'?`<p class="warn">◐ ${esc(a.action_message||'Aksi berjalan di latar belakang')}</p>`:a.action_state==='error'?`<p class="bad">● ${esc(a.action_message||'Aksi gagal')}</p>`:a.action_state==='done'&&a.action_message?`<p class="ok">● ${esc(a.action_message)}</p>`:''}
+    ${a.note?`<p class="muted">${esc(a.note)}</p>`:''}${a.action_state==='running'?`<p class="warn">◐ ${esc(a.action_stage||'Aksi berjalan')} (${a.action_elapsed_secs||0} detik) — ${esc(a.action_message||'')}</p>`:a.action_state==='error'?`<p class="bad">● ${esc(a.action_message||'Aksi gagal')}</p>`:a.action_state==='done'&&a.action_message?`<p class="ok">● ${esc(a.action_message)}</p>`:''}${a.health_next_attempt_in_secs>0&&!a.running?`<p class="bad">● Crash-loop: ${esc(a.health_last_reason||'ffmpeg mati cepat')} · percobaan berikutnya ${a.health_next_attempt_in_secs} detik lagi · Restart manual mencoba segera</p>`:''}
     <div class="row">
       <button ${a.action_state==='running'?'disabled':''} onclick="appAct(${jsArg(a.name)},'start')">Start</button>
       <button class="alt" ${a.action_state==='running'?'disabled':''} onclick="appAct(${jsArg(a.name)},'restart')">Restart</button>
@@ -1951,8 +1954,8 @@ async function appAct(n,a){
     return {running:!!(it&&it.running),pid:it&&it.pid,
       pending:!!(it&&it.action_state==='running'),
       error:it&&it.action_state==='error'?it.action_message:'',
-      extra:it?(it.action_message||(it.running?'proses jalan':(it.manual_off?'berhenti (manual) — tidak dihidupkan lagi sampai Start':'proses belum jalan'))):'aplikasi tidak ditemukan'};
-  },a!=='stop',n==='hujan-asmr'?30*60*1000:45000);
+      extra:it?(it.action_state==='running'?((it.action_stage||'berjalan')+' '+(it.action_elapsed_secs||0)+' detik — '+(it.action_message||'')):(it.health_next_attempt_in_secs>0&&!it.running?((it.health_last_reason||'crash-loop')+' · percobaan berikutnya '+it.health_next_attempt_in_secs+' detik lagi'):(it.action_message||(it.running?'proses jalan':(it.manual_off?'berhenti (manual) — tidak dihidupkan lagi sampai Start':'proses belum jalan'))))):'aplikasi tidak ditemukan'};
+  },a!=='stop',n==='hujan-asmr'?25000:45000);
   if(a==='stop')toast(n+' berhenti — tidak dihidupkan lagi sampai Start');
   aplikasi();
 }

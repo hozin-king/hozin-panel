@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 47  # v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
+SESSION_VERSION = 48  # v1.0.151 restart Hujan cepat + crash-loop/backoff/status ffmpeg asli + egress unik/detik benar (delta/dt nyata, sehat tidak diturunkan); sesi 48 di atas v1.0.150. (47: v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -9885,15 +9885,22 @@ class AdaptiveBitrate:
     @property
     def kbps(self):
         return self.LEVELS[self.idx]
+    MIN_IDX = 3  # lantai 700k: di bawah ini 720x1280 pecah; gangguan nyata ditangani restart/backoff, bukan bitrate 400k
     def force_min(self):
-        self.idx = 0; self.low_streak = 0; self.severe_streak = 0
+        self.idx = self.MIN_IDX; self.low_streak = 0; self.severe_streak = 0
         self.bad_streak = 0; self.healthy_since = None
     def on_stats(self, speed, now=None, write_max_ms=0.0,
                  unik_per_detik=None, slave_fails_60=0):
         now = time.monotonic() if now is None else now
+        # v1.0.151 regresi Kas: unik terbaca 5,7-6,0/dtk padahal
+        # statistik sehat 19-20/dtk (delta 2 dtk dibagi 10) lalu
+        # bitrate diturunkan berulang. Unik rendah SENDIRI tidak
+        # pernah cukup: harus dikuatkan speed/write buruk. Speed
+        # >=0,98 + write <=160 + kaki 0 = sehat, tidak diturunkan.
+        unik_buruk = (unik_per_detik is not None and unik_per_detik < 12
+                      and (speed < 0.95 or write_max_ms > 160))
         buruk = (speed < 0.85 or write_max_ms > 250
-                 or (unik_per_detik is not None and unik_per_detik < 12)
-                 or slave_fails_60 >= 3)
+                 or unik_buruk or slave_fails_60 >= 3)
         sehat = (speed >= 0.98 and write_max_ms <= 160
                  and (unik_per_detik is None or unik_per_detik >= 17)
                  and slave_fails_60 == 0)
@@ -9911,10 +9918,13 @@ class AdaptiveBitrate:
         # tetap ditangani penurunan bitrate di bawah, bukan
         # mengorbankan ketajaman encoder. Preset tidak naik lagi
         # dalam proses yang sama supaya tidak osilasi/restart.
-        cpu_buruk = (speed < 0.9 and slave_fails_60 == 0
-                     and (write_max_ms > 250
-                          or (unik_per_detik is not None
-                              and unik_per_detik < 12)))
+        # Preset hanya sesudah bitrate di lantai: gangguan jaringan
+        # ditangani satu penurunan bitrate, bukan restart preset
+        # lebih dulu lalu restart bitrate lagi.
+        cpu_buruk = (self.idx <= self.MIN_IDX and speed < 0.9
+                     and slave_fails_60 == 0 and write_max_ms > 250
+                     and unik_per_detik is not None
+                     and unik_per_detik < 12)
         self.cpu_bad_streak = self.cpu_bad_streak + 1 if cpu_buruk else 0
         if (self.preset_idx < len(ENCODER_PRESETS) - 1
                 and self.cpu_bad_streak >= 3
@@ -9931,18 +9941,19 @@ class AdaptiveBitrate:
                 f"{unik_per_detik if unik_per_detik is not None else '-'}/dtk), "
                 f"bitrate tetap {self.kbps}k")
             return self.kbps
-        # Turun cepat: 3 statistik buruk berturut (~6 detik)
-        # atau speed parah berkelanjutan. Jeda 60 detik antar
-        # penurunan supaya restart encode tidak beruntun.
-        if (self.idx > 0 and now - self.last_change >= 60
-                and (self.bad_streak >= 3 or self.severe_streak >= 10)):
+        # Turun satu tingkat hanya gangguan nyata berkelanjutan:
+        # 5 statistik buruk berturut (~10 detik) atau speed parah
+        # 5 berturut. Masa tenang 120 detik antar penurunan dan
+        # lantai 700k supaya restart ffmpeg tidak beruntun.
+        if (self.idx > self.MIN_IDX and now - self.last_change >= 120
+                and (self.bad_streak >= 5 or self.severe_streak >= 5)):
             self.idx -= 1
             self.last_change = now; self.bad_streak = 0
             self.low_streak = 0; self.severe_streak = 0
             self.pending_reason = (
                 f"egress adaptif turun ke {self.kbps}k "
                 f"(speed {speed:.2f}x write_max {write_max_ms:.0f}ms "
-                f"unik {unik_per_detik if unik_per_detik is not None else '-'}"
+                f"unik {(f'{unik_per_detik:.1f}' if unik_per_detik is not None else '-')}"
                 f"/dtk kaki_gagal {slave_fails_60}/menit)")
             return self.kbps
         # Naik pelan: sehat penuh >=5 menit, satu tingkat,
@@ -10443,7 +10454,10 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             seed = seed_img.tobytes()
         pacer.update(seed)
     _last_stats_print = [0.0]
-    _prev_unique = [None]  # v1.0.118: unik/dtk antar log, hakim kemulusan
+    _prev_unique = [None]  # unik/dtk log 10 dtk
+    _prev_unique_at = [0.0]
+    _decision_unique = [None]  # unik/dtk keputusan tiap progress (~2 dtk)
+    _decision_unique_at = [0.0]
     _render_ms = [0.0]  # EMA waktu render unik, untuk log anti-buffering
     _render_max = [0.0]  # v1.0.100: spike render terburuk antar log (EMA menyembunyikan stall 1 dtk)
     _inst = {"frame": None, "at": 0.0}
@@ -10458,10 +10472,19 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             _inst_speed = max(0.0, (stats["frame"] - _inst["frame"]) / FPS / (_now - _inst["at"]))
         _inst["frame"] = stats["frame"]; _inst["at"] = _now
         # Abaikan statistik awal sesi (startup) untuk adaptif.
+        # v1.0.151: bagi delta unik dengan dt NYATA antar progress.
+        # Bug lama: _prev_unique hanya diperbarui saat log 10 dtk,
+        # tetapi keputusan tiap ~2 dtk membagi delta 2-8 dtk dengan
+        # 10 sehingga sehat 19-20/dtk terbaca 5,7-6,0/dtk.
         _uniq_now = None
-        if pacer and _prev_unique[0] is not None:
-            _uniq_now = max(0.0, (pacer.unique_sent - _prev_unique[0]) / 10.0)
+        if pacer:
+            if _decision_unique[0] is not None and _now > _decision_unique_at[0]:
+                _uniq_now = max(0.0, (pacer.unique_sent - _decision_unique[0])
+                                / (_now - _decision_unique_at[0]))
+            _decision_unique[0] = pacer.unique_sent
+            _decision_unique_at[0] = _now
         _wmax_now = pacer.write_ms_max if pacer else 0.0
+        if pacer: pacer.write_ms_max = 0.0  # jendela keputusan, bukan sisa spike lama
         _fails_now = len([x for x in _slave_fails
                           if time.monotonic() - x < 60])
         _EGRESS_HEALTH.update({
@@ -10482,12 +10505,12 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             _last_stats_print[0] = now
             _rmax = _render_max[0]; _render_max[0] = 0.0
             _uniq_rate = "-"
-            if pacer and _prev_unique[0] is not None:
-                _uniq_rate = f"{(pacer.unique_sent - _prev_unique[0]) / 10:.1f}"
+            if pacer and _prev_unique[0] is not None and now > _prev_unique_at[0]:
+                _uniq_rate = f"{(pacer.unique_sent - _prev_unique[0]) / (now - _prev_unique_at[0]):.1f}"
             if pacer:
                 _prev_unique[0] = pacer.unique_sent
-            _wmax = pacer.write_ms_max if pacer else 0.0
-            if pacer: pacer.write_ms_max = 0.0
+                _prev_unique_at[0] = now
+            _wmax = _wmax_now
             spd = f"{stats['speed']:.2f}" if stats["speed"] is not None else "?"
             print(f"anti-buffering: frame={stats['frame']} fps={stats['fps']:.0f} "
                   f"bitrate={stats['bitrate_kbps']:.0f}kbps speed={spd}x "
@@ -10787,7 +10810,7 @@ def main():
         if len(restart_times) > 5:
             adaptive.force_min()
             print("anti-buffering: restart terlalu sering, bitrate diturunkan "
-                  "ke minimum 600k.", flush=True)
+                  "ke lantai 700k.", flush=True)
         delay = restart_delay(consecutive, len(restart_times))
         print(f"Watchdog: ffmpeg direstart ke-{restarts} ({reason or 'berhenti'}), "
               f"jeda {delay} detik (backoff, tidak beruntun), live lanjut "
