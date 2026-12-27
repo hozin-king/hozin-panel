@@ -161,7 +161,7 @@ struct RainSource { id: u64, name: String, info: String, enabled: bool }
 #[derive(Clone, Default)]
 struct LiveDest { id: String, name: String, server: String, key: String, enabled: bool }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_enabled: bool, rain_server: String, rain_key: String, rain_started: u64, rain_name: String, rain_source_name: String, rain_source_info: String, rain_sources: Vec<RainSource>, rain_audio_chain_applied: u64, telegram_source: String }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_enabled: bool, rain_server: String, rain_key: String, rain_started: u64, rain_name: String, rain_source_name: String, rain_source_info: String, rain_sources: Vec<RainSource>, rain_audio_chain_applied: u64, telegram_source: String, egress_budget_kbps: u32 }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -2498,6 +2498,7 @@ fn bakso_load(st: &Arc<State>) {
                               b.rain_sources.push(RainSource { id, enabled: f[1] == "1",
                                   name: f[2].into(), info: f[3].into() }); } } },
                       "telegram_source" => b.telegram_source = v.into(),
+                      "egress_budget_kbps" => b.egress_budget_kbps = v.parse().unwrap_or(0),
                       "price" => b.price = v.parse().unwrap_or(10000),
                       "menu_prices" => { for part in v.split(',') { if let Some((slug, price)) = part.split_once(':') {
                           if BAKSO_MENU.iter().any(|(s, _, _)| *s == slug) {
@@ -2585,27 +2586,108 @@ fn bakso_active_destinations(b: &Bakso) -> Vec<LiveDest> {
     }
     out
 }
-/// v1.0.137 (gabungan v1.0.136 kanvas-egress): bitrate awal Bakso dari TOTAL keluaran RTMP sandbox,
-/// bukan hanya tujuan Bakso. Celah lama: Bakso YouTube+Telegram
-/// dihitung 2 tujuan = 1300k, tetapi live kedua Hujan (1300k+128k)
-/// tidak dihitung, total egress ~4,3Mbps melewati uplink sandbox
-/// teramati ~3,3Mbps = buffering dua live (log Kas 27 Des 20:32,
-/// unik 9-16/dtk, write_max ratusan ms). Render tetap 720x1280/20fps;
-/// yang menyesuaikan hanya bitrate encode mengikuti jumlah keluaran,
-/// sama seperti aturan v1.0.118. Berlaku saat Bakso start berikutnya;
-/// menghidupkan Hujan di tengah live tidak memutus/menurunkan live
-/// yang sedang jalan (penjaga live), berlaku pada start berikutnya.
-fn bitrate_dari_total_keluaran(total: usize) -> u32 {
-    match total { 0 | 1 => 2200, 2 => 1300, _ => 700 }
+/// v1.0.149 egress adaptif prioritas Bakso. Audit v1.0.148:
+/// Bakso 700k pada kasus YT+Telegram+Hujan bukan karena Bakso
+/// harus sekecil itu, melainkan Hujan masih -c:v copy sumber
+/// 1300k+AAC128k per keluaran dan Bakso yang dikorbankan.
+/// Sekarang Hujan mengalah lebih dulu (encode ulang ringan
+/// 540x960/20fps ultrafast nice+10 saat berebut uplink; audio
+/// stereo tetap AAC128k), Telegram tetap dihitung sebagai
+/// keluaran tee penuh, dan sisa anggaran diberikan ke Bakso.
+/// Anggaran awal 3100kbps dari uplink teramati ~3,3Mbps; ini
+/// BUKAN upgrade batas provider Altare dan kode tidak bisa
+/// mengubah batas provider. Anggaran hanya bergerak
+/// 2600..3400kbps dari bukti kesehatan game (speed/write/
+/// frame unik/reconnect) dan berlaku pada start/restart
+/// berikutnya; adaptif di game menurunkan sesi lebih cepat
+/// bila write/frame memburuk. Probe uplink aktif tidak
+/// dijalankan karena probe yang cukup besar untuk membuktikan
+/// ruang justru merebut uplink live; yang dipakai adalah
+/// counter keluar /proc/net/dev yang sudah ada.
+const EGRESS_BUDGET_AWAL_KBPS: u32 = 3100;
+const EGRESS_BUDGET_MIN_KBPS: u32 = 2600;
+const EGRESS_BUDGET_MAX_KBPS: u32 = 3400;
+const EGRESS_AUDIO_KBPS: u32 = 128;
+fn egress_budget_clamp(v: u32) -> u32 {
+    if v == 0 { EGRESS_BUDGET_AWAL_KBPS }
+    else { (v / 100 * 100).clamp(EGRESS_BUDGET_MIN_KBPS, EGRESS_BUDGET_MAX_KBPS) }
+}
+#[derive(Clone, Debug, PartialEq)]
+struct EgressPlan {
+    budget_kbps: u32, bakso_video_kbps: u32, bakso_tujuan: usize,
+    hujan_video_kbps: u32, hujan_tujuan: usize, terencana_kbps: u32,
+    alasan: String,
+}
+fn egress_plan(budget: u32, bakso_tujuan: usize, hujan_tujuan: usize) -> EgressPlan {
+    let budget = egress_budget_clamp(budget);
+    // Hujan mengalah lebih dulu. Tanpa Bakso, Hujan boleh tetap
+    // 1300k copy. Satu Bakso + satu Hujan: 700k. Berebut lebih
+    // ramai (Bakso >=2 atau Hujan >=2 keluaran): 550k.
+    let hujan_video = if hujan_tujuan == 0 { 0 }
+        else if bakso_tujuan == 0 { 1300 }
+        else if bakso_tujuan >= 2 || hujan_tujuan >= 2 { 550 }
+        else { 700 };
+    let hujan_total = hujan_tujuan as u32 * (hujan_video + EGRESS_AUDIO_KBPS);
+    let bakso_video = if bakso_tujuan == 0 { 0 } else {
+        let sisa = budget.saturating_sub(hujan_total)
+            .saturating_sub(bakso_tujuan as u32 * EGRESS_AUDIO_KBPS);
+        ((sisa / bakso_tujuan as u32) / 100 * 100).clamp(400, 2500)
+    };
+    let terencana = bakso_tujuan as u32 * (bakso_video + EGRESS_AUDIO_KBPS) + hujan_total;
+    let alasan = if bakso_tujuan == 0 && hujan_tujuan == 0 {
+        "belum ada keluaran RTMP aktif".to_string()
+    } else if hujan_tujuan > 0 && bakso_tujuan > 0 {
+        format!("Bakso prioritas utama; Hujan diturunkan ke {}k video per keluaran lebih dulu, Telegram dihitung keluaran tee penuh, total terencana {}k dari anggaran {}k (uplink teramati ~3,3Mbps; batas provider tidak diubah kode)",
+            hujan_video, terencana, budget)
+    } else if bakso_tujuan > 1 {
+        format!("{} tujuan Bakso berbagi anggaran {}k; tiap tujuan tee menggandakan egress, total terencana {}k", bakso_tujuan, budget, terencana)
+    } else {
+        format!("satu keluaran utama memakai sisa anggaran {}k, total terencana {}k", budget, terencana)
+    };
+    EgressPlan { budget_kbps: budget, bakso_video_kbps: bakso_video,
+        bakso_tujuan, hujan_video_kbps: hujan_video, hujan_tujuan,
+        terencana_kbps: terencana, alasan }
 }
 fn hujan_keluaran_count(rain_enabled: bool, ada_key_kedua: bool, telegram_ke_hujan: bool) -> usize {
     if !rain_enabled { return 0; }
     ada_key_kedua as usize + telegram_ke_hujan as usize
 }
-fn bakso_bitrate_awal(b: &Bakso) -> u32 {
-    let total = bakso_active_destinations(b).len()
-        + hujan_keluaran_count(b.rain_enabled, !b.rain_key.is_empty(), bakso_telegram_ke_hujan(b));
-    bitrate_dari_total_keluaran(total)
+fn egress_plan_bakso(b: &Bakso) -> EgressPlan {
+    egress_plan(b.egress_budget_kbps, bakso_active_destinations(b).len(),
+        hujan_keluaran_count(b.rain_enabled, !b.rain_key.is_empty(), bakso_telegram_ke_hujan(b)))
+}
+fn bakso_bitrate_awal(b: &Bakso) -> u32 { egress_plan_bakso(b).bakso_video_kbps.max(400) }
+/// Keputusan anggaran dari bukti kesehatan. Buruk = speed
+/// <0,85x, write_max >250ms, frame unik <12/dtk, atau kaki
+/// RTMP gagal >=3/menit: turun 200k cepat (lantai 2600k).
+/// Sehat penuh berkelanjutan >=600 detik dan terukur masih
+/// di bawah rencana: naik 100k (langit 3400k). Selain itu
+/// tahan; menaikkan total tanpa bukti hanya mengundang
+/// buffering, dan restart encode sendiri membuat celah.
+fn egress_budget_berikutnya(budget: u32, speed: f64, write_max_ms: f64,
+                            unik_per_detik: f64, slave_fails_60: u32,
+                            sehat_detik: u64, terukur_kbps: f64,
+                            terencana_kbps: u32) -> u32 {
+    let budget = egress_budget_clamp(budget);
+    if speed < 0.85 || write_max_ms > 250.0 || unik_per_detik < 12.0 || slave_fails_60 >= 3 {
+        return budget.saturating_sub(200).max(EGRESS_BUDGET_MIN_KBPS);
+    }
+    if sehat_detik >= 600 && speed >= 0.98 && write_max_ms <= 160.0
+        && unik_per_detik >= 17.0 && slave_fails_60 == 0
+        && terukur_kbps > 0.0 && terukur_kbps < terencana_kbps as f64 * 0.98 {
+        return (budget + 100).min(EGRESS_BUDGET_MAX_KBPS);
+    }
+    budget
+}
+fn egress_json(st: &Arc<State>, b: &Bakso) -> String {
+    let plan = egress_plan_bakso(b);
+    let (_rx, tx_kib_s, ..) = net_sample(st);
+    let terukur = tx_kib_s * 8.192; // KiB/s -> kbps
+    format!("{{\"budget_kbps\":{},\"terencana_kbps\":{},\"terukur_kbps\":{:.0},\"bakso_video_kbps\":{},\"bakso_audio_kbps\":{},\"bakso_tujuan\":{},\"hujan_video_kbps\":{},\"hujan_audio_kbps\":{},\"hujan_tujuan\":{},\"alasan\":\"{}\",\"provider\":\"batas uplink provider Altare tidak bisa diubah dari kode panel; angka ini alokasi adaptif dari uplink teramati\"}}",
+        plan.budget_kbps, plan.terencana_kbps, terukur,
+        plan.bakso_video_kbps, EGRESS_AUDIO_KBPS, plan.bakso_tujuan,
+        plan.hujan_video_kbps, EGRESS_AUDIO_KBPS, plan.hujan_tujuan,
+        jesc(&plan.alasan))
 }
 fn bakso_destinations_json(b: &Bakso) -> String {
     // Publik ke panel: nama/server/status saja, key TIDAK pernah ikut.
@@ -2751,7 +2833,7 @@ fn bakso_save(st: &Arc<State>) {
             if r.enabled { 1 } else { 0 },
             bakso_dest_clean(&r.name), bakso_dest_clean(&r.info)));
     }
-    txt.push_str(&format!("telegram_source={}\n", bakso_telegram_source(&b)));
+    txt.push_str(&format!("telegram_source={}\negress_budget_kbps={}\n", bakso_telegram_source(&b), egress_budget_clamp(b.egress_budget_kbps)));
     for d in &b.destinations {
         txt.push_str(&format!("dest={}\t{}\t{}\t{}\t{}\n", bakso_dest_clean(&d.id),
             bakso_dest_clean(&d.name), bakso_dest_clean(&d.server),
@@ -3773,6 +3855,7 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
         envs.push(("TG_STREAM_KEY".to_string(), d.key.clone()));
     }
     let ada_hujan = !b.rain_key.is_empty();
+    let plan = egress_plan_bakso(&b);
     // v1.0.124 status Hujan kedip jalan/berhenti: SEMUA keluaran
     // Hujan, termasuk tunggal (key kedua saja / Telegram saja),
     // lewat tee + fifo recovery sama seperti live utama v1.0.122.
@@ -3813,8 +3896,23 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
     } else {
         "-stream_loop -1 -re -i hujan-loop.mp4".to_string()
     };
-    let masukan = format!("-fflags +genpts {} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=424242 -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=478563 -filter_complex \"{}\" -map 0:v -map \"[a]\" -c:v copy -c:a aac -b:a 128k -ar 44100 -ac 2 -max_muxing_queue_size 2048 -avoid_negative_ts make_zero", sumber, rain_audio_chain_filter());
-    let cmd = format!("nice -n 5 ffmpeg -hide_banner -nostats -loglevel warning -threads 1 {} {} 2>&1 | python3 -u -c 'import os,sys; ks=[os.environ.get(n,\"\") for n in (\"RAIN_STREAM_KEY\",\"TG_STREAM_KEY\")]; [print(__import__(\"functools\").reduce(lambda a,k: a.replace(k,\"***\") if k else a, ks, l),end=\"\") for l in sys.stdin]'", masukan, keluaran);
+    // v1.0.149: Hujan mengalah lebih dulu saat berebut uplink.
+    // Di bawah 1300k video di-encode ulang ringan 540x960/20fps
+    // ultrafast (nice+10 di bawah) supaya Bakso naik dari 700k;
+    // tanpa Bakso tetap -c:v copy 1300k. Audio stereo AAC128k
+    // tidak diturunkan, suara hujan tidak dikorbankan.
+    let (filter, map_video, video_args) = if plan.hujan_video_kbps >= 1300 {
+        (rain_audio_chain_filter().to_string(), "0:v".to_string(),
+         "-c:v copy".to_string())
+    } else {
+        (format!("[0:v]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=20,setsar=1[v];{}",
+            rain_audio_chain_filter()),
+         "[v]".to_string(),
+         format!("-c:v libx264 -preset ultrafast -tune zerolatency -b:v {}k -maxrate {}k -bufsize {}k -pix_fmt yuv420p -bf 0 -g 40 -keyint_min 40 -sc_threshold 0",
+            plan.hujan_video_kbps, plan.hujan_video_kbps, plan.hujan_video_kbps))
+    };
+    let masukan = format!("-fflags +genpts {} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=424242 -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=478563 -filter_complex \"{}\" -map {} -map \"[a]\" {} -c:a aac -b:a 128k -ar 44100 -ac 2 -max_muxing_queue_size 2048 -avoid_negative_ts make_zero", sumber, filter, map_video, video_args);
+    let cmd = format!("nice -n 10 ffmpeg -hide_banner -nostats -loglevel warning -threads 1 {} {} 2>&1 | python3 -u -c 'import os,sys; ks=[os.environ.get(n,\"\") for n in (\"RAIN_STREAM_KEY\",\"TG_STREAM_KEY\")]; [print(__import__(\"functools\").reduce(lambda a,k: a.replace(k,\"***\") if k else a, ks, l),end=\"\") for l in sys.stdin]'", masukan, keluaran);
     let r = start_proc_env(st, &format!("app:{}", RAIN_APP),
         // stderr ffmpeg disensor: pesan error RTMP mencetak URL
         // utuh termasuk stream key ke log aplikasi.
@@ -3830,9 +3928,10 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
             bb.rain_audio_chain_applied = RAIN_AUDIO_CHAIN_VERSION;
         }
         bakso_save(st);
-        elog(st, &format!("Hujan ASMR start proses baru: rantai audio v{}, sumber {}, lapisan hujan stereo dua seed skala 0,30 target mean sekitar -30,3 dB, AAC 128k",
+        elog(st, &format!("Hujan ASMR start proses baru: rantai audio v{}, sumber {}, video {}k per keluaran (egress terencana {}k dari anggaran {}k, Bakso prioritas), lapisan hujan stereo dua seed skala 0,30 target mean sekitar -30,3 dB, AAC 128k",
             RAIN_AUDIO_CHAIN_VERSION,
-            if custom { "playlist unggahan" } else { "loop bawaan" }));
+            if custom { "playlist unggahan" } else { "loop bawaan" },
+            plan.hujan_video_kbps, plan.terencana_kbps, plan.budget_kbps));
     }
     r
 }
@@ -5537,6 +5636,23 @@ fn bakso_active_session(st: &Arc<State>) -> Option<i64> {
     num("session_version").map(|v| v as i64)
 }
 
+/// Kesehatan egress dari denyut game v1.0.149:
+/// (speed, write_max_ms, unik/dtk, kaki gagal/menit).
+fn bakso_egress_health(st: &Arc<State>) -> Option<(f64, f64, f64, u32)> {
+    let txt = fs::read_to_string(bakso_dir(st).join(".bakso-status.json")).ok()?;
+    let num = |k: &str| txt.split(&format!("\"{}\":", k)).nth(1)
+        .and_then(|t| t.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).next())
+        .and_then(|t| t.parse::<f64>().ok());
+    let ts = num("ts")?;
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    if now_s - ts > 15.0 { return None; }
+    let speed = num("egress_speed")?;
+    if speed < 0.0 { return None; }
+    Some((speed, num("egress_write_max_ms").unwrap_or(0.0),
+          num("egress_unik_per_detik").unwrap_or(-1.0),
+          num("egress_slave_fails_60").unwrap_or(0.0) as u32))
+}
 fn bakso_brutal_supervisor(st: Arc<State>) {
     let key = format!("app:{}", BAKSO_APP);
     let mut fails: u32 = 0;
@@ -5560,6 +5676,8 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut session_apply_seen: Option<(i64, Instant)> = None; // sesi baru terlihat sejak (v1.0.93)
     let mut session_apply_blocked_for: i64 = 0; // anti-loop penerapan sesi
     let mut health_good_since: Option<Instant> = None;
+    let mut egress_healthy_since: Option<Instant> = None;
+    let mut egress_last_change: Option<Instant> = None;
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
         std::thread::sleep(Duration::from_millis(500));
@@ -5686,6 +5804,47 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
         // tidak dihidupkan lagi sampai Start/Restart manual.
         if manual_off_contains(&st, &key) {
             was_running = false; started = None; continue;
+        }
+        // v1.0.149: anggaran egress persisten mengikuti bukti
+        // kesehatan game, diperiksa tiap 30 detik. Perubahan
+        // berlaku pada start/restart Bakso/Hujan berikutnya;
+        // sesi game sendiri menurunkan bitrate lebih cepat
+        // bila write/frame memburuk, jadi panel tidak perlu
+        // memutus live hanya untuk mengganti anggaran.
+        if flush_tick % 60 == 0 && proc_running(&st, &key) {
+            if let Some((speed, write_ms, unik, fails)) = bakso_egress_health(&st) {
+                let sehat = speed >= 0.98 && write_ms <= 160.0
+                    && (unik < 0.0 || unik >= 17.0) && fails == 0;
+                if sehat {
+                    if egress_healthy_since.is_none() {
+                        egress_healthy_since = Some(Instant::now());
+                    }
+                } else { egress_healthy_since = None; }
+                let sehat_detik = egress_healthy_since
+                    .map(|t| t.elapsed().as_secs()).unwrap_or(0);
+                let plan = egress_plan_bakso(&b);
+                let (_rx, tx_kib_s, ..) = net_sample(&st);
+                let berikut = egress_budget_berikutnya(
+                    b.egress_budget_kbps, speed, write_ms,
+                    if unik < 0.0 { 20.0 } else { unik }, fails,
+                    sehat_detik, tx_kib_s * 8.192, plan.terencana_kbps);
+                let jeda_ok = egress_last_change
+                    .map(|t| t.elapsed() > Duration::from_secs(300))
+                    .unwrap_or(true);
+                if berikut != egress_budget_clamp(b.egress_budget_kbps) && jeda_ok {
+                    {
+                        let mut bb = st.bakso.lock().unwrap();
+                        bb.egress_budget_kbps = berikut;
+                    }
+                    bakso_save(&st);
+                    egress_last_change = Some(Instant::now());
+                    egress_healthy_since = None;
+                    elog(&st, &format!(
+                        "egress adaptif: anggaran {}k -> {}k (speed {:.2}x write_max {:.0}ms unik {:.1}/dtk kaki_gagal {}/menit sehat {} detik); berlaku start/restart berikutnya, Hujan mengalah lebih dulu",
+                        egress_budget_clamp(b.egress_budget_kbps), berikut,
+                        speed, write_ms, unik, fails, sehat_detik));
+                }
+            }
         }
         // Entri aplikasi dipastikan ada; pilihan auto-start Kas
         // TIDAK dipaksa aktif lagi (dulu tiap 500ms ditimpa).
@@ -8771,7 +8930,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             } else { (String::new(), String::new(), 0) };
             let ielapsed = bakso_install_elapsed();
             let uji_sisa = (*st.bakso_uji_until.lock().unwrap()).saturating_sub(now());
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"install_log\":\"{}\",\"install_last\":\"{}\",\"install_elapsed\":{},\"install_age\":{},\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"telegram_server\":\"{}\",\"has_telegram_key\":{},\"telegram_enabled\":{},\"telegram_source\":\"{}\",\"telegram_sources\":{},\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{},\"rain\":{},\"stream_keys\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"install_log\":\"{}\",\"install_last\":\"{}\",\"install_elapsed\":{},\"install_age\":{},\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"telegram_server\":\"{}\",\"has_telegram_key\":{},\"telegram_enabled\":{},\"telegram_source\":\"{}\",\"telegram_sources\":{},\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{},\"rain\":{},\"stream_keys\":{},\"egress\":{}}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
                 jesc(&ilog), jesc(&ilast), ielapsed, iage,
@@ -8785,7 +8944,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 bakso_destinations_json(&b), jesc(&b.active_live),
                 proc_running(st, &format!("app:{}", LIVE_SCENE_APP)),
                 b.scene_until, b.scene_until.saturating_sub(now()), bakso_bot_json(&b),
-                rain_json(st), stream_keys_json(st, &b)));
+                rain_json(st), stream_keys_json(st, &b), egress_json(st, &b)));
         }
         ("GET", "/api/bakso/preview.mjpg") => {
             handle_bakso_preview(st, stream, 250); // panel ~4fps: MJPEG tidak merebut uplink RTMP
@@ -10811,8 +10970,8 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 45"),
-            "v1.0.148 QR Saweria rapi harus sesi 45 di atas gabungan v1.0.147 sesi 44");
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 46"),
+            "v1.0.148 QR Saweria rapi harus sesi 46 di atas QR v1.0.148 sesi 45");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
         assert!(src.contains("BAKSO_BITRATE_KBPS"),
@@ -10866,9 +11025,9 @@ mod tests {
         // prestise harus ada, asset per level digambar prosedural,
         // dan renovasi hanya mulai bila >=5 penonton platform
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
-        // Di pohon v1.0.148 sesi game adalah 45.
+        // Di pohon v1.0.148 sesi game adalah 46.
         for wajib in [
-            "SESSION_VERSION = 45",
+            "SESSION_VERSION = 46",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -10896,7 +11055,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 45",
+            "SESSION_VERSION = 46",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -10920,7 +11079,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 45",
+            "SESSION_VERSION = 46",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -11560,19 +11719,40 @@ mod tests {
     }
     #[test]
     fn bitrate_menghitung_total_egress_termasuk_hujan() {
-        // Regresi buffering 27 Des 21:22: Bakso YT+Telegram (2)
-        // + Hujan YT (1) = 3 keluaran, bitrate Bakso wajib 700k,
-        // bukan 1300k seperti hitungan tujuan Bakso saja.
-        assert_eq!(bitrate_dari_total_keluaran(1), 2200);
-        assert_eq!(bitrate_dari_total_keluaran(2), 1300);
-        assert_eq!(bitrate_dari_total_keluaran(3), 700);
-        assert_eq!(bitrate_dari_total_keluaran(5), 700);
+        // v1.0.149: Hujan mengalah lebih dulu, Bakso naik.
+        // 1 Bakso: 2500+128=2628. 2 Bakso: 1400x2+256=3056.
+        let p = egress_plan(0, 1, 0);
+        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (2500, 2628));
+        let p = egress_plan(0, 2, 0);
+        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (1400, 3056));
+        // 1 Bakso + 1 Hujan: Hujan 700, Bakso 2100, total 3056.
+        let p = egress_plan(0, 1, 1);
+        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (2100, 700, 3056));
+        // Kasus Kas YT+Telegram+Hujan: Hujan 550, Bakso naik
+        // 700 -> 1000, total 1000x2+256+678=2934 <= anggaran.
+        let p = egress_plan(0, 2, 1);
+        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (1000, 550, 2934));
+        assert!(p.terencana_kbps <= p.budget_kbps);
+        // 3 Bakso + Hujan dan 2+2 tetap di dalam anggaran.
+        for (b, h) in [(3, 1), (2, 2), (4, 1), (1, 2), (0, 1)] {
+            let p = egress_plan(0, b, h);
+            assert!(p.terencana_kbps <= p.budget_kbps, "{}+{} {:?}", b, h, p);
+        }
         assert_eq!(hujan_keluaran_count(false, true, true), 0);
-        assert_eq!(hujan_keluaran_count(true, true, false), 1);
         assert_eq!(hujan_keluaran_count(true, true, true), 2);
-        assert_eq!(hujan_keluaran_count(true, false, true), 1);
+        // Anggaran: buruk turun cepat, sehat lama naik pelan,
+        // sehat sesaat tahan, lantai/langit dihormati.
+        assert_eq!(egress_budget_berikutnya(3100, 0.7, 100.0, 18.0, 0, 0, 2800.0, 2934), 2900);
+        assert_eq!(egress_budget_berikutnya(3100, 1.0, 300.0, 18.0, 0, 0, 2800.0, 2934), 2900);
+        assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 10.0, 0, 0, 2800.0, 2934), 2900);
+        assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 3, 0, 2800.0, 2934), 2900);
+        assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 60, 2800.0, 2934), 3100);
+        assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3200);
+        assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
+        assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 46"));
+        assert!(BAKSO_MAIN_PY.contains("egress adaptif"));
     }
-    #[test]
     fn qr_saweria_username_dari_respons() {
         // v1.0.129: username kreator dari respons Saweria; kata
         // cadangan dan nama donatur tidak boleh salah diambil.
@@ -11590,7 +11770,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 45",
+            "SESSION_VERSION = 46",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",

@@ -327,8 +327,8 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 45  # v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
-# SESSION_APPLY_SEGERA = 1  # v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
+SESSION_VERSION = 46  # v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
+# SESSION_APPLY_SEGERA = 1  # v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -9429,6 +9429,7 @@ _LAST_BLACK = [0]  # v1.0.100: hasil cek hitam terakhir, dipakai status (tidak s
 _RENDER_ERROR_AT = 0.0
 _EVENT_ERROR_AT = 0.0
 _LAST_UNIQUE_AT = [time.monotonic()]  # frame unik terakhir berhasil dirender
+_EGRESS_HEALTH = {"speed": -1.0, "write_max_ms": 0.0, "unik_per_detik": -1.0, "slave_fails_60": 0, "bitrate_kbps": 0}
 _RENDER_FAIL_STREAK = [0]
 _PACER_REF = [None]
 def _emergency_frame(t=0.0):
@@ -9482,7 +9483,12 @@ def _write_bakso_status(img, ffmpeg_frame):
                        "pacer_duplicated": (_PACER_REF[0].duplicated
                                             if _PACER_REF[0] else -1),
                        "pacer_skipped": (_PACER_REF[0].skipped
-                                         if _PACER_REF[0] else -1)}, f)
+                                         if _PACER_REF[0] else -1),
+                       "egress_speed": _EGRESS_HEALTH["speed"],
+                       "egress_write_max_ms": _EGRESS_HEALTH["write_max_ms"],
+                       "egress_unik_per_detik": _EGRESS_HEALTH["unik_per_detik"],
+                       "egress_slave_fails_60": _EGRESS_HEALTH["slave_fails_60"],
+                       "egress_bitrate_kbps": _EGRESS_HEALTH["bitrate_kbps"]}, f)
         os.replace(tmp, path)
     except Exception:
         pass
@@ -9845,11 +9851,19 @@ class AdaptiveBitrate:
     # 3+ tujuan 700k. FPS TETAP 20: frame unik terukur Kas
     # ~15/dtk, menaikkan ke 24/30 menambah beban render+encode
     # 20-50% dan gerakan justru makin patah, bukan makin mulus.
-    LEVELS = [700, 1000, 1300, 1600, 1900, 2200]
+    LEVELS = [400, 500, 600, 700, 900, 1000, 1300, 1600, 1900, 2200, 2500]
     def __init__(self, start_kbps=2200):
-        self.idx = self.LEVELS.index(start_kbps)
+        # v1.0.149 egress adaptif: start dari planner panel adalah
+        # langit sesi ini. Turun cepat bila write/frame/reconnect
+        # memburuk; naik lagi hanya sesudah sehat berkelanjutan
+        # dan tidak pernah melewati alokasi awal planner.
+        self.cap_idx = min(range(len(self.LEVELS)),
+                           key=lambda i: abs(self.LEVELS[i] - start_kbps))
+        self.idx = self.cap_idx
         self.low_streak = 0
         self.severe_streak = 0
+        self.bad_streak = 0
+        self.healthy_since = None
         self.last_change = -1e18
         self.pending_reason = ""
     @property
@@ -9857,26 +9871,50 @@ class AdaptiveBitrate:
         return self.LEVELS[self.idx]
     def force_min(self):
         self.idx = 0; self.low_streak = 0; self.severe_streak = 0
-    def on_stats(self, speed, now=None):
+        self.bad_streak = 0; self.healthy_since = None
+    def on_stats(self, speed, now=None, write_max_ms=0.0,
+                 unik_per_detik=None, slave_fails_60=0):
         now = time.monotonic() if now is None else now
-        if speed >= 0.9:
-            self.low_streak = 0; self.severe_streak = 0
-            return None
-        # v1.0.68: restart ffmpeg = celah ingest = buffering penonton,
-        # dan menurunkan bitrate hampir tidak mengurangi CPU encode
-        # (preset/resolusi/fps yang menentukan). Jadi adaptif TIDAK
-        # restart untuk speed rendah biasa; hanya speed parah <0,6x
-        # 10 statistik berturut (uplink benar-benar jenuh), jeda 180 dtk.
+        buruk = (speed < 0.85 or write_max_ms > 250
+                 or (unik_per_detik is not None and unik_per_detik < 12)
+                 or slave_fails_60 >= 3)
+        sehat = (speed >= 0.98 and write_max_ms <= 160
+                 and (unik_per_detik is None or unik_per_detik >= 17)
+                 and slave_fails_60 == 0)
+        if sehat:
+            if self.healthy_since is None:
+                self.healthy_since = now
+        else:
+            self.healthy_since = None
+        self.bad_streak = self.bad_streak + 1 if buruk else 0
         self.low_streak = self.low_streak + 1 if speed < 0.85 else 0
         self.severe_streak = self.severe_streak + 1 if speed < 0.6 else 0
-        steps = 1
-        if (self.idx > 0 and now - self.last_change >= 180
-                and self.severe_streak >= 10):
-            self.idx = max(0, self.idx - steps)
-            self.last_change = now; self.low_streak = 0
-            self.severe_streak = 0
-            self.pending_reason = (f"bitrate adaptif turun ke {self.kbps}k "
-                                   f"(speed ffmpeg {speed:.2f}x berkelanjutan)")
+        # Turun cepat: 3 statistik buruk berturut (~6 detik)
+        # atau speed parah berkelanjutan. Jeda 60 detik antar
+        # penurunan supaya restart encode tidak beruntun.
+        if (self.idx > 0 and now - self.last_change >= 60
+                and (self.bad_streak >= 3 or self.severe_streak >= 10)):
+            self.idx -= 1
+            self.last_change = now; self.bad_streak = 0
+            self.low_streak = 0; self.severe_streak = 0
+            self.pending_reason = (
+                f"egress adaptif turun ke {self.kbps}k "
+                f"(speed {speed:.2f}x write_max {write_max_ms:.0f}ms "
+                f"unik {unik_per_detik if unik_per_detik is not None else '-'}"
+                f"/dtk kaki_gagal {slave_fails_60}/menit)")
+            return self.kbps
+        # Naik pelan: sehat penuh >=5 menit, satu tingkat,
+        # maks alokasi planner awal. Restart sesi oleh pemanggil
+        # lewat pending_reason yang sama.
+        if (self.idx < self.cap_idx and self.healthy_since is not None
+                and now - self.healthy_since >= 300
+                and now - self.last_change >= 300):
+            self.idx += 1
+            self.last_change = now; self.healthy_since = now
+            self.pending_reason = (
+                f"egress adaptif naik ke {self.kbps}k "
+                f"(sehat 5 menit: speed {speed:.2f}x "
+                f"write_max {write_max_ms:.0f}ms)")
             return self.kbps
         return None
 
@@ -10372,9 +10410,23 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             _inst_speed = max(0.0, (stats["frame"] - _inst["frame"]) / FPS / (_now - _inst["at"]))
         _inst["frame"] = stats["frame"]; _inst["at"] = _now
         # Abaikan statistik awal sesi (startup) untuk adaptif.
+        _uniq_now = None
+        if pacer and _prev_unique[0] is not None:
+            _uniq_now = max(0.0, (pacer.unique_sent - _prev_unique[0]) / 10.0)
+        _wmax_now = pacer.write_ms_max if pacer else 0.0
+        _fails_now = len([x for x in _slave_fails
+                          if time.monotonic() - x < 60])
+        _EGRESS_HEALTH.update({
+            "speed": round(_inst_speed, 3) if _inst_speed is not None else -1.0,
+            "write_max_ms": round(_wmax_now, 1),
+            "unik_per_detik": round(_uniq_now, 1) if _uniq_now is not None else -1.0,
+            "slave_fails_60": _fails_now,
+            "bitrate_kbps": kbps})
         if (live and adaptive and _inst_speed is not None
                 and time.monotonic() - watchdog.started > 6):
-            if adaptive.on_stats(_inst_speed):
+            if adaptive.on_stats(_inst_speed, write_max_ms=_wmax_now,
+                                 unik_per_detik=_uniq_now,
+                                 slave_fails_60=_fails_now):
                 print(f"anti-buffering: {adaptive.pending_reason}", flush=True)
         # Progress tiba tiap 2 dtk untuk watchdog; log diringkas 10 dtk.
         now = time.monotonic()
@@ -10656,14 +10708,14 @@ def main():
     consecutive = 0
     restart_times = []
     _ndest = max(1, len(live_destinations()))
-    _start_kbps = 2200 if _ndest == 1 else 1300 if _ndest == 2 else 700
+    _start_kbps = 2500 if _ndest == 1 else 1300 if _ndest == 2 else 900
     try:
         _env_kbps = int(os.environ.get("BAKSO_BITRATE_KBPS", "0"))
         if _env_kbps in AdaptiveBitrate.LEVELS:
             _start_kbps = _env_kbps
     except ValueError:
         pass
-    print(f"optimal live v1.0.118: {_ndest} tujuan, bitrate awal "
+    print(f"egress adaptif v1.0.149: {_ndest} tujuan Bakso, bitrate awal "
           f"{_start_kbps}k, 720x1280/20fps, audio 128k", flush=True)
     adaptive = AdaptiveBitrate(_start_kbps)
     while True:

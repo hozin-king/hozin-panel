@@ -294,7 +294,8 @@ async function watchRestartStatus(title,check,wantRunning,timeoutMs){
     const el=((Date.now()-t0)/1000).toFixed(1);
     try{
       const st=await check();
-      if(st&&st.running===wantRunning){
+      if(st&&st.error){showRestartStatus(title,'gagal: '+st.error,'err');return false}
+      if(st&&!st.pending&&st.running===wantRunning){
         showRestartStatus(title,'berhasil '+label+' dalam '+el+' detik'+(st.pid?' \u00b7 pid '+st.pid:'')+(st.extra?' \u00b7 '+st.extra:''),'ok');
         setTimeout(()=>{if(seq===restartWatchSeq){const b=$('restart-status');if(b)b.style.display='none'}},8000);
         return true;
@@ -1052,6 +1053,18 @@ function streamKeyBadge(k){
   if(k.status==='belum-ada-key')return '<span class="bad">○ Belum ada key</span>';
   return '<span class="muted">○ Bebas / cadangan</span>';
 }
+function egressHtml(bk){
+  const e=(bk&&bk.egress)||{};
+  if(!e.budget_kbps)return '';
+  const mbps=v=>((v||0)/1000).toFixed(2).replace('.',',')+' Mbps';
+  return '<div style="border:1px solid #243354;border-radius:10px;padding:10px;margin:10px 0">'
+    +'<b>Internet keluar (egress adaptif)</b><br>'
+    +'Terencana <b>'+mbps(e.terencana_kbps)+'</b> dari anggaran '+mbps(e.budget_kbps)
+    +' · terukur panel <b>'+mbps(e.terukur_kbps)+'</b><br>'
+    +'<span class="muted">Warung Bakso: '+e.bakso_tujuan+' tujuan × ('+e.bakso_video_kbps+'k video + '+e.bakso_audio_kbps+'k audio)'
+    +(e.hujan_tujuan?' · Hujan ASMR: '+e.hujan_tujuan+' keluaran × ('+e.hujan_video_kbps+'k video + '+e.hujan_audio_kbps+'k audio)':'')
+    +'<br>'+esc(e.alasan||'')+'<br>'+esc(e.provider||'')+'</span></div>';
+}
 function streamKeysHtml(bk){
   const keys=bk.stream_keys||[];
   if(!keys.length)return '<p class="muted">Belum ada stream key tersimpan. Tambah key YouTube di bawah.</p>';
@@ -1062,7 +1075,7 @@ function streamKeysHtml(bk){
     +(n('belum-ada-key')?' · '+n('belum-ada-key')+' belum ada key':'')
     +' · total '+keys.length+'<br><span class="muted">'
     +esc(Object.keys(perPlatform).map(pl=>pl+' '+perPlatform[pl]).join(' · '))+'</span></p>';
-  return ringkas+keys.map(k=>{
+  return egressHtml(bk)+ringkas+keys.map(k=>{
     const dipakai=k.status==='dipakai';
     const btn=[];
     if(k.status==='bebas'){
@@ -1112,6 +1125,9 @@ async function rainPilihKey(btn){
 function rainStatus(r){
   r=r||{};
   const key=r.has_key?'stream key kedua tersimpan':'stream key kedua belum diisi';
+  if(r.action_state==='running')return '<span class="warn">\u25d0 Aksi Hujan berjalan di latar belakang</span><span class="muted"> '+esc(r.action_message||r.action||'')+' \u00b7 '+key+'</span>';
+  if(r.action_state==='error')return '<span class="bad">\u25cf Aksi Hujan gagal</span><span class="muted"> '+esc(r.action_message||'')+' \u00b7 '+key+'</span>';
+  if(r.action_state==='done'&&r.action_message)return '<span class="ok">\u25cf '+esc(r.action_message)+'</span><span class="muted"> \u00b7 '+key+'</span>';
   if(r.running){
     const sejak=r.started_at?' sejak '+new Date(r.started_at*1000).toLocaleString('id-ID'):'';
     const lama=r.uptime_detik>60?' \u00b7 sudah '+fmtUp(r.uptime_detik):'';
@@ -1128,15 +1144,15 @@ function rainStatus(r){
 function rainSourceHtml(r){
   const s=(r&&r.source)||{};const items=s.items||[];
   if(!items.length)return '<span class="muted">○ Sumber: loop Hujan ASMR bawaan. Unggah satu atau beberapa file .mp4 untuk daftar putar live kedua (diputar berurutan lalu loop).</span>';
-  const aktif=items.filter(x=>x.enabled).length;
+  const aktif=items.filter(x=>x.enabled).length;const sibuk=r.action_state==='running';
   let h='<span class="'+(aktif?'ok':'warn')+'">● Daftar putar Hujan: '+aktif+' dari '+items.length+' sumber aktif</span> <span class="muted">diputar berurutan (1, 2, 3, …) lalu loop dari awal; yang nonaktif dilewati'+(aktif?'':' — semua nonaktif, memakai loop bawaan')+'</span>';
   h+=items.map((x,i)=>'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;border:1px solid #243354;border-radius:10px;padding:8px;margin-top:8px;opacity:'+(x.enabled?'1':'.55')+'">'
-    +'<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" '+(x.enabled?'checked':'')+' onchange="rainSourceToggle('+x.id+',this.checked,this)"> Aktif</label>'
+    +'<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" '+(x.enabled?'checked':'')+(sibuk?' disabled':'')+' onchange="rainSourceToggle('+x.id+',this.checked,this)"> Aktif</label>'
     +'<b>Sumber '+(i+1)+'</b> <span>'+esc(x.name)+'</span> <span class="muted">'+esc(x.info||'')+' · '+fmt(x.size||0)+'</span>'
     +'<span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">'
-    +'<button class="alt" '+(i===0?'disabled':'')+' onclick="rainSourceMove('+x.id+',\'naik\',this)">↑ Naik</button>'
-    +'<button class="alt" '+(i===items.length-1?'disabled':'')+' onclick="rainSourceMove('+x.id+',\'turun\',this)">↓ Turun</button>'
-    +'<button class="danger" onclick="rainSourceDelete('+x.id+','+jsArg(x.name)+')">Hapus</button></span></div>').join('');
+    +'<button class="alt" '+((i===0||sibuk)?'disabled':'')+' onclick="rainSourceMove('+x.id+',\'naik\',this)">↑ Naik</button>'
+    +'<button class="alt" '+((i===items.length-1||sibuk)?'disabled':'')+' onclick="rainSourceMove('+x.id+',\'turun\',this)">↓ Turun</button>'
+    +'<button class="danger" '+(sibuk?'disabled':'')+' onclick="rainSourceDelete('+x.id+','+jsArg(x.name)+')">Hapus</button></span></div>').join('');
   return h;
 }
 async function rainSourceToggle(id,enabled,el){
@@ -1156,7 +1172,22 @@ async function rainSourceMove(id,dir,btn){
 async function rainSourceDelete(id,name){
   if(await konfirmasiHapus('Hapus sumber Hujan?','Video ini dihapus dari daftar putar Hujan. Bila live kedua sedang jalan dan sumber ini aktif, live kedua direstart sekali.',name,null,
     ()=>apiJ('POST','/api/rain-live/source-delete',{id:String(id)}))){
-    toast('Sumber Hujan terhapus');pollKeyTab();}
+    toast('Penghapusan sumber Hujan berjalan di latar belakang; status diperbarui otomatis.');pollKeyTab();}
+}
+async function rainWaitAction(actionId){
+  const t0=Date.now();
+  while(Date.now()-t0<30*60*1000){
+    const bk=await apiJ('GET','/api/bakso').catch(()=>null);
+    const r=bk&&bk.rain;
+    if(r&&(!actionId||r.action_id===actionId)){
+      const st=$('rain-mp4-st');
+      if(st&&r.action_message)st.textContent=r.action_message;
+      if(r.action_state==='done')return r;
+      if(r.action_state==='error')throw new Error(r.action_message||'Aksi Hujan gagal');
+    }
+    await tidur(1000);
+  }
+  throw new Error('Normalisasi sumber Hujan belum selesai dalam 30 menit; cek status/log Hujan.');
 }
 function rainUploadOne(f,idx,total){
   return new Promise((resolve,reject)=>{
@@ -1172,7 +1203,7 @@ function rainUploadOne(f,idx,total){
       else reject(new Error(j.error||('Unggah '+f.name+' gagal (HTTP '+xhr.status+')')))};
     xhr.onerror=()=>reject(new Error('Unggah '+f.name+' gagal: koneksi ke panel putus.'));
     xhr.ontimeout=()=>reject(new Error('Unggah '+f.name+' terlalu lama (30 menit). Coba file lebih kecil.'));
-    const st2=$('rain-mp4-st');if(st2)st2.textContent='Mengunggah '+(idx+1)+'/'+total+' '+f.name+'… sesudah terunggah video dinormalkan sekali, tunggu sampai selesai.';
+    const st2=$('rain-mp4-st');if(st2)st2.textContent='Mengunggah '+(idx+1)+'/'+total+' '+f.name+'… sesudah terunggah normalisasi berjalan di latar belakang dan statusnya diperbarui otomatis.';
     xhr.send(f);
   });
 }
@@ -1187,7 +1218,7 @@ async function rainUpload(btn){
   const bar=$('rain-mp4-bar'),st=$('rain-mp4-st');
   try{
     let last=null;
-    for(let i=0;i<files.length;i++){last=await rainUploadOne(files[i],i,files.length);pollKeyTab();}
+    for(let i=0;i<files.length;i++){last=await rainUploadOne(files[i],i,files.length);pollKeyTab();const r=await rainWaitAction(last.action_id);last={msg:r.action_message};pollKeyTab();}
     toast(last&&last.msg?last.msg:'Sumber MP4 terpasang.');
     if(inp)inp.value='';
     if(st)st.textContent='Semua sumber terpasang dan aktif dalam daftar putar.';
@@ -1197,7 +1228,7 @@ async function rainUpload(btn){
 async function rainSourceClear(btn){
   if(await konfirmasiHapus('Hapus semua sumber Hujan?','Semua video daftar putar dihapus dan live kedua kembali memakai loop Hujan ASMR bawaan.','Semua sumber MP4 Hujan',null,
     ()=>apiJ('POST','/api/rain-live/source-clear',{}))){
-    toast('Kembali ke loop bawaan.');pollKeyTab();}
+    toast('Penghapusan sumber Hujan berjalan di latar belakang; status diperbarui otomatis.');pollKeyTab();}
 }
 async function rainSave(btn){
   if(btn)btn.disabled=true;
@@ -1216,11 +1247,15 @@ async function rainAct(action){
     if(action==='start'&&$('rainkey'))$('rainkey').value='';
     toast(j.msg||'Berhasil');
   }catch(e){showRestartStatus(title,'gagal: '+e.message,'err');pollKeyTab();return}
+  const bs=$('btn-rain-start'),bt=$('btn-rain-stop');
+  if(bs)bs.disabled=true;if(bt)bt.disabled=true;
   await watchRestartStatus(title,async()=>{
     const bk=await apiJ('GET','/api/bakso');
     const r=bk.rain||{};
-    return {running:!!r.running,extra:r.running?'live kedua aktif':'live kedua berhenti'};
-  },action!=='stop',45000);
+    return {running:!!r.running,pending:r.action_state==='running',
+      error:r.action_state==='error'?r.action_message:'',
+      extra:r.action_message||(r.running?'live kedua aktif':'live kedua berhenti')};
+  },action!=='stop',30*60*1000);
   pollKeyTab();
 }
 async function rainHapus(){
@@ -1405,8 +1440,8 @@ async function streamkey(){
       <div class="row">
         <button class="alt" onclick="rainPilihKey(this)">Pakai key terpilih untuk Hujan</button>
         <button class="alt" onclick="rainSave(this)">Simpan</button>
-        <button id="btn-rain-start" ${rain.running?'disabled':''} onclick="rainAct('start')">Start live kedua</button>
-        <button class="alt" id="btn-rain-stop" ${rain.running?'':'disabled'} onclick="rainAct('stop')">Stop</button>
+        <button id="btn-rain-start" ${(rain.running||rain.action_state==='running')?'disabled':''} onclick="rainAct('start')">Start live kedua</button>
+        <button class="alt" id="btn-rain-stop" ${(rain.running&&rain.action_state!=='running')?'':'disabled'} onclick="rainAct('stop')">Stop</button>
         ${rain.has_key?`<button class="alt" onclick="rainHapus()">Hapus stream key kedua</button>`:''}
       </div>
     </div>
@@ -1436,8 +1471,8 @@ async function pollStreamKey(){
       if(rp.innerHTML!==h){rp.innerHTML=h;rp.value=v}}
     if(bk.rain){setHtml($('rain-st'),rainStatus(bk.rain));setHtml($('rain-source-st'),rainSourceHtml(bk.rain));
       const bs=$('btn-rain-start'),bt=$('btn-rain-stop');
-      if(bs)bs.disabled=!!bk.rain.running;
-      if(bt)bt.disabled=!bk.rain.running;}
+      if(bs)bs.disabled=!!bk.rain.running||bk.rain.action_state==='running';
+      if(bt)bt.disabled=!bk.rain.running||bk.rain.action_state==='running';}
   }catch(e){}
 }
 async function pasang(){
@@ -1653,8 +1688,8 @@ async function pasang(){
     <p class="muted">Stream key kedua dan sumber MP4 Hujan ASMR diganti di menu <b>Stream Key</b> bagian 5.
     Start/Stop live kedua bisa dari sini atau dari sana.</p>
     <div class="row">
-      <button id="btn-rain-start" ${rain.running?'disabled':''} onclick="rainAct('start')">Start live kedua</button>
-      <button class="alt" id="btn-rain-stop" ${rain.running?'':'disabled'} onclick="rainAct('stop')">Stop</button>
+      <button id="btn-rain-start" ${(rain.running||rain.action_state==='running')?'disabled':''} onclick="rainAct('start')">Start live kedua</button>
+      <button class="alt" id="btn-rain-stop" ${(rain.running&&rain.action_state!=='running')?'':'disabled'} onclick="rainAct('stop')">Stop</button>
       <button class="alt" onclick="tab('streamkey')">Ganti stream key kedua</button>
     </div></div>`;
   $('main').innerHTML=bkCard+rainCard+wpCard+`<div class="grid">${j.items.filter(r=>r.id!=='wordpress'&&r.id!=='bakso').map(r=>`<div class="card"><b>${esc(r.name)}</b>
@@ -1876,13 +1911,13 @@ async function aplikasi(){
   <p class="muted">Proses jalan di latar belakang, log tercatat. Yang ditandai auto-start dijalankan panel otomatis setelah restart sandbox/server. <b>Stop manual dihormati:</b> aplikasi tetap berhenti (termasuk Warung Bakso) sampai kamu tekan Start/Restart lagi. Matikan auto-start langsung berlaku dan tidak dipaksa aktif lagi; proses yang sedang jalan tidak ikut berhenti.</p></div>
   ${j.items.map((a,idx)=>`<div class="card"><b>${esc(a.label||a.name)}</b> ${a.running?'<span class="ok">● jalan</span>':'<span class="muted">○ berhenti</span>'} ${a.autostart?'<span class="ok">· auto-start</span>':''} ${a.manual_off&&!a.running?'<span style="color:#fbbf24">· dihentikan manual</span>':''}
     <p class="muted" style="font-family:monospace">${esc(a.command)}<br>di ${esc(a.cwd)}</p>
-    ${a.note?`<p class="muted">${esc(a.note)}</p>`:''}
+    ${a.note?`<p class="muted">${esc(a.note)}</p>`:''}${a.action_state==='running'?`<p class="warn">◐ ${esc(a.action_message||'Aksi berjalan di latar belakang')}</p>`:a.action_state==='error'?`<p class="bad">● ${esc(a.action_message||'Aksi gagal')}</p>`:a.action_state==='done'&&a.action_message?`<p class="ok">● ${esc(a.action_message)}</p>`:''}
     <div class="row">
-      <button onclick="appAct(${jsArg(a.name)},'start')">Start</button>
-      <button class="alt" onclick="appAct(${jsArg(a.name)},'restart')">Restart</button>
-      <button class="alt" onclick="appAct(${jsArg(a.name)},'stop')">Stop</button>
+      <button ${a.action_state==='running'?'disabled':''} onclick="appAct(${jsArg(a.name)},'start')">Start</button>
+      <button class="alt" ${a.action_state==='running'?'disabled':''} onclick="appAct(${jsArg(a.name)},'restart')">Restart</button>
+      <button class="alt" ${a.action_state==='running'?'disabled':''} onclick="appAct(${jsArg(a.name)},'stop')">Stop</button>
       <button class="alt" onclick="appLog(${jsArg(a.name)})">Log</button>
-      <button class="alt" onclick="appAuto(${jsArg(a.name)},${a.autostart?0:1})">${a.autostart?'Matikan auto-start':'Aktifkan auto-start'}</button>
+      <button class="alt" ${a.action_state==='running'?'disabled':''} onclick="appAuto(${jsArg(a.name)},${a.autostart?0:1})">${a.autostart?'Matikan auto-start':'Aktifkan auto-start'}</button>
       ${a.builtin?'':`<button class="alt" onclick="editApp(${idx})">Edit</button>
       <button class="danger" onclick="delApp(${jsArg(a.name)})">Hapus</button>`}
     </div>
@@ -1913,8 +1948,11 @@ async function appAct(n,a){
   await watchRestartStatus('Aplikasi '+n,async()=>{
     const j=await apiJ('GET','/api/apps');
     const it=(j.items||[]).find(x=>x.name===n);
-    return {running:!!(it&&it.running),pid:it&&it.pid,extra:it?(it.running?'proses jalan':(it.manual_off?'berhenti (manual) — tidak dihidupkan lagi sampai Start':'proses belum jalan')):'aplikasi tidak ditemukan'};
-  },a!=='stop',45000);
+    return {running:!!(it&&it.running),pid:it&&it.pid,
+      pending:!!(it&&it.action_state==='running'),
+      error:it&&it.action_state==='error'?it.action_message:'',
+      extra:it?(it.action_message||(it.running?'proses jalan':(it.manual_off?'berhenti (manual) — tidak dihidupkan lagi sampai Start':'proses belum jalan'))):'aplikasi tidak ditemukan'};
+  },a!=='stop',n==='hujan-asmr'?30*60*1000:45000);
   if(a==='stop')toast(n+' berhenti — tidak dihidupkan lagi sampai Start');
   aplikasi();
 }
