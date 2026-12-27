@@ -1,5 +1,13 @@
 # Hozin Panel
 
+**v1.0.91:** Warung Bakso tetap 20fps, pacing disinkronkan ke
+jam dinding (RTCTIME + fps=20) supaya speed 1,00x tanpa
+menurunkan render; restart panel target 1 detik maks 10 detik;
+sesudah update Warung Bakso langsung aktif, yang sudah aktif
+diadopsi apa adanya (tidak ditimpa, tidak dobel). Kode sesi
+baru berlaku saat start berikutnya bila live sedang aktif.
+Bot Chat tetap default MATI.
+
 **v1.0.90:** live awet, speed 1,00x, panel tidak restart sendiri
 (log Kas 27 Des 2026: speed 0,93-0,94x menetap, duplikat 15,7%,
 live putus ±1 jam, panel restart berulang, watchdog RTMP 0).
