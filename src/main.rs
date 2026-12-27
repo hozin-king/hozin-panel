@@ -2372,7 +2372,7 @@ const BAKSO_APP: &str = "warung-bakso";
 // semua pembersih ffmpeg ekstra wajib mengecualikannya.
 const RAIN_APP: &str = "hujan-asmr";
 const RAIN_LOOP: &[u8] = include_bytes!("hujan-loop.mp4");
-const BAKSO_MENU: &[(&str, &str, i64)] = &[("bakso-biasa", "Bakso Biasa", 10000), ("bakso-urat", "Bakso Urat", 15000), ("bakso-halus", "Bakso Halus", 12000), ("bakso-telur", "Bakso Telur", 14000), ("bakso-beranak", "Bakso Beranak", 20000), ("bakso-mercon", "Bakso Mercon", 18000), ("bakso-jumbo", "Bakso Jumbo", 20000), ("bakso-keju", "Bakso Keju", 17000), ("bakso-campur", "Bakso Campur", 18000), ("bakso-tetelan", "Bakso Tetelan", 18000), ("bakso-iga", "Bakso Iga", 25000), ("bakso-bakar", "Bakso Bakar", 12000), ("bakso-tusuk", "Bakso Tusuk", 8000), ("bakso-goreng", "Bakso Goreng", 10000), ("tahu-bakso", "Tahu Bakso", 10000), ("siomay-bakso", "Siomay Bakso", 12000), ("bakso-aci", "Bakso Aci", 10000), ("mie-ayam", "Mie Ayam", 12000), ("mie-ayam-bakso", "Mie Ayam Bakso", 17000), ("mie-bakso", "Mie Bakso", 15000), ("mie", "Mie", 8000), ("pangsit-bakso", "Pangsit Bakso", 14000), ("pangsit-kuah", "Pangsit Kuah", 12000), ("es-teh", "Es Teh", 5000), ("es-teh-manis", "Es Teh Manis", 5000), ("kopi", "Kopi", 5000), ("kopi-susu", "Kopi Susu", 7000), ("es-kopi", "Es Kopi", 7000), ("es-kopi-susu", "Es Kopi Susu", 8000), ("susu-hangat", "Susu Hangat", 7000), ("es-susu", "Es Susu", 7000), ("es-kelapa-muda", "Es Kelapa Muda", 10000), ("es-buah", "Es Buah", 10000), ("soda-gembira", "Soda Gembira", 10000), ("es-jeruk", "Es Jeruk", 6000), ("es-campur", "Es Campur", 8000), ("teh-hangat", "Teh Hangat", 4000), ("jeruk-hangat", "Jeruk Hangat", 5000), ("air-mineral", "Air Mineral", 4000), ("kerupuk", "Kerupuk", 3000), ("bakso-natal", "Bakso Natal", 18000), ("bakso-tahun-baru", "Bakso Tahun Baru", 20000), ("kolak-takjil", "Kolak Takjil", 8000), ("bakso-ketupat", "Bakso Ketupat", 20000), ("bakso-merah-putih", "Bakso Merah Putih", 17000), ("bakso-labu", "Bakso Labu", 16000), ("bakso-hoki", "Bakso Hoki", 19000)];
+const BAKSO_MENU: &[(&str, &str, i64)] = &[("bakso-biasa", "Bakso Biasa", 10000), ("bakso-urat", "Bakso Urat", 15000), ("bakso-halus", "Bakso Halus", 12000), ("bakso-telur", "Bakso Telur", 14000), ("bakso-beranak", "Bakso Beranak", 20000), ("bakso-mercon", "Bakso Mercon", 18000), ("bakso-jumbo", "Bakso Jumbo", 20000), ("bakso-keju", "Bakso Keju", 17000), ("bakso-campur", "Bakso Campur", 18000), ("bakso-tetelan", "Bakso Tetelan", 18000), ("bakso-iga", "Bakso Iga", 25000), ("bakso-bakar", "Bakso Bakar", 12000), ("bakso-tusuk", "Bakso Tusuk", 8000), ("bakso-goreng", "Bakso Goreng", 10000), ("tahu-bakso", "Tahu Bakso", 10000), ("siomay-bakso", "Siomay Bakso", 12000), ("bakso-aci", "Bakso Aci", 10000), ("mie-ayam", "Mie Ayam", 12000), ("mie-ayam-bakso", "Mie Ayam Bakso", 17000), ("mie-bakso", "Mie Bakso", 15000), ("mie", "Mie", 8000), ("pangsit-bakso", "Pangsit Bakso", 14000), ("pangsit-kuah", "Pangsit Kuah", 12000), ("es-teh", "Es Teh", 5000), ("es-teh-manis", "Es Teh Manis", 5000), ("kopi", "Kopi", 5000), ("kopi-susu", "Kopi Susu", 7000), ("es-kopi", "Es Kopi", 7000), ("es-kopi-susu", "Es Kopi Susu", 8000), ("susu-hangat", "Susu Hangat", 7000), ("es-susu", "Es Susu", 7000), ("es-kelapa-muda", "Es Kelapa Muda", 10000), ("es-buah", "Es Buah", 10000), ("soda-gembira", "Soda Gembira", 10000), ("es-jeruk", "Es Jeruk", 6000), ("es-campur", "Es Campur", 8000), ("teh-hangat", "Teh Hangat", 4000), ("jeruk-hangat", "Jeruk Hangat", 5000), ("air-mineral", "Air Mineral", 4000), ("air-putih", "Air Putih", 3000), ("kerupuk", "Kerupuk", 3000), ("bakso-natal", "Bakso Natal", 18000), ("bakso-tahun-baru", "Bakso Tahun Baru", 20000), ("kolak-takjil", "Kolak Takjil", 8000), ("bakso-ketupat", "Bakso Ketupat", 20000), ("bakso-merah-putih", "Bakso Merah Putih", 17000), ("bakso-labu", "Bakso Labu", 16000), ("bakso-hoki", "Bakso Hoki", 19000)];
 fn bakso_menu_prices(b: &Bakso) -> std::collections::BTreeMap<String, i64> {
     BAKSO_MENU.iter().map(|(slug, _label, def)| {
         let v = b.menu_prices.get(*slug).copied()
@@ -2705,6 +2705,75 @@ fn bakso_saweria_qr(v: &str) -> String {
     }
     let u: String = u.chars().take_while(|c| c.is_alphanumeric() || *c == '.' || *c == '_' || *c == '-').collect();
     if u.len() >= 3 && u.len() <= 40 && !["widgets","admin","login","register","overlay","integrations"].contains(&u.as_str()) { u } else { String::new() }
+}
+fn saweria_username_from_text(txt: &str) -> String {
+    // v1.0.129: cari username publik kreator dari respons Saweria.
+    // Hanya field eksplisit / link publik; nama donatur tidak diambil.
+    let t = txt.replace("\\/", "/");
+    for key in ["\"creator_username\"", "\"streamer_username\"",
+                "\"owner_username\"", "\"username\""] {
+        let mut rest = t.as_str();
+        while let Some(pos) = rest.find(key) {
+            let after = &rest[pos + key.len()..];
+            if let Some(colon) = after.find(':') {
+                let v = after[colon + 1..].trim_start();
+                if let Some(v) = v.strip_prefix('"') {
+                    if let Some(end) = v.find('"') {
+                        let u = bakso_saweria_qr(&v[..end]);
+                        if !u.is_empty() { return u; }
+                    }
+                }
+            }
+            rest = &rest[pos + key.len()..];
+        }
+    }
+    let mut rest = t.as_str();
+    while let Some(pos) = rest.find("saweria.co/") {
+        let after = &rest[pos + "saweria.co/".len()..];
+        let u = bakso_saweria_qr(after);
+        if !u.is_empty() { return u; }
+        rest = after;
+    }
+    String::new()
+}
+fn saweria_resolve_qr_async(st: &Arc<State>) {
+    // QR Saweria belum tampil karena username/link belum terisi dan
+    // pencarian lama hanya sekali saat game start. Panel sekarang
+    // ikut mencari dari token tersimpan (API backend widget, header
+    // stream-key lewat stdin curl supaya token tidak tampil di
+    // daftar proses) lalu menyimpan username-nya; game juga mencoba
+    // lagi berkala. Token tidak pernah masuk QR/log/UI.
+    let (token, qr) = { let b = st.bakso.lock().unwrap();
+        (b.saweria_token.clone(), b.saweria_qr.clone()) };
+    if token.is_empty() || !qr.is_empty() { return; }
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        for ep in ["milestone-progress", "vote", "leaderboard"] {
+            let url = format!("https://backend.saweria.co/widgets/{}", ep);
+            let mut child = match Command::new("curl")
+                .args(["-fsS", "--max-time", "12", "--connect-timeout", "5",
+                       "-K", "-", &url])
+                .stdin(Stdio::piped()).stdout(Stdio::piped())
+                .stderr(Stdio::null()).spawn() {
+                Ok(c) => c, Err(_) => return,
+            };
+            if let Some(mut sin) = child.stdin.take() {
+                let _ = write!(sin, "header = \"stream-key: {}\"\nheader = \"Accept: application/json\"\n", token);
+            }
+            if let Ok(out) = child.wait_with_output() {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                let u = saweria_username_from_text(&txt);
+                if !u.is_empty() {
+                    { let mut b = st2.bakso.lock().unwrap();
+                      if b.saweria_qr.is_empty() { b.saweria_qr = u.clone(); } }
+                    bakso_save(&st2);
+                    elog(&st2, &format!("QR Saweria aktif otomatis dari token tersimpan (saweria.co/{})", u));
+                    return;
+                }
+            }
+        }
+        elog(&st2, "QR Saweria: username belum ketemu otomatis dari token; isi username/link Saweria di Pasang Aplikasi > Donasi Saweria supaya QR langsung tampil di live");
+    });
 }
 fn bakso_tts_voice(v: &str) -> String {
     // Narator manusia Indonesia saja (preset edge-tts id-ID).
@@ -8175,10 +8244,14 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 bakso_save(st);
                 elog(st, "token webhook Saweria diperbarui (tidak ditampilkan)");
             }
-            let has = !st.bakso.lock().unwrap().saweria_token.is_empty();
-            json(stream, 200, format!("{{\"ok\":true,\"has_saweria_token\":{},\"msg\":\"{}\"}}",
-                has, if has { "Webhook Saweria aktif. Pasang URL webhook di Saweria > Integrations > Webhook." }
-                     else { "Isi token Saweria dulu." }));
+            saweria_resolve_qr_async(st);
+            let (has, qr) = { let b = st.bakso.lock().unwrap();
+                (!b.saweria_token.is_empty(), b.saweria_qr.clone()) };
+            json(stream, 200, format!("{{\"ok\":true,\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"msg\":\"{}\"}}",
+                has, jesc(&qr),
+                if !qr.is_empty() { "Saweria tersimpan. QR donasi tampil di live Warung Bakso (kecil kanan bawah + besar berkala)." }
+                else if has { "Webhook Saweria aktif, QR dicari otomatis dari token. Isi username/link Saweria di kolom QR supaya langsung tampil." }
+                else { "Isi token Saweria dulu." }));
         }
         ("POST", "/api/bakso/saweria-test") => {
             if !proc_running(st, &format!("app:{}", BAKSO_APP)) {
@@ -9811,6 +9884,7 @@ fn main() {
     wp_load(&st);
     otp_load(&st);
     bakso_load(&st);
+    saweria_resolve_qr_async(&st);
     sessions_load(&st);
     { let st3 = st.clone(); std::thread::spawn(move || backup_scheduler(st3)); }
     if args.iter().any(|a| a == "--reset-otp") {
@@ -10332,5 +10406,16 @@ mod tests {
         assert!(k.contains("-f tee") && k.contains("recover_any_error=1"), "{}", k);
         let k2 = rain_keluaran_map(true, false, true);
         assert!(k2.contains("-map 0:v -map 0:a"), "{}", k2);
+    }
+    #[test]
+    fn qr_saweria_username_dari_respons() {
+        // v1.0.129: username kreator dari respons Saweria; kata
+        // cadangan dan nama donatur tidak boleh salah diambil.
+        assert_eq!(saweria_username_from_text("{\"data\":{\"username\":\"hozinwate\"}}"), "hozinwate");
+        assert_eq!(saweria_username_from_text("{\"creator_username\":\"laswate\"}"), "laswate");
+        assert_eq!(saweria_username_from_text("{\"url\":\"https:\\/\\/saweria.co\\/hozinwate\"}"), "hozinwate");
+        assert_eq!(saweria_username_from_text("https://saweria.co/widgets/alert"), "");
+        assert_eq!(saweria_username_from_text("{\"username\":\"widgets\"}"), "");
+        assert_eq!(saweria_username_from_text("{\"data\":[{\"donator_name\":\"Budi\"}]}"), "");
     }
 }

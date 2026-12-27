@@ -444,19 +444,64 @@ SAWERIA_QR_URL = os.environ.get("SAWERIA_QR_URL", "").strip()
 _SAWERIA_TOKEN = os.environ.get("SAWERIA_TOKEN", "").strip()
 _SAWERIA_QR_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                 "saweria-qr.txt")
+_SAWERIA_RESERVED = ("widgets", "admin", "login", "register",
+                     "overlay", "integrations", "tutorial", "faq",
+                     "dashboard", "donations", "transactions", "users",
+                     "auth", "api", "stream-key", "leaderboard",
+                     "milestone", "alert", "qr", "vote", "running-text")
 def _saweria_username_from_text(txt):
-    for pat in (r'"username"\s*:\s*"([A-Za-z0-9._-]{3,40})"',
-                r'saweria\.co/([A-Za-z0-9._-]{3,40})'):
-        for m in re.finditer(pat, txt or ""):
+    # v1.0.129: halaman widget Saweria adalah aplikasi JS; username
+    # bisa muncul sebagai JSON biasa, JSON ter-escape (\/), atau link
+    # publik. Hanya field eksplisit kreator yang diterima dari JSON
+    # generik supaya nama donatur di leaderboard tidak salah diambil.
+    t = (txt or "").replace("\\/", "/")
+    pats = (r'"(?:creator_username|streamer_username|owner_username)"'
+            r'\s*:\s*"([A-Za-z0-9._-]{3,40})"',
+            r'"user"\s*:\s*\{[^}]{0,300}?"username"\s*:\s*"'
+            r'([A-Za-z0-9._-]{3,40})"',
+            r'"username"\s*:\s*"([A-Za-z0-9._-]{3,40})"',
+            r'saweria\.co/([A-Za-z0-9._-]{3,40})')
+    for pat in pats:
+        for m in re.finditer(pat, t):
             u = m.group(1)
-            if u not in ("widgets", "admin", "login", "register",
-                         "overlay", "integrations", "tutorial", "faq"):
+            if u.lower() not in _SAWERIA_RESERVED:
                 return u
     return ""
+def _saweria_cari_username():
+    """Cari username publik dari token tersimpan, server-side saja.
+    Urutan: API backend widget (header stream-key, sama seperti
+    widget OBS), lalu halaman widget qr/alert/leaderboard/milestone.
+    Token tidak pernah masuk QR/log/layar."""
+    import urllib.parse, urllib.request
+    hdr = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+    sumber = []
+    for ep in ("milestone-progress", "vote", "leaderboard"):
+        sumber.append((f"https://backend.saweria.co/widgets/{ep}",
+                       dict(hdr, **{"stream-key": _SAWERIA_TOKEN})))
+    for w in ("qr", "alert", "leaderboard", "milestone"):
+        sumber.append(("https://saweria.co/widgets/" + w
+                       + "?streamKey="
+                       + urllib.parse.quote(_SAWERIA_TOKEN),
+                       {"User-Agent": "Mozilla/5.0"}))
+    for url, headers in sumber:
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=12) as r:
+                txt = r.read(600000).decode("utf-8", "ignore")
+            u = _saweria_username_from_text(txt)
+            if u:
+                return u
+        except Exception:
+            continue
+    return ""
+_SAWERIA_QR_THREAD = False
 def _resolve_saweria_qr():
-    """Tentukan URL QR: dari panel, cache file, atau token tersimpan
-    (fetch halaman widget Saweria server-side, ambil username publik)."""
-    global SAWERIA_QR_URL
+    """Tentukan URL QR: dari panel, cache file, atau token tersimpan.
+    v1.0.129: bila pencarian gagal (mis. Saweria sesaat tidak bisa
+    dihubungi saat game start) dicoba lagi berkala tiap 2 menit
+    sampai ketemu -- sebelumnya sekali gagal QR tidak pernah tampil
+    sampai game direstart, itu sebab QR Kas belum tampil."""
+    global SAWERIA_QR_URL, _SAWERIA_QR_THREAD
     if SAWERIA_QR_URL:
         return
     try:
@@ -467,19 +512,15 @@ def _resolve_saweria_qr():
             return
     except OSError:
         pass
-    if not _SAWERIA_TOKEN:
+    if not _SAWERIA_TOKEN or _SAWERIA_QR_THREAD:
         return
+    _SAWERIA_QR_THREAD = True
     def cari():
-        global SAWERIA_QR_URL
-        import urllib.parse, urllib.request
-        url = ("https://saweria.co/widgets/alert?streamKey="
-               + urllib.parse.quote(_SAWERIA_TOKEN))
-        try:
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=15) as r:
-                txt = r.read(600000).decode("utf-8", "ignore")
-            u = _saweria_username_from_text(txt)
+        global SAWERIA_QR_URL, _SAWERIA_QR_THREAD
+        percobaan = 0
+        while not SAWERIA_QR_URL:
+            percobaan += 1
+            u = _saweria_cari_username()
             if u:
                 SAWERIA_QR_URL = f"https://saweria.co/{u}"
                 try:
@@ -487,13 +528,17 @@ def _resolve_saweria_qr():
                         f.write(u)
                 except OSError:
                     pass
-                print("QR Saweria aktif dari token tersimpan.", flush=True)
-            else:
-                print("QR Saweria: username tidak ditemukan dari token; "
-                      "isi username/link Saweria di panel.", flush=True)
-        except Exception:
-            print("QR Saweria: gagal membaca widget Saweria; "
-                  "isi username/link Saweria di panel.", flush=True)
+                print("QR Saweria aktif dari token tersimpan "
+                      f"(saweria.co/{u}).", flush=True)
+                break
+            if percobaan == 1:
+                print("QR Saweria: username belum ketemu dari token; "
+                      "dicoba lagi tiap 2 menit. Isi username/link "
+                      "Saweria di panel (Pasang Aplikasi > Donasi "
+                      "Saweria) supaya QR langsung tampil.",
+                      flush=True)
+            time.sleep(120)
+        _SAWERIA_QR_THREAD = False
     threading.Thread(target=cari, daemon=True).start()
 AUDIO = os.environ.get("BACKSOUND", "backsound.mp3")
 DEMO_SECONDS = int(os.environ.get("DEMO_SECONDS", "15"))
@@ -1443,7 +1488,7 @@ MENU = [("bakso natal", "Bakso Natal", 18000, "natal"),
         ("es jeruk", "Es Jeruk", 6000, "esjeruk"),
         ("teh hangat", "Teh Hangat", 4000, "esteh"), ("teh panas", "Teh Hangat", 4000, "esteh"),
         ("jeruk hangat", "Jeruk Hangat", 5000, "esjeruk"), ("jeruk panas", "Jeruk Hangat", 5000, "esjeruk"),
-        ("air mineral", "Air Mineral", 4000, "esteh"), ("air putih", "Air Mineral", 4000, "esteh"),
+        ("air mineral", "Air Mineral", 4000, "esteh"), ("air putih", "Air Putih", 3000, "esteh"),
         ("kerupuk", "Kerupuk", 3000, "kerupuk"),
         ("bakso", "Bakso Biasa", 10000, "bakso")]
 # Harga TIAP menu terpisah dan bisa diatur sendiri-sendiri di panel
@@ -1453,7 +1498,7 @@ def _clamp_price(v, default=10000):
     try: v = int(v)
     except (TypeError, ValueError): v = default
     return max(500, min(100000, round(v / 500) * 500))
-MENU_ITEMS = [('bakso-biasa', 'Bakso Biasa', 10000), ('bakso-urat', 'Bakso Urat', 15000), ('bakso-halus', 'Bakso Halus', 12000), ('bakso-telur', 'Bakso Telur', 14000), ('bakso-beranak', 'Bakso Beranak', 20000), ('bakso-mercon', 'Bakso Mercon', 18000), ('bakso-jumbo', 'Bakso Jumbo', 20000), ('bakso-keju', 'Bakso Keju', 17000), ('bakso-campur', 'Bakso Campur', 18000), ('bakso-tetelan', 'Bakso Tetelan', 18000), ('bakso-iga', 'Bakso Iga', 25000), ('bakso-bakar', 'Bakso Bakar', 12000), ('bakso-tusuk', 'Bakso Tusuk', 8000), ('bakso-goreng', 'Bakso Goreng', 10000), ('tahu-bakso', 'Tahu Bakso', 10000), ('siomay-bakso', 'Siomay Bakso', 12000), ('bakso-aci', 'Bakso Aci', 10000), ('mie-ayam', 'Mie Ayam', 12000), ('mie-ayam-bakso', 'Mie Ayam Bakso', 17000), ('mie-bakso', 'Mie Bakso', 15000), ('mie', 'Mie', 8000), ('pangsit-bakso', 'Pangsit Bakso', 14000), ('pangsit-kuah', 'Pangsit Kuah', 12000), ('es-teh', 'Es Teh', 5000), ('es-teh-manis', 'Es Teh Manis', 5000), ('kopi', 'Kopi', 5000), ('kopi-susu', 'Kopi Susu', 7000), ('es-kopi', 'Es Kopi', 7000), ('es-kopi-susu', 'Es Kopi Susu', 8000), ('susu-hangat', 'Susu Hangat', 7000), ('es-susu', 'Es Susu', 7000), ('es-kelapa-muda', 'Es Kelapa Muda', 10000), ('es-buah', 'Es Buah', 10000), ('soda-gembira', 'Soda Gembira', 10000), ('es-jeruk', 'Es Jeruk', 6000), ('es-campur', 'Es Campur', 8000), ('teh-hangat', 'Teh Hangat', 4000), ('jeruk-hangat', 'Jeruk Hangat', 5000), ('air-mineral', 'Air Mineral', 4000), ('kerupuk', 'Kerupuk', 3000), ('bakso-natal', 'Bakso Natal', 18000), ('bakso-tahun-baru', 'Bakso Tahun Baru', 20000), ('kolak-takjil', 'Kolak Takjil', 8000), ('bakso-ketupat', 'Bakso Ketupat', 20000), ('bakso-merah-putih', 'Bakso Merah Putih', 17000), ('bakso-labu', 'Bakso Labu', 16000), ('bakso-hoki', 'Bakso Hoki', 19000)]
+MENU_ITEMS = [('bakso-biasa', 'Bakso Biasa', 10000), ('bakso-urat', 'Bakso Urat', 15000), ('bakso-halus', 'Bakso Halus', 12000), ('bakso-telur', 'Bakso Telur', 14000), ('bakso-beranak', 'Bakso Beranak', 20000), ('bakso-mercon', 'Bakso Mercon', 18000), ('bakso-jumbo', 'Bakso Jumbo', 20000), ('bakso-keju', 'Bakso Keju', 17000), ('bakso-campur', 'Bakso Campur', 18000), ('bakso-tetelan', 'Bakso Tetelan', 18000), ('bakso-iga', 'Bakso Iga', 25000), ('bakso-bakar', 'Bakso Bakar', 12000), ('bakso-tusuk', 'Bakso Tusuk', 8000), ('bakso-goreng', 'Bakso Goreng', 10000), ('tahu-bakso', 'Tahu Bakso', 10000), ('siomay-bakso', 'Siomay Bakso', 12000), ('bakso-aci', 'Bakso Aci', 10000), ('mie-ayam', 'Mie Ayam', 12000), ('mie-ayam-bakso', 'Mie Ayam Bakso', 17000), ('mie-bakso', 'Mie Bakso', 15000), ('mie', 'Mie', 8000), ('pangsit-bakso', 'Pangsit Bakso', 14000), ('pangsit-kuah', 'Pangsit Kuah', 12000), ('es-teh', 'Es Teh', 5000), ('es-teh-manis', 'Es Teh Manis', 5000), ('kopi', 'Kopi', 5000), ('kopi-susu', 'Kopi Susu', 7000), ('es-kopi', 'Es Kopi', 7000), ('es-kopi-susu', 'Es Kopi Susu', 8000), ('susu-hangat', 'Susu Hangat', 7000), ('es-susu', 'Es Susu', 7000), ('es-kelapa-muda', 'Es Kelapa Muda', 10000), ('es-buah', 'Es Buah', 10000), ('soda-gembira', 'Soda Gembira', 10000), ('es-jeruk', 'Es Jeruk', 6000), ('es-campur', 'Es Campur', 8000), ('teh-hangat', 'Teh Hangat', 4000), ('jeruk-hangat', 'Jeruk Hangat', 5000), ('air-mineral', 'Air Mineral', 4000), ('air-putih', 'Air Putih', 3000), ('kerupuk', 'Kerupuk', 3000), ('bakso-natal', 'Bakso Natal', 18000), ('bakso-tahun-baru', 'Bakso Tahun Baru', 20000), ('kolak-takjil', 'Kolak Takjil', 8000), ('bakso-ketupat', 'Bakso Ketupat', 20000), ('bakso-merah-putih', 'Bakso Merah Putih', 17000), ('bakso-labu', 'Bakso Labu', 16000), ('bakso-hoki', 'Bakso Hoki', 19000)]
 MENU_DEFAULT_PRICES = {slug: price for slug, _label, price in MENU_ITEMS}
 MENU_LABEL_SLUG = {label: slug for slug, label, _price in MENU_ITEMS}
 MENU_PRICES = dict(MENU_DEFAULT_PRICES)
