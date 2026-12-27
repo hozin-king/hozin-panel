@@ -254,7 +254,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 24  # v1.0.96: anti delay-ngebut (supresi duplikat pacer + PTS ambang 1 + backpressure render)
+SESSION_VERSION = 27  # v1.0.100: lag lalu cepat sendiri (PTS cap saat masuk ffmpeg + stall I/O keluar render); termasuk v1.0.99 audio 128k + v1.0.98 marquee + v1.0.96 anti delay-ngebut
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -2555,13 +2555,23 @@ def tiktok_chat():
 # ---------- render ----------
 try:
     from PIL import Image, ImageDraw, ImageFont, ImageFilter
+    _FONT_FILE_CACHE = {}
     def font(size, bold=True):
-        for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
-                  else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
-            if os.path.exists(p):
-                return ImageFont.truetype(p, size)
-        return ImageFont.load_default()
+        # v1.0.100: cache per (ukuran,bold); fit_font dulu membuka
+        # file TTF berulang tiap label unik = spike render.
+        key = (size, bold)
+        f = _FONT_FILE_CACHE.get(key)
+        if f is None:
+            for p in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
+                      else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                      "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
+                if os.path.exists(p):
+                    f = ImageFont.truetype(p, size)
+                    break
+            else:
+                f = ImageFont.load_default()
+            _FONT_FILE_CACHE[key] = f
+        return f
     F_TITLE, F_SUB = font(50), font(24)
     F_MED, F_SMALL, F_TINY, F_MENU = font(32), font(25), font(21), font(18)
 except ImportError:
@@ -2690,14 +2700,45 @@ def make_draw(img, ox=0, oy=0):
     return ScaledDraw(img, ox, oy)
 
 _TEXT_W = {}
-_BANNER_TXT = {}
 def text_w(d, txt, font):
-    key = (txt, id(font))
+    # v1.0.98: kunci bukan id(font) -- font sementara fit_font
+    # dibebaskan lalu id-nya dipakai ulang font ukuran lain,
+    # lebar lama terbaca untuk ukuran baru (subtitle Tahun Baru
+    # sempat turun ke 12px). Ukuran+path font stabil.
+    key = (txt, getattr(font, "size", None),
+           getattr(font, "path", None) or id(font))
     w = _TEXT_W.get(key)
     if w is None:
         if len(_TEXT_W) > 4096: _TEXT_W.clear()
         w = _TEXT_W[key] = d.textlength(txt, font=font)
     return w
+
+_FIT_FONT = {}
+def fit_font(d, txt, size, max_w):
+    """Font terbesar (<=size) yang lebar teksnya muat max_w.
+
+    v1.0.98: subtitle Tahun Baru 568px di F_SUB 24px meluber
+    keluar papan nama (548px) dan 592px di F_SMALL 25px kepotong
+    pil hint bawah (540px). Teks yang sudah muat tidak berubah
+    sama sekali; yang kepanjangan turun ukuran sampai muat.
+    Hasil di-cache per teks supaya tidak ada biaya per frame."""
+    key = (txt, size, max_w)
+    f = _FIT_FONT.get(key)
+    if f is None:
+        if len(_FIT_FONT) > 256: _FIT_FONT.clear()
+        f = font(size)
+        while size > 12 and text_w(d, txt, f) > max_w:
+            size -= 1
+            f = font(size)
+        _FIT_FONT[key] = f
+    return f
+
+_MEASURE = [None]
+def banner_text_w(txt):
+    """Lebar teks banner (F_SMALL) tanpa perlu draw frame."""
+    if _MEASURE[0] is None:
+        _MEASURE[0] = ImageDraw.Draw(Image.new("RGBA", (4, 4)))
+    return text_w(_MEASURE[0], txt, F_SMALL)
 
 SHIRTS = [(232, 90, 70), (66, 135, 245), (72, 199, 116), (245, 176, 65),
           (168, 102, 230), (245, 114, 182), (64, 201, 201), (250, 128, 64)]
@@ -2841,7 +2882,7 @@ PROPERTY_STAGES = [
 # (dan di-cache 80ms untuk dibagi penonton), jadi tidak membebani
 # live bila tidak ada yang menonton pratinjau.
 _PREVIEW = {"frame": None, "frame_at": 0.0, "jpeg": b"", "jpeg_at": 0.0,
-            "lock": threading.Lock()}
+            "encoding": False, "lock": threading.Lock()}  # v1.0.100: single-flight encode
 def _set_preview_frame(img):
     # Render TIDAK PERNAH menunggu pratinjau: bila lock sedang
     # dipakai encode JPEG, lewati update pratinjau frame ini.
@@ -2858,11 +2899,33 @@ def _preview_jpeg():
     with _PREVIEW["lock"]:
         if _PREVIEW["jpeg"] and now - _PREVIEW["jpeg_at"] < 0.25:
             return _PREVIEW["jpeg"]
-        frame = _PREVIEW["frame"]
-        frame_at = _PREVIEW["frame_at"]
+        if _PREVIEW["encoding"]:
+            # v1.0.100: satu encode saja; permintaan lain menerima
+            # JPEG terakhir. Dulu semua request saat cache basi
+            # meng-encode bersamaan dan mencuri CPU live.
+            if _PREVIEW["jpeg"]:
+                return _PREVIEW["jpeg"]
+            _tunggu = True  # belum ada JPEG sama sekali: tunggu encode pertama (thread HTTP, bukan render)
+        else:
+            _tunggu = False
+        if _tunggu:
+            frame = None; frame_at = 0.0
+        else:
+            _PREVIEW["encoding"] = True
+            frame = _PREVIEW["frame"]
+            frame_at = _PREVIEW["frame_at"]
+    if _tunggu:
+        for _ in range(60):
+            time.sleep(0.005)
+            with _PREVIEW["lock"]:
+                if not _PREVIEW["encoding"]:
+                    return _PREVIEW["jpeg"]
+        return b""
     # Frame basi >5 detik bukan bukti game hidup: panel memakai
     # pratinjau segar untuk memutuskan tidak me-restart live.
     if frame is None or now - frame_at > 5:
+        with _PREVIEW["lock"]:
+            _PREVIEW["encoding"] = False
         return b""
     try:
         buf = io.BytesIO()
@@ -2873,10 +2936,13 @@ def _preview_jpeg():
             buf, "JPEG", quality=50, optimize=False)
         data = buf.getvalue()
     except Exception:
+        with _PREVIEW["lock"]:
+            _PREVIEW["encoding"] = False
         return b""
     with _PREVIEW["lock"]:
         _PREVIEW["jpeg"] = data
         _PREVIEW["jpeg_at"] = time.monotonic()
+        _PREVIEW["encoding"] = False
     return data
 # Nama NPC pelanggan: gabungan sapaan + nama dari kolam besar,
 # diambil model kantong acak (shuffle-bag): semua kombinasi habis
@@ -3329,6 +3395,53 @@ class ViewerStore:
                   f">{self.retention_days} hari dibersihkan "
                   "(pelanggan setia dipertahankan)", flush=True)
 
+    def save_game_state_async(self, state):
+        """v1.0.100: simpan periodik 1 detik di thread latar
+        (latest-only). Dulu json+SQLite commit sinkron di dalam
+        draw() tiap 1 detik: checkpoint WAL/disk lambat = frame
+        molor berkala, gerakan lag lalu lompat mengejar jam
+        dinding. Snapshot dict tetap dibangun di render (murah);
+        yang dipindah hanya json.dumps+commit. Simpan paksa
+        (force) tetap sinkron lewat save_game_state."""
+        if not hasattr(self, "_gs_lock"):
+            self._gs_lock = threading.Lock()
+            self._gs_latest = None
+            self._gs_thread = None
+        with self._gs_lock:
+            self._gs_latest = state
+            if self._gs_thread is not None and self._gs_thread.is_alive():
+                return
+            self._gs_thread = threading.Thread(
+                target=self._gs_writer, daemon=True)
+            self._gs_thread.start()
+    def _gs_writer(self):
+        # Koneksi SQLite sendiri (WAL sama); koneksi utama milik
+        # thread render/event tidak dipakai lintas thread.
+        try:
+            db = sqlite3.connect(self.path, timeout=10)
+        except Exception:
+            return
+        try:
+            while True:
+                with self._gs_lock:
+                    state = self._gs_latest
+                    self._gs_latest = None
+                    if state is None:
+                        self._gs_thread = None
+                        return
+                try:
+                    db.execute(
+                        "INSERT INTO game_state(key,value,updated_at) "
+                        "VALUES('scene',?,?) ON CONFLICT(key) DO UPDATE "
+                        "SET value=excluded.value,"
+                        "updated_at=excluded.updated_at",
+                        (json.dumps(state), int(time.time())))
+                    db.commit()
+                except Exception:
+                    pass
+        finally:
+            try: db.close()
+            except Exception: pass
     def save_game_state(self, state):
         try:
             self.db.execute(
@@ -3528,7 +3641,9 @@ class Scene:
         if not force and t < self._state_save_at:
             return
         self._state_save_at = t + 1
-        self.viewers.save_game_state({
+        _simpan = (self.viewers.save_game_state if force
+                   else self.viewers.save_game_state_async)
+        _simpan({
             "served": self.served, "money": self.money, "level": self.level,
             "price": BAKSO_PRICE, "menu_prices": dict(MENU_PRICES),
             "dynamic_menus": dict(DYNAMIC_MENUS),
@@ -3590,7 +3705,12 @@ class Scene:
         if not quota:
             return
         frac = current / quota
-        if frac > 0.70 and (_SPRITE_CACHE.bytes or _TEXT_SPRITE.bytes):
+        if frac > 0.70 and (_SPRITE_CACHE.bytes or _TEXT_SPRITE.bytes) \
+                and t >= getattr(self, "_mem_clear_at", 0):
+            # v1.0.100: cooldown 60 dtk. Container bisa tetap >70%
+            # karena tetangga (panel/WordPress/MariaDB); clear tiap
+            # cek 5 dtk = badai bangun ulang sprite = lag berkala.
+            self._mem_clear_at = t + 60
             _SPRITE_CACHE.clear(); _TEXT_SPRITE.clear()
             _release_ram()
             print(f"cache RAM: pemakaian {frac:.0%} kuota, cache sprite/teks "
@@ -5396,15 +5516,22 @@ class Scene:
         self.set_banner(kind, text, t)
 
     @staticmethod
-    def _banner_dur(kind):
+    def _banner_dur(kind, text=""):
         # Popup subscriber/follower: total tepat 3,0 detik termasuk
         # animasi muncul+menghilang. Banner prioritas lain 3,2,
         # banner biasa 2,2 (perilaku lama).
         if kind in POPUP_KINDS:
             return SUB_POPUP_TOTAL
-        if kind in ("level", "superchat", "saweria", "gift", "order"):
-            return 3.2
-        return 2.2
+        base = 3.2 if kind in ("level", "superchat", "saweria",
+                               "gift", "order") else 2.2
+        # v1.0.98: teks pesanan yang lebih lebar dari jendela
+        # banner (500px) digulir marquee, bukan dipotong; beri
+        # waktu cukup untuk membaca sampai ujung (maks 9 detik
+        # supaya antrean banner tidak tertahan terlalu lama).
+        tw = banner_text_w(text) if text else 0
+        if tw > 500:
+            base = max(base, min(9.0, 1.0 + (tw - 500 + 70) / 110))
+        return base
 
     def set_banner(self, kind, text, t):
         # Popup baru (like/subscriber/follower) LANGSUNG menimpa
@@ -5432,7 +5559,7 @@ class Scene:
                 self.banner_queue.insert(0, (self.banner_kind, self.banner))
                 self.banner_kind, self.banner = kind, text
                 self.banner_at = t
-                self.banner_until = t + self._banner_dur(kind)
+                self.banner_until = t + self._banner_dur(kind, text)
                 del self.banner_queue[8:]
                 return
             elif len(self.banner_queue) < 8:
@@ -5441,14 +5568,14 @@ class Scene:
             return
         self.banner_kind, self.banner = kind, text
         self.banner_at = t
-        self.banner_until = t + self._banner_dur(kind)
+        self.banner_until = t + self._banner_dur(kind, text)
 
     def _rotate_banner(self, t):
         if t >= self.banner_until and self.banner_queue:
             kind, text = self.banner_queue.pop(0)
             self.banner_kind, self.banner = kind, text
             self.banner_at = t
-            self.banner_until = t + self._banner_dur(kind)
+            self.banner_until = t + self._banner_dur(kind, text)
 
     # ---------- komponen ----------
     def _sign_board(self, img, d):
@@ -5460,7 +5587,10 @@ class Scene:
         d.rounded_rectangle([88, 160, W - 108, 270], 20, outline=(255, 150, 90, 160), width=2)
         d.text((W // 2 - 10, 204), "WARUNG BAKSO", font=F_TITLE, fill=(255, 222, 130),
                anchor="mm", stroke_width=3, stroke_fill=(90, 30, 8))
-        d.text((W // 2 - 10, 250), self.event["subtitle"] if self.event else "Komentar = pelanggan datang!", font=F_SUB,
+        sub = self.event["subtitle"] if self.event else "Komentar = pelanggan datang!"
+        # v1.0.98: subtitle panjang (Tahun Baru 568px) meluber
+        # keluar papan 76..624; turunkan font sampai muat 500px.
+        d.text((W // 2 - 10, 250), sub, font=fit_font(d, sub, 24, 500),
                fill=(255, 238, 214), anchor="mm")
 
     def sign(self, img, d, t):
@@ -5471,7 +5601,7 @@ class Scene:
                       fill=(255, 224, 140) if on else (170, 110, 70))
         # Pil skor + leaderboard di-cache jadi sprite: hanya dirender
         # ulang bila angkanya benar-benar berubah.
-        if self._lb_dirty or t - self._lb_at >= 1:
+        if self._lb_dirty or t - self._lb_at >= 5:  # v1.0.100: query berkala 5 dtk, perubahan event tetap via _lb_dirty
             self._lb_top = self.viewers.top(3)
             self._lb_dirty = False; self._lb_at = t
         antre_total = self._waiting_count()
@@ -5508,7 +5638,7 @@ class Scene:
 
     def leaderboard_draw(self, d, t=0):
         # Top-3 dihitung ulang maks 1x/detik, bukan tiap frame.
-        if self._lb_dirty or t - self._lb_at >= 1:
+        if self._lb_dirty or t - self._lb_at >= 5:  # v1.0.100: query berkala 5 dtk, perubahan event tetap via _lb_dirty
             self._lb_top = self.viewers.top(3)
             self._lb_dirty = False; self._lb_at = t
         top = self._lb_top
@@ -5648,8 +5778,11 @@ class Scene:
                             outline=(150, 110, 70), width=5)
         d.text((598, 624), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
         for i, (nm, pr) in enumerate([("Urat", fmt_k(menu_price("Bakso Urat"))), ("MieAyam", fmt_k(menu_price("Mie Ayam"))), ("EsTeh", fmt_k(menu_price("Es Teh")))]):
-            d.text((532, 656 + i * 30), nm, font=F_MENU, fill=(235, 240, 245), anchor="lm")
-            d.text((660, 656 + i * 30), pr, font=F_MENU, fill=(255, 214, 120), anchor="rm")
+            # v1.0.98: "MieAyam"+"12rb" 139px > ruang papan 128px,
+            # harga menimpa nama; baris itu turun font sampai muat.
+            mf = fit_font(d, nm + " " + pr, 18, 124)
+            d.text((532, 656 + i * 30), nm, font=mf, fill=(235, 240, 245), anchor="lm")
+            d.text((660, 656 + i * 30), pr, font=mf, fill=(255, 214, 120), anchor="rm")
     def stall(self, img, d, t, neutral=False):
         glow, _, puff = sprites()
         # neutral=True untuk frame layer yang di-cache: lampu mati + uap
@@ -6257,14 +6390,18 @@ class Scene:
         key = ("label", text, color)
         spr = _TEXT_SPRITE.get(key)
         if spr is None:
-            tw = text_w(d, text, F_TINY)
+            # v1.0.98: label panjang dulu melebar tanpa batas
+            # (kotak s.d. ~304px) menutupi papan di belakangnya;
+            # font di-fit maks 200px, teks tetap utuh.
+            lf = fit_font(d, text, 21, 200)
+            tw = text_w(d, text, lf)
             with _ssaa():
                 spr = Image.new("RGBA", (int((tw + 26) * S), int(36 * S)),
                                 (0, 0, 0, 0))
                 ld = make_draw(spr)
                 ld.rounded_rectangle([1, 1, tw + 25, 35], 16,
                                      fill=(14, 16, 32, 200), outline=color, width=2)
-                ld.text(((tw + 26) / 2, 18), text, font=F_TINY,
+                ld.text(((tw + 26) / 2, 18), text, font=lf,
                         fill=(255, 255, 255), anchor="mm")
             spr = _down(spr)
             _TEXT_SPRITE.put(key, spr, _img_bytes(spr))
@@ -6676,17 +6813,23 @@ class Scene:
                 txt=f"SELAMAT TAHUN BARU {now.year}!"
             else:
                 txt=f"Menuju Tahun Baru {now.year+1}"
-            tw=text_w(d,txt,F_MED)
-            d.rounded_rectangle([360-tw/2-24,336,360+tw/2+24,384],20,fill=(14,16,34,220),outline=(255,210,70),width=3)
-            d.text((360,360),txt,font=F_MED,fill=(255,230,160),anchor="mm")
-            for mx in (54,W-54):  # mercon di tanah
+            # v1.0.98: banner terpusat x112..608 tertutup kotak
+            # Pelanggan Setia (x40..258, y350..452) di kiri. Geser
+            # ke ruang bebas kanan kotak itu (x272..670, di bawah
+            # pil skor y<=342) dan fit font-nya supaya utuh.
+            bf=fit_font(d,txt,32,350)
+            tw=text_w(d,txt,bf)
+            d.rounded_rectangle([471-tw/2-24,346,471+tw/2+24,394],20,fill=(14,16,34,220),outline=(255,210,70),width=3)
+            d.text((471,370),txt,font=bf,fill=(255,230,160),anchor="mm")
+            for mx in (70,W-70):  # mercon di tanah (v1.0.98: percikan tidak keluar frame)
                 for i in range(7):
                     ph=(at*1.5+i/7)%1; a=-2.6+i*.42
-                    x=mx+math.cos(a)*ph*64; y=936+math.sin(a)*ph*86
+                    x=mx+math.cos(a)*ph*56; y=936+math.sin(a)*ph*86
                     d.ellipse([x-5,y-5,x+5,y+5],fill=SHIRTS[i%len(SHIRTS)]+(int(235*(1-ph)),))
                 d.rectangle([mx-10,920,mx+10,952],fill=(214,64,52))
             for i in range(5):  # kembang api bergilir
-                ph=(at*.32+i/5)%1; cx=90+i*135; cy=170+((i*67)%150)
+                # v1.0.98: cx digeser masuk, sinar tepi tidak menempel frame
+                ph=(at*.32+i/5)%1; cx=108+i*126; cy=170+((i*67)%150)
                 if ph<.75:
                     r=18+ph*74; a=int(235*(1-ph))
                     for j in range(10):
@@ -6946,7 +7089,7 @@ class Scene:
         d.rounded_rectangle([390, 768, 628, 852], 14,
                             fill=(14, 16, 34, 205),
                             outline=(120, 220, 160), width=2)
-        d.text((509, 782), name.upper(), font=F_MENU,
+        d.text((509, 778), name.upper(), font=F_MENU,  # v1.0.98: bebas label pelanggan duduk (y812+)
                fill=(170, 245, 200), anchor="mm")
         if tr:
             frac = self._renov_frac(t)
@@ -6972,7 +7115,7 @@ class Scene:
                    f"{fmt_uang(nmoney)}",
                    font=F_MENU, fill=(255, 235, 200), anchor="mm")
         else:
-            d.text((509, 814), "Milik sendiri!", font=F_MENU,
+            d.text((509, 801), "Milik sendiri!", font=F_MENU,
                    fill=(255, 235, 200), anchor="mm")
 
     def led_draw(self, img, d, t):
@@ -6989,10 +7132,13 @@ class Scene:
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
             # Render kecil lalu perbesar NEAREST: titik-titik LED.
-            tw = int(text_w(d, txt, F_MENU)) + 8
+            # v1.0.98: dulu tw diukur F_MENU 18 tapi digambar
+            # F_TINY 21 di kanvas kecil -- "WARUNG BAKSO" tidak
+            # pernah masuk sprite, handle selalu kepotong.
+            tw = int(text_w(d, txt, F_TINY)) + 8
             small = Image.new("RGBA", (max(2, tw // 2), 12), (0, 0, 0, 0))
             sd = ImageDraw.Draw(small)
-            sd.text((2, 6), txt, font=F_TINY, fill=(255, 176, 65, 255),
+            sd.text((2, 6), txt, font=font(10), fill=(255, 176, 65, 255),
                     anchor="lm")
             spr = small.resize((tw, 24), Image.NEAREST)
             if S > 1.0:
@@ -7036,7 +7182,9 @@ class Scene:
         else:
             slide = ease((t - self.banner_at) / .5)
         dy = lerp(H + 40, 1180, slide) - 1180
-        key = ("banner", self.banner_kind, self.banner)
+        # Kotak+ikon sprite per jenis; teks sprite terpisah supaya
+        # teks panjang bisa digulir (v1.0.98 marquee pesanan).
+        key = ("bannerbox", self.banner_kind)
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
             colors = {"comment": (66, 135, 245), "like": (245, 84, 128),
@@ -7050,17 +7198,41 @@ class Scene:
                                      outline=col, width=4)
                 bd.ellipse([64, 1161, 102, 1199], fill=col)
                 bd.text((83, 1180), "!", font=F_MED, fill=(255, 255, 255), anchor="mm")
-                txt = _BANNER_TXT.get(self.banner)
-                if txt is None:
-                    txt = self.banner
-                    while text_w(bd, txt, F_SMALL) > 500 and len(txt) > 4:
-                        txt = txt[:-2]
-                    if len(_BANNER_TXT) > 256: _BANNER_TXT.clear()
-                    _BANNER_TXT[self.banner] = txt
-                bd.text((116, 1180), txt, font=F_SMALL, fill=(255, 244, 214), anchor="lm")
             spr = _down(spr)
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
         img.paste(spr, (int(40 * S), int((1138 + dy) * S)), spr)
+        # Teks utuh (tidak dipotong lagi): muat jendela 500px =
+        # diam seperti dulu; lebih lebar = scrolling marquee
+        # 110px/detik sesudah jeda 0,6 detik, dua salinan berjarak
+        # 70px supaya guliran tidak putus, dipotong hanya di tepi
+        # jendela x116..624 (cara yang sama seperti LED nama).
+        tw = banner_text_w(self.banner)
+        tkey = ("bannertext", self.banner)
+        tspr = _SPRITE_CACHE.get(tkey)
+        if tspr is None:
+            with _ssaa():
+                tspr = Image.new("RGBA", (int((tw + 4) * S), int(40 * S)),
+                                 (0, 0, 0, 0))
+                td = make_draw(tspr)
+                td.text((2, 20), self.banner, font=F_SMALL,
+                        fill=(255, 244, 214), anchor="lm")
+            tspr = _down(tspr)
+            _SPRITE_CACHE.put(tkey, tspr, _img_bytes(tspr))
+        if tw <= 500:
+            img.paste(tspr, (int(114 * S), int((1160 + dy) * S)), tspr)
+        else:
+            period = tw + 74
+            off = (max(0.0, t - self.banner_at - 0.6) * 110) % period
+            for k in range(2):
+                cx = 114 - off + k * period
+                ix0, ix1 = max(cx, 116), min(cx + tw + 4, 624)
+                if ix1 <= ix0:
+                    continue
+                seg = tspr.crop((int((ix0 - cx) * S), 0,
+                                 int((ix1 - cx) * S), tspr.height))
+                if seg.width > 0:
+                    img.paste(seg, (int(ix0 * S),
+                                    int((1160 + dy) * S)), seg)
 
     def draw(self, t):
         # v1.0.96: anggaran bangun sprite pelanggan per frame.
@@ -7116,7 +7288,10 @@ class Scene:
                     spr = Image.new("RGBA", (int(540 * S), int(56 * S)), (0, 0, 0, 0))
                     hd = make_draw(spr, ox=90, oy=1188)
                     hd.rounded_rectangle([90, 1188, 630, 1244], 24, fill=(14, 16, 34, 190))
-                    hd.text((360, 1216), self.event["subtitle"] if self.event else "Ketik BAKSO \u2022 LIKE \u2022 SHARE", font=F_SMALL,
+                    hint = self.event["subtitle"] if self.event else "Ketik BAKSO \u2022 LIKE \u2022 SHARE"
+                    # v1.0.98: subtitle Tahun Baru 592px kepotong
+                    # sprite pil 540px di kedua ujung; fit 500px.
+                    hd.text((360, 1216), hint, font=fit_font(hd, hint, 25, 500),
                             fill=(255, 238, 200), anchor="mm")
                 spr = _down(spr)
                 _SPRITE_CACHE.put(hint_key, spr, _img_bytes(spr))
@@ -7134,6 +7309,7 @@ class Scene:
 _LAST_GOOD_FRAME = None
 _LAST_GOOD_BYTES = None
 _BLACK_CHECK_AT = [0.0]  # v1.0.84: cek hitam maks 1x/detik, bukan tiap frame
+_LAST_BLACK = [0]  # v1.0.100: hasil cek hitam terakhir, dipakai status (tidak scan ulang)
 _RENDER_ERROR_AT = 0.0
 _EVENT_ERROR_AT = 0.0
 _LAST_UNIQUE_AT = [time.monotonic()]  # frame unik terakhir berhasil dirender
@@ -7178,7 +7354,7 @@ def _write_bakso_status(img, ffmpeg_frame):
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
             json.dump({"ts": time.time(),
-                       "black": 1 if _frame_is_black(img) else 0,
+                       "black": _LAST_BLACK[0],  # v1.0.100: pakai hasil cek _safe_draw, bukan scan full-frame lagi
                        "ffmpeg_frame": int(ffmpeg_frame),
                        "session_version": SESSION_VERSION,
                        "pid": os.getpid(),
@@ -7205,7 +7381,8 @@ def _safe_draw(scene, t):
         _now_bc = time.monotonic()
         if _now_bc - _BLACK_CHECK_AT[0] >= 1.0:
             _BLACK_CHECK_AT[0] = _now_bc
-            if _frame_is_black(img):
+            _LAST_BLACK[0] = 1 if _frame_is_black(img) else 0
+            if _LAST_BLACK[0]:
                 raise RuntimeError("frame render hitam")
         img = _apply_update_transition(img, t)
         _LAST_UNIQUE_AT[0] = time.monotonic()
@@ -7593,18 +7770,49 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
     # freeze 150-200ms; ambang 1 = freeze lebih pendek, lag
     # A/V <=1 slot, drift nol), +0,5 tick anti-truncasi.
     # TB input = 1/FPS.
-    _wall = f"floor((RTCTIME/1000000-{sync_start:.6f}+0.02)*{FPS})"
+    # v1.0.100: slot dari T (timestamp input wallclock, dicap
+    # demux saat frame dibaca dari pacer), BUKAN RTCTIME yang
+    # dicap saat filter memproses frame. Bila encode/filter
+    # stall, frame unik mengantre di dalam ffmpeg; sesudah
+    # stall mereka diproses burst dan RTCTIME memberi cap
+    # waktu burst yang sama -> PREV_OUTPTS+1 berurutan ->
+    # isi gerakan beberapa detik terkompresi jadi cepat
+    # sendiri ~1 detik (Kas 27 Des 2026, v1.0.96 masih parah).
+    # T mempertahankan jarak slot asli antar frame unik;
+    # kekosongan tetap diisi CFR, A/V tetap sinkron karena
+    # frame pertama (seed pacer) dan sampel audio pertama
+    # sama-sama mulai di titik sync sesi.
+    _wall = f"floor((T+0.02)*{FPS})"
     vpts = (f"setpts='(if(isnan(PREV_OUTPTS),{_wall},"
-            f"if(gte({_wall}-(PREV_OUTPTS+1),1),{_wall},"
-            f"PREV_OUTPTS+1))+0.5)/{FPS}/TB',") if live else ""
+            f"if(gte({_wall}-(PREV_OUTPTS+1),1),"
+            f"min({_wall},PREV_OUTPTS+3),PREV_OUTPTS+1))"
+            f"+0.5)/{FPS}/TB',") if live else ""
+    # v1.0.100 clamp lompatan maks 3 slot (150ms) per unik:
+    # pacer terblokir 1 dtk tidak lagi melahirkan ~19 duplikat
+    # CFR seketika yang tiba di penonton sebagai 1 dtk media
+    # dalam <100ms (freeze lalu cepat sendiri). PTS mengejar
+    # jam dinding bertahap; lag A/V sesaat menyusut, bukan
+    # burst. Teruji harness FLV: maks 3 tag/20ms sesudah stall
+    # 1 dtk, sebelumnya 13 tag/20ms (20 tag/100ms).
     apts = ""
     # v1.0.94: input raw parameternya sudah diketahui; probing
     # lama menunda frame pertama dan menggeser offset A/V tiap
     # start sesi. probesize kecil + analyzeduration 0.
     cmd = [os.environ.get("FFMPEG_BIN", "ffmpeg"), "-y", "-nostdin",
-           "-probesize", "32768", "-analyzeduration", "0",
-           "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{OUT_W}x{OUT_H}", "-r", str(FPS), "-i", "-"]
+           "-probesize", "32768", "-analyzeduration", "0"]
+    if live:
+        # Cap timestamp video saat demux membaca frame (lihat
+        # vpts di atas). Hanya input video; audio tetap PTS
+        # jumlah sampel kontinu. Demo pratinjau tidak memakai
+        # ini (frame ditulis langsung, PTS hitungan frame).
+        # WAJIB -framerate, bukan -r: dengan -r input rawvideo
+        # memberi PTS hitungan frame dan wallclock diabaikan
+        # (teruji lokal: stall 1 dtk terkompresi, durasi video
+        # 2 dtk; dengan -framerate durasi 3 dtk benar).
+        cmd += ["-use_wallclock_as_timestamps", "1"]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{OUT_W}x{OUT_H}",
+            "-framerate" if live else "-r", str(FPS), "-i", "-"]
     # Musik + efek + TTS sudah dicampur mixer Python dengan ducking;
     # ffmpeg cukup satu input PCM, dipakai RTMP dan live web.
     cmd += ["-probesize", "32768", "-analyzeduration", "0",
@@ -7655,7 +7863,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
             f"force-cfr=1:keyint={2 * FPS}:min-keyint={2 * FPS}"
             ":bframes=0:rc-lookahead=0:aq-mode=0",  # v1.0.92: aq-mode 0, encode lebih ringan di bitrate sama
             _fps_mode_opt(), "cfr", "-r", str(FPS),
-            "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
+            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",  # v1.0.99: 64k -> 128k sesuai rekomendasi YouTube
             "-af", f"{apts}aresample=async=1:first_pts=0"]
     if not live:
         cmd += ["-shortest", "pratinjau.mp4"]
@@ -7739,7 +7947,7 @@ class FramePacer:
     unik = frame unik terkirim; hakim kesehatan gerakan adalah
     unik/detik + slot_terlewat, bukan speed.
     """
-    KEEPALIVE = 0.2  # detik maks tanpa kiriman apa pun
+    KEEPALIVE = 0.1  # v1.0.100: 200->100ms, celah maks 2 slot saat pacer hidup (burst maks 2 frame, bukan 4)
     def __init__(self, stream, epoch=None):
         self.stream = stream
         self.epoch = epoch if epoch is not None else time.monotonic()
@@ -7753,6 +7961,7 @@ class FramePacer:
         self.duplicated = 0  # duplikat ditahan (tidak dikirim, CFR mengisi)
         self.skipped = 0     # slot terlewat karena write terblokir
         self.last_sent_at = self.epoch
+        self.write_ms_max = 0.0  # v1.0.100: write terlama, bukti stall pipe/encode di log
     def update(self, frame_bytes, seq=None):
         with self.lock:
             self.latest = frame_bytes
@@ -7793,7 +8002,10 @@ class FramePacer:
                     self.duplicated += 1
                     continue
                 is_unique = frame is not last_sent
+                _wt0 = time.monotonic()
                 self._write_all(frame)
+                _wms = (time.monotonic() - _wt0) * 1000
+                if _wms > self.write_ms_max: self.write_ms_max = _wms
                 last_sent = frame
                 self.sent += 1
                 if is_unique:
@@ -7946,6 +8158,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
         pacer.update(seed)
     _last_stats_print = [0.0]
     _render_ms = [0.0]  # EMA waktu render unik, untuk log anti-buffering
+    _render_max = [0.0]  # v1.0.100: spike render terburuk antar log (EMA menyembunyikan stall 1 dtk)
     _inst = {"frame": None, "at": 0.0}
     _slave_fails = []
     def _on_stats(stats):
@@ -7966,13 +8179,17 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
         now = time.monotonic()
         if now - _last_stats_print[0] >= 10:
             _last_stats_print[0] = now
+            _rmax = _render_max[0]; _render_max[0] = 0.0
+            _wmax = pacer.write_ms_max if pacer else 0.0
+            if pacer: pacer.write_ms_max = 0.0
             spd = f"{stats['speed']:.2f}" if stats["speed"] is not None else "?"
             print(f"anti-buffering: frame={stats['frame']} fps={stats['fps']:.0f} "
                   f"bitrate={stats['bitrate_kbps']:.0f}kbps speed={spd}x "
                   f"pacer_sent={pacer.sent if pacer else '-'} unik={pacer.unique_sent if pacer else '-'} "
-                  f"duplikat={pacer.duplicated if pacer else '-'} slot_terlewat={pacer.skipped if pacer else '-'} restart={restart_count} "
+                  f"duplikat={pacer.duplicated if pacer else '-'} slot_terlewat={pacer.skipped if pacer else '-'} "
+                  f"keepalive={(pacer.sent - pacer.unique_sent) if pacer else '-'} write_max={_wmax:.0f}ms restart={restart_count} "
                   f"cache_ram={scene.cache_mb()}MB/{CACHE_BUDGET // 1048576}MB "
-                  f"rss={_rss_mb()}MB kontainer={_container_pct()}% render={_render_ms[0]:.0f}ms",
+                  f"rss={_rss_mb()}MB kontainer={_container_pct()}% render={_render_ms[0]:.0f}ms render_max={_rmax:.0f}ms",
                   flush=True)
     def _ffmpeg_progress():
         # -progress pipe:1 -> blok key=value diakhiri progress=continue/end,
@@ -8120,6 +8337,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             _frame_img = _safe_draw(scene, t)
             _rd_ms = (time.perf_counter() - _rd_t0) * 1000
             _render_ms[0] = _rd_ms if not _render_ms[0] else _render_ms[0] * 0.9 + _rd_ms * 0.1
+            if _rd_ms > _render_max[0]: _render_max[0] = _rd_ms
             # v1.0.84: _safe_draw sudah membuat bytes frame bagus;
             # jangan salin 2,7MB lagi tiap frame.
             frame_bytes = (_LAST_GOOD_BYTES
@@ -8150,24 +8368,15 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                 delay = render_deadline - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
-                # v1.0.96 backpressure render: log Kas menunjukkan
-                # render dihasilkan ~17/dtk tetapi unik terkirim
-                # hanya ~13/dtk -- sisanya tertimpa sebelum terkirim,
-                # CPU rendernya terbuang dan mencuri kuota encode
-                # di 1,25 core. Bila frame unik terakhir belum
-                # tuntas ditulis pacer (write terblokir encode),
-                # tunggu maks 120ms sebelum render berikutnya:
-                # CPU dialihkan ke ffmpeg, render berikut memakai
-                # t wallclock terbaru (lebih segar, bukan basi).
-                # Ini bukan menurunkan fps keluaran: yang dilewati
-                # hanya render yang memang tidak pernah sampai
-                # penonton. Frame duplikat (render gagal) tidak
-                # ditunggu; heartbeat tetap jalan.
-                if frame_bytes is not _prev_frame_bytes[0]:
-                    _bp_until = time.monotonic() + 0.12
-                    while (pacer.sent_seq < frame
-                           and time.monotonic() < _bp_until):
-                        time.sleep(0.005)
+                # v1.0.100: backpressure render v1.0.96 (tunggu
+                # write pacer tuntas maks 120ms sesudah deadline)
+                # DIHAPUS. Tunggu itu menunda render unik berikut
+                # sampai 120ms di atas periode 50ms, lalu konten
+                # frame berikut melompat mengejar jam dinding =
+                # lag lalu cepat. Render lanjut tepat deadline;
+                # bila pacer masih menulis, frame segar menimpa
+                # latest dan yang dikirim berikutnya tetap yang
+                # paling baru, bukan antrean basi.
                 _prev_frame_bytes[0] = frame_bytes
             else:
                 proc.stdin.write(frame_bytes)
@@ -8203,7 +8412,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.96 anti delay-ngebut: duplikat pacer ditahan + PTS ambang 1 + backpressure render: total uplink ~1,96Mbps)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k + audio AAC 128k (v1.0.100 anti lag-ngebut + v1.0.99 audio 128k + v1.0.98 marquee: total uplink ~2,33Mbps)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():

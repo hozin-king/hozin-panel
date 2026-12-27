@@ -107,6 +107,26 @@ button.alt{background:rgba(42,58,96,.55);border:1px solid rgba(160,190,255,.2);b
  body{background-attachment:scroll}
  .card{backdrop-filter:none;-webkit-backdrop-filter:none;background:rgba(24,34,58,.92)}
 }
+/* ---- konfirmasi hapus v1.0.97: dialog kustom, bukan confirm() bawaan.
+   Batal jadi fokus awal dan tombol Ya terkunci 600 ms supaya ketukan
+   ganda dari tombol Hapus tidak tembus langsung menghapus. ---- */
+.confirm-overlay{position:fixed;inset:0;background:rgba(4,8,18,.68);
+ backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);
+ display:none;align-items:center;justify-content:center;padding:18px;z-index:1000}
+.confirm-overlay.open{display:flex}
+.confirm-box{background:rgba(24,34,58,.96);border:1px solid rgba(248,113,113,.45);
+ border-radius:18px;padding:20px;width:100%;max-width:430px;
+ box-shadow:0 18px 50px rgba(2,6,18,.6),inset 0 1px 0 rgba(255,255,255,.07)}
+.confirm-box h3{margin:0 0 10px;font-size:19px}
+.confirm-box p{margin:8px 0;line-height:1.5}
+.confirm-target{background:rgba(10,16,30,.7);border:1px solid rgba(160,190,255,.25);
+ border-radius:10px;padding:10px 12px;word-break:break-all;font-family:monospace;font-size:14px}
+.confirm-actions{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap;margin-top:18px}
+.confirm-actions button{min-width:118px;min-height:44px;padding:12px 16px;font-size:15px}
+.confirm-actions button.danger{box-shadow:0 4px 14px rgba(179,53,44,.35)}
+#confirm-hapus-error{background:rgba(179,53,44,.15);border:1px solid rgba(248,113,113,.4);border-radius:8px;padding:9px 12px;font-size:14px}
+@media(max-width:480px){.confirm-actions button{flex:1}}
+@media(hover:none){.confirm-overlay{backdrop-filter:none;-webkit-backdrop-filter:none}}
 </style></head><body>
 <div id="session-check" class="card">
 <h2>Panel Server</h2><p class="muted" id="session-check-msg">Mengecek sesi login tersimpan\u2026</p>
@@ -135,6 +155,19 @@ button.alt{background:rgba(42,58,96,.55);border:1px solid rgba(160,190,255,.2);b
 <button id="backtop" aria-label="Kembali ke atas" title="Kembali ke atas" onclick="window.scrollTo({top:0,behavior:fxReduced?'auto':'smooth'})">↑</button>
 <div id="cursor-ring"></div>
 </div>
+<div id="confirm-hapus" class="confirm-overlay" role="alertdialog" aria-modal="true" aria-labelledby="confirm-hapus-judul" aria-describedby="confirm-hapus-teks">
+<div class="confirm-box">
+<h3 id="confirm-hapus-judul">Hapus?</h3>
+<p id="confirm-hapus-teks"></p>
+<p class="confirm-target" id="confirm-hapus-target" style="display:none"></p>
+<p class="muted">Belum terhapus. Tekan <b>Batal</b> kalau tidak jadi menghapus.</p>
+<p id="confirm-hapus-error" class="bad" role="alert" style="display:none"></p>
+<div class="confirm-actions">
+<button type="button" class="alt" id="confirm-hapus-batal">Batal</button>
+<button type="button" class="danger" id="confirm-hapus-ya">Ya, hapus</button>
+</div>
+</div>
+</div>
 <script>
 const $=id=>document.getElementById(id);
 // Tulis DOM hanya bila isi benar-benar berubah: innerHTML/textContent
@@ -143,9 +176,88 @@ const $=id=>document.getElementById(id);
 function setHtml(el,html){if(el&&el.innerHTML!==html)el.innerHTML=html}
 function setText(el,txt){if(el&&el.textContent!==txt)el.textContent=txt}
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// Argumen string di onclick: esc() saja tidak cukup (browser mendekode
+// &#39; kembali jadi ' sebelum JS jalan, nama file bisa memecah/menyuntik
+// handler dan melewati konfirmasi hapus). JSON.stringify mengutip aman.
+const jsArg=s=>esc(JSON.stringify(String(s??'')));
 function toast(msg){let t=$('toast');if(!t){t=document.createElement('div');t.id='toast';t.style.cssText='position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#14532d;color:#fff;padding:10px 18px;border-radius:10px;z-index:9999;box-shadow:0 4px 16px rgba(0,0,0,.4);font-size:14px';document.body.appendChild(t)}t.textContent=msg;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',2200)}
 async function copyLog(btn){const pre=btn.closest('.card').querySelector('pre');const text=pre?pre.textContent:'';try{await navigator.clipboard.writeText(text);toast('Log tersalin')}catch(e){const ta=document.createElement('textarea');ta.value=text;ta.style.cssText='position:fixed;opacity:0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');toast('Log tersalin')}catch(_){toast('Gagal menyalin log')}ta.remove()}}
 const copyBtn='<button class="alt" onclick="copyLog(this)">Salin log</button>';
+// ---- Konfirmasi hapus (v1.0.97) ----
+// Semua aksi hapus di panel wajib lewat sini dulu: dialog kustom
+// menyebut targetnya, fokus awal di Batal, tombol Ya terkunci
+// 600 ms (anti ketuk ganda tembus), klik latar/Escape = Batal.
+// API hapus hanya dipanggil sesudah pengguna menekan Ya.
+let confirmHapusState=null;
+function konfirmasiHapus(judul,teks,target,yaLabel,aksi,labelSibuk){
+  if(confirmHapusState)return Promise.resolve(false);
+  return new Promise(resolve=>{
+    const st={busy:false,resolve,aksi:aksi||null,opener:document.activeElement,
+      yaLabel:yaLabel||'Ya, hapus',labelSibuk:labelSibuk||'Menghapus\u2026',timer:null};
+    confirmHapusState=st;
+    $('confirm-hapus-judul').textContent=judul||'Hapus?';
+    $('confirm-hapus-teks').textContent=teks||'';
+    const t=$('confirm-hapus-target');
+    if(target){t.textContent=target;t.style.display='block'}
+    else{t.textContent='';t.style.display='none'}
+    $('confirm-hapus-error').style.display='none';
+    const ya=$('confirm-hapus-ya'),batal=$('confirm-hapus-batal');
+    ya.textContent=st.yaLabel;
+    batal.disabled=false;
+    ya.disabled=true;
+    $('confirm-hapus').classList.add('open');
+    document.body.style.overflow='hidden';
+    batal.focus();
+    st.timer=setTimeout(()=>{if(confirmHapusState===st&&!st.busy)ya.disabled=false},600);
+  });
+}
+function tutupKonfirmasiHapus(hasil){
+  const st=confirmHapusState;
+  if(!st||st.busy)return;
+  confirmHapusState=null;
+  clearTimeout(st.timer);
+  $('confirm-hapus').classList.remove('open');
+  document.body.style.overflow='';
+  if(st.opener&&st.opener.isConnected)st.opener.focus();
+  st.resolve(!!hasil);
+}
+async function yaKonfirmasiHapus(){
+  const st=confirmHapusState;
+  if(!st||st.busy||$('confirm-hapus-ya').disabled)return;
+  if(!st.aksi){tutupKonfirmasiHapus(true);return}
+  st.busy=true;
+  const ya=$('confirm-hapus-ya'),batal=$('confirm-hapus-batal'),err=$('confirm-hapus-error');
+  ya.disabled=batal.disabled=true;
+  ya.textContent=st.labelSibuk;
+  err.style.display='none';
+  try{
+    await st.aksi();
+    st.busy=false;
+    tutupKonfirmasiHapus(true);
+  }catch(e){
+    st.busy=false;
+    ya.disabled=batal.disabled=false;
+    ya.textContent=st.yaLabel;
+    err.textContent='Gagal: '+((e&&e.message)||e);
+    err.style.display='block';
+    batal.focus();
+  }
+}
+$('confirm-hapus-batal').addEventListener('click',()=>tutupKonfirmasiHapus(false));
+$('confirm-hapus-ya').addEventListener('click',yaKonfirmasiHapus);
+// Klik latar TIDAK menutup dialog (anti salah sentuh): wajib pilih
+// Batal atau Ya secara eksplisit. Escape = Batal, kecuali saat aksi jalan.
+$('confirm-hapus').addEventListener('click',e=>{if(e.target.id==='confirm-hapus')$('confirm-hapus-batal').focus()});
+document.addEventListener('keydown',e=>{
+  if(!confirmHapusState)return;
+  if(e.key==='Escape'){e.preventDefault();e.stopPropagation();tutupKonfirmasiHapus(false)}
+  else if(e.key==='Tab'){
+    e.preventDefault();e.stopPropagation();
+    const batal=$('confirm-hapus-batal'),ya=$('confirm-hapus-ya');
+    if(batal.disabled&&ya.disabled)return;
+    (document.activeElement===batal&&!ya.disabled?ya:batal).focus();
+  }
+},true);
 // ---- Status restart aplikasi (v1.0.93) ----
 // Saat aplikasi di-restart/dihidupkan/dimatikan dari panel, tampilkan
 // tahapnya real-time (menghentikan -> memulai -> menunggu jalan ->
@@ -484,9 +596,10 @@ async function file(path){
   if(path)cwd=path;
   skeleton(2,'file:'+cwd);
   const j=await apiJ('GET','/api/files?path='+encodeURIComponent(cwd));
+  window._fileNames=(j.items||[]).map(i=>i.name);
   const parent=cwd.split('/').slice(0,-1).join('/')||'/';
   $('main').innerHTML=`<div class="card"><div class="row">
-    <button class="alt" onclick="file('${esc(parent)}')">⬆ Naik</button>
+    <button class="alt" onclick="file(${jsArg(parent)})">⬆ Naik</button>
     <input id="fpath" value="${esc(cwd)}" style="flex:1" onkeydown="if(event.key=='Enter')file(this.value)">
     <button onclick="file(document.getElementById('fpath').value)">Buka</button>
     <button class="alt" onclick="mkdir_()">Folder baru</button>
@@ -494,29 +607,49 @@ async function file(path){
     <label class="alt" style="background:#243354;padding:8px 14px;border-radius:8px;cursor:pointer">Unggah<input type="file" multiple hidden onchange="upload(this)"></label>
   </div></div>
   <div class="card"><table><tr><th>Nama</th><th>Ukuran</th><th></th></tr>
-  ${j.items.map(i=>`<tr><td>${i.dir?'📁':'📄'} <a onclick="${i.dir?`file('${esc(cwd+'/'+i.name)}')`:`edit('${esc(cwd+'/'+i.name)}')`}">${esc(i.name)}</a></td>
+  ${j.items.map(i=>`<tr><td>${i.dir?'📁':'📄'} <a onclick="${i.dir?`file(${jsArg(cwd+'/'+i.name)})`:`edit(${jsArg(cwd+'/'+i.name)})`}">${esc(i.name)}</a></td>
     <td>${i.dir?'-':fmt(i.size)}</td>
     <td class="row">${i.dir?'':`<button class="alt" onclick="location='/api/download?path=${encodeURIComponent(cwd+'/'+i.name)}'">Unduh</button>`}
-    <button class="alt" onclick="zip_('${esc(cwd+'/'+i.name)}')">Zip</button>
-    ${(!i.dir&&i.name.toLowerCase().endsWith('.zip'))?`<button class="alt" onclick="unzip_('${esc(cwd+'/'+i.name)}')">Unzip</button>`:''}
-    <button class="alt" onclick="rename_('${esc(cwd+'/'+i.name)}','${esc(i.name)}')">Ganti nama</button>
-    <button class="danger" onclick="del_('${esc(cwd+'/'+i.name)}')">Hapus</button></td></tr>`).join('')||'<tr><td colspan="3" class="muted">Folder kosong</td></tr>'}
+    <button class="alt" onclick="zip_(${jsArg(cwd+'/'+i.name)})">Zip</button>
+    ${(!i.dir&&i.name.toLowerCase().endsWith('.zip'))?`<button class="alt" onclick="unzip_(${jsArg(cwd+'/'+i.name)})">Unzip</button>`:''}
+    <button class="alt" onclick="rename_(${jsArg(cwd+'/'+i.name)},${jsArg(i.name)})">Ganti nama</button>
+    <button class="danger" onclick="del_(${jsArg(cwd+'/'+i.name)},${i.dir?'true':'false'})">Hapus</button></td></tr>`).join('')||'<tr><td colspan="3" class="muted">Folder kosong</td></tr>'}
   </table></div><div id="editor"></div>`;
 }
 async function mkdir_(){const n=prompt('Nama folder baru:');if(!n)return;await apiJ('POST','/api/mkdir',{path:cwd+'/'+n});file()}
-async function newfile(){const n=prompt('Nama file baru:');if(!n)return;await api('POST','/api/file?path='+encodeURIComponent(cwd+'/'+n),'',true);file();edit(cwd+'/'+n)}
-async function del_(p){if(!confirm('Hapus '+p+' ?'))return;await apiJ('POST','/api/delete',{path:p});file()}
-async function rename_(p,n){const t=prompt('Nama baru:',n);if(!t||t===n)return;await apiJ('POST','/api/rename',{from:p,to:cwd+'/'+t});file()}
+async function newfile(){const n=prompt('Nama file baru:');if(!n)return;
+  const buat=async()=>{const r=await api('POST','/api/file?path='+encodeURIComponent(cwd+'/'+n),'',true);if(!r.ok)throw new Error('gagal membuat file (HTTP '+r.status+')')};
+  if((window._fileNames||[]).includes(n)){
+    if(!await konfirmasiHapus('Timpa file yang sudah ada?','File dengan nama ini sudah ada di folder ini. Membuat file baru dengan nama sama akan mengosongkan isi file lama.',cwd+'/'+n,'Ya, timpa',buat,'Menimpa\u2026'))return;
+  }else await buat();
+  file();edit(cwd+'/'+n)}
+async function del_(p,dir){if(await konfirmasiHapus(dir?'Hapus folder?':'Hapus file?',dir?'Folder ini beserta seluruh isinya akan dihapus permanen dari server.':'File ini akan dihapus permanen dari server.',p,null,()=>apiJ('POST','/api/delete',{path:p}))){toast((dir?'Folder':'File')+' terhapus');file()}}
+async function rename_(p,n){const t=prompt('Nama baru:',n);if(!t||t===n)return;
+  const jalan=()=>apiJ('POST','/api/rename',{from:p,to:cwd+'/'+t});
+  if((window._fileNames||[]).includes(t)){
+    if(!await konfirmasiHapus('Timpa yang sudah ada?','Nama tujuan sudah dipakai file/folder lain di folder ini. Mengganti nama ke nama itu akan menimpa yang lama.',cwd+'/'+t,'Ya, timpa',jalan,'Menimpa\u2026'))return;
+  }else await jalan();
+  file()}
 async function zip_(p){try{const j=await apiJ('POST','/api/zip',{path:p});alert(j.msg)}catch(e){alert(e.message)}file()}
 async function unzip_(p){try{const j=await apiJ('POST','/api/unzip',{path:p});alert(j.msg)}catch(e){alert(e.message)}file()}
-async function upload(inp){for(const f of inp.files){await api('POST','/api/upload?path='+encodeURIComponent(cwd)+'&name='+encodeURIComponent(f.name),f,true)}file()}
+async function upload(inp){
+  const files=[...inp.files];if(!files.length)return;
+  const timpa=files.filter(f=>(window._fileNames||[]).includes(f.name)).map(f=>f.name);
+  const jalan=async()=>{for(const f of files){const r=await api('POST','/api/upload?path='+encodeURIComponent(cwd)+'&name='+encodeURIComponent(f.name),f,true);if(!r.ok)throw new Error('unggah '+f.name+' gagal (HTTP '+r.status+')')}};
+  try{
+    if(timpa.length){
+      if(!await konfirmasiHapus('Timpa file yang sudah ada?','File berikut sudah ada di folder ini dan isinya akan diganti hasil unggahan.',timpa.join(', '),'Ya, timpa',jalan,'Mengunggah\u2026'))return;
+    }else await jalan();
+  }catch(e){alert(e.message)}
+  file();
+}
 async function edit(p){
   const r=await api('GET','/api/file?path='+encodeURIComponent(p));
   if(!r.ok){try{const j=await parseJ(r);alert(j.error)}catch(e){alert(e.message)}return}
   const txt=await r.text();
   $('editor').innerHTML=`<div class="card"><b>${esc(p)}</b>
   <textarea id="ed" rows="22" style="font-family:monospace;margin:10px 0">${esc(txt)}</textarea>
-  <div class="row"><button onclick="save('${esc(p)}')">Simpan</button><span id="savemsg" class="ok"></span></div></div>`;
+  <div class="row"><button onclick="save(${jsArg(p)})">Simpan</button><span id="savemsg" class="ok"></span></div></div>`;
   $('editor').scrollIntoView();
 }
 async function save(p){await api('POST','/api/file?path='+encodeURIComponent(p),$('ed').value,true);$('savemsg').textContent='Tersimpan ✓'}
@@ -574,7 +707,13 @@ async function baksoAct(a){
   pollPasang();
 }
 async function tiktokSave(clear){
-  try{const j=await apiJ('POST','/api/bakso/tiktok',{tiktok_server:$('ttserver').value.trim(),tiktok_key:$('ttkey').value.trim(),tiktok_user:$('ttuser').value.trim(),tiktok_clear:clear?'1':''});
+  const kirim=()=>apiJ('POST','/api/bakso/tiktok',{tiktok_server:$('ttserver').value.trim(),tiktok_key:$('ttkey').value.trim(),tiktok_user:$('ttuser').value.trim(),tiktok_clear:clear?'1':''});
+  if(clear){
+    let hasil;
+    if(!await konfirmasiHapus('Matikan TikTok?','Server dan stream key TikTok tersimpan akan dihapus, tujuan TikTok dicabut, dan live yang sedang jalan direstart sekali (lanjut ke YouTube saja).','TikTok','Ya, matikan',async()=>{hasil=await kirim()},'Mematikan\u2026'))return;
+    $('ttkey').value='';alert((hasil&&hasil.msg)||'TikTok dimatikan.');pollPasang();return;
+  }
+  try{const j=await kirim();
     $('ttkey').value='';alert(j.msg||'TikTok tersimpan.');pollPasang();}
   catch(e){alert(e.message)}
 }
@@ -615,12 +754,18 @@ function bkBotLabel(bk){const b=(bk&&bk.bot)||{};
   return b.enabled?'<span class="ok">● Bot chat AKTIF</span> <span class="muted">sambutan/perintah/filter spam/pengingat sesuai centang di bawah</span>'
     :'<span class="muted">○ Bot chat MATI (default, tidak aktif)</span>'}
 async function baksoPrices(reset,btn){
-  if(btn)btn.disabled=true;
   const body={reset:reset?'1':''};
   if(!reset)document.querySelectorAll('[data-menu-price]').forEach(inp=>{body['price_'+inp.dataset.menuPrice]=inp.value});
-  try{const j=await apiJ('POST','/api/bakso/price',body);
+  const jalan=async()=>{const j=await apiJ('POST','/api/bakso/price',body);
     if(Array.isArray(j.menu_prices))j.menu_prices.forEach(m=>{const inp=document.querySelector('[data-menu-price="'+m.slug+'"]');if(inp)inp.value=m.price});
-    toast(j.msg||'Harga tiap menu tersimpan.');}
+    return j};
+  if(reset){
+    let hasil;
+    if(!await konfirmasiHapus('Reset harga bawaan?','Harga semua menu yang sudah diatur sendiri akan dihapus dan kembali ke harga bawaan.','Harga semua menu','Ya, reset',async()=>{hasil=await jalan()},'Mereset\u2026'))return;
+    toast((hasil&&hasil.msg)||'Harga kembali bawaan.');return;
+  }
+  if(btn)btn.disabled=true;
+  try{const j=await jalan();toast(j.msg||'Harga tiap menu tersimpan.')}
   catch(e){alert(e.message)}
   if(btn)btn.disabled=false;
 }
@@ -728,6 +873,7 @@ async function sceneAct(scene,action){
   }catch(e){showRestartStatus('Aplikasi live '+scene,'gagal: '+e.message,'err')}
   if(cur==='katalog')katalog();
 }
+async function destHapus(id,name){if(await konfirmasiHapus('Hapus tujuan live?','Tujuan live ini beserta stream key tersimpannya akan dihapus. Bila live sedang jalan, live direstart sekali supaya perubahan berlaku.',name,null,()=>apiJ('POST','/api/bakso/destinations',{action:'delete',id}))){toast('Tujuan live terhapus');pasang()}}
 async function destAct(action,id){
   const body={action,id:id||''};
   if(action==='add'){body.name=$('destname').value;body.server=$('destserver').value;body.key=$('destkey').value}
@@ -880,8 +1026,8 @@ async function pasang(){
         <span><b>${esc(d.name)}</b> <span class="muted">${esc(d.server)}</span>
         ${d.enabled?'<span class="ok">● aktif</span>':'<span class="muted">○ mati</span>'}
         ${d.has_key?'':'<span class="bad">key belum diisi</span>'}</span>
-        <span class="row"><button class="alt" onclick="destAct('toggle','${esc(d.id)}')">${d.enabled?'Matikan':'Aktifkan'}</button>
-        <button class="danger" onclick="if(confirm('Hapus tujuan ${esc(d.name)}?'))destAct('delete','${esc(d.id)}')">Hapus</button></span></div>`).join('')
+        <span class="row"><button class="alt" onclick="destAct('toggle',${jsArg(d.id)})">${d.enabled?'Matikan':'Aktifkan'}</button>
+        <button class="danger" onclick="destHapus(${jsArg(d.id)},${jsArg(d.name)})">Hapus</button></span></div>`).join('')
         ||'<p class="muted">Belum ada tujuan. Isi stream key YouTube atau TikTok di atas, atau tambah tujuan di bawah.</p>'}
       <div class="grid" style="margin-top:10px">
         <input id="destname" placeholder="nama tujuan (contoh: YouTube kedua)">
@@ -1122,14 +1268,14 @@ async function situs(){
   ${j.items.map(s=>`<div class="card"><b>${esc(s.name)}</b> <span class="muted">${esc(s.kind)} · port ${s.port} · ${esc(s.folder)}${s.domain?' · '+esc(s.domain):''}</span>
     ${s.primary?' <span class="ok">★ utama (root /)</span>':''}${s.kind==='php'?(s.running?' <span class="ok">● jalan</span>':' <span class="muted">○ berhenti</span>'):''}
     <div class="row" style="margin-top:8px">
-      <button onclick="window.open('/s/${esc(s.name)}/','_blank')">Buka situs</button>
-      <button class="alt" onclick="cwd='${esc(s.folder)}';tab('file')">File situs</button>
-      ${s.kind==='php'?`<button class="alt" onclick="siteAct('${esc(s.name)}','start')">Start PHP</button>
-      <button class="alt" onclick="siteAct('${esc(s.name)}','restart')">Restart</button>
-      <button class="alt" onclick="siteAct('${esc(s.name)}','stop')">Stop</button>
-      <button class="alt" onclick="siteLog('${esc(s.name)}')">Log</button>`:''}
-      ${s.primary?'':`<button class="alt" onclick="primarySite('${esc(s.name)}')">Jadikan utama</button>`}
-      <button class="danger" onclick="delSite('${esc(s.name)}')">Hapus situs</button>
+      <button onclick="window.open(${jsArg('/s/'+s.name+'/')},'_blank')">Buka situs</button>
+      <button class="alt" onclick="cwd=${jsArg(s.folder)};tab('file')">File situs</button>
+      ${s.kind==='php'?`<button class="alt" onclick="siteAct(${jsArg(s.name)},'start')">Start PHP</button>
+      <button class="alt" onclick="siteAct(${jsArg(s.name)},'restart')">Restart</button>
+      <button class="alt" onclick="siteAct(${jsArg(s.name)},'stop')">Stop</button>
+      <button class="alt" onclick="siteLog(${jsArg(s.name)})">Log</button>`:''}
+      ${s.primary?'':`<button class="alt" onclick="primarySite(${jsArg(s.name)})">Jadikan utama</button>`}
+      <button class="danger" onclick="delSite(${jsArg(s.name)})">Hapus situs</button>
     </div></div>`).join('')||'<div class="card muted">Belum ada situs.</div>'}<div id="slog"></div>`;
 }
 async function addSite(){
@@ -1137,7 +1283,7 @@ async function addSite(){
   situs();
 }
 async function primarySite(n){await apiJ('POST','/api/sites/primary',{name:n});situs()}
-async function delSite(n){if(!confirm('Hapus situs '+n+'? File di folder tidak ikut terhapus.'))return;await apiJ('POST','/api/sites/delete',{name:n});situs()}
+async function delSite(n){if(await konfirmasiHapus('Hapus situs?','Situs ini dicabut dari panel dan proses PHP-nya dihentikan. File di folder situs tidak ikut terhapus.',n,null,()=>apiJ('POST','/api/sites/delete',{name:n}))){toast('Situs terhapus');situs()}}
 async function siteAct(n,a){
   showRestartStatus('Situs '+n,a==='restart'?'restart dimulai: menghentikan PHP lalu memulai lagi\u2026':a==='start'?'memulai PHP\u2026':'menghentikan PHP\u2026','wait');
   try{await apiJ('POST','/api/sites/action',{name:n,action:a})}
@@ -1166,13 +1312,13 @@ async function aplikasi(){
   ${j.items.map((a,idx)=>`<div class="card"><b>${esc(a.name)}</b> ${a.running?'<span class="ok">● jalan</span>':'<span class="muted">○ berhenti</span>'} ${a.autostart?'<span class="ok">· auto-start</span>':''}
     <p class="muted" style="font-family:monospace">${esc(a.command)}<br>di ${esc(a.cwd)}</p>
     <div class="row">
-      <button onclick="appAct('${esc(a.name)}','start')">Start</button>
-      <button class="alt" onclick="appAct('${esc(a.name)}','restart')">Restart</button>
-      <button class="alt" onclick="appAct('${esc(a.name)}','stop')">Stop</button>
-      <button class="alt" onclick="appLog('${esc(a.name)}')">Log</button>
-      <button class="alt" onclick="appAuto('${esc(a.name)}',${a.autostart?0:1})">${a.autostart?'Matikan auto-start':'Aktifkan auto-start'}</button>
+      <button onclick="appAct(${jsArg(a.name)},'start')">Start</button>
+      <button class="alt" onclick="appAct(${jsArg(a.name)},'restart')">Restart</button>
+      <button class="alt" onclick="appAct(${jsArg(a.name)},'stop')">Stop</button>
+      <button class="alt" onclick="appLog(${jsArg(a.name)})">Log</button>
+      <button class="alt" onclick="appAuto(${jsArg(a.name)},${a.autostart?0:1})">${a.autostart?'Matikan auto-start':'Aktifkan auto-start'}</button>
       <button class="alt" onclick="editApp(${idx})">Edit</button>
-      <button class="danger" onclick="delApp('${esc(a.name)}')">Hapus</button>
+      <button class="danger" onclick="delApp(${jsArg(a.name)})">Hapus</button>
     </div>
     <div id="editapp-${idx}" style="display:none;margin-top:10px">
       <div class="grid">
@@ -1193,7 +1339,7 @@ async function saveApp(idx){const old=window._apps[idx].name;
   try{const j=await apiJ('POST','/api/apps/update',{old_name:old,name:$('ename-'+idx).value,command:$('ecmd-'+idx).value,cwd:$('ecwd-'+idx).value,autostart:$('eauto-'+idx).checked?'1':'0'});
   alert(j.msg);aplikasi()}catch(e){alert(e.message)}}
 async function appAuto(n,on){await apiJ('POST','/api/apps/autostart',{name:n,autostart:on?'1':'0'});aplikasi()}
-async function delApp(n){if(!confirm('Hapus aplikasi '+n+'?'))return;await apiJ('POST','/api/apps/delete',{name:n});aplikasi()}
+async function delApp(n){if(await konfirmasiHapus('Hapus aplikasi?','Aplikasi ini dicabut dari panel dan prosesnya yang sedang jalan dihentikan.',n,null,()=>apiJ('POST','/api/apps/delete',{name:n}))){toast('Aplikasi terhapus');aplikasi()}}
 async function appAct(n,a){
   showRestartStatus('Aplikasi '+n,a==='restart'?'restart dimulai: menghentikan proses lalu memulai lagi\u2026':a==='start'?'memulai proses\u2026':'menghentikan proses\u2026','wait');
   try{await apiJ('POST','/api/apps/action',{name:n,action:a})}
@@ -1243,11 +1389,21 @@ async function saveBackup(){
 }
 async function testBackup(){await saveBackup();try{const j=await apiJ('POST','/api/telegram/test');$('bmsg').textContent=j.msg}catch(e){$('bmsg').textContent=e.message}}
 async function backupNow(){await saveBackup();$('bmsg').textContent='Membuat & mengirim backup…';try{const j=await apiJ('POST','/api/telegram/backup');$('bmsg').textContent=j.msg}catch(e){$('bmsg').textContent=e.message}}
-async function restoreTelegram(){$('rmsg').textContent='Mengambil backup dari bot & memulihkan…';try{const j=await apiJ('POST','/api/telegram/restore-telegram');$('rmsg').textContent=j.msg}catch(e){$('rmsg').textContent=e.message}}
-async function restoreUpload(){const fs=$('rfile').files;if(!fs.length){$('rmsg').textContent='Pilih berkas backup dulu';return}
-  $('rmsg').textContent='Mengunggah '+fs.length+' berkas…';
-  try{for(const f of fs){await api('POST','/api/telegram/restore-upload?name='+encodeURIComponent(f.name),f,true)}
-    const j=await apiJ('POST','/api/telegram/restore-run');$('rmsg').textContent=j.msg}catch(e){$('rmsg').textContent=e.message}}
+async function restoreTelegram(){
+  let hasil;
+  if(!await konfirmasiHapus('Restore dari Telegram?','Kondisi sekarang (situs, aplikasi, database WordPress) akan ditimpa isi backup dari bot Telegram. Kondisi sekarang dicadangkan dulu sebelum ditimpa.','Backup dari bot Telegram','Ya, restore',async()=>{hasil=await apiJ('POST','/api/telegram/restore-telegram')},'Memulihkan\u2026'))return;
+  $('rmsg').textContent=(hasil&&hasil.msg)||'Restore selesai.';
+}
+async function restoreUpload(){const fs=[...$('rfile').files];if(!fs.length){$('rmsg').textContent='Pilih berkas backup dulu';return}
+  let hasil;
+  const jalan=async()=>{
+    for(const f of fs){const r=await api('POST','/api/telegram/restore-upload?name='+encodeURIComponent(f.name),f,true);
+      if(!r.ok)throw new Error('unggah '+f.name+' gagal (HTTP '+r.status+')')}
+    hasil=await apiJ('POST','/api/telegram/restore-run');
+  };
+  if(!await konfirmasiHapus('Unggah & restore?','Kondisi sekarang (situs, aplikasi, database WordPress) akan ditimpa isi berkas backup ini. Kondisi sekarang dicadangkan dulu sebelum ditimpa.',fs.map(f=>f.name).join(', '),'Ya, restore',jalan,'Memulihkan\u2026'))return;
+  $('rmsg').textContent=(hasil&&hasil.msg)||'Restore selesai.';
+}
 // ---- Sistem & update ----
 async function sistem(){
   skeleton(1);
@@ -1271,7 +1427,7 @@ async function sistem(){
     ? 'webhook rilis <b>aktif</b>'+(u.webhook_last?' (terakhir diterima '+new Date(u.webhook_last*1000).toLocaleString('id-ID')+')':' (menunggu ping pertama dari GitHub)')
     : 'webhook rilis <b>belum dipasang</b>'} — polling fallback tiap ${Math.round((u.poll_secs||60)/60)} menit lewat halaman rilis (tanpa kuota API GitHub, tidak kena limit/HTTP 403). Bila webhook dipasang, GitHub memberi tahu panel seketika saat rilis terbit dan panel membalas tanda terima; tag tetap diverifikasi ulang ke GitHub dan checksum binary tetap dicek sebelum update.</p>
   <p class="muted">Pasang webhook (sekali saja): di GitHub repo <code>hozin-king/hozin-panel</code> → Settings → Webhooks → Add webhook. Payload URL: <code>${location.origin}/webhook/github-release</code>, Content type: <code>application/json</code>, Secret: hasil tombol di bawah (tampil sekali), event: <b>Releases</b> saja.</p>
-  <div class="row"><button class="alt" onclick="buatWebhookSecret()">${u.webhook_configured?'Ganti secret webhook':'Buat secret webhook'}</button>
+  <div class="row"><button class="alt" onclick="buatWebhookSecret(${u.webhook_configured?'true':'false'})">${u.webhook_configured?'Ganti secret webhook':'Buat secret webhook'}</button>
   ${u.webhook_configured?'<button class="alt" onclick="hapusWebhookSecret()">Hapus secret</button>':''}
   <span id="whmsg"></span></div>
   <p class="muted">Panel mengecek update saat start dan berkala (fallback di atas). Bila auto-update aktif dan ada versi baru, panel langsung mengunduh, memverifikasi SHA-256, memasang, dan restart sendiri — aplikasi auto-start termasuk Warung Bakso (game ditulis ulang versi terbaru) jalan lagi otomatis, dan tampilan ini berubah di tempat tanpa refresh halaman. Bila dimatikan, update hanya ditandai badge ● baru dan menunggu kamu menekan Update sekarang.</p>
@@ -1313,8 +1469,17 @@ async function sistem(){
 async function saveOtp(){try{await apiJ('POST','/api/otp-settings',{email:$('otpemail').value,enabled:$('otpenabled').checked?'1':'0',smtp_host:$('smtphost').value,smtp_port:$('smtpport').value,smtp_user:$('smtpuser').value,smtp_pass:$('smtppass').value,smtp_from:$('smtpfrom').value});$('smtppass').value='';$('otpmsg2').textContent='Tersimpan ✓'}catch(e){$('otpmsg2').textContent=e.message;throw e}}
 async function testOtp(){await saveOtp();$('otpmsg2').textContent='Mengirim…';try{const j=await apiJ('POST','/api/otp-test');$('otpmsg2').textContent=j.msg}catch(e){$('otpmsg2').textContent=e.message}}
 async function saveAutoUpdate(on){try{await apiJ('POST','/api/update/auto',{enabled:on?'1':'0'});$('umsg').textContent=on?'Auto-update aktif ✓':'Auto-update mati';setTimeout(sistem,600)}catch(e){$('umsg').textContent=e.message}}
-async function buatWebhookSecret(){try{const j=await apiJ('POST','/api/update/webhook-secret');$('whmsg').innerHTML='Secret (salin sekarang, tampil sekali): <code>'+esc(j.secret)+'</code>'}catch(e){$('whmsg').textContent=e.message}}
-async function hapusWebhookSecret(){if(!confirm('Hapus secret webhook GitHub? Webhook rilis nonaktif, polling fallback tetap jalan.'))return;try{await apiJ('POST','/api/update/webhook-secret/delete');sistem()}catch(e){$('whmsg').textContent=e.message}}
+async function buatWebhookSecret(ganti){
+  let hasil;
+  const jalan=async()=>{hasil=await apiJ('POST','/api/update/webhook-secret')};
+  try{
+    if(ganti){
+      if(!await konfirmasiHapus('Ganti secret webhook?','Secret webhook yang lama akan langsung mati. Webhook di GitHub harus diisi secret baru sesudah ini, kalau tidak webhook rilis berhenti (polling fallback tetap jalan).','Secret webhook GitHub','Ya, ganti',jalan,'Mengganti\u2026'))return;
+    }else await jalan();
+    $('whmsg').innerHTML='Secret (salin sekarang, tampil sekali): <code>'+esc(hasil.secret)+'</code>';
+  }catch(e){$('whmsg').textContent=e.message}
+}
+async function hapusWebhookSecret(){if(await konfirmasiHapus('Hapus secret webhook?','Secret webhook GitHub akan dihapus dan webhook rilis menjadi nonaktif. Polling fallback tetap jalan.','Secret webhook GitHub',null,()=>apiJ('POST','/api/update/webhook-secret/delete'))){toast('Secret webhook terhapus');sistem()}}
 async function cekUpdate(){$('umsg').textContent='Mengecek GitHub…';try{await apiJ('POST','/api/update/check');sistem()}catch(e){$('umsg').textContent=e.message}}
 async function updateManual(){
   $('umsg').textContent='Mengecek GitHub…';
@@ -1366,18 +1531,22 @@ async function agen(){
   <hr style="border-color:#243354">
   <p>Token agen: ${a.has_token?'<span class="ok">sudah dibuat</span>':'<span class="muted">belum dibuat</span>'}</p>
   <div class="row">
-    <button onclick="agentToken()">${a.has_token?'Buat token baru (yang lama mati)':'Buat token'}</button>
+    <button onclick="agentToken(${a.has_token?'true':'false'})">${a.has_token?'Buat token baru (yang lama mati)':'Buat token'}</button>
     ${a.has_token?'<button class="danger" onclick="agentRevoke()">Cabut token</button>':''}
   </div>
   <div id="atoken"></div>
   <p class="muted">Token hanya ditampilkan sekali saat dibuat. Berikan token itu ke Stella lewat cara aman, jangan tempel di tempat publik.</p></div>`;
 }
 async function agentMode(m){await apiJ('POST','/api/agent-settings',{mode:m});agen()}
-async function agentToken(){
-  const j=await apiJ('POST','/api/agent-token');
-  $('atoken').innerHTML=`<p>Token agen (salin sekarang, tidak ditampilkan lagi):</p><pre>${esc(j.token)}</pre>`;
+async function agentToken(ada){
+  let hasil;
+  const jalan=async()=>{hasil=await apiJ('POST','/api/agent-token')};
+  if(ada){
+    if(!await konfirmasiHapus('Buat token agen baru?','Token agen yang lama akan langsung mati dan Stella tidak bisa mengakses panel sampai token baru ini diberikan.','Token agen Stella','Ya, buat baru',jalan,'Membuat\u2026'))return;
+  }else await jalan();
+  $('atoken').innerHTML=`<p>Token agen (salin sekarang, tidak ditampilkan lagi):</p><pre>${esc(hasil.token)}</pre>`;
 }
-async function agentRevoke(){if(!confirm('Cabut token agen? Stella tidak bisa akses lagi.'))return;await apiJ('POST','/api/agent-token/revoke');agen()}
+async function agentRevoke(){if(await konfirmasiHapus('Cabut token agen?','Token agen akan dihapus dan Stella tidak bisa mengakses panel lagi sampai token baru dibuat.','Token agen Stella','Ya, cabut',()=>apiJ('POST','/api/agent-token/revoke'),'Mencabut\u2026')){toast('Token agen dicabut');agen()}}
 
 // ---- efek UI v1.0.18 ----
 const fxReduced=matchMedia('(prefers-reduced-motion: reduce)').matches;

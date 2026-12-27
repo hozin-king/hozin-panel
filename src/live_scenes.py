@@ -622,7 +622,7 @@ def ffmpeg_cmd(dests):
            "-threads", "2", "-g", str(2 * FPS), "-keyint_min", str(2 * FPS),
            "-sc_threshold", "0", "-x264-params",
            f"force-cfr=1:keyint={2 * FPS}:min-keyint={2 * FPS}:bframes=0:rc-lookahead=0",
-           "-r", str(FPS), "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
+           "-r", str(FPS), "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",  # v1.0.99: 128k rekomendasi YouTube
            "-shortest"]
     if OUT_FILE:
         return cmd + ["-y", OUT_FILE]
