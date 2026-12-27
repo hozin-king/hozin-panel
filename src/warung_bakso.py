@@ -202,7 +202,12 @@ perintah custom panel, filter spam (pesan sama beruntun/link/
 huruf kapital berlebihan diabaikan sementara + peringatan sekali),
 pengingat berkala. Jawaban tampil banner live + log; posting ke
 chat YouTube BELUM tersambung (butuh OAuth akun bot terpisah).
-SESSION_VERSION 18 di v1.0.90 (15fps + web 8fps, restart sesi sekali).
+v1.0.91: render TETAP 20fps (minta Kas: jangan diturunkan, sinkronkan
+pacing-nya). Pacer slot absolut hanya mengirim frame unik, timestamp
+ffmpeg mengikuti jam dinding (setpts RTCTIME) dan filter fps=20 mengisi
+slot kosong, jadi speed menetap 1,00x walau render sesaat <20fps.
+SESSION_VERSION 19 (sesi baru hanya saat Warung Bakso start berikutnya;
+yang sudah aktif tidak ditimpa panel).
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -213,8 +218,8 @@ import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-W, H, FPS = 720, 1280, 15  # v1.0.90: log Kas 27 Des 12:29 speed 0,93-0,94x menetap + duplikat 15,7% di 20fps (render unik sandbox hanya ~17fps, encode superfast+web ikut antre) dan live putus ~1 jam. Benchmark 1 core render+encode: 20fps superfast+web12 = 1,72x, 15fps superfast+web8 = 2,20x (+28% headroom, skala sandbox ~1,19x) tanpa menurunkan preset/bitrate; bitrate per frame naik jadi gambar lebih tajam, gerakan scene bakso lambat tetap mulus di 15fps. v1.0.84: log Kas 27 Des speed 0,82-0,98x + duplikat 16% di 24fps = render unik hanya ~20fps dan timestamp tertinggal waktu nyata sampai live berhenti; 20fps memotong render+encode+pipe 17% tanpa mengubah gerakan yang benar-benar terlihat
-SESSION_VERSION = 18  # v1.0.90: fps 15 + web 8fps wajib sesi ffmpeg baru (restart sekali sesudah update, lalu awet); v1.0.86: backsound hanya lagu Kas, sesi audio lama wajib restart sekali; v1.0.84: fps 20 + web 12fps wajib sesi ffmpeg baru; v1.0.82: denyut berbasis waktu dinding, eskalasi kegagalan slave tee, tutup fd audio; berubah = game wajib restart sekali
+W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
+SESSION_VERSION = 19  # v1.0.91: pacing sinkron RTCTIME 20fps; sesi aktif tidak ditimpa, berlaku saat start berikutnya
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -7359,10 +7364,16 @@ def _prepare_web_live():
         return False
 
 def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
-    # Pacing realtime dilakukan penulis frame di Python (lihat main):
-    # frame terakhir dikirim tepat FPS kali/detik wallclock, diduplikasi
-    # bila render lambat. Timestamp rawvideo karena itu cocok dengan
-    # waktu nyata dan audio PCM yang juga dipacing realtime.
+    # v1.0.91 sinkronisasi pacing 20fps: pacer hanya mengirim frame
+    # UNIK pada slot absolut 1/20 detik; timestamp rawvideo CFR lama
+    # membuat slot terlewat = timestamp tertinggal = speed 0,93x.
+    # Sekarang setpts/asetpts memakai RTCTIME (jam dinding saat frame
+    # tiba di filter) dikurangi awal sesi, lalu fps=20 mengisi slot
+    # kosong dengan duplikat di sisi ffmpeg. Media time selalu =
+    # waktu nyata (speed 1,00x) tanpa menurunkan render dari 20fps.
+    sync_start = time.time()
+    vpts = f"setpts='(RTCTIME/1000000-{sync_start:.6f})/TB'," if live else ""
+    apts = f"asetpts='(RTCTIME/1000000-{sync_start:.6f})/TB'," if live else ""
     cmd = [os.environ.get("FFMPEG_BIN", "ffmpeg"), "-y", "-nostdin",
            "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{OUT_W}x{OUT_H}", "-r", str(FPS), "-i", "-"]
@@ -7378,9 +7389,9 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
         # YouTube menafsirkan warna HD sebagai BT.709).
         cmd += ["-filter_threads", "1", "-filter_complex_threads", "1",
                 "-filter_complex",
-                "[0:v]scale=in_range=pc:out_range=tv:"
+                f"[0:v]{vpts}scale=in_range=pc:out_range=tv:"
                 "out_color_matrix=bt709,format=yuv420p,"
-                "split=2[mainv][webv];"
+                f"fps={FPS},split=2[mainv][webv];"
                 "[webv]fps=8,scale=360:640:flags=bilinear[web30]"]
         main_video = "[mainv]"
     else:
@@ -7399,8 +7410,8 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
     # tidak menambah delay/reorder. Keyframe 2 detik, buffer RTMP
     # 1000ms, total bitrate tidak naik (web diturunkan).
     if not web:
-        cmd += ["-vf", "scale=in_range=pc:out_range=tv:"
-                       "out_color_matrix=bt709,format=yuv420p"]
+        cmd += ["-vf", f"{vpts}scale=in_range=pc:out_range=tv:"
+                       f"out_color_matrix=bt709,format=yuv420p,fps={FPS}"]
     cmd += ["-map", main_video, "-map", "1:a",
             "-c:v", "libx264", "-preset", "superfast", "-tune", "animation",
             "-pix_fmt", "yuv420p", "-profile:v", "high",
@@ -7416,7 +7427,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
             ":bframes=0:rc-lookahead=0:aq-mode=1",
             _fps_mode_opt(), "cfr", "-r", str(FPS),
             "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
-            "-af", "aresample=async=1:first_pts=0"]
+            "-af", f"{apts}aresample=async=1:first_pts=0"]
     if not live:
         cmd += ["-shortest", "pratinjau.mp4"]
         return cmd
@@ -7468,7 +7479,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
                 ":bframes=0:rc-lookahead=0:aq-mode=1",
                 _fps_mode_opt(), "cfr", "-r", "8",
                 "-c:a", "aac", "-b:a", "48k", "-ar", "44100", "-ac", "2",
-                "-af", "aresample=async=1:first_pts=0",
+                "-af", f"{apts}aresample=async=1:first_pts=0",
                 "-f", "hls", "-hls_time", "2", "-hls_list_size", "10",
                 "-hls_delete_threshold", "2",
                 "-hls_flags", "delete_segments+independent_segments",
@@ -7480,14 +7491,14 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
     return cmd
 
 class FramePacer:
-    """Penulis frame realtime: mengirim frame terakhir tepat FPS kali/detik
-    wallclock ke ffmpeg, menduplikasinya bila render lebih lambat.
+    """Penulis frame unik tersinkron jam dinding, target FPS slot/detik.
 
-    Inilah perbaikan "buffering lalu ngebut": sebelumnya frame dikirim
-    secepat render selesai dan rawvideo memberi timestamp frame/FPS,
-    sehingga di CPU kewalahan 6 detik nyata menjadi <2 detik video.
-    Sekarang jumlah frame selalu = detik nyata x FPS, timestamp cocok
-    dengan audio PCM yang juga dipacing realtime.
+    Slot dihitung absolut dari epoch (slot = floor((now-epoch)*FPS)),
+    tidak pernah di-reset saat render/encode molor: slot terlewat
+    dilewati, bukan dikejar burst dan bukan menggeser epoch. Hanya
+    frame unik yang ditulis ke pipe; slot kosong diisi filter fps
+    ffmpeg dari timestamp RTCTIME, jadi timestamp keluaran tetap
+    waktu nyata (speed 1,00x) di 20fps.
     """
     def __init__(self, stream, epoch=None):
         self.stream = stream
@@ -7496,33 +7507,35 @@ class FramePacer:
         self.lock = threading.Lock()
         self.stop = False
         self.sent = 0
-        self.duplicated = 0
+        self.duplicated = 0  # slot kosong (diisi fps filter ffmpeg)
+        self.skipped = 0     # slot terlewat karena write/render molor
     def update(self, frame_bytes):
         with self.lock:
             self.latest = frame_bytes
     def run(self):
-        deadline = self.epoch
         last_sent = None
+        slot = -1
         try:
             while not self.stop:
-                deadline += 1.0 / FPS
-                delay = deadline - time.monotonic()
-                if delay > 0:
-                    time.sleep(delay)
-                elif delay < -0.25:
-                    deadline = time.monotonic()  # jangan burst mengejar
+                now = time.monotonic()
+                cur = int((now - self.epoch) * FPS)
+                if cur <= slot:
+                    deadline = self.epoch + (slot + 1) / FPS
+                    time.sleep(max(0.001, min(deadline - now, 1.0 / FPS)))
+                    continue
+                if slot >= 0 and cur > slot + 1:
+                    self.skipped += cur - slot - 1
+                slot = cur
                 with self.lock:
                     frame = self.latest
-                if frame is None:
-                    continue
-                if frame is last_sent:
+                if frame is None or frame is last_sent:
                     self.duplicated += 1
+                    continue
                 last_sent = frame
                 self.stream.write(frame)
                 self.sent += 1
         except (BrokenPipeError, OSError, ValueError):
             pass
-
 
 class FfmpegWatchdog:
     """Deteksi ffmpeg mati/stall dari progress frame yang maju.
@@ -7655,7 +7668,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             print(f"anti-buffering: frame={stats['frame']} fps={stats['fps']:.0f} "
                   f"bitrate={stats['bitrate_kbps']:.0f}kbps speed={spd}x "
                   f"pacer_sent={pacer.sent if pacer else '-'} "
-                  f"duplikat={pacer.duplicated if pacer else '-'} restart={restart_count} "
+                  f"duplikat={pacer.duplicated if pacer else '-'} slot_terlewat={pacer.skipped if pacer else '-'} restart={restart_count} "
                   f"cache_ram={scene.cache_mb()}MB/{CACHE_BUDGET // 1048576}MB "
                   f"rss={_rss_mb()}MB kontainer={_container_pct()}% render={_render_ms[0]:.0f}ms",
                   flush=True)
@@ -7801,12 +7814,16 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                 # 1/FPS termasuk waktu render (bukan render + sleep,
                 # yang membuat frame unik cuma ~15fps dan gerakan patah).
                 # Bila render molor, deadline digeser, tidak burst.
+                # Slot render absolut: molor = lewati slot terlewat,
+                # epoch tidak digeser dan tidak burst mengejar.
                 render_deadline += 1.0 / FPS
+                now_m = time.monotonic()
+                if render_deadline <= now_m:
+                    missed = int((now_m - render_deadline) * FPS) + 1
+                    render_deadline += missed / FPS
                 delay = render_deadline - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
-                elif delay < -0.25:
-                    render_deadline = time.monotonic() - 0.5 / FPS
             else:
                 proc.stdin.write(frame_bytes)
                 delay = start + frame / FPS - time.time()
@@ -7841,7 +7858,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 15fps bitrate 1600k (v1.0.90 anti-buffering: total uplink ~1,96Mbps)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.91 pacing sinkron RTCTIME: total uplink ~1,96Mbps)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():

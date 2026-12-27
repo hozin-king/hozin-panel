@@ -1028,18 +1028,18 @@ echo \"[autostart] $(date '+%F %T' 2>/dev/null) watchdog jalan (pid $$)\" >> \"$
 hp_alive() {{\n\
   pgrep -x hozin-panel >/dev/null 2>&1 && return 0\n\
   _port=$(sed -n 's/^port=//p' \"$HP_HOME/panel.conf\" 2>/dev/null | head -1)\n\
-  [ -n \"$_port\" ] && command -v curl >/dev/null 2>&1 && curl -fsS -m 10 \"http://127.0.0.1:$_port/api/version\" >/dev/null 2>&1\n\
+  [ -n \"$_port\" ] && command -v curl >/dev/null 2>&1 && curl -fsS -m 1 \"http://127.0.0.1:$_port/api/version\" >/dev/null 2>&1\n\
 }}\n\
 while :; do\n\
   if [ -f \"$HP_HOME/update-in-progress\" ]; then\n\
     _now=$(date +%s); _mt=$(stat -c %Y \"$HP_HOME/update-in-progress\" 2>/dev/null || echo 0)\n\
-    if [ $((_now-_mt)) -lt 180 ]; then sleep 1; continue; fi\n\
+    if [ $((_now-_mt)) -lt 10 ]; then sleep 0.2; continue; fi\n\
   fi\n\
   if [ -x \"$HP_EXE\" ] && ! hp_alive; then\n\
     echo \"[autostart] $(date '+%F %T' 2>/dev/null) panel mati, dihidupkan\" >> \"$HP_HOME/autostart.log\" 2>/dev/null\n\
-    ( exec 8>\"$HP_HOME/panel-start.lock\"; flock -n 8 || exit 0; hp_alive || PANEL_HOME=\"$HP_HOME\" nohup \"$HP_EXE\" >> \"$HP_LOG\" 2>&1 8>&- 9>&- & sleep 1 )\n\
+    ( exec 8>\"$HP_HOME/panel-start.lock\"; flock -n 8 || exit 0; hp_alive || PANEL_HOME=\"$HP_HOME\" nohup \"$HP_EXE\" >> \"$HP_LOG\" 2>&1 8>&- 9>&- & sleep 0.2 )\n\
   fi\n\
-  sleep 2\n\
+  sleep 0.2\n\
 done\n",
         exe = shell_quote(&exe.to_string_lossy()),
         home = shell_quote(&home.to_string_lossy()),
@@ -1204,10 +1204,49 @@ fn autostart_hook_installed() -> bool {
     *CACHE.lock().unwrap() = Some((Instant::now(), v));
     v
 }
+/// Pastikan Warung Bakso aktif SEKARANG (sesudah update/restart
+/// panel), tanpa menimpa yang sudah aktif dan tanpa dobel:
+/// - tracked/adopsi hidup -> diam, pemantauan lanjut;
+/// - python main.py yatim hidup -> diadopsi, tidak dibersihkan;
+/// - tidak ada -> start sekali (kunci start di bakso_start).
+fn ensure_bakso_active(st: &Arc<State>) -> bool {
+    let key = format!("app:{}", BAKSO_APP);
+    if proc_running(st, &key) {
+        elog(st, "Warung Bakso sudah aktif, dipertahankan (tidak ditimpa, tidak dobel)");
+        return true;
+    }
+    for pid in bakso_old_pids(st) {
+        let cmd = proc_cmdline(pid);
+        if cmd.contains("main.py") && cmd.contains("python") && pid_alive(pid) {
+            st.adopted.lock().unwrap().insert(key.clone(), pid);
+            proc_pid_write(&st.home, &key, pid);
+            elog(st, &format!("Warung Bakso sudah aktif pid {}, diadopsi apa adanya (tidak ditimpa, tidak dobel)", pid));
+            return true;
+        }
+    }
+    let b = st.bakso.lock().unwrap().clone();
+    if bakso_active_destinations(&b).is_empty() { return false; }
+    if !bakso_deps_ok() {
+        if st.install_state.lock().unwrap().get("bakso").map(|v| v.as_str()) != Some("running") {
+            elog(st, "dependensi Warung Bakso belum lengkap, memasang otomatis lalu start");
+            let st6 = st.clone();
+            std::thread::spawn(move || bakso_install(st6));
+        }
+        return false;
+    }
+    match bakso_start(st) {
+        Ok(()) => { elog(st, "Warung Bakso langsung aktif sesudah panel menyala"); true }
+        Err(e) if e.to_lowercase().contains("sudah jalan") => true,
+        Err(e) => { elog(st, &format!("PERINGATAN Warung Bakso gagal langsung aktif: {}", e)); false }
+    }
+}
 /// Saat panel start: jalankan WordPress (MariaDB lokal bila mode lokal,
 /// PHP situsnya) dan aplikasi yang ditandai auto-start.
 fn autostart_all(st: Arc<State>) {
-    std::thread::sleep(Duration::from_millis(300));
+    // v1.0.91: Warung Bakso dulu, langsung aktif sesudah update;
+    // WordPress/MariaDB tidak boleh menahannya. Yang sudah aktif
+    // diadopsi apa adanya (tidak ditimpa, tidak dobel).
+    ensure_bakso_active(&st);
     let wp = st.wp.lock().unwrap().clone();
     if !wp.site.is_empty() {
         let site = st.sites.lock().unwrap().iter().find(|s| s.name == wp.site).cloned();
@@ -1239,6 +1278,7 @@ fn autostart_all(st: Arc<State>) {
             elog(&st, &format!("aplikasi '{}' tetap jalan dari sebelum update/restart, pemantauan diambil alih panel baru", a.name));
             continue;
         }
+        if a.name == BAKSO_APP { continue; } // sudah dipastikan di atas
         if a.name == BAKSO_APP && !bakso_deps_ok() {
             // Dependensi game belum lengkap (mis. habis ganti server):
             // pasang otomatis lalu start, pengguna tidak perlu klik Pasang.
@@ -1391,9 +1431,9 @@ fn bakso_cleanup_old(st: &Arc<State>) {
         if pids.is_empty() { return; }
         elog(st, &format!("membersihkan {} proses warung-bakso lama (pid {:?})", pids.len(), pids));
         for pid in &pids { kill_group(*pid, "TERM"); }
-        std::thread::sleep(Duration::from_millis(800));
+        for _ in 0..16 { if bakso_old_pids(st).is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
         for pid in bakso_old_pids(st) { kill_group(pid, "KILL"); }
-        std::thread::sleep(Duration::from_millis(400));
+        for _ in 0..8 { if bakso_old_pids(st).is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
     }
 }
 fn bakso_stop(st: &Arc<State>) -> Result<(), String> {
@@ -1404,8 +1444,8 @@ fn stop_proc(st: &Arc<State>, key: &str) -> Result<(), String> {
     st.supervisor_off.lock().unwrap().insert(key.to_string());
     if let Some(pid) = st.adopted.lock().unwrap().remove(key) {
         kill_group(pid, "TERM");
-        std::thread::sleep(Duration::from_millis(800));
-        kill_group(pid, "KILL");
+        for _ in 0..16 { if !pid_alive(pid) { break; } std::thread::sleep(Duration::from_millis(50)); }
+        if pid_alive(pid) { kill_group(pid, "KILL"); }
         let _ = fs::remove_file(proc_pid_path(&st.home, key));
         return Ok(());
     }
@@ -1417,8 +1457,8 @@ fn stop_proc(st: &Arc<State>, key: &str) -> Result<(), String> {
             // stream key/port dengan instance baru.
             let pid = c.id();
             kill_group(pid, "TERM");
-            std::thread::sleep(Duration::from_millis(800));
-            kill_group(pid, "KILL");
+            for _ in 0..16 { if !pid_alive(pid) { break; } std::thread::sleep(Duration::from_millis(50)); }
+            if pid_alive(pid) { kill_group(pid, "KILL"); }
             let _ = c.kill();
             let _ = c.wait();
             p.remove(key);
@@ -2382,6 +2422,17 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     if proc_running(st, &format!("app:{}", BAKSO_APP)) {
         return Err("Warung Bakso sudah jalan (satu instance saja). Tekan Restart untuk memulai ulang.".into());
     }
+    // v1.0.91: instance aktif yatim diadopsi, tidak ditimpa/dibersihkan.
+    // Restart manual tetap bisa: jalurnya stop dulu baru start.
+    for pid in bakso_old_pids(st) {
+        let cmd = proc_cmdline(pid);
+        if cmd.contains("main.py") && cmd.contains("python") && pid_alive(pid) {
+            let key = format!("app:{}", BAKSO_APP);
+            st.adopted.lock().unwrap().insert(key.clone(), pid);
+            proc_pid_write(&st.home, &key, pid);
+            return Err("Warung Bakso sudah jalan (satu instance saja). Tekan Restart untuk memulai ulang.".into());
+        }
+    }
     bakso_cleanup_old(st);
     let b = st.bakso.lock().unwrap().clone();
     if bakso_active_destinations(&b).is_empty() { return Err("Belum ada tujuan live aktif; isi stream key YouTube/TikTok atau tambah tujuan live di panel".into()); }
@@ -2537,9 +2588,9 @@ fn live_scene_cleanup_old(st: &Arc<State>) {
         if pids.is_empty() { return; }
         elog(st, &format!("membersihkan {} proses scene katalog lama (pid {:?})", pids.len(), pids));
         for pid in &pids { kill_group(*pid, "TERM"); }
-        std::thread::sleep(Duration::from_millis(800));
+        for _ in 0..16 { if live_scene_old_pids(st).is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
         for pid in live_scene_old_pids(st) { kill_group(pid, "KILL"); }
-        std::thread::sleep(Duration::from_millis(400));
+        for _ in 0..8 { if live_scene_old_pids(st).is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
     }
 }
 /// PAKSA balik Warung Bakso setiap panel menyala (update/restart):
@@ -2550,6 +2601,12 @@ fn live_scene_cleanup_old(st: &Arc<State>) {
 /// tidak cukup di sandbox Kas: layar scene lama stuck melewati update.
 fn force_bakso_on_panel_start(st: &Arc<State>) {
     let lama = st.bakso.lock().unwrap().active_live.clone();
+    // v1.0.91: Warung Bakso yang sudah aktif tidak ditimpa panel baru.
+    if lama == "bakso" && (proc_running(st, &format!("app:{}", BAKSO_APP))
+        || bakso_old_pids(st).iter().any(|pid| proc_cmdline(*pid).contains("main.py"))) {
+        elog(st, &format!("panel v{} menyala: Warung Bakso sudah aktif, dipertahankan (tidak ditimpa, tidak dobel)", VERSION));
+        return;
+    }
     // v1.0.85: panel restart TIDAK memutus scene katalog yang
     // sehat. Scene jalan + denyut segar (<30 detik) dipertahankan;
     // hanya scene macet/tidak ada denyut yang dipaksa balik bakso
@@ -3449,18 +3506,18 @@ fn ensure_panel_watchdog(st: &Arc<State>) {
     // daripada CPU jenuh, dan membunuhnya memutus live.
     let script = format!(
         "exec 9>{home}/watchdog-fast.lock; if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi; \
-         echo \"$$ {ver}\" > {home}/watchdog.pid; _fail=0; _tick=0; _grace=120; _warn=0; \
+         echo \"$$ {ver}\" > {home}/watchdog.pid; _fail=0; _tick=0; _grace=600; _warn=0; \
          while :; do \
            if [ -f {home}/update-in-progress ]; then _now=$(date +%s); _mt=$(stat -c %Y {home}/update-in-progress 2>/dev/null || echo 0); \
-             if [ $((_now-_mt)) -lt 180 ]; then sleep 0.5; continue; fi; fi; \
-           if ! pgrep -x hozin-panel >/dev/null 2>&1 && ! curl -fsS -m 10 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || curl -fsS -m 10 http://127.0.0.1:{port}/api/version >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & sleep 1 ); _fail=0; _grace=120; \
+             if [ $((_now-_mt)) -lt 10 ]; then sleep 0.2; continue; fi; fi; \
+           if ! pgrep -x hozin-panel >/dev/null 2>&1 && ! curl -fsS -m 1 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || curl -fsS -m 1 http://127.0.0.1:{port}/api/version >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & sleep 0.2 ); _fail=0; _grace=600; \
            elif command -v curl >/dev/null 2>&1; then _tick=$((_tick+1)); \
              if [ $_grace -gt 0 ]; then _grace=$((_grace-1)); _fail=0; \
              elif [ $((_tick % 10)) -eq 0 ]; then \
-               if curl -fsS -m 10 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then _fail=0; else _fail=$((_fail+1)); fi; \
-               if [ $_fail -ge 6 ] && [ $((_tick-_warn)) -ge 600 ]; then _warn=$_tick; echo \"[watchdog] panel lambat menjawab HTTP (CPU jenuh?), TIDAK direstart supaya live tidak putus\" >> {home}/panel.log; fi; \
+               if curl -fsS -m 1 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then _fail=0; else _fail=$((_fail+1)); fi; \
+               if [ $_fail -ge 6 ] && [ $((_tick-_warn)) -ge 1500 ]; then _warn=$_tick; echo \"[watchdog] panel lambat menjawab HTTP (CPU jenuh?), TIDAK direstart supaya live tidak putus\" >> {home}/panel.log; fi; \
              fi; fi; \
-           sleep 0.5; done",
+           sleep 0.2; done",
         home = shell_quote(&st.home.to_string_lossy()),
         exe = shell_quote(&exe.to_string_lossy()),
         ver = VERSION, port = st.port);
@@ -3977,10 +4034,16 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                 // mengganti loop pacing/ffmpeg lama, jadi restart sekali.
                 let sess = |txt: &str| txt.lines().find_map(|l| l.trim().strip_prefix("SESSION_VERSION ="))
                     .and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
-                if sess(&cur) != sess(BAKSO_MAIN_PY) && bakso_write_main(&st).is_ok() {
-                    elog(&st, "kode sesi Warung Bakso berubah; restart sekali otomatis supaya pacing baru aktif");
-                    let _ = stop_proc(&st, &key);
-                    was_running = false; started = None; next = Instant::now();
+                if sess(&cur) != sess(BAKSO_MAIN_PY) {
+                    // v1.0.91: yang sudah aktif tidak ditimpa. Kode
+                    // sesi baru tidak ditulis/di-restart paksa di
+                    // tengah live; berlaku saat Warung Bakso start
+                    // berikutnya (alami/manual). Live tidak putus
+                    // dan tidak dobel karena update panel.
+                    if hot_pending.is_none() {
+                        hot_pending = Some(Instant::now());
+                        elog(&st, "kode sesi Warung Bakso baru menunggu start berikutnya; yang aktif dipertahankan (tidak ditimpa)");
+                    }
                     continue;
                 }
                 if bakso_write_main(&st).is_ok() && hot_pending.is_none() {
@@ -5487,44 +5550,53 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
     // watchdog menghidupkan binary lama dalam jeda pkill->mv, curl lolos
     // oleh proses lama, log bilang berhasil tapi versi tidak naik.
     let body = format!(r#"#!/bin/sh
-# Hozin Panel: ganti binary, restart, verifikasi versi, rollback bila gagal.
-sleep 1
+# Hozin Panel: ganti binary, restart maks 10 detik (target 1 detik),
+# verifikasi versi, rollback bila gagal. Warung Bakso tidak disentuh.
+sleep 0.2
 EXE={exe}; NEW={new}; HOME_DIR={home}; PORT={port}; LOG={log}; WANT={want}
 LOCK="$HOME_DIR/update-in-progress"
 log() {{ echo "$(date '+%F %T') $*" >> "$LOG"; }}
 touch "$LOCK"
 cp -f "$EXE" "$EXE.bak" 2>/dev/null
+T0=$(date +%s%N 2>/dev/null || echo 0)
 log "update ke v$WANT: menghentikan panel lama (watchdog ditahan lock update)"
 pkill -x hozin-panel 2>/dev/null
 i=0
-while pgrep -x hozin-panel >/dev/null 2>&1 && [ $i -lt 6 ]; do
-  sleep 1; i=$((i+1))
-  if [ $i -eq 3 ]; then pkill -9 -x hozin-panel 2>/dev/null; fi
+while pgrep -x hozin-panel >/dev/null 2>&1 && [ $i -lt 20 ]; do
+  sleep 0.05; i=$((i+1))
 done
 if pgrep -x hozin-panel >/dev/null 2>&1; then
-  log "PERINGATAN proses panel lama masih hidup (dihidupkan watchdog lama?), lanjut: binary baru akan mengambil alih port"
+  pkill -9 -x hozin-panel 2>/dev/null
+  i=0
+  while pgrep -x hozin-panel >/dev/null 2>&1 && [ $i -lt 20 ]; do sleep 0.05; i=$((i+1)); done
 fi
 mv -f "$NEW" "$EXE"; chmod +x "$EXE"
 start_panel() {{ PANEL_HOME="$HOME_DIR" PANEL_PORT="$PORT" nohup "$EXE" >> "$LOG" 2>&1 & }}
 start_panel
 i=0; OK=0; BODY=""
-while [ $i -lt 20 ]; do
-  sleep 1
-  BODY=$(curl -s --max-time 2 "http://127.0.0.1:$PORT/api/version" 2>/dev/null)
+while [ $i -lt 160 ]; do
+  BODY=$(curl -s --max-time 0.2 "http://127.0.0.1:$PORT/api/version" 2>/dev/null)
   case "$BODY" in *"\"version\":\"$WANT\""*) OK=1; break;; esac
-  i=$((i+1))
+  if [ $((i % 20)) -eq 0 ]; then touch "$LOCK"; fi
+  sleep 0.05; i=$((i+1))
 done
+T1=$(date +%s%N 2>/dev/null || echo 0)
+if [ "$T0" != 0 ] && [ "$T1" != 0 ]; then MS=$(( (T1-T0)/1000000 )); else MS="?"; fi
 if [ "$OK" = 1 ]; then
-  log "update berhasil: panel v$WANT jalan dan terverifikasi lewat /api/version"
+  log "update berhasil: panel v$WANT jalan dan terverifikasi lewat /api/version (restart ${{MS}}ms)"
   rm -f "$LOCK"
 else
-  log "PERINGATAN update ke v$WANT GAGAL verifikasi dalam 20 detik (respons /api/version: ${{BODY:-kosong}}); rollback ke versi lama"
-  pkill -x hozin-panel 2>/dev/null; sleep 1; pkill -9 -x hozin-panel 2>/dev/null; sleep 1
+  log "PERINGATAN update ke v$WANT GAGAL verifikasi dalam 8 detik (respons /api/version: ${{BODY:-kosong}}); rollback ke versi lama"
+  pkill -x hozin-panel 2>/dev/null; sleep 0.2; pkill -9 -x hozin-panel 2>/dev/null
   mv -f "$EXE.bak" "$EXE"; chmod +x "$EXE"
   start_panel
-  sleep 2
+  i=0
+  while [ $i -lt 40 ]; do
+    curl -s --max-time 0.2 "http://127.0.0.1:$PORT/api/version" >/dev/null 2>&1 && break
+    sleep 0.05; i=$((i+1))
+  done
   rm -f "$LOCK"
-  log "rollback selesai, panel versi lama dijalankan lagi (cek log di atas untuk alasan gagal)"
+  log "rollback selesai dalam batas 10 detik, panel versi lama dijalankan lagi"
 fi
 "#,
         exe = sh_quote(&exe), new = sh_quote(&newbin), home = sh_quote(&st.home),
@@ -7570,8 +7642,8 @@ fn other_panel_pids() -> Vec<u32> {
 /// Timeout longgar: panel lambat karena CPU jenuh bukan panel mati.
 fn panel_version_at(port: u16) -> Option<String> {
     let addr = format!("127.0.0.1:{}", port).parse().ok()?;
-    let mut c = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
-    let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut c = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).ok()?;
+    let _ = c.set_read_timeout(Some(Duration::from_millis(700)));
     let _ = c.write_all(b"GET /api/version HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
     let mut buf = String::new();
     let _ = c.read_to_string(&mut buf);
@@ -7592,7 +7664,7 @@ fn bind_panel(st: &Arc<State>, port: u16) -> TcpListener {
                         eprintln!("gagal bind port panel {}: {}", port, e);
                         std::process::exit(1);
                     }
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
                 // v1.0.90: instance duplikat versi SAMA (watchdog ganda /
@@ -7613,7 +7685,7 @@ fn bind_panel(st: &Arc<State>, port: u16) -> TcpListener {
                         // Panel lama tidak menjawab dalam 10 detik:
                         // beri kesempatan CPU jenuh mereda, cek sekali
                         // lagi sebelum mengambil alih paksa.
-                        std::thread::sleep(Duration::from_secs(5));
+                        std::thread::sleep(Duration::from_millis(200));
                         if let Some(v) = panel_version_at(port) {
                             if v == VERSION {
                                 elog(st, &format!("instance panel duplikat v{} keluar sesudah panel sehat menjawab lambat; live tidak diputus", VERSION));
@@ -7624,9 +7696,9 @@ fn bind_panel(st: &Arc<State>, port: u16) -> TcpListener {
                     }
                 }
                 for pid in &pids { kill_group(*pid, "TERM"); }
-                std::thread::sleep(Duration::from_millis(800));
+                for _ in 0..20 { if other_panel_pids().is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
                 for pid in other_panel_pids() { kill_group(pid, "KILL"); }
-                std::thread::sleep(Duration::from_millis(400));
+                for _ in 0..10 { if other_panel_pids().is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
             }
         }
     }
@@ -7771,21 +7843,24 @@ fn main() {
     // port dari panel lama dengan exe yang sama, bukan mati panic dan
     // membiarkan versi lama jalan (penyebab update harus 2x).
     let listener = bind_panel(&st, port);
-    // Catat/deteksi restart sandbox sejak panel menyala, walau belum
-    // ada yang membuka Beranda (first_started_at persisten tidak direset).
-    let _ = sandbox_uptime(&st.home);
-    { let st4 = st.clone(); std::thread::spawn(move || update_scheduler(st4)); }
-    panel_conf_save(&st.home, port);
-    match install_autostart_hook(&st.home) {
-        Ok(true) => elog(&st, "hook auto-start .sandbox/start.sh dipasang/diperbarui"),
-        Ok(false) => {}
-        Err(e) => elog(&st, &format!("PERINGATAN hook auto-start gagal dipasang: {}", e)),
-    }
     elog(&st, &format!("panel v{} mulai di port {}", VERSION, port));
     adopt_procs(&st);
     force_bakso_on_panel_start(&st);
-    { let st5 = st.clone(); std::thread::spawn(move || autostart_all(st5)); }
-    ensure_panel_watchdog(&st);
+    // Warung Bakso langsung aktif di thread sendiri: HTTP panel
+    // tidak menunggu WordPress/hook/watchdog, dan bakso tidak
+    // menunggu HTTP. ensure idempotent: aktif = dipertahankan.
+    { let st5 = st.clone(); std::thread::spawn(move || { ensure_bakso_active(&st5); autostart_all(st5); }); }
+    { let st4 = st.clone(); std::thread::spawn(move || {
+        let _ = sandbox_uptime(&st4.home);
+        panel_conf_save(&st4.home, port);
+        match install_autostart_hook(&st4.home) {
+            Ok(true) => elog(&st4, "hook auto-start .sandbox/start.sh dipasang/diperbarui"),
+            Ok(false) => {}
+            Err(e) => elog(&st4, &format!("PERINGATAN hook auto-start gagal dipasang: {}", e)),
+        }
+        ensure_panel_watchdog(&st4);
+        update_scheduler(st4);
+    }); }
     { let st6 = st.clone(); std::thread::spawn(move || bakso_brutal_supervisor(st6)); }
     { let st8 = st.clone(); std::thread::spawn(move || autostart_supervisor(st8)); }
     // Perbaiki hook auto-start berkala: bila start.sh direset/ditimpa
