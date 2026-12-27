@@ -912,6 +912,8 @@ function bkViewersLabel(bk){const c=bk&&bk.chat;if(!c)return '<span class="muted
     bagian.push(nama+' <b>'+Number(n).toLocaleString('id-ID')+' penonton</b>'+(peak&&peak>n?' (puncak '+Number(peak).toLocaleString('id-ID')+')':'')+(umur>60?' <span class="muted">(data '+Math.floor(umur/60)+' mnt lalu)</span>':' <span class="muted">('+umur+' dtk lalu)</span>'))};
   fmt('YouTube',c.viewers_youtube,c.viewers_youtube_at,c.viewers_youtube_peak);
   fmt('TikTok',c.viewers_tiktok,c.viewers_tiktok_at,c.viewers_tiktok_peak);
+  if(c.likes_youtube!==null&&c.likes_youtube!==undefined)bagian.push('❤️ <b>'+Number(c.likes_youtube).toLocaleString('id-ID')+' like</b>');
+  if(c.subs_youtube!==null&&c.subs_youtube!==undefined)bagian.push('🔔 <b>'+Number(c.subs_youtube).toLocaleString('id-ID')+' subscriber</b>');
   if(!bagian.length)return '<span class="muted">👀 Penonton live: belum terbaca (live belum terdeteksi / YouTube belum menjawab)</span>';
   const segar=[c.viewers_youtube_at,c.viewers_tiktok_at].some(at=>at&&now-at<180);
   return (segar?'<span class="ok">👀 Penonton sekarang:</span> ':'<span class="muted">👀 Penonton terakhir terbaca:</span> ')+bagian.join(' · ')}

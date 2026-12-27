@@ -313,7 +313,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 35  # v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
+SESSION_VERSION = 36  # v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -754,7 +754,13 @@ def _release_ram():
 events = queue.Queue(maxsize=200)
 _COALESCE = ("like", "share", "subscribe", "follow", "unlike", "unsubscribe")
 _agg_lock = threading.Lock()
-_agg = {k: {"count": 0, "names": [], "points": {}} for k in _COALESCE}
+def _agg_baru():
+    # anon = event jumlah resmi YouTube tanpa nama (siapa yang
+    # like/subscribe tidak dikirim YouTube); total = jumlah
+    # resmi terakhir untuk teks popup.
+    return {"count": 0, "names": [], "points": {}, "anon": 0,
+            "total": None}
+_agg = {k: _agg_baru() for k in _COALESCE}
 _dropped = 0
 
 def _identity_key(name, identity):
@@ -765,6 +771,35 @@ def _identity_key(name, identity):
     uname = str(identity.get("username") or name or "Penonton").strip().lstrip("@")
     return "name:" + re.sub(r"\s+", " ", uname).lower()
 
+# v1.0.135 deteksi subscribe/like ASLI: YouTube tidak mengirim
+# event "siapa subscribe/like" ke live chat; yang terbaca tanpa
+# login adalah JUMLAH resmi (like video + subscriber channel).
+# Kenaikan jumlah = popup generik tanpa nama. Klaim chat
+# ("udah subscribe") yang berdekatan waktunya dianggap orang
+# yang sama supaya tidak dobel: klaim bernama membatalkan
+# event jumlah yang masih ditahan, atau dicatat untuk
+# mengurangi kenaikan jumlah berikutnya.
+_sosial_lock = threading.Lock()
+_sosial_bernama = {k: [] for k in
+                   ("like", "subscribe", "unlike", "unsubscribe")}
+_sosial_pending = []  # {due, kind, count, total}
+def _catat_sosial_bernama(kind, identity):
+    if kind not in _sosial_bernama:
+        return
+    cid = str((identity or {}).get("channel_id") or "")
+    if cid.startswith("tiktok:"):
+        return  # like/follow TikTok bukan jumlah YouTube
+    now = time.monotonic()
+    with _sosial_lock:
+        # Klaim bernama sesudah jumlah naik: batalkan satu event
+        # jumlah yang masih ditahan (orang yang sama).
+        for pend in _sosial_pending:
+            if pend["kind"] == kind and pend["count"] > 0:
+                pend["count"] -= 1
+                return
+        lst = [t for t in _sosial_bernama[kind] if now - t < 180]
+        lst.append(now)
+        _sosial_bernama[kind] = lst[-50:]
 def push(kind, name="", text="", identity=None, extra=None):
     """Antrekan event ke Scene. Return True bila benar-benar masuk
     antrean/digabung, False bila dibuang karena antrean penuh --
@@ -777,6 +812,18 @@ def push(kind, name="", text="", identity=None, extra=None):
         pts = {"like": 1, "share": 3, "subscribe": 5, "follow": 5, "unlike": -1, "unsubscribe": -5}[kind]
         # TikTok LikeEvent membawa count sekaligus (tap beruntun).
         n = max(1, min(1000, int((extra or {}).get("count", 1) or 1)))
+        if (extra or {}).get("anon"):
+            # Jumlah resmi naik tapi namanya tidak diketahui:
+            # jangan buat baris penonton/poin/penanda popup
+            # palsu; cukup hitung untuk popup generik.
+            with _agg_lock:
+                a = _agg[kind]
+                a["count"] += n
+                a["anon"] = a.get("anon", 0) + n
+                if (extra or {}).get("total") is not None:
+                    a["total"] = extra["total"]
+            return True
+        _catat_sosial_bernama(kind, identity)
         key = _identity_key(name, identity)
         with _agg_lock:
             a = _agg[kind]
@@ -816,7 +863,7 @@ def drain_aggregates():
         for k, a in _agg.items():
             if a["count"]:
                 out[k] = a
-                _agg[k] = {"count": 0, "names": [], "points": {}}
+                _agg[k] = _agg_baru()
     return out
 
 # ---------- audio: backsound file lagu Kas + efek ----------
@@ -2033,12 +2080,24 @@ def classify(name, msg, identity=None):
     elif any(w in m for w in ("unsubscribe", "unsub", "batal subscribe",
                               "berhenti langganan")):
         push("unsubscribe", name, msg, identity)
-    elif any(w in m for w in ("unlike", "tidak suka", "batal like")):
+    elif any(w in m for w in ("unlike", "dislike", "tidak suka",
+                              "batal like")):
+        # v1.0.135: "dislike" mengandung "like" -- dulu terbaca
+        # LIKE, sekarang benar unlike.
         push("unlike", name, msg, identity)
-    elif "subscribe" in m or "subs" in m:      push("subscribe", name, msg, identity)
+    elif re.search(r"\b(?:jangan|tidak|belum|nggak|gak|ga|no)\s+"
+                   r"(?:subscribe|subs|subrek|like)\b", m):
+        # "jangan/belum subscribe" bukan klaim subscribe.
+        push("comment", name, msg, identity)
+    elif re.search(r"\b(?:subscribe|subs|subrek)\b", m):
+        # Kata utuh saja: "subsidi" bukan subscribe. Klaim chat
+        # ini popup bernama; jumlah resmi YouTube (v1.0.135)
+        # yang membuktikan tombolnya benar-benar ditekan, dan
+        # detektor jumlah tidak menghitung orang yang sama dobel.
+        push("subscribe", name, msg, identity)
     elif "share" in m or "bagikan" in m:       push("share", name, msg, identity)
     elif find_menu(msg):                       push("order", name, msg, identity)
-    elif "like" in m:                          push("like", name, msg, identity)
+    elif re.search(r"\blike\b", m):           push("like", name, msg, identity)
     else:                                      push("comment", name, msg, identity)
 
 class Handler(BaseHTTPRequestHandler):
@@ -2323,6 +2382,12 @@ CHAT_STATUS = {"video_id": "", "source": "", "readers": {},
                "viewers_youtube_peak": 0,
                "viewers_tiktok": None, "viewers_tiktok_at": 0,
                "viewers_tiktok_peak": 0,
+               # v1.0.135 jumlah resmi YouTube: like video live
+               # ini + subscriber channel (deteksi subscribe/
+               # like asli dari kenaikan jumlahnya).
+               "likes_youtube": None, "likes_youtube_at": 0,
+               "subs_youtube": None, "subs_youtube_at": 0,
+               "subs_youtube_text": "",
                # v1.0.107 Penggemar Teratas versi panel: top 10
                # nama/@handle + poin SQLite (BUKAN XP resmi
                # YouTube, yang tidak terbaca tanpa login).
@@ -2789,6 +2854,7 @@ def _fetch_viewers_youtube_sync(vid):
     try:
         data = _yt_api("updated_metadata", {"videoId": vid}, timeout=8)
         count, is_live = _parse_viewership(data)
+        likes = _parse_like_count(data)
     except Exception as e:
         global _viewers_log_at
         if time.time() - _viewers_log_at > 300:
@@ -2807,6 +2873,12 @@ def _fetch_viewers_youtube_sync(vid):
         elif not is_live:
             CHAT_STATUS["viewers_youtube"] = None
             CHAT_STATUS["viewers_youtube_at"] = int(time.time())
+    # Like asli dari respons yang sama (tanpa request tambahan):
+    # kenaikan jumlah resmi = ada yang menekan tombol like.
+    if likes is not None and is_live:
+        _chat_status(likes_youtube=likes,
+                     likes_youtube_at=int(time.time()))
+        _terapkan_delta_sosial("like", vid, likes)
 
 def _fetch_viewers_youtube(vid):
     # Async + anti-tumpuk: supervisor chat tidak pernah tertahan
@@ -2818,6 +2890,175 @@ def _fetch_viewers_youtube(vid):
             _fetch_viewers_youtube_sync(vid)
         finally:
             _viewers_fetch_lock.release()
+    threading.Thread(target=jalan, daemon=True).start()
+
+def _parse_like_count(data):
+    """Jumlah like resmi video dari updated_metadata.
+
+    likeCountEntity.likeCountIfIndifferentNumber = total like
+    sekarang untuk penonton yang belum like (kita, tanpa login);
+    likeCountIfLikedNumber = total+1 hipotetis, BUKAN total.
+    Terbukti di live Kas 27 Des 2026: indifferent 0 / liked 1
+    cocok tombol like "0" di respons next. None bila tidak ada."""
+    found = []
+    def walk(o):
+        if found:
+            return
+        if isinstance(o, dict):
+            e = o.get("likeCountEntity")
+            if isinstance(e, dict) and e:
+                found.append(e); return
+            for v in o.values(): walk(v)
+        elif isinstance(o, list):
+            for v in o: walk(v)
+    walk(data)
+    if not found:
+        return None
+    e = found[0]
+    for k in ("likeCountIfIndifferentNumber",
+              "expandedLikeCountIfIndifferent"):
+        raw = e.get(k)
+        if isinstance(raw, dict):
+            raw = raw.get("content")
+        raw = str(raw or "").strip()
+        if raw.isdigit():
+            return int(raw)
+    return None
+
+def _parse_subs_text(raw):
+    """(jumlah, persis, teks) dari subscriberCountText YouTube.
+
+    "692 subscriber" = persis 692 (channel Kas 27 Des 2026).
+    Singkatan "1,23 rb" / "12 rb" / "1,2 jt" hanya perkiraan:
+    kenaikan 1 subscriber tidak mengubah teks sampai ambang
+    berikutnya, jadi deteksi per-orang hanya persis di bawah
+    1000 subscriber -- dinyatakan apa adanya, tidak dikarang."""
+    teks = str(raw or "").strip()
+    m = re.search(r"([0-9][0-9.,]*)\s*(rb|jt|k|m)?\b", teks.lower())
+    if not m:
+        return None, False, teks
+    angka, satuan = m.group(1), m.group(2)
+    if not satuan:
+        digit = angka.replace(".", "").replace(",", "")
+        return (int(digit), True, teks) if digit.isdigit() else (None, False, teks)
+    try:
+        nilai = float(angka.replace(".", "").replace(",", ".")
+                      if angka.count(",") == 1 and angka.count(".") == 0
+                      else angka.replace(",", ""))
+    except ValueError:
+        return None, False, teks
+    kali = {"rb": 1000, "k": 1000, "jt": 1000000, "m": 1000000}[satuan]
+    return int(round(nilai * kali)), False, teks
+
+_sosial_baseline = {"vid": "", "like": None, "subscribe": None}
+def _terapkan_delta_sosial(kind, vid, total):
+    """Bandingkan jumlah resmi dengan baseline; selisih jadi
+    event anon tertahan 10 detik. Bacaan pertama = baseline
+    saja (like/subscriber lama tidak dirayakan ulang). Like
+    per-video: ganti video = baseline like diulang. Subscriber
+    per-channel: baseline tetap melewati ganti live."""
+    now = time.monotonic()
+    with _sosial_lock:
+        if kind == "like" and _sosial_baseline["vid"] != vid:
+            _sosial_baseline["vid"] = vid
+            _sosial_baseline["like"] = None
+            _sosial_pending[:] = [x for x in _sosial_pending
+                                  if x["kind"] != "like"]
+        lama = _sosial_baseline.get(kind)
+        _sosial_baseline[kind] = total
+        if lama is None or total == lama:
+            if lama is None:
+                print(f"Deteksi {kind} YouTube: baseline jumlah "
+                      f"resmi {total} (kenaikan berikutnya "
+                      "dirayakan).", flush=True)
+            return
+        delta = total - lama
+        if delta > 0:
+            # Klaim chat bernama yang baru lewat = orang yang
+            # sama, jangan rayakan dobel.
+            segar = [t for t in _sosial_bernama.get(kind, [])
+                     if now - t < 180]
+            cocok = min(delta, len(segar))
+            _sosial_bernama[kind] = segar[cocok:]
+            sisa = delta - cocok
+            if sisa > 0:
+                _sosial_pending.append(
+                    {"due": now + 10, "kind": kind,
+                     "count": sisa, "total": total})
+                print(f"Deteksi {kind} YouTube: jumlah resmi "
+                      f"{lama} -> {total} (+{delta}"
+                      + (f", {cocok} cocok klaim chat" if cocok else "")
+                      + ").", flush=True)
+        else:
+            turun = -delta
+            lawan = {"like": "unlike",
+                     "subscribe": "unsubscribe"}[kind]
+            segar = [t for t in _sosial_bernama.get(lawan, [])
+                     if now - t < 180]
+            cocok = min(turun, len(segar))
+            _sosial_bernama[lawan] = segar[cocok:]
+            sisa = turun - cocok
+            if sisa > 0:
+                _sosial_pending.append(
+                    {"due": now + 10, "kind": lawan,
+                     "count": sisa, "total": total})
+                print(f"Deteksi {lawan} YouTube: jumlah resmi "
+                      f"{lama} -> {total} ({delta}).", flush=True)
+
+def _sosial_flush_pending():
+    """Kirim event jumlah yang masa tahannya habis (dipanggil
+    supervisor chat tiap detik)."""
+    now = time.monotonic()
+    with _sosial_lock:
+        due = [x for x in _sosial_pending
+               if x["due"] <= now and x["count"] > 0]
+        _sosial_pending[:] = [x for x in _sosial_pending
+                              if x["due"] > now]
+    for x in due:
+        push(x["kind"], "Penonton", x["kind"],
+             extra={"anon": True, "count": x["count"],
+                    "total": x["total"]})
+
+_subs_fetch_lock = threading.Lock()
+def _fetch_subs_youtube_sync(vid):
+    """Jumlah subscriber resmi channel dari respons next
+    (subscriberCountText di videoOwnerRenderer). Responsnya
+    besar (~400 KB) jadi hanya teksnya yang dicari regex,
+    tanpa parse JSON penuh, dan pollingnya 30 detik sekali
+    dari supervisor -- bukan tiap 15 detik seperti penonton."""
+    body = json.dumps({"context": _YT_CTX, "videoId": vid}).encode()
+    req = urllib.request.Request(
+        "https://www.youtube.com/youtubei/v1/next", data=body,
+        headers={**_YT_HEADERS, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        teks = r.read(2_000_000).decode("utf-8", "ignore")
+    # Objeknya bersarang (accessibility di dalam), jadi [^}]*
+    # patah; batasi jarak supaya tidak menangkap simpleText lain.
+    m = re.search(r'"subscriberCountText"\s*:\s*\{.{0,400}?'
+                  r'"simpleText"\s*:\s*"([^"]+)"', teks, re.S)
+    if not m:
+        return
+    total, _persis, raw = _parse_subs_text(m.group(1))
+    if total is None:
+        return
+    with _chat_status_lock:
+        if CHAT_STATUS.get("video_id") != vid:
+            return
+    _chat_status(subs_youtube=total,
+                 subs_youtube_at=int(time.time()),
+                 subs_youtube_text=raw)
+    _terapkan_delta_sosial("subscribe", vid, total)
+
+def _fetch_subs_youtube(vid):
+    if not _subs_fetch_lock.acquire(blocking=False):
+        return
+    def jalan():
+        try:
+            _fetch_subs_youtube_sync(vid)
+        except Exception as e:
+            _chat_error("deteksi-subscriber", e)
+        finally:
+            _subs_fetch_lock.release()
     threading.Thread(target=jalan, daemon=True).start()
 
 def _livechat_continuation(data):
@@ -3047,11 +3288,13 @@ def yt_chat():
         _chat_status(video_id=vid, source=sumber, readers={},
                      viewers_youtube=None, viewers_youtube_at=0,
                      viewers_youtube_peak=0,
+                     likes_youtube=None, likes_youtube_at=0,
                      sync_state="tersinkron",
                      detected_video_id=detected,
                      is_live=vid_live, live_started_at=vid_started,
                      sync_checked_at=int(time.time()))
         _fetch_viewers_youtube(vid)
+        _fetch_subs_youtube(vid)
         threading.Thread(target=innertube_api_chat,
                          args=(vid, stop, health), daemon=True).start()
         threading.Thread(target=innertube_chat, args=(vid, stop, health),
@@ -3061,13 +3304,18 @@ def yt_chat():
                              args=(vid, stop, health, pytchat),
                              daemon=True).start()
         started = last_detect = last_viewers = last_verify = time.monotonic()
+        last_subs = started
         reason = ""; pending_vid = ""; pending_n = 0
         while not stop.is_set():
             time.sleep(1)
             now = time.monotonic()
+            _sosial_flush_pending()
             if now - last_viewers >= 15:
                 last_viewers = now
                 _fetch_viewers_youtube(vid)
+            if now - last_subs >= 30:
+                last_subs = now
+                _fetch_subs_youtube(vid)
             if now - last_detect >= 5:
                 last_detect = now
                 try:
@@ -6446,7 +6694,19 @@ class Scene:
                 kind, list(agg["points"].values()))
             label = {"like": "LIKE", "subscribe": "SUBSCRIBER",
                      "follow": "FOLLOWER"}[kind]
-            if not first:
+            anon = int(agg.get("anon") or 0)
+            if not first and anon:
+                # v1.0.135: tombol like/subscribe asli terdeteksi
+                # dari jumlah resmi, tapi YouTube tidak memberi
+                # tahu siapa orangnya -- popup generik + total,
+                # bukan nama karangan.
+                total = agg.get("total")
+                satuan = "like" if kind == "like" else "subscriber"
+                text = ((f"{anon} {label} BARU sekaligus!"
+                         if anon > 1 else f"{label} BARU!")
+                        + (f" Total {total} {satuan}"
+                           if total is not None else ""))
+            elif not first:
                 text = None
             elif len(first) > 1:
                 text = f"{len(first)} {label} BARU sekaligus!"
