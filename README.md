@@ -1,5 +1,34 @@
 # Hozin Panel
 
+**v1.0.93:** perbaikan pacing v1.0.92 benar-benar diterapkan.
+Log Kas membuktikan panel sudah v1.0.92 tetapi sesi Warung Bakso
+aktif masih pacing v1.0.91 (speed 1,00x, slot terlewat + duplikat
+naik, suara rusak, gerakan patah-patah) karena proses lama
+dipertahankan tanpa batas. Sekarang kode sesi baru diterapkan
+SEKALI secara terkendali: debounce 10 detik, restart Warung Bakso
+cepat satu instance (tidak dobel), state lanjut dari database,
+penanda anti-loop maks 2x/10 menit, dan panel mencatat bukti
+session_version aktif dari denyut game. Headroom CPU tanpa
+menurunkan render/resolusi/fps/bitrate: encode utama
+ultrafast/animation (benchmark 1 core +21% vs superfast), chunk
+audio 512 sampel, cache PCM backsound di disk untuk restart
+cepat, cek hot-reload via mtime, watchdog pgrep 0,5 detik.
+Pratinjau panel auto-refresh 4x/detik (frame JPEG ditukar sebagai
+blob, frame terakhir tetap tampil saat gagal) — tidak lagi MJPEG
+yang bisa membeku dan memaksa refresh manual. Gerakan freeze
+padahal suara benar ditutup: encode JPEG pratinjau tidak lagi
+memegang lock render, frame unik/pacer diawasi (render gagal
+beruntun = frame darurat beranimasi + restart bersih terbatas,
+pacer terblokir >8 detik = restart sesi, panel restart freeze
+terbukti sesudah konfirmasi 10 detik). Pemasangan panel tidak
+lagi lama/merebut CPU live: unduh binary prioritas rendah +
+batas laju, timeout cek dipersingkat, HTTP panel menjawab segera
+sesudah bind sebelum adopsi proses. Restart aplikasi di panel
+menampilkan info status real-time (menghentikan/memulai/menunggu/
+berhasil/gagal + waktu + pid) tanpa refresh manual, termasuk
+tombol Restart Warung Bakso. Login panel memakai cookie persisten 90 hari (Max-Age + Expires, diperpanjang tiap /admin dibuka, sesi server tersimpan hash di sessions.conf): refresh/tutup browser/restart panel tidak meminta password lagi; form password hanya tampil bila cookie tidak valid, layar awal adalah cek sesi. SESSION_VERSION 21.
+Bot Chat tetap default MATI, backsound hanya lagu Kas.
+
 **v1.0.92:** Warung Bakso ringan + gerakan/suara mulus, live tidak
 berhenti (Kas 27 Des 13:31 gerakan+suara patah-patah). Audio PTS dari
 jumlah sampel kontinu (bukan waktu tiba chunk RTCTIME yang membuat
