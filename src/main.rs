@@ -266,10 +266,17 @@ fn read_req(stream: &mut TcpStream) -> Option<Req> {
     Some(Req { method, path, qs, headers, body, ip })
 }
 fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8], extra: &str) {
+    respond_parts(stream, code, ctype, &[body], extra);
+}
+/// Sama seperti respond(), tetapi badan ditulis dari beberapa potong
+/// tanpa menyalin/menggabung dulu (dipakai HTML /admin 151 KB yang
+/// status loginnya disuntik di tengah: v1.0.127).
+fn respond_parts(stream: &mut TcpStream, code: u16, ctype: &str, parts: &[&[u8]], extra: &str) {
     let status = match code { 200=>"OK",201=>"Created",206=>"Partial Content",302=>"Found",303=>"See Other",400=>"Bad Request",401=>"Unauthorized",404=>"Not Found",416=>"Range Not Satisfiable",500=>"Internal Server Error",502=>"Bad Gateway",503=>"Service Unavailable",_=>"OK" };
-    let head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: no-referrer\r\n{}\r\n", code, status, ctype, body.len(), extra);
+    let len: usize = parts.iter().map(|p| p.len()).sum();
+    let head = format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: no-referrer\r\n{}\r\n", code, status, ctype, len, extra);
     let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body);
+    for p in parts { let _ = stream.write_all(p); }
 }
 fn json(stream: &mut TcpStream, code: u16, body: String) { respond(stream, code, "application/json", body.as_bytes(), ""); }
 fn err(stream: &mut TcpStream, code: u16, msg: &str) { json(stream, code, format!("{{\"ok\":false,\"error\":\"{}\"}}", jesc(msg))); }
@@ -9418,16 +9425,42 @@ fn run_timeout(cmd: &str, cwd: &str, secs: u64) -> String {
 
 // ---------- Routing & main ----------
 const UI: &str = include_str!("ui.html");
+/// Penanda status login di <head> ui.html:
+/// `document.documentElement.dataset.auth=/*PANEL_AUTH*/"0";`
+/// Server mengganti penanda+"0" dengan "1"/"0" sesuai cookie saat
+/// /admin disajikan (v1.0.127). Posisi dicari sekali lalu di-cache;
+/// HTML tidak disalin/digabung ulang per request.
+const UI_AUTH_MARKER: &str = "/*PANEL_AUTH*/\"0\"";
+fn ui_auth_split() -> (usize, usize) {
+    static SPLIT: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *SPLIT.get_or_init(|| {
+        let a = UI.find(UI_AUTH_MARKER).unwrap_or(UI.len());
+        (a, a + UI_AUTH_MARKER.len())
+    })
+}
 fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     // Panel di /admin. Root / untuk situs utama. API tetap /api/... (login/token).
     if req.path == "/admin" || req.path == "/admin/" {
-        let mut extra = "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:\r\n".to_string();
+        // v1.0.127 login cepat: status cookie diputuskan DI SINI,
+        // saat HTML disajikan, lalu disuntik ke penanda /*PANEL_AUTH*/
+        // di <head>. UI langsung menampilkan panel (cookie sah) atau
+        // form login (tidak sah) sejak cat pertama, tanpa layar
+        // "Mengecek sesi login" yang menunggu roundtrip /api/status
+        // (timeout 15 detik + coba lagi tiap 2 detik di sandbox
+        // jenuh = terasa lama banget). HTML ini bergantung cookie,
+        // jadi wajib no-store: varian login/panel tidak boleh
+        // disajikan ulang dari cache browser/CDN ke keadaan lain.
+        let masuk = authed(st, req).is_some();
+        let mut extra = "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:\r\nCache-Control: no-store\r\n".to_string();
         // Cookie sesi yang valid selalu diperpanjang saat /admin
         // dibuka/di-refresh, jadi masa login tidak habis diam-diam.
-        if authed(st, req).is_some() {
+        if masuk {
             if let Some(t) = session_token(req) { extra.push_str(&session_cookie_header(req, &t)); }
         }
-        respond(stream, 200, "text/html; charset=utf-8", UI.as_bytes(), &extra);
+        let (a, b) = ui_auth_split();
+        let nilai: &[u8] = if masuk { b"\"1\"" } else { b"\"0\"" };
+        respond_parts(stream, 200, "text/html; charset=utf-8",
+            &[UI[..a].as_bytes(), nilai, UI[b..].as_bytes()], &extra);
         return;
     }
     if req.path == "/panel" {
@@ -9848,6 +9881,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn penanda_login_ui_tunggal_dan_utuh() {
+        // Regresi v1.0.127: /admin menyuntik status login ke penanda
+        // di <head> supaya UI tidak menunggu /api/status. Penanda
+        // harus ada tepat sekali; potongan sebelum/sesudahnya harus
+        // menyambung kembali jadi UI utuh, dan nilai suntikan
+        // ("1"/"0") harus muat menggantikan penanda.
+        assert_eq!(UI.matches(UI_AUTH_MARKER).count(), 1);
+        let (a, b) = ui_auth_split();
+        assert_eq!(&UI[a..b], UI_AUTH_MARKER);
+        assert!(UI[..a].contains("dataset.auth="));
+        assert!(a < UI.len() / 10, "penanda harus di <head>, bukan di akhir berkas");
+        assert!(!UI.contains("Mengecek sesi login tersimpan\\u2026"),
+            "teks HTML tidak boleh menampilkan escape JS mentah");
+    }
 
     #[test]
     fn manual_off_persisten_hanya_app() {

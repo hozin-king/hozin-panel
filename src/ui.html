@@ -1,7 +1,20 @@
 <!DOCTYPE html>
 <html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Panel Server</title>
+<script>document.documentElement.dataset.auth=/*PANEL_AUTH*/"0";</script>
 <style>
+/* v1.0.127: status login disuntik server ke HTML /admin (panel
+   sendiri yang memeriksa cookie saat menyajikan halaman), jadi
+   layar yang benar tampil sejak cat pertama. Dulu UI selalu
+   membuka layar "Mengecek sesi login" lalu menunggu satu
+   roundtrip /api/status (timeout 15 dtk + coba lagi tiap 2 dtk)
+   sebelum menampilkan panel/form login: di sandbox jenuh itu
+   terasa lama banget padahal cookie-nya sah. */
+#login,#app{display:none}
+html[data-auth="1"] #session-check,html[data-auth="1"] #login{display:none}
+html[data-auth="1"] #app{display:block}
+html[data-auth="0"] #session-check,html[data-auth="0"] #app{display:none}
+html[data-auth="0"] #login{display:block}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,sans-serif;background:#0f1420;color:#e6ebf5}
 header{display:flex;align-items:center;gap:12px;padding:12px 16px;background:#161e30;position:sticky;top:0;z-index:5}
 header b{font-size:18px}nav{display:flex;gap:6px;flex-wrap:wrap;padding:10px 16px;background:#121a2b}
@@ -130,10 +143,10 @@ button.alt{background:rgba(42,58,96,.55);border:1px solid rgba(160,190,255,.2);b
 @media(hover:none){.confirm-overlay{backdrop-filter:none;-webkit-backdrop-filter:none}}
 </style></head><body>
 <div id="session-check" class="card">
-<h2>Panel Server</h2><p class="muted" id="session-check-msg">Mengecek sesi login tersimpan\u2026</p>
+<h2>Panel Server</h2><p class="muted" id="session-check-msg">Mengecek sesi login tersimpan…</p>
 <p class="muted">Bila cookie login masih berlaku, panel langsung terbuka tanpa password.</p>
 </div>
-<div id="login" class="card" style="display:none">
+<div id="login" class="card">
 <h2>Panel Server</h2><p class="muted">Masuk dengan password panel.</p>
 <form method="post" action="/api/login" onsubmit="return loginSubmit(event)">
 <input type="hidden" name="form" value="1">
@@ -145,7 +158,7 @@ button.alt{background:rgba(42,58,96,.55);border:1px solid rgba(160,190,255,.2);b
 </form>
 <p class="muted">Demi keamanan, login hanya lewat HTTPS. Jangan masukkan password lewat alamat HTTP publik.</p>
 </div>
-<div id="app" style="display:none">
+<div id="app">
 <header><b>Panel Server</b><span id="host" class="muted"></span><span id="live" class="live-off">● menghubungkan…</span><span style="flex:1"></span>
 <div class="usermenu"><button class="alt" id="userbtn" aria-haspopup="true" aria-expanded="false" onclick="toggleUserMenu(event)">Pengguna ▾</button>
 <div class="dropdown" id="usermenu" role="menu">
@@ -306,10 +319,13 @@ async function api(method,path,body,raw){
   // saat pemanggil membacanya; abort sesudah respons selesai = no-op.
   const lama=path==='/api/term'||path.startsWith('/api/upload?')||path.startsWith('/api/telegram/restore-upload?');
   const ctl=new AbortController();o.signal=ctl.signal;
-  setTimeout(()=>ctl.abort(),lama?60000:15000);
+  // Login tidak boleh menggantung 15 detik tanpa kabar: panel yang
+  // hidup menjawab /api/login jauh di bawah 8 detik.
+  const batas=lama?60000:(path==='/api/login'?8000:15000);
+  setTimeout(()=>ctl.abort(),batas);
   let r;
   try{r=await fetch(path,o)}catch(e){
-    if(e&&e.name==='AbortError'){const err=new Error('Panel tidak merespons dalam '+(lama?60:15)+' detik. Coba lagi.');err.timeout=true;throw err}
+    if(e&&e.name==='AbortError'){const err=new Error('Panel tidak merespons dalam '+(batas/1000)+' detik. Coba lagi.');err.timeout=true;throw err}
     throw e;
   }
   // 401 HTML dari gateway (panel mati/restart) BUKAN berarti sesi habis:
@@ -334,6 +350,7 @@ function showLogin(){$('session-check').style.display='none';$('login').style.di
 function loginSubmit(e){e.preventDefault();login();return false}
 let otpChallenge='';
 async function login(){
+  $('lerr').textContent='Masuk…';
   // Panel bisa sedang restart/update sehingga gateway membalas HTML 502.
   // Coba lagi otomatis sampai panel menjawab JSON, jangan tampilkan
   // error mentah dan jangan paksa pemilik menekan Masuk berkali-kali.
@@ -346,7 +363,7 @@ async function login(){
     catch(e){
       if(e.transient||e.name==='TypeError'){
         $('lerr').textContent='Panel belum merespons (mungkin sedang restart/update). Mencoba lagi otomatis… ('+(i+1)+')';
-        await tidur(2000);continue;
+        await tidur(1000);continue;
       }
       $('lerr').textContent=e.message;return;
     }
@@ -2123,23 +2140,19 @@ if(fxFine&&!fxReduced){
   (function loop(){cx+=(tx-cx)*.18;cy+=(ty-cy)*.18;ring.style.left=cx+'px';ring.style.top=cy+'px';requestAnimationFrame(loop)})();
 }
 // ---- mulai ----
-(async()=>{const er=new URLSearchParams(location.search).get('err');
-  if(er){$('lerr').textContent=er==='kunci'?'Terlalu banyak gagal login. Coba lagi dalam beberapa menit.':'Password salah';showLogin()}
-  // Cookie login persisten dicek dulu: refresh tidak meminta
-  // password lagi. Form password HANYA tampil bila panel sendiri
-  // menjawab 401 JSON (cookie tidak ada/kedaluwarsa/logout).
-  // Gangguan sementara (gateway 502 saat panel restart) tetap di
-  // layar cek sesi dan mencoba lagi otomatis.
-  for(let i=0;i<60;i++){
-    try{await apiJ('GET','/api/status');$('lerr').textContent='';$('session-check').style.display='none';$('login').style.display='none';$('app').style.display='block';tab(restoredTab());startPoll();return}
-    catch(e){
-      if(e.auth){showLogin();return}
-      const m=$('session-check-msg');
-      if(m)m.textContent='Menyambung ke panel\\u2026 sesi login tersimpan dicek otomatis ('+(i+1)+')';
-      await tidur(2000);
-    }
-  }
-  const m=$('session-check-msg');
-  if(m)m.textContent='Panel tidak merespons cukup lama. Cek status sandbox di console Altare, lalu refresh halaman ini.';
+(()=>{const er=new URLSearchParams(location.search).get('err');
+  if(er){$('lerr').textContent=er==='kunci'?'Terlalu banyak gagal login. Coba lagi dalam beberapa menit.':'Password salah';showLogin();return}
+  // v1.0.127: status login sudah diputuskan server saat HTML ini
+  // disajikan (data-auth di <html>), jadi tidak ada lagi layar cek
+  // sesi yang menunggu /api/status. Cookie sah = panel langsung
+  // terbuka, tab + polling jalan di latar; cookie tidak sah =
+  // form login langsung tampil. Bila sesi dicabut sesudah halaman
+  // disajikan, polling menerima 401 JSON dan showLogin() jalan
+  // seperti sebelumnya. Gangguan gateway sesudah halaman terbuka
+  // ditangani polling/checkPanelVersion, bukan layar tunggu.
+  if(document.documentElement.dataset.auth==='1'){
+    $('session-check').style.display='none';$('login').style.display='none';$('app').style.display='block';
+    tab(restoredTab());startPoll();
+  }else showLogin();
 })();
 </script></body></html>
