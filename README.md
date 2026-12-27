@@ -1,5 +1,18 @@
 # Hozin Panel
 
+**v1.0.94:** hanya gerakan lag + suara rusak Warung Bakso.
+Ekspresi PTS video lama `floor(...)/20/TB` terbukti turun 1 slot
+pada ~1/3 frame karena float `k/20/0.05 = k-epsilon` lalu
+tertruncasi; filter fps membuang frame unik dan menduplikat frame
+lain walau log speed/pacer sehat. PTS sekarang mengikuti hitungan
+frame CFR mulus (`PREV_OUTPTS+1`) dan hanya melompat ke jam dinding
+bila tertinggal >=2 slot, dengan +0,5 tick anti-truncasi. Fase
+render digeser memberi anggaran ~45ms sebelum slot pacer. Chunk
+audio kembali 1024 sampel (wakeup mixer separuh; PTS audio tetap
+dari jumlah sampel kontinu, tanpa asetpts RTCTIME). Render
+720x1280 20fps, bitrate, backsound Kas, dan Bot Chat default MATI
+tidak diubah. SESSION_VERSION 22.
+
 **v1.0.93:** perbaikan pacing v1.0.92 benar-benar diterapkan.
 Log Kas membuktikan panel sudah v1.0.92 tetapi sesi Warung Bakso
 aktif masih pacing v1.0.91 (speed 1,00x, slot terlewat + duplikat
