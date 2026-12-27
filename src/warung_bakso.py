@@ -254,7 +254,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 23  # v1.0.95: gerakan pose 12 + easing linear + tanpa fps filter; narator Indonesia saja
+SESSION_VERSION = 24  # v1.0.96: anti delay-ngebut (supresi duplikat pacer + PTS ambang 1 + backpressure render)
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -2869,7 +2869,7 @@ def _preview_jpeg():
         # Encode DI LUAR lock: resize+JPEG di sandbox lambat dan
         # dulu memblokir render yang mau menyimpan frame berikutnya
         # (gerakan freeze, suara tetap benar).
-        frame.resize((240, 427), Image.BILINEAR).save(
+        frame.reduce(3).save(  # v1.0.96: 240x427 sama, ~4x lebih murah dari resize BILINEAR (CPU pratinjau mencuri kuota live)
             buf, "JPEG", quality=50, optimize=False)
         data = buf.getvalue()
     except Exception:
@@ -6323,7 +6323,16 @@ class Scene:
                c["style"], costume, walking, seated, carrying, bag, bool(c.get("sad")), pose_q,
                menu[2] if menu and carrying else "")
         spr = _SPRITE_CACHE.get(key)
+        if spr is None and getattr(self, "_cust_sprite_builds", 0) >= 1:
+            # Anggaran frame ini habis: pose terdekat yang sudah
+            # ter-cache (kunci sama, pose_q beda) untuk frame ini.
+            for _dq in (1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6):
+                _k2 = key[:-2] + ((pose_q + _dq) % 12, key[-1])
+                spr = _SPRITE_CACHE.get(_k2)
+                if spr is not None:
+                    break
         if spr is None:
+            self._cust_sprite_builds = getattr(self, "_cust_sprite_builds", 0) + 1
             with _ssaa():
                 spr = Image.new("RGBA", (int(220 * S), int(350 * S)), (0, 0, 0, 0))
                 self._customer_body(spr, make_draw(spr), c, 110, 110, 330, s,
@@ -7054,6 +7063,14 @@ class Scene:
         img.paste(spr, (int(40 * S), int((1138 + dy) * S)), spr)
 
     def draw(self, t):
+        # v1.0.96: anggaran bangun sprite pelanggan per frame.
+        # Cache-miss sprite (SSAA 440x700 + downscale) adalah
+        # penyebab spike render 40-73ms di log Kas; beberapa miss
+        # dalam satu frame membuat frame itu molor jauh dan
+        # gerakan freeze lalu lompat. Maks 1 sprite baru/frame,
+        # sisanya memakai pose terdekat yang sudah ter-cache
+        # untuk frame ini saja (pose benar dibangun frame berikut).
+        self._cust_sprite_builds = 0
         self._memory_guard(t)
         self._update_customers(t)
         # Layer animasi dari cache siklus RAM (latar/bintang/lampu tali/
@@ -7571,11 +7588,14 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
     # ~1/3 frame (float k/20/0.05 = k-epsilon lalu tertruncasi),
     # fps filter membuang frame unik + menduplikat frame lain.
     # PTS mengikuti hitungan CFR mulus PREV_OUTPTS+1, hanya
-    # melompat ke slot jam dinding bila tertinggal >=2 slot
-    # (stall nyata), +0,5 tick anti-truncasi. TB input = 1/FPS.
+    # melompat ke slot jam dinding bila tertinggal >=1 slot
+    # (v1.0.96: ambang lama >=2 membuat rentetan ngebut lalu
+    # freeze 150-200ms; ambang 1 = freeze lebih pendek, lag
+    # A/V <=1 slot, drift nol), +0,5 tick anti-truncasi.
+    # TB input = 1/FPS.
     _wall = f"floor((RTCTIME/1000000-{sync_start:.6f}+0.02)*{FPS})"
     vpts = (f"setpts='(if(isnan(PREV_OUTPTS),{_wall},"
-            f"if(gte({_wall}-(PREV_OUTPTS+1),2),{_wall},"
+            f"if(gte({_wall}-(PREV_OUTPTS+1),1),{_wall},"
             f"PREV_OUTPTS+1))+0.5)/{FPS}/TB',") if live else ""
     apts = ""
     # v1.0.94: input raw parameternya sudah diketahui; probing
@@ -7702,29 +7722,51 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
 class FramePacer:
     """Penulis frame tiap slot absolut 20fps, tersinkron jam dinding.
 
-    v1.0.92: tiap slot mengirim frame -- unik bila render sudah
-    menghasilkan yang baru, duplikat frame terakhir bila belum --
-    sehingga gerakan terkuantisasi merata di grid 20fps (tidak
-    patah-patah seperti frame unik tidak teratur). Slot dihitung
-    absolut dari epoch dan tidak pernah digeser: bila write
-    terblokir encode sampai slot terlewat, slot itu dilewati (bukan
-    burst duplikat), PTS RTCTIME terkuantisasi di ffmpeg melompat
-    mengikuti jam dinding dan filter fps mengisi kekosongannya,
-    jadi media time tetap = waktu nyata (speed 1,00x).
+    v1.0.96 (log Kas v1.0.95: pacer hanya terkirim 74% slot,
+    duplikat + slot_terlewat naik terus, gerakan delay lalu
+    ngebut): duplikat TIDAK lagi dikirim lewat pipe. Dulu slot
+    berisi duplikat frame terakhir memakan write 2,76MB + scale
+    + encode yang sama mahalnya dengan frame unik, menunda unik
+    berikutnya; padahal CFR ffmpeg mengisi kekosongan sesudah
+    filter jauh lebih murah. Sekarang pacer hanya mengirim frame
+    unik; kekosongan diisi CFR dari lompatan PTS ke slot jam
+    dinding (ambang 1). Keepalive duplikat maks tiap 200ms bila
+    tidak ada unik terkirim (render stall): input ffmpeg tidak
+    kelaparan dan watchdog pacer tidak false-restart. Slot yang
+    terlewat karena write terblokir tetap dilewati, bukan burst:
+    media time = waktu nyata, speed 1,00x, tanpa drift.
+    Counter log: duplikat = duplikat yang DITAHAN (tidak dikirim),
+    unik = frame unik terkirim; hakim kesehatan gerakan adalah
+    unik/detik + slot_terlewat, bukan speed.
     """
+    KEEPALIVE = 0.2  # detik maks tanpa kiriman apa pun
     def __init__(self, stream, epoch=None):
         self.stream = stream
         self.epoch = epoch if epoch is not None else time.monotonic()
         self.latest = None
+        self.latest_seq = 0
+        self.sent_seq = 0      # seq unik terakhir yang tuntas ditulis
         self.lock = threading.Lock()
         self.stop = False
         self.sent = 0
-        self.duplicated = 0  # slot berisi duplikat frame terakhir
+        self.unique_sent = 0
+        self.duplicated = 0  # duplikat ditahan (tidak dikirim, CFR mengisi)
         self.skipped = 0     # slot terlewat karena write terblokir
         self.last_sent_at = self.epoch
-    def update(self, frame_bytes):
+    def update(self, frame_bytes, seq=None):
         with self.lock:
             self.latest = frame_bytes
+            if seq is not None:
+                self.latest_seq = seq
+    def _write_all(self, frame):
+        # Tulis sampai tuntas: partial write pada rawvideo
+        # menggeser batas frame permanen sampai restart sesi.
+        view = memoryview(frame)
+        while view:
+            n = self.stream.write(view)
+            if not n:
+                raise OSError("write pipe video 0 byte")
+            view = view[n:]
     def run(self):
         last_sent = None
         slot = -1
@@ -7741,13 +7783,23 @@ class FramePacer:
                 slot = cur
                 with self.lock:
                     frame = self.latest
+                    seq = self.latest_seq
                 if frame is None:
                     continue
-                if frame is last_sent:
+                if frame is last_sent and now - self.last_sent_at < self.KEEPALIVE:
+                    # Duplikat ditahan: CFR mengisi slot ini dari
+                    # PTS frame unik berikutnya, tanpa biaya pipe/
+                    # scale/encode duplikat.
                     self.duplicated += 1
+                    continue
+                is_unique = frame is not last_sent
+                self._write_all(frame)
                 last_sent = frame
-                self.stream.write(frame)
                 self.sent += 1
+                if is_unique:
+                    self.unique_sent += 1
+                    if seq > self.sent_seq:
+                        self.sent_seq = seq
                 self.last_sent_at = time.monotonic()
         except (BrokenPipeError, OSError, ValueError):
             pass
@@ -7917,7 +7969,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             spd = f"{stats['speed']:.2f}" if stats["speed"] is not None else "?"
             print(f"anti-buffering: frame={stats['frame']} fps={stats['fps']:.0f} "
                   f"bitrate={stats['bitrate_kbps']:.0f}kbps speed={spd}x "
-                  f"pacer_sent={pacer.sent if pacer else '-'} "
+                  f"pacer_sent={pacer.sent if pacer else '-'} unik={pacer.unique_sent if pacer else '-'} "
                   f"duplikat={pacer.duplicated if pacer else '-'} slot_terlewat={pacer.skipped if pacer else '-'} restart={restart_count} "
                   f"cache_ram={scene.cache_mb()}MB/{CACHE_BUDGET // 1048576}MB "
                   f"rss={_rss_mb()}MB kontainer={_container_pct()}% render={_render_ms[0]:.0f}ms",
@@ -8004,6 +8056,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     _last_status_at = [0.0]
     reason = ""
     render_deadline = epoch - 0.9 / FPS  # v1.0.94: render mulai ~epoch+5ms, anggaran ~45ms sebelum slot pacer
+    _prev_frame_bytes = [None]  # v1.0.96: identitas frame untuk backpressure render
     last_agg_flush = time.monotonic() if live else 0
     try:
         while True:
@@ -8074,7 +8127,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                            and _LAST_GOOD_BYTES else _frame_img.tobytes())
             frame += 1
             if pacer:
-                pacer.update(frame_bytes)
+                pacer.update(frame_bytes, seq=frame)
             # v1.0.95: pratinjau + status SESUDAH pacer.update:
             # keduanya tidak lagi memakan anggaran 45ms sebelum
             # slot (penyebab duplikat periodik tiap 2 detik).
@@ -8097,6 +8150,25 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                 delay = render_deadline - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
+                # v1.0.96 backpressure render: log Kas menunjukkan
+                # render dihasilkan ~17/dtk tetapi unik terkirim
+                # hanya ~13/dtk -- sisanya tertimpa sebelum terkirim,
+                # CPU rendernya terbuang dan mencuri kuota encode
+                # di 1,25 core. Bila frame unik terakhir belum
+                # tuntas ditulis pacer (write terblokir encode),
+                # tunggu maks 120ms sebelum render berikutnya:
+                # CPU dialihkan ke ffmpeg, render berikut memakai
+                # t wallclock terbaru (lebih segar, bukan basi).
+                # Ini bukan menurunkan fps keluaran: yang dilewati
+                # hanya render yang memang tidak pernah sampai
+                # penonton. Frame duplikat (render gagal) tidak
+                # ditunggu; heartbeat tetap jalan.
+                if frame_bytes is not _prev_frame_bytes[0]:
+                    _bp_until = time.monotonic() + 0.12
+                    while (pacer.sent_seq < frame
+                           and time.monotonic() < _bp_until):
+                        time.sleep(0.005)
+                _prev_frame_bytes[0] = frame_bytes
             else:
                 proc.stdin.write(frame_bytes)
                 delay = start + frame / FPS - time.time()
@@ -8131,7 +8203,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.95 gerakan pose 12/easing linear/tanpa fps filter + narator Indonesia: total uplink ~1,96Mbps)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.96 anti delay-ngebut: duplikat pacer ditahan + PTS ambang 1 + backpressure render: total uplink ~1,96Mbps)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
