@@ -224,6 +224,25 @@ frame RGB (tanpa convert RGBA->RGB tiap frame, teks paste-mask),
 chunk mixer audio 512->1024 sampel. SESSION_VERSION 20: pacing baru
 berlaku saat Warung Bakso start berikutnya; yang aktif tidak ditimpa
 panel (restart Warung Bakso sekali dari panel untuk menerapkannya).
+v1.0.93: log Kas membuktikan sesi aktif masih pacing v1.0.91
+(speed 1,00x tetapi slot terlewat + duplikat naik, suara rusak)
+karena panel mempertahankan proses lama dan kode sesi v1.0.92 tidak
+pernah ditulis. Sekarang panel menerapkan kode sesi baru SEKALI
+secara terkendali (restart Warung Bakso cepat, satu instance, state
+lanjut, penanda anti-loop), bukan menunggu start berikutnya tanpa
+batas. Headroom CPU ditambah tanpa menurunkan render/resolusi/fps/
+bitrate: encode utama ultrafast/animation (benchmark 1 core +21%
+vs superfast, SSIM uji setara), chunk audio kembali 512 sampel,
+decode backsound di-cache PCM di disk supaya restart penerapan
+cepat, dan cek hot-reload memakai mtime/ukuran sebelum hash.
+SESSION_VERSION 21.
+Freeze gerakan padahal suara benar ditutup: encode JPEG pratinjau
+tidak lagi memegang lock render (render tidak pernah menunggu
+pratinjau), frame unik/pacer diawasi (render gagal beruntun =
+frame darurat beranimasi lalu restart bersih terbatas; pacer
+terblokir >8 detik = restart sesi ffmpeg), dan denyut status
+melaporkan umur frame unik supaya panel bisa membedakan freeze
+dari live sehat.
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -235,7 +254,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 20  # v1.0.92: pacing mulus grid slot + audio PTS sampel; sesi aktif tidak ditimpa, berlaku saat start berikutnya
+SESSION_VERSION = 21  # v1.0.93: panel menerapkan sesi baru sekali terkendali; pacing grid slot + audio PTS sampel + headroom encode
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -743,6 +762,24 @@ def _file_music_pcm(path):
     key = (os.path.abspath(path), int(st.st_mtime), st.st_size)
     if key in _FILE_MUSIC:
         return _FILE_MUSIC[key]
+    # v1.0.93: cache PCM hasil decode di disk (kunci mtime+ukuran+
+    # SR+volume+versi crossfade). Restart penerapan sesi tidak lagi
+    # membayar decode lagu penuh sebelum ffmpeg/RTMP menyambung.
+    cache_path = os.path.join(os.path.dirname(os.path.abspath(path)),
+                              ".backsound-pcm-cache")
+    cache_key = f"{key[0]}|{st.st_mtime_ns}|{st.st_size}|{SR}|0.40|xf1"
+    try:
+        with open(cache_path, "rb") as f:
+            head = f.readline().decode("utf-8", "ignore").strip()
+            raw = f.read()
+        if head == cache_key and len(raw) >= SR * 2 * 2 and len(raw) % 2 == 0:
+            print(f"backsound file {os.path.basename(path)}: "
+                  f"{len(raw) / 2 / SR:.0f} detik (cache PCM), ducking aktif",
+                  flush=True)
+            _FILE_MUSIC.clear(); _FILE_MUSIC[key] = raw
+            return raw
+    except OSError:
+        pass
     pcm = None
     try:
         out = subprocess.run(
@@ -764,6 +801,13 @@ def _file_music_pcm(path):
             pcm = vals.tobytes()
             print(f"backsound file {os.path.basename(path)}: "
                   f"{len(pcm) / 2 / SR:.0f} detik, ducking aktif", flush=True)
+            try:
+                tmp = cache_path + f".tmp-{os.getpid()}"
+                with open(tmp, "wb") as f:
+                    f.write(cache_key.encode() + b"\n"); f.write(pcm)
+                os.replace(tmp, cache_path)
+            except OSError:
+                pass
     except Exception as e:
         print(f"backsound Kas gagal di-decode ({e}); musik diam.", flush=True)
     _FILE_MUSIC.clear(); _FILE_MUSIC[key] = pcm
@@ -831,7 +875,7 @@ class AudioMixer:
         # Tulis PCM tepat realtime wallclock. Tanpa pacing, audio lari mendahului
         # video (timestamp sampel >> waktu nyata), muxer menumpuk lalu membuang/
         # menggeser audio -> di YouTube terdengar hilang dan A/V tidak sinkron.
-        chunk = 1024; nbytes = chunk * 2  # v1.0.92: 46ms/chunk, separuh wakeup+GIL mixer
+        chunk = 512; nbytes = chunk * 2  # v1.0.93: 23ms/chunk, penyerahan audio ke muxer lebih halus
         deadline = time.monotonic()
         try:
             while not self.stop:
@@ -2745,30 +2789,41 @@ PROPERTY_STAGES = [
 _PREVIEW = {"frame": None, "frame_at": 0.0, "jpeg": b"", "jpeg_at": 0.0,
             "lock": threading.Lock()}
 def _set_preview_frame(img):
-    with _PREVIEW["lock"]:
+    # Render TIDAK PERNAH menunggu pratinjau: bila lock sedang
+    # dipakai encode JPEG, lewati update pratinjau frame ini.
+    # Menunggu di sini membuat gerakan freeze padahal suara jalan.
+    if not _PREVIEW["lock"].acquire(blocking=False):
+        return
+    try:
         _PREVIEW["frame"] = img
         _PREVIEW["frame_at"] = time.monotonic()
+    finally:
+        _PREVIEW["lock"].release()
 def _preview_jpeg():
     now = time.monotonic()
     with _PREVIEW["lock"]:
         if _PREVIEW["jpeg"] and now - _PREVIEW["jpeg_at"] < 0.25:
             return _PREVIEW["jpeg"]
         frame = _PREVIEW["frame"]
-        # Frame basi >5 detik bukan bukti game hidup: panel memakai
-        # pratinjau segar untuk memutuskan tidak me-restart live.
-        if frame is None or now - _PREVIEW["frame_at"] > 5:
-            return b""
-        try:
-            buf = io.BytesIO()
-            # Kecil + cache 250ms: MJPEG pratinjau/publik tidak
-            # merebut uplink RTMP (penyebab buffering) maupun CPU.
-            frame.resize((240, 427), Image.BILINEAR).save(
-                buf, "JPEG", quality=50, optimize=False)
-            _PREVIEW["jpeg"] = buf.getvalue()
-            _PREVIEW["jpeg_at"] = now
-            return _PREVIEW["jpeg"]
-        except Exception:
-            return b""
+        frame_at = _PREVIEW["frame_at"]
+    # Frame basi >5 detik bukan bukti game hidup: panel memakai
+    # pratinjau segar untuk memutuskan tidak me-restart live.
+    if frame is None or now - frame_at > 5:
+        return b""
+    try:
+        buf = io.BytesIO()
+        # Encode DI LUAR lock: resize+JPEG di sandbox lambat dan
+        # dulu memblokir render yang mau menyimpan frame berikutnya
+        # (gerakan freeze, suara tetap benar).
+        frame.resize((240, 427), Image.BILINEAR).save(
+            buf, "JPEG", quality=50, optimize=False)
+        data = buf.getvalue()
+    except Exception:
+        return b""
+    with _PREVIEW["lock"]:
+        _PREVIEW["jpeg"] = data
+        _PREVIEW["jpeg_at"] = time.monotonic()
+    return data
 # Nama NPC pelanggan: gabungan sapaan + nama dari kolam besar,
 # diambil model kantong acak (shuffle-bag): semua kombinasi habis
 # dulu sebelum ada yang berulang, jadi tidak itu-itu saja.
@@ -7002,7 +7057,10 @@ _LAST_GOOD_BYTES = None
 _BLACK_CHECK_AT = [0.0]  # v1.0.84: cek hitam maks 1x/detik, bukan tiap frame
 _RENDER_ERROR_AT = 0.0
 _EVENT_ERROR_AT = 0.0
-def _emergency_frame():
+_LAST_UNIQUE_AT = [time.monotonic()]  # frame unik terakhir berhasil dirender
+_RENDER_FAIL_STREAK = [0]
+_PACER_REF = [None]
+def _emergency_frame(t=0.0):
     img = Image.new("RGB", (OUT_W, OUT_H), (24, 32, 72))
     d = ImageDraw.Draw(img)
     d.rounded_rectangle([60, 470, OUT_W - 60, 810], 36,
@@ -7013,6 +7071,11 @@ def _emergency_frame():
            fill=(70, 36, 16), anchor="mm")
     d.text((OUT_W // 2, 720), "gambar sedang dipulihkan…", font=F_MED,
            fill=(70, 36, 16), anchor="mm")
+    # Titik bergerak: frame darurat tidak boleh terlihat freeze.
+    for i in range(3):
+        cx = OUT_W // 2 + (i - 1) * 56
+        r = 14 + int(8 * (0.5 + 0.5 * math.sin(t * 6 - i * 1.1)))
+        d.ellipse([cx - r, 770 - r, cx + r, 770 + r], fill=(70, 36, 16))
     return img
 def _frame_is_black(img):
     try:
@@ -7037,7 +7100,18 @@ def _write_bakso_status(img, ffmpeg_frame):
         with open(tmp, "w") as f:
             json.dump({"ts": time.time(),
                        "black": 1 if _frame_is_black(img) else 0,
-                       "ffmpeg_frame": int(ffmpeg_frame)}, f)
+                       "ffmpeg_frame": int(ffmpeg_frame),
+                       "session_version": SESSION_VERSION,
+                       "pid": os.getpid(),
+                       "unique_age_ms": int((time.monotonic()
+                                             - _LAST_UNIQUE_AT[0]) * 1000),
+                       "render_fail_streak": _RENDER_FAIL_STREAK[0],
+                       "pacer_sent": (_PACER_REF[0].sent
+                                      if _PACER_REF[0] else -1),
+                       "pacer_duplicated": (_PACER_REF[0].duplicated
+                                            if _PACER_REF[0] else -1),
+                       "pacer_skipped": (_PACER_REF[0].skipped
+                                         if _PACER_REF[0] else -1)}, f)
         os.replace(tmp, path)
     except Exception:
         pass
@@ -7055,10 +7129,13 @@ def _safe_draw(scene, t):
             if _frame_is_black(img):
                 raise RuntimeError("frame render hitam")
         img = _apply_update_transition(img, t)
+        _LAST_UNIQUE_AT[0] = time.monotonic()
+        _RENDER_FAIL_STREAK[0] = 0
         _LAST_GOOD_FRAME = img
         _LAST_GOOD_BYTES = img.tobytes()
         return img
     except Exception as e:
+        _RENDER_FAIL_STREAK[0] += 1
         now = time.monotonic()
         if now - _RENDER_ERROR_AT > 10:
             _RENDER_ERROR_AT = now
@@ -7069,9 +7146,11 @@ def _safe_draw(scene, t):
             scene._static_img = None; scene.bg = None
         except Exception:
             pass
-        if _LAST_GOOD_FRAME is not None:
+        # Gagal sesaat: frame bagus terakhir. Gagal beruntun >1
+        # detik: frame darurat BERANIMASI, bukan freeze diam.
+        if _LAST_GOOD_FRAME is not None and _RENDER_FAIL_STREAK[0] <= FPS:
             return _LAST_GOOD_FRAME
-        img = _emergency_frame()
+        img = _emergency_frame(t)
         _LAST_GOOD_FRAME = img; _LAST_GOOD_BYTES = img.tobytes()
         return img
 def _safe_handle(scene, ev, t):
@@ -7139,6 +7218,11 @@ def _code_hash(path=_CODE_PATH):
         return ""
 _CODE_HASH = _code_hash()
 _CODE_FAILED = ""
+_CODE_STAT = None
+try:
+    _st0 = os.stat(_CODE_PATH); _CODE_STAT = (_st0.st_mtime_ns, _st0.st_size)
+except OSError:
+    pass
 def _write_code_ack(h):
     try:
         with open(os.path.join(os.path.dirname(_CODE_PATH), ".bakso-code-ack"), "w") as f:
@@ -7147,7 +7231,16 @@ def _write_code_ack(h):
         pass
 def _try_hot_reload(scene, t):
     """Return scene baru bila main.py berubah dan lulus render uji."""
-    global _CODE_HASH, _CODE_FAILED, _UPDATE_TRANSITION
+    global _CODE_HASH, _CODE_FAILED, _UPDATE_TRANSITION, _CODE_STAT
+    # v1.0.93: jangan baca+hash 400KB tiap detik di tengah live;
+    # mtime_ns+ukuran berubah dulu baru hash dihitung.
+    try:
+        _st = os.stat(_CODE_PATH); _stat = (_st.st_mtime_ns, _st.st_size)
+    except OSError:
+        return scene
+    if _stat == _CODE_STAT:
+        return scene
+    _CODE_STAT = _stat
     h = _code_hash()
     if not h or h == _CODE_HASH or h == _CODE_FAILED:
         return scene
@@ -7454,7 +7547,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
         cmd += ["-vf", f"{vpts}scale=in_range=pc:out_range=tv:"
                        f"out_color_matrix=bt709,format=yuv420p,fps={FPS}"]
     cmd += ["-map", main_video, "-map", "1:a",
-            "-c:v", "libx264", "-preset", "superfast", "-tune", "animation",
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "animation",  # v1.0.93: headroom encode +21% di 1 core, render/fps/bitrate tetap
             "-pix_fmt", "yuv420p", "-profile:v", "high",
             "-color_primaries", "bt709", "-color_trc", "bt709",
             "-colorspace", "bt709", "-color_range", "tv",
@@ -7553,6 +7646,7 @@ class FramePacer:
         self.sent = 0
         self.duplicated = 0  # slot berisi duplikat frame terakhir
         self.skipped = 0     # slot terlewat karena write terblokir
+        self.last_sent_at = self.epoch
     def update(self, frame_bytes):
         with self.lock:
             self.latest = frame_bytes
@@ -7579,6 +7673,7 @@ class FramePacer:
                 last_sent = frame
                 self.stream.write(frame)
                 self.sent += 1
+                self.last_sent_at = time.monotonic()
         except (BrokenPipeError, OSError, ValueError):
             pass
 
@@ -7660,6 +7755,25 @@ DEMO_SCRIPT = [(0.6, "order", "Budi", "bakso urat satu bang!"), (2.0, "order", "
                (11.8, "share", "Eko", "share"), (13.0, "order", "Sari", "bakso telur")]
 
 
+def _freeze_restart_allowed():
+    """Restart bersih karena render freeze, maks 2x/10 menit."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        ".bakso-freeze-restart")
+    now = time.time()
+    try:
+        times = [float(x) for x in open(path).read().split()
+                 if now - float(x) < 600]
+    except Exception:
+        times = []
+    if len(times) >= 2:
+        return False
+    try:
+        with open(path, "w") as f:
+            f.write(" ".join(str(x) for x in times + [now]))
+    except OSError:
+        pass
+    return True
+
 def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     """Satu sesi ffmpeg. Live: kembali dengan alasan restart bila mati/stall."""
     global audio
@@ -7686,6 +7800,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     watchdog = FfmpegWatchdog()
     epoch = sync_epoch  # v1.0.92: epoch pacer = sync_start audio/video
     pacer = FramePacer(proc.stdin, epoch) if live else None
+    _PACER_REF[0] = pacer
     if pacer:
         # Semai frame pertama SEBELUM tick pertama: sesi baru tidak
         # pernah mengirim kekosongan/hitam sambil render pertama jalan.
@@ -7830,6 +7945,25 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             elif proc.poll() is not None:
                 print(f"ffmpeg berhenti (kode {proc.returncode}), lihat log di atas.", flush=True)
                 break
+            if live and _RENDER_FAIL_STREAK[0] >= FPS * 5:
+                # Render gagal 5 detik beruntun = gerakan freeze
+                # padahal suara benar. Restart bersih proses (state
+                # lanjut dari database), terbatas anti-loop.
+                if _freeze_restart_allowed():
+                    print("Watchdog: render freeze 5 detik beruntun; "
+                          "restart bersih Warung Bakso supaya gerakan "
+                          "jalan lagi.", flush=True)
+                    os._exit(3)
+                _RENDER_FAIL_STREAK[0] = FPS  # frame darurat beranimasi lanjut
+                print("Watchdog: render masih gagal tetapi batas "
+                      "restart freeze tercapai; frame darurat "
+                      "beranimasi tetap dikirim.", flush=True)
+            if (live and pacer and time.monotonic() - epoch > 10
+                    and time.monotonic() - pacer.last_sent_at > 8):
+                reason = ("pacer video terblokir >8 detik (gerakan "
+                          "freeze, suara jalan); restart sesi ffmpeg")
+                print(f"Watchdog: {reason}.", flush=True)
+                break
             # Maks 30 event/frame: banjir chat tidak membuat frame molor.
             for _ in range(30):
                 try:
@@ -7911,7 +8045,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.92 pacing mulus grid slot + audio PTS sampel: total uplink ~1,96Mbps)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.93 pacing grid slot + audio PTS sampel + encode ultrafast: total uplink ~1,96Mbps)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():

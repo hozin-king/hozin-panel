@@ -108,7 +108,11 @@ button.alt{background:rgba(42,58,96,.55);border:1px solid rgba(160,190,255,.2);b
  .card{backdrop-filter:none;-webkit-backdrop-filter:none;background:rgba(24,34,58,.92)}
 }
 </style></head><body>
-<div id="login" class="card">
+<div id="session-check" class="card">
+<h2>Panel Server</h2><p class="muted" id="session-check-msg">Mengecek sesi login tersimpan\u2026</p>
+<p class="muted">Bila cookie login masih berlaku, panel langsung terbuka tanpa password.</p>
+</div>
+<div id="login" class="card" style="display:none">
 <h2>Panel Server</h2><p class="muted">Masuk dengan password panel.</p>
 <form method="post" action="/api/login" onsubmit="return loginSubmit(event)">
 <input type="hidden" name="form" value="1">
@@ -127,7 +131,7 @@ button.alt{background:rgba(42,58,96,.55);border:1px solid rgba(160,190,255,.2);b
 <button role="menuitem" onclick="closeUserMenu();tab('sistem')">Sistem</button>
 <button role="menuitem" onclick="closeUserMenu();logout()">Keluar</button>
 </div></div></header>
-<nav id="nav"></nav><main id="main"></main>
+<nav id="nav"></nav><div id="restart-status" style="display:none;margin:10px 14px 0;padding:12px 14px;border:1px solid #2f6fed;border-radius:12px;background:rgba(20,28,54,.72)"></div><main id="main"></main>
 <button id="backtop" aria-label="Kembali ke atas" title="Kembali ke atas" onclick="window.scrollTo({top:0,behavior:fxReduced?'auto':'smooth'})">↑</button>
 <div id="cursor-ring"></div>
 </div>
@@ -142,6 +146,42 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 function toast(msg){let t=$('toast');if(!t){t=document.createElement('div');t.id='toast';t.style.cssText='position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#14532d;color:#fff;padding:10px 18px;border-radius:10px;z-index:9999;box-shadow:0 4px 16px rgba(0,0,0,.4);font-size:14px';document.body.appendChild(t)}t.textContent=msg;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',2200)}
 async function copyLog(btn){const pre=btn.closest('.card').querySelector('pre');const text=pre?pre.textContent:'';try{await navigator.clipboard.writeText(text);toast('Log tersalin')}catch(e){const ta=document.createElement('textarea');ta.value=text;ta.style.cssText='position:fixed;opacity:0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');toast('Log tersalin')}catch(_){toast('Gagal menyalin log')}ta.remove()}}
 const copyBtn='<button class="alt" onclick="copyLog(this)">Salin log</button>';
+// ---- Status restart aplikasi (v1.0.93) ----
+// Saat aplikasi di-restart/dihidupkan/dimatikan dari panel, tampilkan
+// tahapnya real-time (menghentikan -> memulai -> menunggu jalan ->
+// berhasil/gagal + waktu) di kotak status yang tetap terlihat di
+// semua tab, diperbarui otomatis tanpa refresh manual.
+let restartWatchSeq=0;
+function showRestartStatus(title,msg,state){
+  const box=$('restart-status');if(!box)return;
+  const icon=state==='ok'?'\u25cf':state==='err'?'\u25cf':'\u25d0';
+  const color=state==='ok'?'#3ddc84':state==='err'?'#ff5a5a':'#ffb020';
+  box.style.display='block';
+  box.style.borderColor=color;
+  box.innerHTML='<b style="color:'+color+'">'+icon+' '+esc(title)+'</b> <span>'+esc(msg)+'</span>';
+}
+async function watchRestartStatus(title,check,wantRunning,timeoutMs){
+  const seq=++restartWatchSeq,t0=Date.now();
+  const label=wantRunning?'jalan':'berhenti';
+  while(Date.now()-t0<(timeoutMs||30000)){
+    if(seq!==restartWatchSeq)return false;
+    const el=((Date.now()-t0)/1000).toFixed(1);
+    try{
+      const st=await check();
+      if(st&&st.running===wantRunning){
+        showRestartStatus(title,'berhasil '+label+' dalam '+el+' detik'+(st.pid?' \u00b7 pid '+st.pid:'')+(st.extra?' \u00b7 '+st.extra:''),'ok');
+        setTimeout(()=>{if(seq===restartWatchSeq){const b=$('restart-status');if(b)b.style.display='none'}},8000);
+        return true;
+      }
+      showRestartStatus(title,'menunggu aplikasi '+label+'\u2026 '+el+' detik'+(st&&st.extra?' \u00b7 '+st.extra:''),'wait');
+    }catch(e){
+      showRestartStatus(title,'mengecek status aplikasi\u2026 '+el+' detik','wait');
+    }
+    await tidur(500);
+  }
+  showRestartStatus(title,'belum terkonfirmasi '+label+' sesudah '+Math.round((timeoutMs||30000)/1000)+' detik \u00b7 cek Log aplikasi','err');
+  return false;
+}
 const fmt=n=>{if(!n)return'0 B';const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(1)+' '+u[i]};
 async function api(method,path,body,raw){
   const o={method,headers:{},cache:'no-store',credentials:'same-origin'};
@@ -165,7 +205,7 @@ async function parseJ(r){
 }
 async function apiJ(m,p,b){const r=await api(m,p,b);const j=await parseJ(r);if(!j.ok){const e=new Error(j.error||'gagal');if(r.status===401)e.auth=true;throw e}return j}
 const tidur=ms=>new Promise(res=>setTimeout(res,ms));
-function showLogin(){$('login').style.display='block';$('app').style.display='none'}
+function showLogin(){$('session-check').style.display='none';$('login').style.display='block';$('app').style.display='none'}
 function loginSubmit(e){e.preventDefault();login();return false}
 let otpChallenge='';
 async function login(){
@@ -177,7 +217,7 @@ async function login(){
       if(j.otp_required){otpChallenge=j.challenge;$('otpbox').style.display='block';$('otpmsg').textContent=j.msg;$('lerr').textContent='';return}
       if(!j.ok)throw new Error(j.error||'gagal');
       $('lerr').textContent='';
-      $('login').style.display='none';$('app').style.display='block';tab(restoredTab());startPoll();return}
+      $('session-check').style.display='none';$('login').style.display='none';$('app').style.display='block';tab(restoredTab());startPoll();return}
     catch(e){
       if(e.transient||e.name==='TypeError'){
         $('lerr').textContent='Panel belum merespons (mungkin sedang restart/update). Mencoba lagi otomatis… ('+(i+1)+')';
@@ -190,7 +230,7 @@ async function login(){
 }
 async function loginOtp(){
   try{await apiJ('POST','/api/login/otp',{challenge:otpChallenge,code:$('otpcode').value});
-    $('login').style.display='none';$('app').style.display='block';tab(restoredTab());startPoll()}
+    $('session-check').style.display='none';$('login').style.display='none';$('app').style.display='block';tab(restoredTab());startPoll()}
   catch(e){$('lerr').textContent=e.message}
 }
 async function logout(){await api('POST','/api/logout');setLive(false);showLogin()}
@@ -296,6 +336,7 @@ function saveViewCache(){
   const clone=main.cloneNode(true);
   // Jangan cache isi editor/log/token sekali tampil.
   clone.querySelectorAll('#editor,#atoken,#ilog,#alog,#slog').forEach(e=>e.remove());
+  clone.querySelectorAll('#bakso-preview').forEach(e=>e.removeAttribute('src'));
   // Kelas animasi jangan ikut cache: kartu pulihan tidak boleh
   // memutar animasi muncul lagi setiap tab dibuka kembali.
   clone.querySelectorAll('.card').forEach(c=>c.classList.remove('fx-init','reveal','in','static'));
@@ -521,7 +562,17 @@ async function installBakso(){
   const btn=$('btn-bakso');if(btn)btn.disabled=true;
   installLog('bakso');
 }
-async function baksoAct(a){try{await apiJ('POST','/api/bakso/action',{action:a})}catch(e){alert(e.message)}pollPasang()}
+async function baksoAct(a){
+  const title='Warung Bakso Live';
+  showRestartStatus(title,a==='restart'?'restart dimulai: menghentikan lalu memulai lagi\u2026':a==='start'?'memulai\u2026':'menghentikan\u2026','wait');
+  try{await apiJ('POST','/api/bakso/action',{action:a})}
+  catch(e){showRestartStatus(title,'gagal: '+e.message,'err');pollPasang();return}
+  await watchRestartStatus(title,async()=>{
+    const bk=await apiJ('GET','/api/bakso');
+    return {running:!!bk.running,extra:bk.running?'live aktif':'belum jalan'};
+  },a!=='stop',45000);
+  pollPasang();
+}
 async function tiktokSave(clear){
   try{const j=await apiJ('POST','/api/bakso/tiktok',{tiktok_server:$('ttserver').value.trim(),tiktok_key:$('ttkey').value.trim(),tiktok_user:$('ttuser').value.trim(),tiktok_clear:clear?'1':''});
     $('ttkey').value='';alert(j.msg||'TikTok tersimpan.');pollPasang();}
@@ -670,8 +721,11 @@ async function katalog(){
 }
 async function sceneAct(scene,action){
   const duration_sec=(action==='start'||action==='demo')?Number(window._sceneDur||0):0;
-  try{const j=await apiJ('POST','/api/live-scene',{scene,action,duration_sec});toast(j.msg||'Berhasil')}
-  catch(e){alert(e.message)}
+  showRestartStatus('Aplikasi live '+scene,action==='stop'?'berhenti, kembali ke Warung Bakso\u2026':'memulai/berpindah aplikasi live\u2026','wait');
+  try{const j=await apiJ('POST','/api/live-scene',{scene,action,duration_sec});toast(j.msg||'Berhasil');
+    showRestartStatus('Aplikasi live '+scene,(j.msg||'berhasil')+' \u00b7 aktif: '+(j.active_live||scene),'ok');
+    setTimeout(()=>{const b=$('restart-status');if(b)b.style.display='none'},8000);
+  }catch(e){showRestartStatus('Aplikasi live '+scene,'gagal: '+e.message,'err')}
   if(cur==='katalog')katalog();
 }
 async function destAct(action,id){
@@ -759,6 +813,7 @@ async function pasang(){
       <div class="row">
         <button id="btn-bakso" ${bk.state==='running'?'disabled':''} onclick="installBakso()">${bk.installed?'Pasang ulang & Start':'Pasang & Start'}</button>
         <button class="alt" onclick="baksoAct('start')">Start</button>
+        <button class="alt" onclick="baksoAct('restart')">Restart</button>
         <button class="alt" onclick="baksoAct('stop')">Stop</button>
         <button class="alt" onclick="baksoTest(this)">Tes/Coba</button>
         <button class="alt" id="btn-uji" data-on="${bk.uji_ramai?'1':'0'}" onclick="baksoUji(this)">${bk.uji_ramai?'Matikan Uji Ramai':'Uji Ramai (10 menit)'}</button>
@@ -894,11 +949,11 @@ async function pasang(){
     <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>7. Pratinjau &amp; halaman publik</b>
       <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-start;margin:10px 0">
         <div style="width:min(72vw,270px);aspect-ratio:9/16;background:#141a30;border:2px solid #2c3a66;border-radius:16px;overflow:hidden">
-          <img src="/api/bakso/preview.mjpg" alt="Pratinjau langsung Warung Bakso" style="width:100%;height:100%;object-fit:cover;display:block"
-            onerror="setTimeout(()=>{this.src='/api/bakso/preview.mjpg?t='+Date.now()},4000)">
+          <img id="bakso-preview" alt="Pratinjau langsung Warung Bakso" style="width:100%;height:100%;object-fit:cover;display:block;opacity:.35">
         </div>
         <div style="flex:1;min-width:220px">
           <p><b>Pratinjau stream langsung</b> <span class="muted">(tanpa suara, ringan, delay kecil)</span></p>
+          <p class="muted" id="bakso-preview-st">Menghubungkan pratinjau\u2026</p>
           <p class="muted">Halaman tontonan publik tanpa login, video 720p30 dengan suara (maks 4 penonton):
           <code>${location.origin}/live</code></p>
           <div class="row">
@@ -914,11 +969,48 @@ async function pasang(){
     <p id="st-${r.id}">${recipeStatus(r)}</p>
     <div class="row"><button id="btn-${r.id}" ${r.state==='running'?'disabled':''} onclick="install('${r.id}')">${r.installed?'Pasang ulang':'Pasang'}</button>
     <button class="alt" onclick="installLog('${r.id}')">Log</button></div></div>`).join('')}</div><div id="ilog"></div>`;
+  startBaksoPreview();
 }
 function wpToggleForm(){const f=$('wpform');if(f)f.style.display=f.style.display==='none'?'block':'none'}
+// ---- Pratinjau Warung Bakso auto-refresh (v1.0.93) ----
+// MJPEG di <img> bisa membeku diam saat koneksi putus/panel restart
+// tanpa onerror, memaksa refresh manual. Sekarang frame JPEG diambil
+// otomatis 4x/detik dan ditukar sebagai blob hanya sesudah berhasil
+// dimuat: frame terakhir tetap tampil bila pengambilan gagal, dan
+// percobaan berikutnya jalan sendiri tanpa reload halaman.
+let previewTimer=null,previewBusy=false,previewUrl='',previewEl=null;
+async function refreshBaksoPreview(){
+  const img=$('bakso-preview');
+  if(!img||cur!=='pasang'||document.hidden||previewBusy)return;
+  previewBusy=true;
+  try{
+    const ctl=new AbortController();const t=setTimeout(()=>ctl.abort(),3000);
+    let r;
+    try{r=await fetch('/api/bakso/preview.jpg?t='+Date.now(),{cache:'no-store',credentials:'same-origin',signal:ctl.signal})}
+    finally{clearTimeout(t)}
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const blob=await r.blob();
+    if(!blob.size||!(blob.type||'').includes('jpeg'))throw new Error('frame kosong');
+    const url=URL.createObjectURL(blob),old=previewUrl;
+    previewUrl=url;img.src=url;img.style.opacity='1';
+    const st=$('bakso-preview-st');
+    if(st)st.textContent='\u25cf pratinjau langsung \u00b7 auto-refresh, tanpa reload manual';
+    if(old)setTimeout(()=>URL.revokeObjectURL(old),600);
+  }catch(e){
+    const st=$('bakso-preview-st');
+    if(st&&!previewUrl)st.textContent='Pratinjau belum siap \u00b7 mencoba lagi otomatis\u2026';
+  }finally{previewBusy=false}
+}
+function startBaksoPreview(){
+  const img=$('bakso-preview');if(!img)return;
+  if(previewEl!==img){previewEl=img;if(previewUrl)img.src=previewUrl}
+  refreshBaksoPreview();
+  if(!previewTimer)previewTimer=setInterval(refreshBaksoPreview,250);
+}
 // Perbarui status kartu di tempat (tanpa render ulang, form & log tidak hilang).
 async function pollPasang(){
   if(cur!=='pasang')return;
+  startBaksoPreview();
   try{
     const j=await apiJ('GET','/api/recipes');
     let wpRunning=false;
@@ -987,7 +1079,16 @@ async function installWp(){
   try{await apiJ('POST','/api/install',wpForm())}catch(e){alert(e.message);return}
   installLog('wordpress');
 }
-async function wpAct(a){try{await apiJ('POST','/api/wordpress/action',{action:a})}catch(e){alert(e.message)}pollPasang()}
+async function wpAct(a){
+  showRestartStatus('WordPress',a==='restart'?'restart dimulai: menghentikan PHP lalu memulai lagi\u2026':a==='start'?'memulai PHP\u2026':'menghentikan PHP\u2026','wait');
+  try{await apiJ('POST','/api/wordpress/action',{action:a})}
+  catch(e){showRestartStatus('WordPress','gagal: '+e.message,'err');pollPasang();return}
+  await watchRestartStatus('WordPress',async()=>{
+    const wp=await apiJ('GET','/api/wordpress');
+    return {running:!!wp.php_running,extra:wp.php_running?'PHP jalan':'PHP belum jalan'};
+  },a!=='stop',30000);
+  pollPasang();
+}
 async function wpAdminLogin(){try{const j=await apiJ('POST','/api/wordpress/admin-login',{});window.open(j.url,'_blank')}catch(e){alert(e.message)}}
 let logTimer=null;
 async function installLog(id,keep){rememberOpenLog('install',id);
@@ -1037,7 +1138,17 @@ async function addSite(){
 }
 async function primarySite(n){await apiJ('POST','/api/sites/primary',{name:n});situs()}
 async function delSite(n){if(!confirm('Hapus situs '+n+'? File di folder tidak ikut terhapus.'))return;await apiJ('POST','/api/sites/delete',{name:n});situs()}
-async function siteAct(n,a){try{await apiJ('POST','/api/sites/action',{name:n,action:a})}catch(e){alert(e.message)}situs()}
+async function siteAct(n,a){
+  showRestartStatus('Situs '+n,a==='restart'?'restart dimulai: menghentikan PHP lalu memulai lagi\u2026':a==='start'?'memulai PHP\u2026':'menghentikan PHP\u2026','wait');
+  try{await apiJ('POST','/api/sites/action',{name:n,action:a})}
+  catch(e){showRestartStatus('Situs '+n,'gagal: '+e.message,'err');situs();return}
+  await watchRestartStatus('Situs '+n,async()=>{
+    const j=await apiJ('GET','/api/sites');
+    const it=(j.items||[]).find(x=>x.name===n);
+    return {running:!!(it&&it.running),extra:it?(it.running?'PHP jalan di port '+it.port:'PHP belum jalan'):'situs tidak ditemukan'};
+  },a!=='stop',30000);
+  situs();
+}
 async function siteLog(n){rememberOpenLog('site',n);const j=await apiJ('GET','/api/sites/log?name='+encodeURIComponent(n));
   $('slog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b> ${copyBtn}<pre>${esc(j.log)||'(kosong)'}</pre></div>`}
 // ---- Aplikasi ----
@@ -1083,7 +1194,17 @@ async function saveApp(idx){const old=window._apps[idx].name;
   alert(j.msg);aplikasi()}catch(e){alert(e.message)}}
 async function appAuto(n,on){await apiJ('POST','/api/apps/autostart',{name:n,autostart:on?'1':'0'});aplikasi()}
 async function delApp(n){if(!confirm('Hapus aplikasi '+n+'?'))return;await apiJ('POST','/api/apps/delete',{name:n});aplikasi()}
-async function appAct(n,a){try{await apiJ('POST','/api/apps/action',{name:n,action:a})}catch(e){alert(e.message)}aplikasi()}
+async function appAct(n,a){
+  showRestartStatus('Aplikasi '+n,a==='restart'?'restart dimulai: menghentikan proses lalu memulai lagi\u2026':a==='start'?'memulai proses\u2026':'menghentikan proses\u2026','wait');
+  try{await apiJ('POST','/api/apps/action',{name:n,action:a})}
+  catch(e){showRestartStatus('Aplikasi '+n,'gagal: '+e.message,'err');aplikasi();return}
+  await watchRestartStatus('Aplikasi '+n,async()=>{
+    const j=await apiJ('GET','/api/apps');
+    const it=(j.items||[]).find(x=>x.name===n);
+    return {running:!!(it&&it.running),pid:it&&it.pid,extra:it?(it.running?'proses jalan':'proses belum jalan'):'aplikasi tidak ditemukan'};
+  },a!=='stop',45000);
+  aplikasi();
+}
 async function appLog(n){rememberOpenLog('app',n);const j=await apiJ('GET','/api/apps/log?name='+encodeURIComponent(n));
   $('alog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b> ${copyBtn}<pre>${esc(j.log)||'(kosong)'}</pre></div>`}
 
@@ -1324,18 +1445,23 @@ if(fxFine&&!fxReduced){
   (function loop(){cx+=(tx-cx)*.18;cy+=(ty-cy)*.18;ring.style.left=cx+'px';ring.style.top=cy+'px';requestAnimationFrame(loop)})();
 }
 // ---- mulai ----
-(async()=>{const er=new URLSearchParams(location.search).get('err');if(er)$('lerr').textContent=er==='kunci'?'Terlalu banyak gagal login. Coba lagi dalam beberapa menit.':'Password salah';
-  // Sesi tersimpan dicek berulang: gangguan sementara (gateway HTML 502
-  // saat panel restart) tidak boleh menampilkan form login seolah sesi
-  // hilang. Form hanya tampil bila panel sendiri menjawab 401 JSON.
+(async()=>{const er=new URLSearchParams(location.search).get('err');
+  if(er){$('lerr').textContent=er==='kunci'?'Terlalu banyak gagal login. Coba lagi dalam beberapa menit.':'Password salah';showLogin()}
+  // Cookie login persisten dicek dulu: refresh tidak meminta
+  // password lagi. Form password HANYA tampil bila panel sendiri
+  // menjawab 401 JSON (cookie tidak ada/kedaluwarsa/logout).
+  // Gangguan sementara (gateway 502 saat panel restart) tetap di
+  // layar cek sesi dan mencoba lagi otomatis.
   for(let i=0;i<60;i++){
-    try{await apiJ('GET','/api/status');$('lerr').textContent='';$('login').style.display='none';$('app').style.display='block';tab(restoredTab());startPoll();return}
+    try{await apiJ('GET','/api/status');$('lerr').textContent='';$('session-check').style.display='none';$('login').style.display='none';$('app').style.display='block';tab(restoredTab());startPoll();return}
     catch(e){
       if(e.auth){showLogin();return}
-      if(!er)$('lerr').textContent='Menyambung ke panel… sesi login kamu dicek otomatis ('+(i+1)+')';
-      showLogin();await tidur(2000);
+      const m=$('session-check-msg');
+      if(m)m.textContent='Menyambung ke panel\\u2026 sesi login tersimpan dicek otomatis ('+(i+1)+')';
+      await tidur(2000);
     }
   }
-  $('lerr').textContent='Panel tidak merespons cukup lama. Cek status sandbox di console Altare.';
+  const m=$('session-check-msg');
+  if(m)m.textContent='Panel tidak merespons cukup lama. Cek status sandbox di console Altare, lalu refresh halaman ini.';
 })();
 </script></body></html>

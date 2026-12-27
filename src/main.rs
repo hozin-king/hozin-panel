@@ -1033,7 +1033,7 @@ hp_alive() {{\n\
 while :; do\n\
   if [ -f \"$HP_HOME/update-in-progress\" ]; then\n\
     _now=$(date +%s); _mt=$(stat -c %Y \"$HP_HOME/update-in-progress\" 2>/dev/null || echo 0)\n\
-    if [ $((_now-_mt)) -lt 10 ]; then sleep 0.2; continue; fi\n\
+    if [ $((_now-_mt)) -lt 10 ]; then sleep 0.5; continue; fi\n\
   fi\n\
   if [ -x \"$HP_EXE\" ] && ! hp_alive; then\n\
     echo \"[autostart] $(date '+%F %T' 2>/dev/null) panel mati, dihidupkan\" >> \"$HP_HOME/autostart.log\" 2>/dev/null\n\
@@ -1316,6 +1316,15 @@ fn proc_pid_path(home: &Path, key: &str) -> PathBuf {
 fn proc_pid_write(home: &Path, key: &str, pid: u32) {
     let _ = fs::create_dir_all(home.join("procs"));
     let _ = fs::write(proc_pid_path(home, key), format!("{}\n{}\n", key, pid));
+}
+/// Pid proses terkelola yang sedang jalan (untuk info status
+/// restart di UI panel). 0 bila tidak jalan/tidak dikenal.
+fn proc_pid(st: &Arc<State>, key: &str) -> u32 {
+    if let Some(c) = st.procs.lock().unwrap().get_mut(key) {
+        if c.try_wait().map(|s| s.is_none()).unwrap_or(false) { return c.id(); }
+    }
+    st.adopted.lock().unwrap().get(key).copied()
+        .filter(|pid| pid_alive(*pid)).unwrap_or(0)
 }
 fn pid_alive(pid: u32) -> bool {
     // Hidup dan bukan zombie.
@@ -3506,18 +3515,18 @@ fn ensure_panel_watchdog(st: &Arc<State>) {
     // daripada CPU jenuh, dan membunuhnya memutus live.
     let script = format!(
         "exec 9>{home}/watchdog-fast.lock; if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi; \
-         echo \"$$ {ver}\" > {home}/watchdog.pid; _fail=0; _tick=0; _grace=600; _warn=0; \
+         echo \"$$ {ver}\" > {home}/watchdog.pid; _fail=0; _tick=0; _grace=240; _warn=0; \
          while :; do \
            if [ -f {home}/update-in-progress ]; then _now=$(date +%s); _mt=$(stat -c %Y {home}/update-in-progress 2>/dev/null || echo 0); \
-             if [ $((_now-_mt)) -lt 10 ]; then sleep 0.2; continue; fi; fi; \
-           if ! pgrep -x hozin-panel >/dev/null 2>&1 && ! curl -fsS -m 1 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || curl -fsS -m 1 http://127.0.0.1:{port}/api/version >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & sleep 0.2 ); _fail=0; _grace=600; \
+             if [ $((_now-_mt)) -lt 10 ]; then sleep 0.5; continue; fi; fi; \
+           if ! pgrep -x hozin-panel >/dev/null 2>&1 && ! curl -fsS -m 1 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || curl -fsS -m 1 http://127.0.0.1:{port}/api/version >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & sleep 0.2 ); _fail=0; _grace=240; \
            elif command -v curl >/dev/null 2>&1; then _tick=$((_tick+1)); \
              if [ $_grace -gt 0 ]; then _grace=$((_grace-1)); _fail=0; \
              elif [ $((_tick % 10)) -eq 0 ]; then \
                if curl -fsS -m 1 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then _fail=0; else _fail=$((_fail+1)); fi; \
-               if [ $_fail -ge 6 ] && [ $((_tick-_warn)) -ge 1500 ]; then _warn=$_tick; echo \"[watchdog] panel lambat menjawab HTTP (CPU jenuh?), TIDAK direstart supaya live tidak putus\" >> {home}/panel.log; fi; \
+               if [ $_fail -ge 6 ] && [ $((_tick-_warn)) -ge 600 ]; then _warn=$_tick; echo \"[watchdog] panel lambat menjawab HTTP (CPU jenuh?), TIDAK direstart supaya live tidak putus\" >> {home}/panel.log; fi; \
              fi; fi; \
-           sleep 0.2; done",
+           sleep 0.5; done",
         home = shell_quote(&st.home.to_string_lossy()),
         exe = shell_quote(&exe.to_string_lossy()),
         ver = VERSION, port = st.port);
@@ -3705,8 +3714,9 @@ fn rtmp_conn_count(ports: &[u16]) -> usize {
     count
 }
 /// Baca denyut status Warung Bakso (.bakso-status.json ditulis game
-/// tiap ~2 detik): (umur detik, frame hitam, frame ffmpeg).
-fn bakso_status(st: &Arc<State>) -> Option<(f64, bool, i64)> {
+/// tiap ~2 detik): (umur detik, frame hitam, frame ffmpeg,
+/// umur frame unik ms; -1 bila kode lama belum melaporkannya).
+fn bakso_status(st: &Arc<State>) -> Option<(f64, bool, i64, f64)> {
     let txt = fs::read_to_string(bakso_dir(st).join(".bakso-status.json")).ok()?;
     let num = |k: &str| txt.split(&format!("\"{}\":", k)).nth(1)
         .and_then(|t| t.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).next())
@@ -3715,7 +3725,22 @@ fn bakso_status(st: &Arc<State>) -> Option<(f64, bool, i64)> {
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
     Some((now_s - ts, num("black").unwrap_or(0.0) > 0.0,
-          num("ffmpeg_frame").unwrap_or(-1.0) as i64))
+          num("ffmpeg_frame").unwrap_or(-1.0) as i64,
+          num("unique_age_ms").unwrap_or(-1.0)))
+}
+
+/// Sesi pacing yang BENAR-BENAR aktif di proses game (dari denyut
+/// status segar), bukan sekadar isi main.py di disk. v1.0.93.
+fn bakso_active_session(st: &Arc<State>) -> Option<i64> {
+    let txt = fs::read_to_string(bakso_dir(st).join(".bakso-status.json")).ok()?;
+    let num = |k: &str| txt.split(&format!("\"{}\":", k)).nth(1)
+        .and_then(|t| t.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).next())
+        .and_then(|t| t.parse::<f64>().ok());
+    let ts = num("ts")?;
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    if now_s - ts > 15.0 { return None; }
+    num("session_version").map(|v| v as i64)
 }
 
 fn bakso_brutal_supervisor(st: Arc<State>) {
@@ -3738,6 +3763,8 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut last_ffmpeg_frame_at = Instant::now();
     let mut scene_conn_bad_since: Option<Instant> = None;
     let mut rtmp_zero_since: Option<Instant> = None; // RTMP 0 menetap sejak (v1.0.90)
+    let mut session_apply_seen: Option<(i64, Instant)> = None; // sesi baru terlihat sejak (v1.0.93)
+    let mut session_apply_blocked_for: i64 = 0; // anti-loop penerapan sesi
     let mut health_good_since: Option<Instant> = None;
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
@@ -3927,13 +3954,17 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                 let mut sebab = String::new();
                 let umur_proses = started.map(|t| t.elapsed().as_secs()).unwrap_or(0);
                 match bakso_status(&st) {
-                    Some((umur, hitam, ff)) => {
+                    Some((umur, hitam, ff, unique_age_ms)) => {
                         if ff != last_ffmpeg_frame {
                             last_ffmpeg_frame = ff;
                             last_ffmpeg_frame_at = Instant::now();
                         }
-                        if umur > 20.0 && umur_proses > 180 {
-                            sebab = format!("denyut Warung Bakso basi {:.0} detik", umur);
+                        if unique_age_ms > 8000.0 {
+                            // Suara benar + frame ffmpeg maju tetapi
+                            // frame UNIK berhenti = gerakan freeze.
+                            sebab = format!("freeze gerakan Warung Bakso: frame unik berhenti {:.0} detik (suara/ffmpeg tetap jalan)", unique_age_ms / 1000.0);
+                        } else if umur > 15.0 && umur_proses > 180 {
+                            sebab = format!("freeze denyut Warung Bakso basi {:.0} detik", umur);
                         } else if hitam && ff >= 0
                             && last_ffmpeg_frame_at.elapsed() > Duration::from_secs(30) {
                             // Hitam SENDIRI bukan sebab restart
@@ -3991,7 +4022,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                 } else {
                     health_good_since = None;
                     if health_bad_since.is_none() {
-                        elog(&st, &format!("watchdog keluaran: terdeteksi tidak sehat ({}); menunggu 120 detik sebelum restart", sebab));
+                        elog(&st, &format!("watchdog keluaran: terdeteksi tidak sehat ({}); menunggu konfirmasi sebelum restart", sebab));
                     }
                     let since = *health_bad_since.get_or_insert(Instant::now());
                     // v1.0.85: konfirmasi 120 detik (v1.0.84: 60):
@@ -4001,7 +4032,11 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     // live yang sebelumnya jalan berjam-jam. Live
                     // benar-benar mati tetap direstart, hanya 1
                     // menit lebih lambat.
-                    if since.elapsed() > Duration::from_secs(120) {
+                    // Freeze terbukti (frame unik berhenti) tidak
+                    // menunggu 120 detik: konfirmasi 10 detik cukup,
+                    // penonton tidak menatap gambar diam 2 menit.
+                    let confirm_secs = if sebab.contains("freeze") { 10 } else { 120 };
+                    if since.elapsed() > Duration::from_secs(confirm_secs) {
                         health_restarts.retain(|t| t.elapsed() < Duration::from_secs(600));
                         // Batas anti-loop, tetapi tidak pernah
                         // menyerah permanen: sesudah 5 menit tanpa
@@ -4028,6 +4063,20 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             // lanjut) dan menulis ack hash. Ack tidak datang 10 detik
             // (game lama tanpa hot-reload / gagal muat) -> restart game
             // sekali sebagai cadangan, tetap tanpa campur tangan Kas.
+            // Bukti penerapan sesi: denyut game melaporkan
+            // session_version aktif; cocok = penanda dibersihkan
+            // dan dicatat sekali di log panel.
+            {
+                let marker = bakso_dir(&st).join(".bakso-session-applied");
+                if marker.exists() {
+                    let sess0 = |txt: &str| txt.lines().find_map(|l| l.trim().strip_prefix("SESSION_VERSION ="))
+                        .and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
+                    if bakso_active_session(&st) == Some(sess0(BAKSO_MAIN_PY)) {
+                        let _ = fs::remove_file(&marker);
+                        elog(&st, &format!("kode sesi Warung Bakso v{} terbukti aktif di proses live (denyut status game)", sess0(BAKSO_MAIN_PY)));
+                    }
+                }
+            }
             let cur = fs::read_to_string(bakso_dir(&st).join("main.py")).unwrap_or_default();
             if cur != BAKSO_MAIN_PY {
                 // Kode sesi/pacing berubah: hot-reload scene saja tidak
@@ -4035,17 +4084,61 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                 let sess = |txt: &str| txt.lines().find_map(|l| l.trim().strip_prefix("SESSION_VERSION ="))
                     .and_then(|v| v.split_whitespace().next()).and_then(|v| v.parse::<i64>().ok()).unwrap_or(1);
                 if sess(&cur) != sess(BAKSO_MAIN_PY) {
-                    // v1.0.91: yang sudah aktif tidak ditimpa. Kode
-                    // sesi baru tidak ditulis/di-restart paksa di
-                    // tengah live; berlaku saat Warung Bakso start
-                    // berikutnya (alami/manual). Live tidak putus
-                    // dan tidak dobel karena update panel.
-                    if hot_pending.is_none() {
-                        hot_pending = Some(Instant::now());
-                        elog(&st, "kode sesi Warung Bakso baru menunggu start berikutnya; yang aktif dipertahankan (tidak ditimpa)");
+                    // v1.0.93: mempertahankan sesi lama tanpa batas
+                    // terbukti membuat perbaikan pacing tidak pernah
+                    // aktif (log Kas: panel v1.0.92, live masih
+                    // pacing v1.0.91, slot terlewat+duplikat naik,
+                    // suara rusak). Kode sesi/ffmpeg tidak bisa
+                    // hot-reload, jadi terapkan SEKALI secara
+                    // terkendali: debounce 10 detik (update beruntun
+                    // tidak restart berkali-kali), satu instance
+                    // (proses lama dibersihkan sampai mati sebelum
+                    // start baru menulis main.py), state game lanjut
+                    // dari database, penanda anti-loop maks 2x/10
+                    // menit per versi sesi.
+                    let want_sess = sess(BAKSO_MAIN_PY);
+                    let seen_at = match session_apply_seen {
+                        Some((v, t)) if v == want_sess => t,
+                        _ => {
+                            session_apply_seen = Some((want_sess, Instant::now()));
+                            elog(&st, &format!("kode sesi Warung Bakso baru v{} terdeteksi (aktif v{}); diterapkan otomatis sekali dalam 10 detik (restart cepat terkendali, satu instance, state lanjut)", want_sess, sess(&cur)));
+                            Instant::now()
+                        }
+                    };
+                    if seen_at.elapsed() < Duration::from_secs(10)
+                        || session_apply_blocked_for == want_sess {
+                        continue;
                     }
+                    // Penanda persisten anti-loop.
+                    let marker = bakso_dir(&st).join(".bakso-session-applied");
+                    let (mut attempts, mut last_at) = (0u32, 0u64);
+                    if let Ok(txt) = fs::read_to_string(&marker) {
+                        let mut it = txt.split_whitespace();
+                        let mv = it.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                        if mv == want_sess {
+                            attempts = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                            last_at = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                        }
+                    }
+                    if attempts >= 2 && now().saturating_sub(last_at) < 600 {
+                        session_apply_blocked_for = want_sess;
+                        elog(&st, &format!("PERINGATAN penerapan kode sesi v{} sudah dicoba {}x dalam 10 menit tetapi sesi aktif belum berganti; tidak diulang supaya live tidak restart beruntun", want_sess, attempts));
+                        continue;
+                    }
+                    let _ = fs::write(&marker, format!("{} {} {}\n", want_sess, attempts + 1, now()));
+                    let t0 = Instant::now();
+                    elog(&st, &format!("menerapkan kode sesi Warung Bakso v{} sekarang: restart cepat terkendali (satu instance, tidak dobel)", want_sess));
+                    bakso_cleanup_old(&st);
+                    kill_extra_live_ffmpeg(&st, "bakso");
+                    elog(&st, &format!("proses Warung Bakso lama berhenti dalam {} ms; start sesi baru sekarang", t0.elapsed().as_millis()));
+                    session_apply_seen = None;
+                    hot_pending = None;
+                    health_bad_since = None; health_good_since = None;
+                    last_ffmpeg_frame = -1; last_ffmpeg_frame_at = Instant::now();
+                    was_running = false; started = None; next = Instant::now();
                     continue;
                 }
+                session_apply_seen = None;
                 if bakso_write_main(&st).is_ok() && hot_pending.is_none() {
                     hot_pending = Some(Instant::now());
                     elog(&st, "game Warung Bakso versi baru ditulis; live hot-reload otomatis tanpa restart");
@@ -4884,9 +4977,36 @@ fn make_session(st: &Arc<State>, req: &Req) -> (String, String) {
     let dev = register_device(st, req);
     (tok, dev)
 }
+/// Tanggal Expires cookie (RFC 1123 GMT) dari unix time, tanpa crate.
+fn cookie_expires(unix: u64) -> String {
+    let days = (unix / 86400) as i64;
+    let secs = unix % 86400;
+    let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    // Algoritme civil-from-days (Howard Hinnant).
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+        [((days % 7 + 7) % 7) as usize];
+    let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(m - 1) as usize];
+    format!("{}, {:02} {} {} {:02}:{:02}:{:02} GMT", wd, d, mon, y, hh, mm, ss)
+}
 fn session_cookie_header(req: &Req, tok: &str) -> String {
+    // Cookie persisten 90 hari (Max-Age + Expires): refresh/tutup
+    // browser/restart panel tidak meminta password lagi. Sesi di
+    // server disimpan hash-nya di sessions.conf dan diperpanjang
+    // saat dipakai; logout menghapus cookie + sesi.
     let secure = if forwarded_proto(req) == "https" { "; Secure" } else { "" };
-    format!("Set-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}\r\n", tok, SESSION_TTL, secure)
+    format!("Set-Cookie: panel_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}; Expires={}{}\r\n",
+        tok, SESSION_TTL, cookie_expires(now() + SESSION_TTL), secure)
 }
 fn session_cookies(req: &Req, tok: &str, dev: &str) -> String {
     let secure = if forwarded_proto(req) == "https" { "; Secure" } else { "" };
@@ -5281,7 +5401,7 @@ fn json_str_field<'a>(body: &'a str, key: &str) -> Option<String> {
 }
 fn curl_get(url: &str) -> Result<String, String> {
     if !which("curl") { return Err("curl belum terpasang (apt install curl)".into()); }
-    let out = Command::new("curl").args(["-fsSL", "--max-time", "30", "-H", "Accept: application/vnd.github+json", "-H", &format!("User-Agent: hozin-panel/{}", VERSION), url])
+    let out = Command::new("curl").args(["-fsSL", "--max-time", "12", "--connect-timeout", "5", "-H", "Accept: application/vnd.github+json", "-H", &format!("User-Agent: hozin-panel/{}", VERSION), url])
         .output().map_err(|e| e.to_string())?;
     if !out.status.success() { return Err(format!("gagal menghubungi GitHub: {}", String::from_utf8_lossy(&out.stderr).trim())); }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -5335,7 +5455,7 @@ fn curl_get_etag(url: &str, etag: &str) -> Result<(Option<String>, String), Stri
 fn latest_tag_via_redirect(repo: &str) -> Result<String, String> {
     if !which("curl") { return Err("curl belum terpasang (apt install curl)".into()); }
     let url = format!("https://github.com/{}/releases/latest", repo);
-    let out = Command::new("curl").args(["-sS", "-I", "--max-time", "20",
+    let out = Command::new("curl").args(["-sS", "-I", "--max-time", "8", "--connect-timeout", "5",
         "-H", &format!("User-Agent: hozin-panel/{}", VERSION), &url])
         .output().map_err(|e| e.to_string())?;
     let head = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -5496,9 +5616,19 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
     let dir = st.home.join("update");
     let _ = fs::create_dir_all(&dir);
     let newbin = dir.join("hozin-panel.new");
-    set_progress(st, 20, "Mengunduh binary baru dari GitHub");
-    let dl = Command::new("curl").args(["-fsSL", "--max-time", "300", "-o"]).arg(&newbin).arg(&info.url).output()
+    set_progress(st, 20, "Mengunduh binary baru dari GitHub (prioritas rendah, live didahulukan)");
+    // Panel nice -5 diwarisi anak proses: unduh/verifikasi tanpa
+    // nice merebut CPU render (gerakan freeze) dan terasa lama
+    // karena berebut dengan live. Turunkan prioritas + batasi laju
+    // supaya RTMP/render selalu menang; binary kecil tetap cepat.
+    let dl_t0 = Instant::now();
+    let dl = Command::new("nice").args(["-n", "15", "curl", "-fsSL",
+        "--connect-timeout", "10", "--max-time", "180",
+        "--speed-limit", "10240", "--speed-time", "20",
+        "--limit-rate", "1500k", "--retry", "2", "--retry-delay", "2",
+        "-o"]).arg(&newbin).arg(&info.url).output()
         .map_err(|e| fail(st, e.to_string()))?;
+    elog(st, &format!("update ke v{}: unduh binary selesai dalam {} ms", info.latest, dl_t0.elapsed().as_millis()));
     if !dl.status.success() { return Err(fail(st, format!("unduh binary gagal: {}", String::from_utf8_lossy(&dl.stderr).trim()))); }
     set_progress(st, 60, "Mengunduh checksum");
     let sumtxt = curl_get(&info.checksum_url).map_err(|e| fail(st, format!("unduh checksum gagal: {}", e)))?;
@@ -5557,7 +5687,7 @@ EXE={exe}; NEW={new}; HOME_DIR={home}; PORT={port}; LOG={log}; WANT={want}
 LOCK="$HOME_DIR/update-in-progress"
 log() {{ echo "$(date '+%F %T') $*" >> "$LOG"; }}
 touch "$LOCK"
-cp -f "$EXE" "$EXE.bak" 2>/dev/null
+cp --reflink=auto -f "$EXE" "$EXE.bak" 2>/dev/null || cp -f "$EXE" "$EXE.bak" 2>/dev/null
 T0=$(date +%s%N 2>/dev/null || echo 0)
 log "update ke v$WANT: menghentikan panel lama (watchdog ditahan lock update)"
 pkill -x hozin-panel 2>/dev/null
@@ -5574,8 +5704,8 @@ mv -f "$NEW" "$EXE"; chmod +x "$EXE"
 start_panel() {{ PANEL_HOME="$HOME_DIR" PANEL_PORT="$PORT" nohup "$EXE" >> "$LOG" 2>&1 & }}
 start_panel
 i=0; OK=0; BODY=""
-while [ $i -lt 160 ]; do
-  BODY=$(curl -s --max-time 0.2 "http://127.0.0.1:$PORT/api/version" 2>/dev/null)
+while [ $i -lt 100 ]; do
+  BODY=$(curl -s --max-time 0.1 "http://127.0.0.1:$PORT/api/version" 2>/dev/null)
   case "$BODY" in *"\"version\":\"$WANT\""*) OK=1; break;; esac
   if [ $((i % 20)) -eq 0 ]; then touch "$LOCK"; fi
   sleep 0.05; i=$((i+1))
@@ -5592,7 +5722,7 @@ else
   start_panel
   i=0
   while [ $i -lt 40 ]; do
-    curl -s --max-time 0.2 "http://127.0.0.1:$PORT/api/version" >/dev/null 2>&1 && break
+    curl -s --max-time 0.1 "http://127.0.0.1:$PORT/api/version" >/dev/null 2>&1 && break
     sleep 0.05; i=$((i+1))
   done
   rm -f "$LOCK"
@@ -6682,6 +6812,19 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         ("GET", "/api/bakso/preview.mjpg") => {
             handle_bakso_preview(st, stream, 250); // panel ~4fps: MJPEG tidak merebut uplink RTMP
         }
+        ("GET", "/api/bakso/preview.jpg") => {
+            // v1.0.93: satu frame JPEG untuk pratinjau panel yang
+            // memperbarui diri sendiri (blob swap di UI). MJPEG di
+            // <img> bisa membeku diam saat koneksi putus/panel
+            // restart tanpa onerror, memaksa refresh manual.
+            match bakso_preview_frame() {
+                Some(f) => respond(stream, 200, "image/jpeg", &f,
+                    "Cache-Control: no-store\r\n"),
+                None => respond(stream, 503, "text/plain; charset=utf-8",
+                    "Pratinjau belum siap.".as_bytes(),
+                    "Cache-Control: no-store\r\nRetry-After: 2\r\n"),
+            }
+        }
         ("POST", "/api/bakso/tiktok") => {
             // Simpan server/key/username TikTok. Key kosong = pakai
             // tersimpan; tiktok_clear=1 mematikan tujuan TikTok.
@@ -7147,9 +7290,10 @@ add_action('init', function () {{
         ("GET", "/api/sites") => {
             let sites = st.sites.lock().unwrap();
             let items: Vec<String> = sites.iter().map(|s| format!(
-                "{{\"name\":\"{}\",\"folder\":\"{}\",\"kind\":\"{}\",\"port\":{},\"domain\":\"{}\",\"primary\":{},\"running\":{}}}",
+                "{{\"name\":\"{}\",\"folder\":\"{}\",\"kind\":\"{}\",\"port\":{},\"domain\":\"{}\",\"primary\":{},\"running\":{},\"pid\":{}}}",
                 jesc(&s.name), jesc(&s.folder), s.kind, s.port, jesc(&s.domain), s.primary,
-                s.kind == "php" && proc_running(st, &format!("php:{}", s.name)))).collect();
+                s.kind == "php" && proc_running(st, &format!("php:{}", s.name)),
+                proc_pid(st, &format!("php:{}", s.name)))).collect();
             json(stream, 200, format!("{{\"ok\":true,\"items\":[{}]}}", items.join(",")));
         }
         ("POST", "/api/sites") => {
@@ -7228,8 +7372,8 @@ add_action('init', function () {{
         ("GET", "/api/apps") => {
             let apps = st.apps.lock().unwrap();
             let items: Vec<String> = apps.iter().map(|a| format!(
-                "{{\"name\":\"{}\",\"command\":\"{}\",\"cwd\":\"{}\",\"running\":{},\"autostart\":{}}}",
-                jesc(&a.name), jesc(&a.command), jesc(&a.cwd), proc_running(st, &format!("app:{}", a.name)), a.autostart)).collect();
+                "{{\"name\":\"{}\",\"command\":\"{}\",\"cwd\":\"{}\",\"running\":{},\"pid\":{},\"autostart\":{}}}",
+                jesc(&a.name), jesc(&a.command), jesc(&a.cwd), proc_running(st, &format!("app:{}", a.name)), proc_pid(st, &format!("app:{}", a.name)), a.autostart)).collect();
             json(stream, 200, format!("{{\"ok\":true,\"items\":[{}]}}", items.join(",")));
         }
         ("POST", "/api/apps") => {
@@ -7499,8 +7643,10 @@ const UI: &str = include_str!("ui.html");
 fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     // Panel di /admin. Root / untuk situs utama. API tetap /api/... (login/token).
     if req.path == "/admin" || req.path == "/admin/" {
-        let mut extra = "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:\r\n".to_string();
-        if let Some((_, true)) = authed(st, req) {
+        let mut extra = "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:\r\n".to_string();
+        // Cookie sesi yang valid selalu diperpanjang saat /admin
+        // dibuka/di-refresh, jadi masa login tidak habis diam-diam.
+        if authed(st, req).is_some() {
             if let Some(t) = session_token(req) { extra.push_str(&session_cookie_header(req, &t)); }
         }
         respond(stream, 200, "text/html; charset=utf-8", UI.as_bytes(), &extra);
@@ -7844,6 +7990,23 @@ fn main() {
     // membiarkan versi lama jalan (penyebab update harus 2x).
     let listener = bind_panel(&st, port);
     elog(&st, &format!("panel v{} mulai di port {}", VERSION, port));
+    // HTTP menjawab SEGERA sesudah bind: adopsi proses/force bakso
+    // bisa memindai /proc dan lama di sandbox jenuh; verifikasi
+    // update (/api/version) tidak boleh menunggu itu (pemasangan
+    // terasa lama padahal panel sudah hidup).
+    {
+        let st_http = st.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if let Ok(mut s) = stream {
+                    let st2 = st_http.clone();
+                    std::thread::spawn(move || {
+                        if let Some(req) = read_req(&mut s) { handle(&st2, &mut s, &req); }
+                    });
+                }
+            }
+        });
+    }
     adopt_procs(&st);
     force_bakso_on_panel_start(&st);
     // Warung Bakso langsung aktif di thread sendiri: HTTP panel
@@ -7874,12 +8037,7 @@ fn main() {
     }); }
     { let st7 = st.clone(); std::thread::spawn(move || stats_sampler(st7)); }
     println!("Panel Server jalan di http://0.0.0.0:{} (data: {})", port, st.home.display());
-    for stream in listener.incoming() {
-        if let Ok(mut s) = stream {
-            let st2 = st.clone();
-            std::thread::spawn(move || {
-                if let Some(req) = read_req(&mut s) { handle(&st2, &mut s, &req); }
-            });
-        }
-    }
+    // Accept loop sudah jalan di thread sendiri (di atas); thread
+    // utama parkir supaya proses panel tetap hidup.
+    loop { std::thread::sleep(Duration::from_secs(3600)); }
 }
