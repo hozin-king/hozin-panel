@@ -1,5 +1,14 @@
 # Hozin Panel
 
+**v1.0.88:** Bot Chat Warung Bakso (gaya Nightbot) dibuat di panel
+tetapi **default MATI dan tidak langsung aktif** sesudah update.
+Sakelar, sambutan penonton, perintah bawaan/custom, filter spam,
+dan pengingat berkala diatur di bagian Bot Chat; hanya hidup bila
+Kas sendiri mencentang aktif lalu menyimpan. Jawaban bot tampil di
+banner live + log. Posting balasan ke chat YouTube belum tersambung
+(butuh izin OAuth akun bot terpisah), jadi bot tidak mengaku bisa
+menulis ke chat YouTube. SESSION_VERSION tetap 17 (hot-reload).
+
 Panel server super ringan ala Pterodactyl dalam **satu binary Rust** (±600 KB),
 tanpa dependensi, tanpa database eksternal. Dibuat untuk sandbox/container
 Ubuntu (root, tanpa systemd, tanpa Docker) seperti Altare Always Free,
