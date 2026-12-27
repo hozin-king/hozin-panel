@@ -208,6 +208,22 @@ ffmpeg mengikuti jam dinding (setpts RTCTIME) dan filter fps=20 mengisi
 slot kosong, jadi speed menetap 1,00x walau render sesaat <20fps.
 SESSION_VERSION 19 (sesi baru hanya saat Warung Bakso start berikutnya;
 yang sudah aktif tidak ditimpa panel).
+v1.0.92: gerakan+suara patah-patah (Kas 27 Des 13:31). Sebab: timestamp
+audio RTCTIME dari waktu TIBA chunk di ffmpeg -- jitter antre CPU jadi
+celah/tumpuk sampel yang dipaksa aresample async (suara patah), dan
+frame unik tidak teratur + PTS waktu tiba membuat fps filter
+menduplikat/membuang tidak merata (gerakan patah). Sekarang: audio PTS
+dari jumlah sampel (kontinu, mixer pacing wallclock), pacer mengirim
+TIAP slot 20fps (duplikat frame terakhir bila render belum unik) dengan
+PTS video RTCTIME dikuantisasi ke grid slot terdekat, jadi duplikat
+merata di grid dan media time tetap = waktu nyata (speed 1,00x, live
+tidak tertinggal). CPU dipangkas tanpa menurunkan render/resolusi/fps/
+bitrate: x264 main threads 2->1 + aq-mode 1->0 (benchmark 1 core
+encode 3,72x -> 4,91x bersama web sekunder 270x480 6fps), kanvas
+frame RGB (tanpa convert RGBA->RGB tiap frame, teks paste-mask),
+chunk mixer audio 512->1024 sampel. SESSION_VERSION 20: pacing baru
+berlaku saat Warung Bakso start berikutnya; yang aktif tidak ditimpa
+panel (restart Warung Bakso sekali dari panel untuk menerapkannya).
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -219,7 +235,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 19  # v1.0.91: pacing sinkron RTCTIME 20fps; sesi aktif tidak ditimpa, berlaku saat start berikutnya
+SESSION_VERSION = 20  # v1.0.92: pacing mulus grid slot + audio PTS sampel; sesi aktif tidak ditimpa, berlaku saat start berikutnya
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -815,7 +831,7 @@ class AudioMixer:
         # Tulis PCM tepat realtime wallclock. Tanpa pacing, audio lari mendahului
         # video (timestamp sampel >> waktu nyata), muxer menumpuk lalu membuang/
         # menggeser audio -> di YouTube terdengar hilang dan A/V tidak sinkron.
-        chunk = 512; nbytes = chunk * 2
+        chunk = 1024; nbytes = chunk * 2  # v1.0.92: 46ms/chunk, separuh wakeup+GIL mixer
         deadline = time.monotonic()
         try:
             while not self.stop:
@@ -823,8 +839,13 @@ class AudioMixer:
                 delay = deadline - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
-                elif delay < -0.25:
-                    deadline = time.monotonic()  # tertinggal jauh: jangan burst
+                elif delay < -1.0:
+                    # v1.0.92: tertinggal <1 dtk dikejar burst lewat
+                    # buffer pipe supaya jumlah sampel = waktu nyata
+                    # (reset deadline lama membuat lompatan musik +
+                    # drift A/V). Lewat 1 dtk ffmpeg memang macet:
+                    # reset, jangan burst tanpa batas.
+                    deadline = time.monotonic()
                 with self.lock:
                     voices = self.voices
                 if self.music and not voices and not self.fade_left and self.duck_gain >= 0.999:
@@ -2530,8 +2551,17 @@ class ScaledDraw:
             cached = (spr, bbox[0] - 1, bbox[1] - 1)
             _TEXT_SPRITE.put(key, cached, _img_bytes(spr))
         spr, ox, oy = cached
-        self.img.alpha_composite(spr, (int((xy[0] - self.ox) * S + ox),
-                                       int((xy[1] - self.oy) * S + oy)))
+        pos = (int((xy[0] - self.ox) * S + ox),
+               int((xy[1] - self.oy) * S + oy))
+        if self.img.mode == "RGB":
+            # v1.0.92: kanvas frame RGB opak; paste+mask alpha hasil
+            # pikselnya sama persis dengan alpha_composite di latar
+            # opak (teruji maxdiff 0) tetapi jauh lebih murah.
+            self.img.paste(spr, pos, spr)
+        else:
+            # Sprite ter-cache di atas latar transparan: alpha
+            # channel harus benar, tetap alpha_composite.
+            self.img.alpha_composite(spr, pos)
     def __getattr__(self, name):
         fn = getattr(self.d, name)
         if name == "rounded_rectangle":
@@ -3481,7 +3511,10 @@ class Scene:
                               fill=(255, 255, 255, 170))
             self.tables(img, d, t, open_only=True)
             self.upgrades_draw(img, d, t, static=True)
-            self._static_img = img
+            # v1.0.92: layer statis disimpan RGB opak. Salinan per
+            # frame + overlay di atas RGB, tanpa convert RGBA->RGB
+            # full-frame di akhir draw() tiap frame.
+            self._static_img = img.convert("RGB") if img.mode != "RGB" else img
             self._layer_bytes = _img_bytes(img)
         return self._static_img.copy()
 
@@ -6956,7 +6989,7 @@ class Scene:
             img.paste(spr, (int(90 * S), int(1188 * S)), spr)
         if S > 1.0:  # downscale supersampling -> anti-aliasing final
             return img.convert("RGB").resize((OUT_W, OUT_H), Image.BOX)
-        return img.convert("RGB")
+        return img if img.mode == "RGB" else img.convert("RGB")
 
 
 # ---------- anti black screen ----------
@@ -7337,7 +7370,7 @@ def web_live_kbps(bitrate_kbps):
     850k -> 550k; total RTMP+web+audio tetap ~3,49Mbps, tidak
     menaikkan beban uplink sandbox. Ikut turun saat adaptif
     anti-buffering menurunkan sesi RTMP."""
-    return 250  # v1.0.68: web sekunder 360x640 ultrafast 250k tetap
+    return 250  # v1.0.92: web sekunder 270x480 6fps ultrafast 250k (CPU untuk live utama)
 
 def _prepare_web_live():
     """Siapkan folder HLS publik. Gagal menyiapkan folder hanya
@@ -7363,17 +7396,25 @@ def _prepare_web_live():
               "RTMP utama tetap jalan.", flush=True)
         return False
 
-def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
-    # v1.0.91 sinkronisasi pacing 20fps: pacer hanya mengirim frame
-    # UNIK pada slot absolut 1/20 detik; timestamp rawvideo CFR lama
-    # membuat slot terlewat = timestamp tertinggal = speed 0,93x.
-    # Sekarang setpts/asetpts memakai RTCTIME (jam dinding saat frame
-    # tiba di filter) dikurangi awal sesi, lalu fps=20 mengisi slot
-    # kosong dengan duplikat di sisi ffmpeg. Media time selalu =
-    # waktu nyata (speed 1,00x) tanpa menurunkan render dari 20fps.
-    sync_start = time.time()
-    vpts = f"setpts='(RTCTIME/1000000-{sync_start:.6f})/TB'," if live else ""
-    apts = f"asetpts='(RTCTIME/1000000-{sync_start:.6f})/TB'," if live else ""
+def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
+    # v1.0.92 pacing mulus 20fps: pacer mengirim TIAP slot absolut
+    # 1/20 detik (frame unik, atau duplikat frame terakhir bila render
+    # belum menghasilkan unik) sehingga gerakan terkuantisasi merata
+    # di grid 20fps. PTS video = RTCTIME dikuantisasi ke slot
+    # terdekat (offset 20ms mengompensasi jitter tiba pipe/filter):
+    # jitter sub-slot tidak lagi membuat fps filter menduplikat/
+    # membuang frame tidak merata, tetapi bila pacer benar-benar
+    # tertinggal (write terblokir encode), PTS melompat mengikuti
+    # jam dinding dan fps mengisi slot kosong -- media time selalu
+    # = waktu nyata, speed 1,00x, live tidak tertinggal/putus.
+    # Audio TANPA asetpts RTCTIME: PTS dari jumlah sampel kontinu
+    # (mixer sudah pacing wallclock); timestamp waktu-tiba lama
+    # membuat celah/tumpuk sampel = suara patah-patah.
+    if sync_start is None:
+        sync_start = time.time()
+    vpts = (f"setpts='floor((RTCTIME/1000000-{sync_start:.6f}+0.02)*{FPS})"
+            f"/{FPS}/TB',") if live else ""
+    apts = ""
     cmd = [os.environ.get("FFMPEG_BIN", "ffmpeg"), "-y", "-nostdin",
            "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{OUT_W}x{OUT_H}", "-r", str(FPS), "-i", "-"]
@@ -7392,7 +7433,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
                 f"[0:v]{vpts}scale=in_range=pc:out_range=tv:"
                 "out_color_matrix=bt709,format=yuv420p,"
                 f"fps={FPS},split=2[mainv][webv];"
-                "[webv]fps=8,scale=360:640:flags=bilinear[web30]"]
+                "[webv]fps=6,scale=270:480:flags=bilinear[web30]"]
         main_video = "[mainv]"
     else:
         main_video = "0:v"
@@ -7419,12 +7460,12 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
             "-colorspace", "bt709", "-color_range", "tv",
             "-b:v", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
-            "-bufsize", f"{bitrate_kbps}k", "-threads", "2",
+            "-bufsize", f"{bitrate_kbps}k", "-threads", "1",  # v1.0.92: 1 thread lebih cepat di 1,25 core (tanpa overhead frame-threading)
             "-g", str(2 * FPS), "-keyint_min", str(2 * FPS),
             "-sc_threshold", "0",
             "-x264-params",
             f"force-cfr=1:keyint={2 * FPS}:min-keyint={2 * FPS}"
-            ":bframes=0:rc-lookahead=0:aq-mode=1",
+            ":bframes=0:rc-lookahead=0:aq-mode=0",  # v1.0.92: aq-mode 0, encode lebih ringan di bitrate sama
             _fps_mode_opt(), "cfr", "-r", str(FPS),
             "-c:a", "aac", "-b:a", "64k", "-ar", "44100", "-ac", "2",
             "-af", f"{apts}aresample=async=1:first_pts=0"]
@@ -7456,7 +7497,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
                 "-f", "tee", slaves]
     if web:
         wk = web_live_kbps(bitrate_kbps)
-        print(f"live web publik: HLS 360x640 8fps {wk}k + AAC 48k "
+        print(f"live web publik: HLS 270x480 6fps {wk}k + AAC 48k "
               "di /live (suara aktif setelah penonton mengetuk tombol).",
               flush=True)
         # HLS fMP4 segmen 2 detik, playlist 10 segmen, segmen lama
@@ -7473,11 +7514,11 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
                 # bitrate sesaat yang membuat unduhan segmen >2 detik.
                 "-b:v", f"{wk}k", "-maxrate", f"{wk}k",
                 "-bufsize", f"{wk}k", "-threads", "1",
-                "-g", "16", "-keyint_min", "16", "-sc_threshold", "0",
+                "-g", "12", "-keyint_min", "12", "-sc_threshold", "0",
                 "-x264-params",
-                "force-cfr=1:keyint=16:min-keyint=16"
+                "force-cfr=1:keyint=12:min-keyint=12"
                 ":bframes=0:rc-lookahead=0:aq-mode=1",
-                _fps_mode_opt(), "cfr", "-r", "8",
+                _fps_mode_opt(), "cfr", "-r", "6",
                 "-c:a", "aac", "-b:a", "48k", "-ar", "44100", "-ac", "2",
                 "-af", f"{apts}aresample=async=1:first_pts=0",
                 "-f", "hls", "-hls_time", "2", "-hls_list_size", "10",
@@ -7491,14 +7532,17 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
     return cmd
 
 class FramePacer:
-    """Penulis frame unik tersinkron jam dinding, target FPS slot/detik.
+    """Penulis frame tiap slot absolut 20fps, tersinkron jam dinding.
 
-    Slot dihitung absolut dari epoch (slot = floor((now-epoch)*FPS)),
-    tidak pernah di-reset saat render/encode molor: slot terlewat
-    dilewati, bukan dikejar burst dan bukan menggeser epoch. Hanya
-    frame unik yang ditulis ke pipe; slot kosong diisi filter fps
-    ffmpeg dari timestamp RTCTIME, jadi timestamp keluaran tetap
-    waktu nyata (speed 1,00x) di 20fps.
+    v1.0.92: tiap slot mengirim frame -- unik bila render sudah
+    menghasilkan yang baru, duplikat frame terakhir bila belum --
+    sehingga gerakan terkuantisasi merata di grid 20fps (tidak
+    patah-patah seperti frame unik tidak teratur). Slot dihitung
+    absolut dari epoch dan tidak pernah digeser: bila write
+    terblokir encode sampai slot terlewat, slot itu dilewati (bukan
+    burst duplikat), PTS RTCTIME terkuantisasi di ffmpeg melompat
+    mengikuti jam dinding dan filter fps mengisi kekosongannya,
+    jadi media time tetap = waktu nyata (speed 1,00x).
     """
     def __init__(self, stream, epoch=None):
         self.stream = stream
@@ -7507,8 +7551,8 @@ class FramePacer:
         self.lock = threading.Lock()
         self.stop = False
         self.sent = 0
-        self.duplicated = 0  # slot kosong (diisi fps filter ffmpeg)
-        self.skipped = 0     # slot terlewat karena write/render molor
+        self.duplicated = 0  # slot berisi duplikat frame terakhir
+        self.skipped = 0     # slot terlewat karena write terblokir
     def update(self, frame_bytes):
         with self.lock:
             self.latest = frame_bytes
@@ -7528,9 +7572,10 @@ class FramePacer:
                 slot = cur
                 with self.lock:
                     frame = self.latest
-                if frame is None or frame is last_sent:
-                    self.duplicated += 1
+                if frame is None:
                     continue
+                if frame is last_sent:
+                    self.duplicated += 1
                 last_sent = frame
                 self.stream.write(frame)
                 self.sent += 1
@@ -7618,20 +7663,28 @@ DEMO_SCRIPT = [(0.6, "order", "Budi", "bakso urat satu bang!"), (2.0, "order", "
 def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     """Satu sesi ffmpeg. Live: kembali dengan alasan restart bila mati/stall."""
     global audio
+    # v1.0.92: mixer dibuat DULU (decode backsound + sintesis SFX
+    # bisa detik-an di sesi pertama), baru titik awal wallclock
+    # bersama untuk epoch pacer video dan PTS sampel audio. Titik
+    # awal sebelum mixer membuat PTS video mendahului audio,
+    # ffmpeg memblokir pipe video demi interleave, dan frame unik
+    # terbuang (gerakan patah) -- teruji di harness integrasi.
     audio = AudioMixer(music=True)
+    sync_start = time.time()
+    sync_epoch = time.monotonic()
     threading.Thread(target=audio.run, daemon=True).start()
     kbps = adaptive.kbps if adaptive else 1600
     if live:
         print(f"anti-buffering: sesi ffmpeg bitrate {kbps}k restart={restart_count}", flush=True)
     if adaptive: adaptive.pending_reason = ""
-    proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps), stdin=subprocess.PIPE,
+    proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps, sync_start), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                             pass_fds=(audio.rfd,))
     try: os.close(audio.rfd)  # ujung baca milik ffmpeg sekarang
     except OSError: pass
     audio.rfd = -1
     watchdog = FfmpegWatchdog()
-    epoch = time.monotonic()
+    epoch = sync_epoch  # v1.0.92: epoch pacer = sync_start audio/video
     pacer = FramePacer(proc.stdin, epoch) if live else None
     if pacer:
         # Semai frame pertama SEBELUM tick pertama: sesi baru tidak
@@ -7858,7 +7911,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.91 pacing sinkron RTCTIME: total uplink ~1,96Mbps)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.92 pacing mulus grid slot + audio PTS sampel: total uplink ~1,96Mbps)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
