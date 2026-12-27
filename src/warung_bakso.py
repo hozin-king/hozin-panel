@@ -313,7 +313,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 34  # v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
+SESSION_VERSION = 35  # v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -2194,11 +2194,81 @@ def _detect_live_api(handle):
               .get("videoId", ""))
     return vid if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) else ""
 _detect_html_at = [0.0]
+# v1.0.134: dua live jalan bersamaan (Bakso + Hujan ASMR) membuat
+# @handle/live ambigu -- terbukti 27 Des 20.28 chat Bakso
+# tersinkron ke video "Hujan Asmr" dan komentar Bakso tidak
+# terbaca. Live dikenali dari judulnya: judul mengandung
+# hujan/asmr = live kedua, tidak pernah dibaca chat Bakso;
+# judul mengandung bakso diprioritaskan.
+_live_title_cache = {}
+def _judul_live_hujan(title):
+    t = str(title or "").lower()
+    return "hujan" in t or "asmr" in t
+def _judul_live_bakso(title):
+    return "bakso" in str(title or "").lower()
+def _live_title(vid):
+    if not vid:
+        return ""
+    if vid in _live_title_cache:
+        return _live_title_cache[vid]
+    try:
+        data = _yt_api("player", {"videoId": vid}, timeout=8)
+        title = str((data.get("videoDetails") or {}).get("title") or "")
+    except Exception:
+        return ""
+    if title:
+        if len(_live_title_cache) > 64:
+            _live_title_cache.clear()
+        _live_title_cache[vid] = title
+    return title
+def _streams_video_ids(html):
+    out = []
+    for m in re.finditer(r'"videoId":"([A-Za-z0-9_-]{11})"', html or ""):
+        if m.group(1) not in out:
+            out.append(m.group(1))
+        if len(out) >= 12:
+            break
+    return out
+_streams_at = [0.0]
+def _detect_bakso_streams(handle):
+    """Cari live Bakso di tab /streams saat @handle/live menunjuk
+    Hujan: verifikasi isLive + judul tiap kandidat teratas."""
+    if time.monotonic() - _streams_at[0] < 15:
+        return ""
+    _streams_at[0] = time.monotonic()
+    try:
+        req = urllib.request.Request(
+            f"https://www.youtube.com/@{handle}/streams",
+            headers=_YT_HEADERS)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            html = r.read(2_000_000).decode("utf-8", "ignore")
+    except Exception as e:
+        _chat_error("deteksi-streams", e)
+        return ""
+    cadangan = ""
+    for vid in _streams_video_ids(html)[:10]:
+        live, _started = _live_info(vid)
+        if not live:
+            continue
+        title = _live_title(vid)
+        if _judul_live_bakso(title):
+            return vid
+        if not cadangan and not _judul_live_hujan(title):
+            cadangan = vid
+    return cadangan
 def detect_live_id(handle):
     try:
         vid = _detect_live_api(handle)
         if vid:
-            return vid
+            if not _judul_live_hujan(_live_title(vid)):
+                return vid
+            bakso = _detect_bakso_streams(handle)
+            if bakso:
+                return bakso
+            # @handle/live menunjuk Hujan dan Bakso belum ketemu:
+            # kosong (mencari) lebih benar daripada membaca chat
+            # Hujan ke game Bakso.
+            return ""
     except Exception as e:
         _chat_error("deteksi-api", e)
     # v1.0.117 deteksi jalan tiap 5 detik: fallback halaman HTML
@@ -2211,8 +2281,10 @@ def detect_live_id(handle):
                 f"https://www.youtube.com/@{handle}/live?app=desktop"):
         try:
             vid = _detect_live_url(url)
-            if vid:
+            if vid and not _judul_live_hujan(_live_title(vid)):
                 return vid
+            if vid:
+                return _detect_bakso_streams(handle)
         except Exception:
             continue
     return ""
@@ -2927,6 +2999,19 @@ def yt_chat():
         # video tersimpan/deteksi yang sudah berakhir tidak boleh
         # mengunci chat, penonton, dan mahkota ke live lama.
         infos = [(v, *_live_info(v)) for v in candidates]
+        # v1.0.134: kandidat berjudul Hujan/ASMR (live kedua,
+        # termasuk video tersimpan manual) tidak pernah jadi
+        # sumber chat Bakso.
+        infos = [i for i in infos
+                 if not _judul_live_hujan(_live_title(i[0]))]
+        if not infos:
+            _chat_status(sync_state="mencari", is_live=None,
+                         detected_video_id=detected,
+                         sync_checked_at=int(time.time()))
+            print("Live yang terdeteksi hanya Hujan ASMR (live "
+                  "kedua); chat Bakso menunggu live Bakso, coba "
+                  "lagi 5 detik.", flush=True)
+            time.sleep(5); continue
         # Kandidat yang barusan gagal total digeser ke belakang
         # di dalam kelompok status yang sama.
         if failed_vid and len(infos) > 1 and infos[0][0] == failed_vid:
@@ -2948,7 +3033,7 @@ def yt_chat():
         sumber = (f"sinkron otomatis @{HANDLE}" if vid == detected
                   else "tersimpan di panel (deteksi kosong)")
         print(f"Pembaca live chat tersinkron ke video {vid} "
-              f"({sumber}"
+              f"judul {_live_title(vid)!r} ({sumber}"
               + (f", live sejak {datetime.fromtimestamp(vid_started).strftime('%H:%M:%S')}"
                  if vid_started else "")
               + ").", flush=True)
