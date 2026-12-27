@@ -313,7 +313,8 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 36  # v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
+SESSION_VERSION = 38  # v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
+# SESSION_APPLY_SEGERA = 1  # v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -2289,11 +2290,18 @@ def _streams_video_ids(html):
             break
     return out
 _streams_at = [0.0]
+_streams_cache = [""]  # v1.0.136 hasil terakhir /streams; throttle mengembalikan ini, bukan ""
 def _detect_bakso_streams(handle):
     """Cari live Bakso di tab /streams saat @handle/live menunjuk
     Hujan: verifikasi isLive + judul tiap kandidat teratas."""
     if time.monotonic() - _streams_at[0] < 15:
-        return ""
+        # v1.0.136: throttle DULU mengembalikan "" tiap 5 detik di
+        # antara pencarian /streams 15 detik. Supervisor menganggap
+        # "" = kandidat hilang dan mereset hitungan pending 2x,
+        # jadi chat yang menempel di Hujan tidak PERNAH pindah ke
+        # Bakso (pola bakso,"","",bakso tidak pernah 2x berturut).
+        # Kembalikan hasil terakhir selama masa throttle.
+        return _streams_cache[0]
     _streams_at[0] = time.monotonic()
     try:
         req = urllib.request.Request(
@@ -2303,7 +2311,7 @@ def _detect_bakso_streams(handle):
             html = r.read(2_000_000).decode("utf-8", "ignore")
     except Exception as e:
         _chat_error("deteksi-streams", e)
-        return ""
+        return _streams_cache[0]
     cadangan = ""
     for vid in _streams_video_ids(html)[:10]:
         live, _started = _live_info(vid)
@@ -2311,9 +2319,11 @@ def _detect_bakso_streams(handle):
             continue
         title = _live_title(vid)
         if _judul_live_bakso(title):
+            _streams_cache[0] = vid
             return vid
         if not cadangan and not _judul_live_hujan(title):
             cadangan = vid
+    _streams_cache[0] = cadangan
     return cadangan
 def detect_live_id(handle):
     try:
@@ -3201,6 +3211,74 @@ def _pytchat_reader(vid, stop, health, pytchat):
               flush=True)
         stop.wait(wait)
 
+_chat_handover_failed = [""]
+def _maybe_handover_chat(stop=None):
+    """v1.0.136: supervisor chat memperbarui dirinya sendiri.
+
+    Akar masalah terbukti log Kas 27 Des: panel v1.0.134/135
+    terpasang tetapi sesi v35/v36 DITUNDA tanpa batas selama
+    denyut segar, dan thread supervisor chat lama tidak ikut
+    hot-reload scene -- perbaikan chat tidak pernah aktif di
+    live yang sehat. Sekarang panel tetap menulis main.py baru
+    walau sesi render ditunda; supervisor ini melihat
+    SESSION_VERSION berkas berubah, memuat modul baru, membagikan
+    antrean event/status/dedupe yang hidup, menghentikan
+    pembaca lama, lalu menjalankan yt_chat() modul baru di
+    thread yang sama. Render/ffmpeg/RTMP tidak disentuh sama
+    sekali: live tidak putus, tidak restart game.
+    Return True hanya bila handover benar-benar terjadi (fungsi
+    ini tidak kembali selama supervisor baru jalan)."""
+    try:
+        with open(_CODE_PATH, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return False
+    h = hashlib.sha256(raw).hexdigest()
+    if h == _CODE_HASH or h == _chat_handover_failed[0]:
+        return False
+    m = re.search(rb"(?m)^SESSION_VERSION\s*=\s*(\d+)", raw)
+    if not m or int(m.group(1)) == SESSION_VERSION:
+        return False
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "warung_bakso_chat_baru", _CODE_PATH)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        if getattr(mod, "SESSION_VERSION", SESSION_VERSION) == SESSION_VERSION:
+            _chat_handover_failed[0] = h
+            return False
+        # Infrastruktur hidup diteruskan: event chat baru masuk
+        # antrean scene yang sedang tampil, status panel dan
+        # dedupe persisten tidak reset (pesan lama tidak
+        # terputar ulang, pesanan tidak dobel).
+        mod.events = events
+        mod.CHAT_STATUS = CHAT_STATUS
+        mod._chat_status_lock = _chat_status_lock
+        mod._chat_seen = _chat_seen
+        mod._chat_seen_set = _chat_seen_set
+        mod._chat_lock = _chat_lock
+        mod._chat_seen_dirty = _chat_seen_dirty
+        mod.BOT.update(BOT)
+        mod.BOT["custom"] = dict(BOT.get("custom") or {})
+        try:
+            mod.apply_menu_prices(dict(MENU_PRICES))
+            mod.restore_dynamic_menus(dict(DYNAMIC_MENUS))
+        except Exception:
+            pass
+    except Exception as e:
+        _chat_handover_failed[0] = h
+        print(f"handover supervisor chat gagal ({e}); "
+              "pembaca lama lanjut, live tidak disentuh.",
+              flush=True)
+        return False
+    print(f"supervisor chat diperbarui tanpa restart live: "
+          f"sesi v{SESSION_VERSION} -> v{mod.SESSION_VERSION} "
+          "(render/RTMP tidak disentuh).", flush=True)
+    if stop is not None:
+        stop.set()
+    mod.yt_chat()
+    return True
+
 def yt_chat():
     """Supervisor pembaca live chat YouTube + sinkron live terbaru.
 
@@ -3222,6 +3300,7 @@ def yt_chat():
               flush=True)
     failed_vid = ""
     while True:
+        _maybe_handover_chat()
         detected = ""
         try:
             detected = detect_live_id(HANDLE)
@@ -3318,6 +3397,10 @@ def yt_chat():
                 _fetch_subs_youtube(vid)
             if now - last_detect >= 5:
                 last_detect = now
+                # Sesi chat baru di main.py: serah terima di sini
+                # juga, supaya sesi yang menempel di live salah
+                # tidak menunggu reconnect alami untuk diperbaiki.
+                _maybe_handover_chat(stop)
                 try:
                     now_vid = detect_live_id(HANDLE)
                 except Exception:
@@ -3346,7 +3429,13 @@ def yt_chat():
                             baru_live and (
                                 kini_live is not True
                                 or not kini_started
-                                or baru_started > kini_started))
+                                or baru_started > kini_started
+                                # v1.0.136: sesi yang terlanjur
+                                # menempel di live Hujan/ASMR harus
+                                # pindah ke live Bakso yang terbukti
+                                # live walau Bakso mulai lebih dulu.
+                                or _judul_live_hujan(
+                                    _live_title(vid))))
                         if lebih_baru or _chat_session_stale(
                                 now, started, health["inner_ok"],
                                 health["pyt_ok"], health["api_ok"]):
@@ -3360,7 +3449,13 @@ def yt_chat():
                                   "ke live terbaru.", flush=True)
                             pending_vid, pending_n = "", 0
                 elif now - last_verify >= 15:
-                    pending_vid, pending_n = "", 0
+                    # v1.0.136: deteksi kosong sesaat (throttle/
+                    # jaringan) BUKAN bukti kandidat hilang; jangan
+                    # reset pending di sini. Pending hanya reset
+                    # bila deteksi menunjuk video lain/sama (di
+                    # cabang atas) atau kandidat terbukti lebih tua.
+                    if now_vid == vid:
+                        pending_vid, pending_n = "", 0
                     last_verify = now
                     # Live sekarang masih yang terdeteksi: verifikasi
                     # berkala (15 dtk) ia belum berakhir. Berakhir =
@@ -9141,6 +9236,10 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
             "-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
     web = live and _prepare_web_live()
     if web:
+        # v1.0.137 setsar=1: SAR/DAR 9:16 dinyatakan eksplisit ke
+        # ingest (kanvas persegi YouTube 27 Des 21:22 bukan dari
+        # encoder -- FLV lokal terprobe 720x1280 SAR 1:1 -- tetapi
+        # metadata tidak lagi diserahkan ke tebakan ingest/key manual).
         # Satu render dipecah: RTMP 720x1280 30fps, web publik
         # 540x960 30fps veryfast maks 550k. Konversi warna SEKALI
         # sebelum split, dikunci BT.709 limited range (input RGB
@@ -9149,7 +9248,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
         cmd += ["-filter_threads", "1", "-filter_complex_threads", "1",
                 "-filter_complex",
                 f"[0:v]{vpts}scale=in_range=pc:out_range=tv:"
-                "out_color_matrix=bt709,format=yuv420p,"
+                "out_color_matrix=bt709,format=yuv420p,setsar=1,"
                 "split=2[mainv][webv];"
                 "[webv]fps=6,scale=270:480:flags=bilinear[web30]"]
         main_video = "[mainv]"
@@ -9170,7 +9269,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
     # 1000ms, total bitrate tidak naik (web diturunkan).
     if not web:
         cmd += ["-vf", f"{vpts}scale=in_range=pc:out_range=tv:"
-                       "out_color_matrix=bt709,format=yuv420p"]
+                       "out_color_matrix=bt709,format=yuv420p,setsar=1"]
     cmd += ["-map", main_video, "-map", "1:a",
             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "animation",  # v1.0.93: headroom encode +21% di 1 core, render/fps/bitrate tetap
             "-pix_fmt", "yuv420p", "-profile:v", "high",

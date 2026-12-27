@@ -2553,6 +2553,28 @@ fn bakso_active_destinations(b: &Bakso) -> Vec<LiveDest> {
     }
     out
 }
+/// v1.0.137 (gabungan v1.0.136 kanvas-egress): bitrate awal Bakso dari TOTAL keluaran RTMP sandbox,
+/// bukan hanya tujuan Bakso. Celah lama: Bakso YouTube+Telegram
+/// dihitung 2 tujuan = 1300k, tetapi live kedua Hujan (1300k+128k)
+/// tidak dihitung, total egress ~4,3Mbps melewati uplink sandbox
+/// teramati ~3,3Mbps = buffering dua live (log Kas 27 Des 20:32,
+/// unik 9-16/dtk, write_max ratusan ms). Render tetap 720x1280/20fps;
+/// yang menyesuaikan hanya bitrate encode mengikuti jumlah keluaran,
+/// sama seperti aturan v1.0.118. Berlaku saat Bakso start berikutnya;
+/// menghidupkan Hujan di tengah live tidak memutus/menurunkan live
+/// yang sedang jalan (penjaga live), berlaku pada start berikutnya.
+fn bitrate_dari_total_keluaran(total: usize) -> u32 {
+    match total { 0 | 1 => 2200, 2 => 1300, _ => 700 }
+}
+fn hujan_keluaran_count(rain_enabled: bool, ada_key_kedua: bool, telegram_ke_hujan: bool) -> usize {
+    if !rain_enabled { return 0; }
+    ada_key_kedua as usize + telegram_ke_hujan as usize
+}
+fn bakso_bitrate_awal(b: &Bakso) -> u32 {
+    let total = bakso_active_destinations(b).len()
+        + hujan_keluaran_count(b.rain_enabled, !b.rain_key.is_empty(), bakso_telegram_ke_hujan(b));
+    bitrate_dari_total_keluaran(total)
+}
 fn bakso_destinations_json(b: &Bakso) -> String {
     // Publik ke panel: nama/server/status saja, key TIDAK pernah ikut.
     let items: Vec<String> = b.destinations.iter().map(|d| format!(
@@ -3108,6 +3130,7 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
                     ("BAKSO_BOT_WELCOME_TEXT".to_string(), bakso_bot_text(&b.bot_welcome_text, "")),
                     ("BAKSO_BOT_TIMER_TEXT".to_string(), bakso_bot_text(&b.bot_timer_text, "")),
                     ("BAKSO_BOT_CUSTOM".to_string(), bakso_bot_custom(&b.bot_custom)),
+                    ("BAKSO_BITRATE_KBPS".to_string(), bakso_bitrate_awal(&b).to_string()),
                     ("BAKSO_LIVE_DESTINATIONS".to_string(), bakso_destinations_env(&b))];
     start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
                    &bakso_dir(st).to_string_lossy(), &envs)
@@ -5361,10 +5384,33 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     // di bawah.
                     let denyut_segar = bakso_status(&st)
                         .map(|(umur, _, _, _)| umur <= 15.0).unwrap_or(false);
-                    if denyut_segar {
+                    // v1.0.136: penanda SESSION_APPLY_SEGERA di kode
+                    // tertanam = sesi ini memuat perbaikan thread
+                    // lama (supervisor chat) yang tidak ikut
+                    // hot-reload. Menundanya selama denyut segar
+                    // berarti perbaikan tidak pernah aktif di live
+                    // yang sehat (terbukti chat v1.0.134/135).
+                    // Terapkan SEKALI lewat jalur restart cepat
+                    // terkendali di bawah (debounce 10 dtk +
+                    // anti-loop penanda persisten tetap berlaku);
+                    // sesi tanpa penanda tetap ditunda seperti dulu.
+                    let apply_segera = BAKSO_MAIN_PY
+                        .contains("SESSION_APPLY_SEGERA = 1");
+                    if denyut_segar && !apply_segera {
                         if session_apply_blocked_for != want_sess {
                             session_apply_blocked_for = want_sess;
-                            elog(&st, &format!("penjaga live: kode sesi Warung Bakso v{} ditunda supaya live tidak putus (aktif v{}, denyut segar); berlaku pada restart alami/manual berikutnya", want_sess, sess(&cur)));
+                            // v1.0.136: sesi render/pacing tetap
+                            // ditunda supaya live tidak putus,
+                            // TETAPI main.py baru tetap ditulis:
+                            // supervisor chat di proses game
+                            // melihat SESSION_VERSION berkas
+                            // berubah dan memperbarui dirinya
+                            // tanpa restart render/RTMP. Tanpa
+                            // penulisan ini perbaikan chat
+                            // tertunda tanpa batas (terbukti
+                            // v35/v36 tidak pernah aktif).
+                            let _ = bakso_write_main(&st);
+                            elog(&st, &format!("penjaga live: kode sesi Warung Bakso v{} ditunda supaya live tidak putus (aktif v{}, denyut segar); main.py baru ditulis supaya supervisor chat memperbarui diri tanpa restart, sesi render berlaku pada restart alami/manual berikutnya", want_sess, sess(&cur)));
                         }
                         if !was_running { was_running = true; started = Some(Instant::now()); }
                         continue;
@@ -10320,6 +10366,37 @@ mod tests {
     }
 
     #[test]
+    fn sesi_chat_diterapkan_segera_tidak_ditunda_tanpa_batas() {
+        // Regresi v1.0.136: SESSION_VERSION naik (supervisor chat
+        // baru) tetapi penjaga live menunda penerapan selama
+        // denyut segar tanpa batas, jadi perbaikan chat tidak
+        // pernah aktif. Kode tertanam harus membawa penanda
+        // penerapan segera dan panel harus menghormatinya.
+        assert!(BAKSO_MAIN_PY.contains("SESSION_APPLY_SEGERA = 1"),
+            "warung_bakso.py tertanam harus membawa penanda SESSION_APPLY_SEGERA");
+        assert!(BAKSO_MAIN_PY.contains("_streams_cache"),
+            "hasil /streams harus di-cache, throttle tidak boleh mengembalikan kosong");
+        let src = include_str!("main.rs");
+        assert!(src.contains("denyut_segar && !apply_segera"),
+            "penundaan sesi harus dilewati bila penanda segera ada");
+        assert!(BAKSO_MAIN_PY.contains("_maybe_handover_chat"),
+            "supervisor chat harus bisa memperbarui diri tanpa restart live");
+        assert!(src.contains("supervisor chat memperbarui diri tanpa restart"),
+            "jalur penundaan sesi harus tetap menulis main.py untuk handover chat");
+        // Gabungan v1.0.137: dua staging v1.0.136 sama-sama sesi
+        // 37; pohon gabungan memakai sesi 38 supaya tidak tertukar
+        // dengan salah satu pohon sumber, dan penanda segera tetap
+        // ada supaya transisi dari sesi aktif v34 menerapkan chat +
+        // kanvas/egress dalam SATU restart cepat terkendali.
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 38"),
+            "pohon gabungan harus sesi 38");
+        assert!(BAKSO_MAIN_PY.contains("setsar=1"),
+            "setsar kanvas-egress harus ikut pohon gabungan");
+        assert!(src.contains("BAKSO_BITRATE_KBPS"),
+            "bitrate total egress harus diteruskan ke game");
+    }
+
+    #[test]
     fn manual_off_persisten_hanya_app() {
         // Regresi v1.0.119: Stop manual harus terbaca lagi sesudah
         // panel restart; baris asing/php tidak ikut memblokir.
@@ -10783,6 +10860,20 @@ mod tests {
         assert!(k.contains("-f tee") && k.contains("recover_any_error=1"), "{}", k);
         let k2 = rain_keluaran_map(true, false, true);
         assert!(k2.contains("-map 0:v -map 0:a"), "{}", k2);
+    }
+    #[test]
+    fn bitrate_menghitung_total_egress_termasuk_hujan() {
+        // Regresi buffering 27 Des 21:22: Bakso YT+Telegram (2)
+        // + Hujan YT (1) = 3 keluaran, bitrate Bakso wajib 700k,
+        // bukan 1300k seperti hitungan tujuan Bakso saja.
+        assert_eq!(bitrate_dari_total_keluaran(1), 2200);
+        assert_eq!(bitrate_dari_total_keluaran(2), 1300);
+        assert_eq!(bitrate_dari_total_keluaran(3), 700);
+        assert_eq!(bitrate_dari_total_keluaran(5), 700);
+        assert_eq!(hujan_keluaran_count(false, true, true), 0);
+        assert_eq!(hujan_keluaran_count(true, true, false), 1);
+        assert_eq!(hujan_keluaran_count(true, true, true), 2);
+        assert_eq!(hujan_keluaran_count(true, false, true), 1);
     }
     #[test]
     fn qr_saweria_username_dari_respons() {
