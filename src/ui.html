@@ -359,7 +359,7 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll()});
 function fillBanners(w,u){
   const box=$('banners');if(!box)return;
   const updHtml=u&&u.available?`<div class="card" style="border-color:#2f6fed"><b>⬆ Update panel v${esc(u.latest)} tersedia</b>
-    <p class="muted">Versi sekarang v${esc(u.version)}.${u.auto_update?' Auto-update aktif: versi baru dipasang sendiri, panel + aplikasi restart otomatis.':' Auto-update mati.'}</p>
+    <p class="muted">Versi sekarang v${esc(u.version)}.${u.auto_update?' Auto-update aktif: dipasang sendiri maks ±1 menit, hanya panel yang restart.':' Auto-update mati.'}${u.state==='running'?' Sedang memasang: '+esc(u.stage||'')+' '+esc(u.progress||0)+'%':''}${u.state==='error'&&u.error?' Percobaan terakhir gagal: '+esc(u.error)+' Dicoba lagi otomatis.':''}</p>
     <button onclick="tab('sistem')">Lihat &amp; update</button></div>`:'';
   const warnHtml=w.items.length?`<div class="card" style="border-color:#b3352c"><b>⚠ Peringatan</b>${w.items.map(x=>`<p class="bad">${esc(x)}</p>`).join('')}</div>`:'';
   const html=updHtml+warnHtml;

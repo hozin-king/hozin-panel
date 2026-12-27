@@ -5366,7 +5366,9 @@ fn update_json(st: &Arc<State>, info: &UpdateInfo) -> String {
 /// Catat percobaan update versi ini, supaya auto-update tidak berputar
 /// restart tanpa henti bila binary baru gagal jalan & rollback: versi yang
 /// sama dicoba otomatis lagi setelah 10 menit (bukan 6 jam: update harus
-/// langsung diterapkan; manual tetap bisa kapan pun).
+/// langsung diterapkan; manual tetap bisa kapan pun). Dicatat hanya
+/// sesudah binary terunduh + checksum + versi terverifikasi (v1.0.89):
+/// kegagalan unduh sementara tidak boleh kena jeda ini.
 fn update_attempt_record(st: &Arc<State>, version: &str) {
     let _ = fs::write(st.home.join("update-attempt.conf"),
         format!("version={}\nat={}\n", version, now()));
@@ -5398,7 +5400,12 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
         if u.state == "running" { return Err("Update sedang berjalan".into()); }
         u.state = "running".into(); u.error = String::new(); u.progress = 5; u.stage = "Menyiapkan update".into();
     }
-    update_attempt_record(st, &info.latest);
+    // v1.0.89: percobaan TIDAK dicatat di sini. Dulu kegagalan
+    // sementara (aset rilis belum terunggah workflow saat webhook
+    // datang, unduh 404/timeout) ikut kena jeda 10 menit, jadi
+    // auto-update terlihat tidak jalan padahal rilisnya ada.
+    // Catatan percobaan hanya sesudah binary terverifikasi dan
+    // siap restart (jeda itu untuk mencegah putaran rollback).
     elog(st, &format!("update ke v{} dimulai (sekarang v{})", info.latest, VERSION));
     let fail = |st: &Arc<State>, e: String| -> String {
         let mut u = st.update.lock().unwrap(); u.state = "error".into(); u.error = e.clone();
@@ -5430,6 +5437,7 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
         let _ = fs::remove_file(&newbin);
         return Err(fail(st, format!("binary terunduh mengaku '{}', bukan v{}; dibuang", ver_out, info.latest)));
     }
+    update_attempt_record(st, &info.latest);
     set_progress(st, 90, "Checksum cocok, menyiapkan restart panel");
     // Update panel TIDAK menghentikan aplikasi yang jalan (termasuk live
     // Warung Bakso): hanya binary panel yang diganti. Pid semua proses
@@ -5547,10 +5555,10 @@ fn maybe_auto_update(st: &Arc<State>) -> bool {
 // pernah dipercaya mentah, checksum binary tetap diverifikasi.
 // Arah panel -> GitHub: cek berkala lewat redirect halaman rilis
 // (tanpa kuota API) dengan User-Agent berisi versi panel; API hanya
-// dipanggil sekali saat versi baru terdeteksi. Bila webhook terbukti
-// hidup (pernah diterima < 7 hari), polling fallback melambat ke
-// 15 menit; bila webhook mati/belum dipasang, polling 60 detik tetap
-// menjaga update real-time. Jadi tidak ada jalur yang kena limit API.
+// dipanggil sekali saat versi baru terdeteksi. Polling tetap
+// 60 detik walau webhook hidup (v1.0.89): melambat ke 15 menit
+// membuat auto-update terlihat tidak jalan. Tidak ada jalur yang
+// kena limit API karena cek berkala memakai redirect, bukan API.
 fn github_webhook_secret(st: &Arc<State>) -> String {
     if let Ok(v) = std::env::var("PANEL_GITHUB_WEBHOOK_SECRET") {
         if !v.trim().is_empty() { return v.trim().to_string(); }
@@ -5580,16 +5588,18 @@ fn github_webhook_touch(st: &Arc<State>) {
         github_webhook_secret_save(st, &secret);
     }
 }
-/// Interval polling fallback: webhook hidup -> 15 menit (GitHub yang
-/// memberi tahu duluan), webhook mati/belum ada -> 60 detik.
-fn update_poll_secs(st: &Arc<State>) -> u64 {
+/// Interval polling update: SELALU 60 detik (v1.0.89). Dulu webhook
+/// yang pernah hidup membuat polling melambat ke 15 menit; audit
+/// 27 Des 2026 v1.0.87->v1.0.88: rilis + aset siap 09:22 WIB, panel
+/// baru memasang ~09:27 dan di layar terlihat "auto-update aktif"
+/// tetapi versi tidak naik. Cek redirect halaman rilis itu murah
+/// dan tidak memakan kuota API, jadi webhook hanya bonus jalur
+/// cepat, bukan alasan memperlambat polling.
+fn update_poll_secs(_st: &Arc<State>) -> u64 {
     if let Ok(v) = std::env::var("PANEL_UPDATE_INTERVAL_SECS") {
-        if let Ok(n) = v.parse::<u64>() { if n >= 30 { return n; } }
+        if let Ok(n) = v.parse::<u64>() { if n >= 30 { return n.min(60); } }
     }
-    let last = *st.github_webhook_last.lock().unwrap();
-    if !github_webhook_secret(st).is_empty() && last > 0 && now().saturating_sub(last) < 7 * 86400 {
-        900
-    } else { 60 }
+    60
 }
 fn handle_github_webhook(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     if req.method != "POST" { err(stream, 400, "Webhook GitHub hanya menerima POST"); return; }
@@ -5620,7 +5630,7 @@ fn handle_github_webhook(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     }
     github_webhook_touch(st);
     if event == "ping" {
-        elog(st, "webhook GitHub tersambung (ping diterima); polling fallback melambat ke 15 menit");
+        elog(st, "webhook GitHub tersambung (ping diterima); polling update tetap 60 detik");
         json(stream, 200, format!("{{\"ok\":true,\"panel\":\"hozin-panel\",\"version\":\"{}\",\"pong\":true}}", VERSION));
         return;
     }
@@ -5662,16 +5672,17 @@ fn handle_github_webhook(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
 /// Cek update otomatis: langsung saat panel start, lalu tiap 60 detik
 /// lewat redirect halaman rilis (tanpa kuota API GitHub; cek API
 /// tiap 15 detik dulu membuat HTTP 403, lihat latest_tag_via_redirect).
-/// Gagal cek -> backoff 5 menit, tidak menghantam GitHub beruntun.
+/// Gagal cek -> coba lagi 60 detik berikutnya (v1.0.89; dulu
+/// backoff 5 menit ikut membuat update terlambat terpasang).
 /// Versi baru langsung dipasang real-time bila auto-update aktif.
 /// Auto-update default AKTIF (menu Sistem): versi baru langsung diunduh,
 /// diverifikasi SHA-256, dipasang, panel restart, aplikasi auto-start
 /// (termasuk Warung Bakso dengan game terbaru) jalan lagi sendiri.
 fn update_scheduler(st: Arc<State>) {
     loop {
-        let ok = maybe_auto_update(&st);
+        let _ok = maybe_auto_update(&st);
         let interval = update_poll_secs(&st);
-        std::thread::sleep(Duration::from_secs(if ok { interval } else { interval.max(300) }));
+        std::thread::sleep(Duration::from_secs(interval));
     }
 }
 
