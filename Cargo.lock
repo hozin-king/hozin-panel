@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "hozin-panel"
-version = "1.0.86"
+version = "1.0.87"

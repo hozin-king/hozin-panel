@@ -7,6 +7,24 @@ tapi jalan di Linux x86_64 mana pun.
 
 UI bahasa Indonesia.
 
+**v1.0.87:** popup subscriber baru Warung Bakso tampil TOTAL
+tepat 3,0 detik sudah termasuk animasi muncul (0,4 detik
+meluncur naik) dan menghilang (0,4 detik meluncur turun),
+diam penuh 2,2 detik di tengah (minta Kas 27 Des 2026).
+Berlaku subscribe YouTube dan follow TikTok, tunggal maupun
+gabungan massal. Popup langsung memotong banner lain (banner
+lama antre sesudahnya); subscriber baru berikutnya langsung
+menimpa popup subscriber sebelumnya — popup lama dibuang,
+tidak antre/diputar ulang, timer 3,0 detik mulai lagi untuk
+nama terbaru. Popup hanya sekali per orang selamanya:
+unsubscribe lalu subscribe lagi tidak ditampilkan lagi
+(penanda persisten di database penonton, tidak terhapus
+prune). Like juga popup sama persis: 3,0 detik total,
+timpa popup sebelumnya, sekali per orang selamanya
+(unlike lalu like lagi tidak tampil lagi; penanda like
+terpisah dari subscriber). SESSION_VERSION tetap 17
+(hot-reload, live tidak restart).
+
 **v1.0.86:** backsound Warung Bakso hanya lagu Kas (minta Kas
 27 Des 2026 sesudah live Tahun Baru bunyi melodi sintesis, bukan
 backsound-nya). Event Natal/Tahun Baru/event lain tidak lagi
