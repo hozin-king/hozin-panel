@@ -147,7 +147,7 @@ impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enable
 #[derive(Clone, Default)]
 struct LiveDest { id: String, name: String, server: String, key: String, enabled: bool }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64 }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -2109,11 +2109,47 @@ fn bakso_menu_prices_json(b: &Bakso) -> String {
         slug, jesc(label), prices[*slug], def)).collect();
     format!("[{}]", items.join(","))
 }
+fn bakso_bot_text(v: &str, fallback: &str) -> String {
+    // Teks bot satu baris aman untuk bakso.conf/env/banner.
+    let t: String = v.chars().filter(|c| *c != '\n' && *c != '\r' && *c != '\t')
+        .collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    let t: String = t.chars().take(220).collect();
+    if t.is_empty() { fallback.to_string() } else { t }
+}
+fn bakso_bot_custom(v: &str) -> String {
+    // Perintah custom "!kata=jawaban" per baris; di conf/env disimpan
+    // dengan pemisah literal \n supaya tetap satu baris.
+    let mut out: Vec<String> = Vec::new();
+    for line in v.replace("\\n", "\n").lines() {
+        if let Some((cmd, ans)) = line.split_once('=') {
+            let cmd: String = cmd.trim().trim_start_matches('!').to_ascii_lowercase()
+                .chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            let ans = bakso_bot_text(ans, "");
+            if !cmd.is_empty() && !ans.is_empty() && out.len() < 30 {
+                out.push(format!("!{}={}", cmd, ans.chars().take(180).collect::<String>()));
+            }
+        }
+    }
+    out.join("\\n")
+}
+fn bakso_bot_json(b: &Bakso) -> String {
+    format!("{{\"enabled\":{},\"welcome\":{},\"commands\":{},\"spam\":{},\"timer_mins\":{},\"welcome_text\":\"{}\",\"timer_text\":\"{}\",\"custom\":\"{}\"}}",
+        b.bot_enabled, b.bot_welcome, b.bot_commands, b.bot_spam, b.bot_timer_mins,
+        jesc(&b.bot_welcome_text), jesc(&b.bot_timer_text),
+        jesc(&b.bot_custom.replace("\\n", "\n")))
+}
 fn bakso_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("bakso.conf") }
 fn bakso_dir(st: &Arc<State>) -> PathBuf { st.home.join("apps").join(BAKSO_APP) }
 fn bakso_load(st: &Arc<State>) {
     let t = fs::read_to_string(bakso_conf_path(st)).unwrap_or_default();
     let mut b = Bakso::default();
+    // Bot Chat v1.0.88: DEFAULT MATI. Sub-fitur boleh siap (true),
+    // tetapi bot_enabled hanya true bila bakso.conf eksplisit 1
+    // sesudah Kas mencentang sakelar panel. Update tidak menghidupkan.
+    b.bot_enabled = false;
+    b.bot_welcome = true; b.bot_commands = true; b.bot_spam = true;
+    b.bot_welcome_text = "Selamat datang {nama}! Ketik nama menu untuk pesan, !help untuk perintah.".into();
+    b.bot_timer_text = "Ketik nama menu untuk pesan \u{2022} !menu daftar menu \u{2022} LIKE & subscribe ya!".into();
     for line in t.lines() {
         if let Some((k, v)) = line.split_once('=') {
             match k { "key" => b.key = v.into(), "video_id" => b.video_id = v.into(), "handle" => b.handle = v.into(),
@@ -2128,6 +2164,14 @@ fn bakso_load(st: &Arc<State>) {
                               key: f[3].into(), enabled: f[4] == "1" }); } },
                       "tiktok_user" => b.tiktok_user = v.trim_start_matches('@').into(),
                       "tts_voice" => b.tts_voice = bakso_tts_voice(v),
+                      "bot_enabled" => b.bot_enabled = v == "1",
+                      "bot_welcome" => b.bot_welcome = v == "1",
+                      "bot_commands" => b.bot_commands = v == "1",
+                      "bot_spam" => b.bot_spam = v == "1",
+                      "bot_timer_mins" => b.bot_timer_mins = v.parse::<u64>().unwrap_or(0).min(120),
+                      "bot_welcome_text" => b.bot_welcome_text = bakso_bot_text(v, &b.bot_welcome_text.clone()),
+                      "bot_timer_text" => b.bot_timer_text = bakso_bot_text(v, &b.bot_timer_text.clone()),
+                      "bot_custom" => b.bot_custom = bakso_bot_custom(v),
                       "price" => b.price = v.parse().unwrap_or(10000),
                       "menu_prices" => { for part in v.split(',') { if let Some((slug, price)) = part.split_once(':') {
                           if BAKSO_MENU.iter().any(|(s, _, _)| *s == slug) {
@@ -2225,7 +2269,11 @@ fn bakso_destinations_env(b: &Bakso) -> String {
 }
 fn bakso_save(st: &Arc<State>) {
     let b = st.bakso.lock().unwrap().clone();
-    let mut txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\nmenu_prices={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\ntts_voice={}\nactive_live={}\nscene_until={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_text(&b), b.tiktok_server, b.tiktok_key, b.tiktok_user, bakso_tts_voice(&b.tts_voice), if b.active_live.is_empty() { "bakso" } else { &b.active_live }, b.scene_until);
+    let mut txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\nmenu_prices={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\ntts_voice={}\nactive_live={}\nscene_until={}\nbot_enabled={}\nbot_welcome={}\nbot_commands={}\nbot_spam={}\nbot_timer_mins={}\nbot_welcome_text={}\nbot_timer_text={}\nbot_custom={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_text(&b), b.tiktok_server, b.tiktok_key, b.tiktok_user, bakso_tts_voice(&b.tts_voice), if b.active_live.is_empty() { "bakso" } else { &b.active_live }, b.scene_until,
+        if b.bot_enabled {1} else {0}, if b.bot_welcome {1} else {0},
+        if b.bot_commands {1} else {0}, if b.bot_spam {1} else {0},
+        b.bot_timer_mins.min(120), bakso_bot_text(&b.bot_welcome_text, ""),
+        bakso_bot_text(&b.bot_timer_text, ""), bakso_bot_custom(&b.bot_custom));
     for d in &b.destinations {
         txt.push_str(&format!("dest={}\t{}\t{}\t{}\t{}\n", bakso_dest_clean(&d.id),
             bakso_dest_clean(&d.name), bakso_dest_clean(&d.server),
@@ -2368,6 +2416,16 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
                     // Port panel untuk sinkron harga dari perintah chat
                     // pemilik ("harga naik 1rb") ke bakso.conf.
                     ("PANEL_PORT".to_string(), st.port.to_string()),
+                    // Bot Chat default MATI: env 0 kecuali Kas
+                    // mencentang sakelar panel (bot_enabled tersimpan).
+                    ("BAKSO_BOT_ENABLED".to_string(), if b.bot_enabled {"1".into()} else {"0".into()}),
+                    ("BAKSO_BOT_WELCOME".to_string(), if b.bot_welcome {"1".into()} else {"0".into()}),
+                    ("BAKSO_BOT_COMMANDS".to_string(), if b.bot_commands {"1".into()} else {"0".into()}),
+                    ("BAKSO_BOT_SPAM".to_string(), if b.bot_spam {"1".into()} else {"0".into()}),
+                    ("BAKSO_BOT_TIMER_MINS".to_string(), b.bot_timer_mins.min(120).to_string()),
+                    ("BAKSO_BOT_WELCOME_TEXT".to_string(), bakso_bot_text(&b.bot_welcome_text, "")),
+                    ("BAKSO_BOT_TIMER_TEXT".to_string(), bakso_bot_text(&b.bot_timer_text, "")),
+                    ("BAKSO_BOT_CUSTOM".to_string(), bakso_bot_custom(&b.bot_custom)),
                     ("BAKSO_LIVE_DESTINATIONS".to_string(), bakso_destinations_env(&b))];
     start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
                    &bakso_dir(st).to_string_lossy(), &envs)
@@ -6509,7 +6567,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
             let uji_sisa = (*st.bakso_uji_until.lock().unwrap()).saturating_sub(now());
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{}}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
                 !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_json(&b),
@@ -6517,7 +6575,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 bakso_tts_voice(&b.tts_voice), uji_sisa > 0, uji_sisa, bakso_chat_status(),
                 bakso_destinations_json(&b), jesc(&b.active_live),
                 proc_running(st, &format!("app:{}", LIVE_SCENE_APP)),
-                b.scene_until, b.scene_until.saturating_sub(now())));
+                b.scene_until, b.scene_until.saturating_sub(now()), bakso_bot_json(&b)));
         }
         ("GET", "/api/bakso/preview.mjpg") => {
             handle_bakso_preview(st, stream, 250); // panel ~4fps: MJPEG tidak merebut uplink RTMP
@@ -6600,6 +6658,45 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 Ok(()) => json(stream, 200, "{\"ok\":true,\"msg\":\"Donasi contoh Rp25.000 terkirim: hujan bakso + uang, banner, klunting/TTS. Lihat live-nya.\"}".into()),
                 Err(e) => err(stream, 400, &e),
             }
+        }
+        ("POST", "/api/bakso/bot") => {
+            // Bot Chat gaya Nightbot. DEFAULT MATI: enabled hanya
+            // true bila form panel eksplisit mengirim bot_enabled=1
+            // (Kas mencentang sendiri). Menyimpan tanpa centang =
+            // tetap mati. Hot-reload ke game bila live jalan.
+            {
+                let mut b = st.bakso.lock().unwrap();
+                b.bot_enabled = f.get("bot_enabled").map(|v| v == "1").unwrap_or(false);
+                b.bot_welcome = f.get("bot_welcome").map(|v| v == "1").unwrap_or(false);
+                b.bot_commands = f.get("bot_commands").map(|v| v == "1").unwrap_or(false);
+                b.bot_spam = f.get("bot_spam").map(|v| v == "1").unwrap_or(false);
+                b.bot_timer_mins = f.get("bot_timer_mins").and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(120);
+                if let Some(v) = f.get("bot_welcome_text") {
+                    b.bot_welcome_text = bakso_bot_text(v, &b.bot_welcome_text.clone());
+                }
+                if let Some(v) = f.get("bot_timer_text") {
+                    b.bot_timer_text = bakso_bot_text(v, &b.bot_timer_text.clone());
+                }
+                if let Some(v) = f.get("bot_custom") {
+                    b.bot_custom = bakso_bot_custom(v);
+                }
+            }
+            bakso_save(st);
+            let b = st.bakso.lock().unwrap().clone();
+            elog(st, if b.bot_enabled { "bot chat Warung Bakso DIHIDUPKAN dari panel" }
+                     else { "bot chat Warung Bakso mati (pengaturan tersimpan)" });
+            let live = proc_running(st, &format!("app:{}", BAKSO_APP));
+            if live {
+                let ev = format!("{{\"kind\":\"bot_config\",\"bot\":{}}}", bakso_bot_json(&b));
+                if let Err(e) = bakso_send_event(&ev) {
+                    err(stream, 400, &e); return;
+                }
+            }
+            json(stream, 200, format!("{{\"ok\":true,\"bot\":{},\"msg\":\"{}\"}}",
+                bakso_bot_json(&b),
+                if b.bot_enabled && live { "Bot chat AKTIF di live: sambutan, perintah, filter spam, pengingat. Jawaban tampil di banner live." }
+                else if b.bot_enabled { "Bot chat tersimpan AKTIF, berlaku saat live start." }
+                else { "Bot chat MATI. Pengaturan tersimpan, tidak aktif." }));
         }
         ("POST", "/api/bakso/tts") => {
             // Pilih narator manusia Indonesia + tes suara di live.

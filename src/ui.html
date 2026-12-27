@@ -545,6 +545,24 @@ async function baksoTts(test,btn){
   catch(e){alert(e.message)}
   if(btn)btn.disabled=false;
 }
+async function baksoBotSave(btn){
+  if(btn)btn.disabled=true;
+  try{const j=await apiJ('POST','/api/bakso/bot',{
+    bot_enabled:$('botenabled').checked?'1':'0',
+    bot_welcome:$('botwelcome').checked?'1':'0',
+    bot_commands:$('botcommands').checked?'1':'0',
+    bot_spam:$('botspam').checked?'1':'0',
+    bot_timer_mins:$('bottimer').value,
+    bot_welcome_text:$('botwelcometext').value,
+    bot_timer_text:$('bottimertext').value,
+    bot_custom:$('botcustom').value});
+    alert(j.msg||'Pengaturan bot tersimpan.');pollPasang();}
+  catch(e){alert(e.message)}
+  if(btn)btn.disabled=false;
+}
+function bkBotLabel(bk){const b=(bk&&bk.bot)||{};
+  return b.enabled?'<span class="ok">● Bot chat AKTIF</span> <span class="muted">sambutan/perintah/filter spam/pengingat sesuai centang di bawah</span>'
+    :'<span class="muted">○ Bot chat MATI (default, tidak aktif)</span>'}
 async function baksoPrices(reset,btn){
   if(btn)btn.disabled=true;
   const body={reset:reset?'1':''};
@@ -850,7 +868,30 @@ async function pasang(){
         <button class="alt" onclick="baksoTts(true,this)">Tes suara</button>
       </div>
     </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>6. Pratinjau &amp; halaman publik</b>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>6. Bot Chat (gaya Nightbot)</b>
+      <p id="bk-bot-st">${bkBotLabel(bk)}</p>
+      <p class="muted"><b>Default MATI dan tidak langsung aktif</b> sesudah update/restart.
+      Bot hanya hidup bila kamu sendiri mencentang <b>Aktifkan bot chat</b> lalu menekan Simpan.
+      Saat aktif: menyambut penonton, menjawab perintah <code>!help !menu !harga !pesan !poin !antre !level</code>
+      + perintah custom, menertibkan spam (pesan sama beruntun/link/kapital berlebihan diabaikan sementara),
+      dan pengingat berkala. Jawaban bot tampil di <b>banner live + log</b>;
+      posting balasan ke chat YouTube belum tersambung (butuh izin OAuth akun bot terpisah).</p>
+      <div class="grid">
+        <label><input id="botenabled" type="checkbox" ${(bk.bot&&bk.bot.enabled)?'checked':''}> Aktifkan bot chat</label>
+        <label><input id="botwelcome" type="checkbox" ${(!bk.bot||bk.bot.welcome)?'checked':''}> Sambutan penonton</label>
+        <label><input id="botcommands" type="checkbox" ${(!bk.bot||bk.bot.commands)?'checked':''}> Perintah chat</label>
+        <label><input id="botspam" type="checkbox" ${(!bk.bot||bk.bot.spam)?'checked':''}> Filter spam</label>
+        <label>Pengingat tiap (menit, 0 = mati)<input id="bottimer" type="number" min="0" max="120" step="1" value="${(bk.bot&&bk.bot.timer_mins)||0}"></label>
+      </div>
+      <div class="grid" style="margin-top:10px">
+        <label>Teks sambutan ({nama} = nama penonton)<input id="botwelcometext" value="${esc((bk.bot&&bk.bot.welcome_text)||'Selamat datang {nama}! Ketik nama menu untuk pesan, !help untuk perintah.')}"></label>
+        <label>Teks pengingat berkala<input id="bottimertext" value="${esc((bk.bot&&bk.bot.timer_text)||'Ketik nama menu untuk pesan • !menu daftar menu • LIKE & subscribe ya!')}"></label>
+      </div>
+      <label style="display:block;margin-top:10px">Perintah custom, satu baris: <code>!kata=jawaban</code> ({nama} boleh dipakai)
+        <textarea id="botcustom" rows="4" style="width:100%" placeholder="!jadwal=Live tiap hari, mampir ya {nama}!">${esc((bk.bot&&bk.bot.custom)||'')}</textarea></label>
+      <div class="row"><button class="alt" onclick="baksoBotSave(this)">Simpan Bot Chat</button></div>
+    </div>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>7. Pratinjau &amp; halaman publik</b>
       <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-start;margin:10px 0">
         <div style="width:min(72vw,270px);aspect-ratio:9/16;background:#141a30;border:2px solid #2c3a66;border-radius:16px;overflow:hidden">
           <img src="/api/bakso/preview.mjpg" alt="Pratinjau langsung Warung Bakso" style="width:100%;height:100%;object-fit:cover;display:block"
@@ -903,6 +944,7 @@ async function pollPasang(){
         setSt('bk-sw-st',bkSaved(bk.has_saweria_token,'Token Saweria tersimpan — webhook aktif','Token Saweria belum diisi')
           +(bk.saweria_qr?' · QR tersimpan: <code>saweria.co/'+esc(bk.saweria_qr)+'</code>':' · QR donasi belum diisi'));
         setSt('bk-voice-st',bkSaved(true,'Narator tersimpan: '+bkVoiceLabel(bk.tts_voice),''));
+        setSt('bk-bot-st',bkBotLabel(bk));
         setSt('bk-uji-st',bkUjiLabel(bk));setSt('bk-chat-st',bkChatLabel(bk));
         const bu=$('btn-uji');if(bu){const on=bk.uji_ramai?'1':'0';if(bu.dataset.on!==on)bu.dataset.on=on;
           setText(bu,bk.uji_ramai?'Matikan Uji Ramai':'Uji Ramai (10 menit)');}}

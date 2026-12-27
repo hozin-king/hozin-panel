@@ -192,6 +192,17 @@ subscriber (orang yang sama boleh popup like sekali DAN
 popup subscriber sekali). Popup like/subscriber/follower
 saling menimpa: yang terbaru menang, yang lama dibuang.
 SESSION_VERSION tetap 17 (hot-reload).
+v1.0.88 Bot Chat gaya Nightbot (minta Kas 27 Des 2026: "buatkan
+aja dulu tapi jangan langsung aktif"): mesin bot + pengaturan
+panel dibuat, DEFAULT MATI (BAKSO_BOT_ENABLED kosong/0) dan tidak
+pernah hidup sendiri sesudah update/restart. Hanya sakelar panel
+yang dicentang Kas yang menghidupkannya. Saat hidup: sambutan
+penonton, perintah !help/!menu/!harga/!pesan/!poin/!antre +
+perintah custom panel, filter spam (pesan sama beruntun/link/
+huruf kapital berlebihan diabaikan sementara + peringatan sekali),
+pengingat berkala. Jawaban tampil banner live + log; posting ke
+chat YouTube BELUM tersambung (butuh OAuth akun bot terpisah).
+SESSION_VERSION tetap 17 (hot-reload, live tidak restart).
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -221,6 +232,64 @@ KEY = os.environ.get("YT_STREAM_KEY", "").strip()
 TIKTOK_SERVER = os.environ.get("TIKTOK_RTMP_SERVER", "").strip()
 TIKTOK_KEY = os.environ.get("TIKTOK_STREAM_KEY", "").strip()
 TIKTOK_USER = os.environ.get("TIKTOK_USERNAME", "").strip().lstrip("@")
+# ---------- Bot Chat gaya Nightbot (v1.0.88, DEFAULT MATI) ----------
+# Tidak aktif kecuali panel mengirim BAKSO_BOT_ENABLED=1 sesudah
+# Kas sendiri mencentang sakelarnya. Update/restart tidak pernah
+# menghidupkan bot. Konfigurasi bisa diganti hot-reload lewat
+# event panel kind="bot_config" tanpa restart live.
+def _bot_bool(v, default=False):
+    if isinstance(v, bool):
+        return v
+    if v is None:
+        return default
+    return str(v).strip().lower() in ("1", "true", "on", "ya", "yes")
+def _bot_commands_parse(text):
+    """Perintah custom panel: satu baris "!kata=jawaban"."""
+    out = {}
+    for line in str(text or "").replace("\\n", "\n").splitlines():
+        if "=" not in line:
+            continue
+        cmd, ans = line.split("=", 1)
+        cmd = re.sub(r"[^0-9a-z_]", "", cmd.strip().lower().lstrip("!"))
+        ans = " ".join(ans.split())[:180]
+        if cmd and ans and len(out) < 30:
+            out[cmd] = ans
+    return out
+BOT = {
+    "enabled": _bot_bool(os.environ.get("BAKSO_BOT_ENABLED"), False),
+    "welcome": _bot_bool(os.environ.get("BAKSO_BOT_WELCOME"), True),
+    "commands": _bot_bool(os.environ.get("BAKSO_BOT_COMMANDS"), True),
+    "spam": _bot_bool(os.environ.get("BAKSO_BOT_SPAM"), True),
+    "timer_mins": max(0, min(120, int(os.environ.get(
+        "BAKSO_BOT_TIMER_MINS", "0") or 0) if str(os.environ.get(
+        "BAKSO_BOT_TIMER_MINS", "0")).strip().isdigit() else 0)),
+    "welcome_text": (os.environ.get("BAKSO_BOT_WELCOME_TEXT", "").strip()
+                     or "Selamat datang {nama}! Ketik nama menu untuk pesan, !help untuk perintah."),
+    "timer_text": (os.environ.get("BAKSO_BOT_TIMER_TEXT", "").strip()
+                   or "Ketik nama menu untuk pesan • !menu daftar menu • LIKE & subscribe ya!"),
+    "custom": _bot_commands_parse(os.environ.get("BAKSO_BOT_CUSTOM", "")),
+}
+def bot_apply_config(cfg):
+    """Terapkan konfigurasi bot dari panel (hot-reload)."""
+    if not isinstance(cfg, dict):
+        return
+    if "enabled" in cfg:
+        BOT["enabled"] = _bot_bool(cfg.get("enabled"), False)
+    for k in ("welcome", "commands", "spam"):
+        if k in cfg:
+            BOT[k] = _bot_bool(cfg.get(k), True)
+    if "timer_mins" in cfg:
+        try:
+            BOT["timer_mins"] = max(0, min(120, int(cfg.get("timer_mins") or 0)))
+        except (TypeError, ValueError):
+            BOT["timer_mins"] = 0
+    for k in ("welcome_text", "timer_text"):
+        if cfg.get(k):
+            BOT[k] = " ".join(str(cfg[k]).split())[:220]
+    if "custom" in cfg:
+        BOT["custom"] = _bot_commands_parse(cfg.get("custom"))
+    print("bot chat: " + ("AKTIF (dihidupkan dari panel)" if BOT["enabled"]
+          else "MATI (default/dimatikan dari panel)"), flush=True)
 def _rtmp_join(server, key):
     server = (server or "").strip().rstrip("/")
     key = (key or "").strip().lstrip("/")
@@ -3151,6 +3220,11 @@ class Scene:
         self.next_npc_at = 14    # sepi: NPC datang sesekali
         self.npc_enabled = True  # v1.0.85: mati saat penonton asli ramai
         self._real_active = {}   # viewer_key -> t aktivitas asli terakhir
+        self._bot_last_at = -999      # jawaban bot terakhir (global)
+        self._bot_user_at = {}        # viewer -> jawaban bot terakhir
+        self._bot_spam_hist = {}      # viewer -> [(t, teks ternormalisasi)]
+        self._bot_muted_until = {}    # viewer -> t spam diabaikan s.d.
+        self._bot_timer_at = None     # pengingat berkala berikutnya
         self._npc_quiet_since = None  # mulai sepi (untuk hidup lagi)
         self.crowd_ema = 0.0
         self.upgrade_tier = 0    # 0..4 dari level + keramaian
@@ -4490,6 +4564,7 @@ class Scene:
 
 
     def _update_customers(self, t):
+        self._bot_timer_tick(t)
         self._npc_adapt_tick(t)
         self._uji_tick(t)
         if t >= getattr(self, "quiz_next_at", 75) and t >= self.banner_until:
@@ -4619,6 +4694,101 @@ class Scene:
         c["full"] = True; c["unfinished"] = True
         c["vomit_at"] = t + 7; c["vomit_done"] = False
         c["eat_dur"] = max(c.get("eat_dur", 8), 13)
+    def _bot_say(self, text, t, key=None, force=False):
+        """Jawaban bot: banner live + log. Cooldown global 2 dtk dan
+        per penonton 5 dtk supaya bot sendiri tidak spam. Posting
+        ke chat YouTube belum tersambung (butuh OAuth akun bot)."""
+        if not BOT["enabled"]:
+            return False
+        if not force and t - getattr(self, "_bot_last_at", -999) < 2:
+            return False
+        if key and not force and t - self._bot_user_at.get(key, -999) < 5:
+            return False
+        text = " ".join(str(text or "").split())[:220]
+        if not text:
+            return False
+        self._bot_last_at = t
+        if key:
+            self._bot_user_at[key] = t
+        self.set_banner("comment", f"BOT: {text}", t)
+        print(f"bot chat: {text}", flush=True)
+        return True
+
+    def _bot_spam_check(self, name, text, key, t, identity=None):
+        """True bila pesan harus diabaikan sebagai spam (hanya saat
+        bot aktif + filter spam hidup). Pemilik tidak pernah kena.
+        Spam: pesan sama 3x/10 dtk, link, kapital berlebihan.
+        Pelanggar diabaikan 60 dtk, diperingatkan sekali."""
+        if not (BOT["enabled"] and BOT["spam"]):
+            return False
+        if is_owner(name, identity):
+            return False
+        who = key or name
+        if t < self._bot_muted_until.get(who, 0):
+            return True
+        norm = _norm_chat(text).strip()
+        hist = [(tt, tx) for tt, tx in self._bot_spam_hist.get(who, [])
+                if t - tt <= 10]
+        hist.append((t, norm))
+        self._bot_spam_hist[who] = hist[-6:]
+        letters = [c for c in str(text or "") if c.isalpha()]
+        caps = (len(letters) >= 12
+                and sum(c.isupper() for c in letters) / len(letters) > 0.8)
+        link = bool(re.search(r"https?://|www\.|\b[a-z0-9-]+\.(com|net|id|xyz|top)\b",
+                              str(text or "").lower()))
+        repeated = sum(1 for _tt, tx in hist if tx == norm and norm) >= 3
+        if repeated or link or caps:
+            self._bot_muted_until[who] = t + 60
+            self._bot_say(f"{short_name(name)}, pelan-pelan ya, jangan spam. "
+                          "Pesanmu kuabaikan sebentar.", t, key=who, force=True)
+            print(f"bot chat: spam diabaikan dari {name}: {str(text)[:60]}",
+                  flush=True)
+            return True
+        return False
+
+    def _bot_command(self, name, text, key, t, rec=None):
+        """Perintah bot !help/!pesan/!poin + custom panel. True bila
+        ditangani bot. !menu/!harga/!antre/!level tetap jalur lama."""
+        if not (BOT["enabled"] and BOT["commands"]):
+            return False
+        m = str(text or "").strip().lower()
+        if not m.startswith("!"):
+            return False
+        cmd = re.sub(r"[^0-9a-z_]", "", m[1:].split()[0]) if m[1:].split() else ""
+        if cmd in ("help", "perintah", "bot", "commands"):
+            custom = "".join(f" !{c}" for c in list(BOT["custom"])[:6])
+            self._bot_say(
+                f"{short_name(name)}: !menu !harga !pesan !poin !antre !level{custom}",
+                t, key=key or name)
+            return True
+        if cmd in ("pesan", "cara", "order"):
+            self._bot_say(
+                f"{short_name(name)}, ketik nama menunya saja, contoh: bakso urat esteh",
+                t, key=key or name)
+            return True
+        if cmd in ("poin", "point", "points"):
+            pts = int((rec or {}).get("points", 0) or 0)
+            self._bot_say(f"{short_name(name)}, poinmu {pts}.",
+                          t, key=key or name)
+            return True
+        if cmd in BOT["custom"]:
+            ans = BOT["custom"][cmd].replace("{nama}", short_name(name))
+            self._bot_say(ans, t, key=key or name)
+            return True
+        return False
+
+    def _bot_timer_tick(self, t):
+        """Pengingat berkala bot (hanya saat bot aktif)."""
+        if not BOT["enabled"] or not BOT["timer_mins"]:
+            self._bot_timer_at = None
+            return
+        if self._bot_timer_at is None:
+            self._bot_timer_at = t + BOT["timer_mins"] * 60
+            return
+        if t >= self._bot_timer_at and t >= self.banner_until:
+            self._bot_timer_at = t + BOT["timer_mins"] * 60
+            self._bot_say(BOT["timer_text"], t, force=True)
+
     def _interactive(self, name, text, key, t, identity=None):
         """Perintah/reaksi chat penonton. True bila ditangani (bukan
         pesanan biasa). Pelanggan milik penonton ikut beraksi."""
@@ -4813,6 +4983,10 @@ class Scene:
     def handle(self, ev, t):
         name = ev["name"] or "Penonton"
         kind = ev["kind"]
+        if kind == "bot_config":
+            bot_apply_config(ev.get("bot") or {})
+            self._bot_timer_at = None
+            return
         if kind == "tts":
             set_tts_voice(str(ev.get("voice", "")))
             if ev.get("test"):
@@ -4870,6 +5044,15 @@ class Scene:
         greet_text = {"new": f"Selamat datang {short_name(name)}!",
                       "returning": f"Balik lagi {name}! Kunjungan ke-{rec['visits']}",
                       "regular": f"Langganan setia {name}! Kunjungan ke-{rec['visits']}"}
+        if kind in ("comment", "order") and BOT["enabled"]:
+            if self._bot_spam_check(name, ev["text"], key, t,
+                                    ev.get("identity")):
+                return
+            if self._bot_command(name, ev["text"], key, t, rec):
+                return
+            if BOT["welcome"] and greeting:
+                self._bot_say(BOT["welcome_text"].replace(
+                    "{nama}", short_name(name)), t, key=key or name)
         if kind in ("comment", "order"):
             self.last_real_at = t
             orders = parse_orders(ev["text"])
