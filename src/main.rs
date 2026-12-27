@@ -2086,10 +2086,10 @@ const BAKSO_MAIN_PY: &str = include_str!("warung_bakso.py");
 const LIVE_SCENES_PY: &str = include_str!("live_scenes.py");
 const LIVE_SCENE_IDS: &[&str] = &["toko", "akuarium", "klinik", "gerbang", "avatar", "kutipan"];
 const LIVE_SCENE_APP: &str = "live-scenes";
-// Lagu buatan Kas (Bakso Tycoon) tertanam sebagai backsound non-event;
-// event Natal/Tahun Baru tetap tema sintesis / backsound-<event>.mp3.
+// v1.0.86: satu-satunya backsound Warung Bakso adalah lagu buatan
+// Kas (Bakso Tycoon), termasuk saat event Natal/Tahun Baru. Tidak
+// ada melodi sintesis event atau lagu event lain.
 const BAKSO_SONG: &[u8] = include_bytes!("backsound-kas.ogg");
-const BAKSO_SONG_NATAL: &[u8] = include_bytes!("backsound-natal.ogg");
 const BAKSO_APP: &str = "warung-bakso";
 const BAKSO_MENU: &[(&str, &str, i64)] = &[("bakso-biasa", "Bakso Biasa", 10000), ("bakso-urat", "Bakso Urat", 15000), ("bakso-halus", "Bakso Halus", 12000), ("bakso-telur", "Bakso Telur", 14000), ("bakso-beranak", "Bakso Beranak", 20000), ("bakso-mercon", "Bakso Mercon", 18000), ("bakso-jumbo", "Bakso Jumbo", 20000), ("bakso-keju", "Bakso Keju", 17000), ("bakso-campur", "Bakso Campur", 18000), ("bakso-tetelan", "Bakso Tetelan", 18000), ("bakso-iga", "Bakso Iga", 25000), ("bakso-bakar", "Bakso Bakar", 12000), ("bakso-tusuk", "Bakso Tusuk", 8000), ("bakso-goreng", "Bakso Goreng", 10000), ("tahu-bakso", "Tahu Bakso", 10000), ("siomay-bakso", "Siomay Bakso", 12000), ("bakso-aci", "Bakso Aci", 10000), ("mie-ayam", "Mie Ayam", 12000), ("mie-ayam-bakso", "Mie Ayam Bakso", 17000), ("mie-bakso", "Mie Bakso", 15000), ("mie", "Mie", 8000), ("pangsit-bakso", "Pangsit Bakso", 14000), ("pangsit-kuah", "Pangsit Kuah", 12000), ("es-teh", "Es Teh", 5000), ("es-teh-manis", "Es Teh Manis", 5000), ("kopi", "Kopi", 5000), ("kopi-susu", "Kopi Susu", 7000), ("es-kopi", "Es Kopi", 7000), ("es-kopi-susu", "Es Kopi Susu", 8000), ("susu-hangat", "Susu Hangat", 7000), ("es-susu", "Es Susu", 7000), ("es-kelapa-muda", "Es Kelapa Muda", 10000), ("es-buah", "Es Buah", 10000), ("soda-gembira", "Soda Gembira", 10000), ("es-jeruk", "Es Jeruk", 6000), ("es-campur", "Es Campur", 8000), ("teh-hangat", "Teh Hangat", 4000), ("jeruk-hangat", "Jeruk Hangat", 5000), ("air-mineral", "Air Mineral", 4000), ("kerupuk", "Kerupuk", 3000), ("bakso-natal", "Bakso Natal", 18000), ("bakso-tahun-baru", "Bakso Tahun Baru", 20000), ("kolak-takjil", "Kolak Takjil", 8000), ("bakso-ketupat", "Bakso Ketupat", 20000), ("bakso-merah-putih", "Bakso Merah Putih", 17000), ("bakso-labu", "Bakso Labu", 16000), ("bakso-hoki", "Bakso Hoki", 19000)];
 fn bakso_menu_prices(b: &Bakso) -> std::collections::BTreeMap<String, i64> {
@@ -2292,8 +2292,7 @@ fn bakso_write_main(st: &Arc<State>) -> Result<(), String> {
     r.map_err(|e| format!("gagal menulis ulang main.py Warung Bakso: {}", e))?;
     // Lagu Kas: tulis bila belum ada / beda isi (hash), atomik juga.
     // backsound.mp3 pilihan Kas sendiri tidak disentuh dan tetap menang.
-    for (name, bytes) in [("backsound-kas.ogg", BAKSO_SONG),
-                          ("backsound-natal.ogg", BAKSO_SONG_NATAL)] {
+    for (name, bytes) in [("backsound-kas.ogg", BAKSO_SONG)] {
         let song = dir.join(name);
         let same = fs::read(&song).map(|old| sha256(&old) == sha256(bytes)).unwrap_or(false);
         if !same {

@@ -157,6 +157,14 @@ halaman tetap membaca chat, live tidak berhenti). Pembaca
 Innertube juga backoff 5->60 detik. Video ID baru dari deteksi
 harus terlihat 2x berturut sebelum sesi chat pindah, supaya
 deteksi berkedip tidak me-restart pembaca berulang.
+v1.0.86 backsound hanya lagu Kas (minta Kas 27 Des 2026 sesudah
+live Tahun Baru bunyi melodi sintesis, bukan backsound-nya):
+event musiman tidak lagi mengganti musik; Natal/Tahun Baru/event
+lain tetap memakai backsound Kas yang sama, melodi sintesis event
+dan musik sintesis cadangan dihapus. Berkas backsound Kas gagal
+dibaca = musik diam, bukan diganti melodi lain. SESSION_VERSION
+16 -> 17 supaya sesi audio lama restart sekali sesudah update dan
+melodi sintesis yang sedang bunyi benar-benar berhenti.
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -168,7 +176,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.84: log Kas 27 Des speed 0,82-0,98x + duplikat 16% di 24fps = render unik hanya ~20fps dan timestamp tertinggal waktu nyata sampai live berhenti; 20fps memotong render+encode+pipe 17% tanpa mengubah gerakan yang benar-benar terlihat
-SESSION_VERSION = 16  # v1.0.84: fps 20 + web 12fps wajib sesi ffmpeg baru; v1.0.82: denyut berbasis waktu dinding, eskalasi kegagalan slave tee, tutup fd audio; berubah = game wajib restart sekali
+SESSION_VERSION = 17  # v1.0.86: backsound hanya lagu Kas, sesi audio lama wajib restart sekali; v1.0.84: fps 20 + web 12fps wajib sesi ffmpeg baru; v1.0.82: denyut berbasis waktu dinding, eskalasi kegagalan slave tee, tutup fd audio; berubah = game wajib restart sekali
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -554,7 +562,7 @@ def drain_aggregates():
                 _agg[k] = {"count": 0, "names": [], "points": {}}
     return out
 
-# ---------- audio: musik sintesis sendiri + efek (tanpa copyright) ----------
+# ---------- audio: backsound file lagu Kas + efek ----------
 SR = 22050
 def _note(freq, dur, vol, kind="tri"):
     n = int(SR * dur); out = array.array("f", bytes(4 * n))
@@ -565,63 +573,12 @@ def _note(freq, dur, vol, kind="tri"):
         out[i] = v * vol * env
     return out
 
-def _music_loop():
-    # melodi pentatonik ceria + bass, progresi C-G-Am-F, 112 bpm, 8 bar
-    beat = 60 / 112; bar = beat * 4
-    chords = [(261.63, 329.63, 392.00), (196.00, 246.94, 293.66),
-              (220.00, 261.63, 329.63), (174.61, 220.00, 261.63)] * 2
-    mel = [523.25, 587.33, 659.25, 783.99, 659.25, 587.33, 523.25, 587.33,
-           493.88, 587.33, 783.99, 659.25, 587.33, 493.88, 440.00, 493.88,
-           523.25, 659.25, 880.00, 783.99, 659.25, 587.33, 659.25, 523.25,
-           587.33, 698.46, 880.00, 783.99, 659.25, 587.33, 523.25, 0]
-    total = int(SR * bar * 8); buf = array.array("f", bytes(4 * total))
-    def add(samples, at):
-        s = int(at * SR)
-        for i, v in enumerate(samples):
-            if s + i < total: buf[s + i] += v
-    for b, chord in enumerate(chords):
-        for beat_i in range(4):  # bass + akor petik
-            add(_note(chord[0] / 2, beat * .95, .30, "sine"), b * bar + beat_i * beat)
-            add(_note(chord[beat_i % 3], beat * .5, .10), b * bar + beat_i * beat + beat / 2)
-    step = bar * 8 / len(mel)
-    for i, f in enumerate(mel):
-        if f: add(_note(f, step * 1.15, .20), i * step)
-    return buf
-
-def _midi_freq(m): return 440.0 * 2 ** ((m - 69) / 12)
 def _bell(freq, dur, vol=.22):
     n=int(SR*dur); out=array.array("f",bytes(4*n))
     for i in range(n):
         t=i/SR; env=math.exp(-3.2*t/dur)
         out[i]=vol*env*(math.sin(2*math.pi*freq*t)+.45*math.sin(4*math.pi*freq*t)+.18*math.sin(6*math.pi*freq*t))
     return out
-def _seasonal_music_loop(key):
-    """Melodi Natal (Jingle Bells, domain publik) / Tahun Baru (Auld
-    Lang Syne, domain publik), disintesis sendiri jadi bunyi lonceng +
-    bass; tidak memakai rekaman/sampel berhak cipta."""
-    if key=="natal":
-        seq=[(64,1),(64,1),(64,2),(64,1),(64,1),(64,2),(64,1),(67,1),(60,1.5),(62,.5),(64,4),
-             (65,1),(65,1),(65,1.5),(65,.5),(65,1),(64,1),(64,1),(64,1),(64,1),(62,1),(62,1),(64,1),(62,2),(67,2),
-             (64,1),(64,1),(64,2),(64,1),(64,1),(64,2),(64,1),(67,1),(60,1.5),(62,.5),(64,4),
-             (65,1),(65,1),(65,1.5),(65,.5),(65,1),(64,1),(64,1),(64,1),(67,1),(67,1),(65,1),(62,1),(60,4)]
-        beat=60/132
-    else:
-        seq=[(60,1),(65,1.5),(65,.5),(65,1),(69,1),(67,1.5),(65,.5),(67,1),(69,1),(65,1.5),(65,.5),
-             (69,1),(72,1.5),(74,.5),(72,2),(69,1),(67,1),(65,1),(67,1),(69,1),(62,1.5),(62,.5),
-             (60,2),(60,1),(65,2),(65,2)]
-        beat=60/96
-    total_beats=sum(d for _,d in seq); total=int(SR*beat*total_beats)
-    buf=array.array("f",bytes(4*total))
-    def add(samples,at):
-        st=int(at*SR)
-        for i,v in enumerate(samples):
-            if st+i<total: buf[st+i]+=v
-    at=0
-    for m,d in seq:
-        add(_bell(_midi_freq(m),beat*d*1.4),at)
-        add(_note(_midi_freq(m-24),beat*d*.95,.16,"sine"),at)
-        at+=beat*d
-    return buf
 def _sfx(kind):
     if kind == "klunting":
         # Bel pintu warung "klunting": dua denting logam berharmonik
@@ -645,17 +602,15 @@ def _sfx(kind):
         out.extend(_note(f, d, .34, "sine"))
     return out
 
-# Musik + SFX di-cache global sebagai PCM s16 siap kirim: restart sesi
-# ffmpeg tidak menghitung ulang sintesis (dulu _music_loop jalan tiap
-# sesi), dan mixer tanpa efek tinggal menyalin potongan PCM dari RAM
-# tanpa loop Python per sampel.
+# Backsound + SFX di-cache global sebagai PCM s16 siap kirim; mixer
+# tanpa efek tinggal menyalin potongan PCM dari RAM tanpa loop Python
+# per sampel.
 _MUSIC_PCM = {}
 _SFX_PCM = {}
 _FILE_MUSIC = {}  # (path,mtime,size) -> PCM; lagu Kas di-decode sekali
 def _file_music_pcm(path):
-    """Decode file lagu (backsound.mp3 / backsound-<event>.mp3) jadi PCM
-    mono SR untuk mixer: dengan begitu ducking + crossfade event berlaku
-    juga untuk lagu file, bukan hanya musik sintesis. Gagal -> None."""
+    """Decode file backsound Kas jadi PCM mono SR untuk mixer supaya
+    ducking berlaku. Gagal -> None (musik diam, tanpa melodi pengganti)."""
     try:
         st = os.stat(path)
     except OSError:
@@ -685,38 +640,35 @@ def _file_music_pcm(path):
             print(f"backsound file {os.path.basename(path)}: "
                   f"{len(pcm) / 2 / SR:.0f} detik, ducking aktif", flush=True)
     except Exception as e:
-        print(f"backsound file gagal di-decode ({e}); pakai sintesis.", flush=True)
+        print(f"backsound Kas gagal di-decode ({e}); musik diam.", flush=True)
     _FILE_MUSIC.clear(); _FILE_MUSIC[key] = pcm
     return pcm
 def _to_pcm(samples, gain=1.0):
     return array.array("h", [int(max(-1, min(1, v * gain)) * 26000)
                              for v in samples]).tobytes()
 def _music_key():
-    ev = seasonal_event()
-    return ev["key"] if ev and ev["key"] in ("natal", "tahunbaru") else "biasa"
-def _music_pcm_for(key):
-    if key not in _MUSIC_PCM:
-        # Biasa: lagu Kas di backsound.mp3. Event: backsound-<event>.mp3
-        # bila ada (mis. lagu Natal buatan Kas), selain itu tema sintesis.
-        if key == "biasa":
-            # backsound.mp3 pilihan sendiri menang; selain itu lagu Kas
-            # (backsound-kas.ogg, ditulis panel dari salinan tertanam).
-            path = AUDIO if os.path.exists(AUDIO) else "backsound-kas.ogg"
-        else:
-            # backsound-<event>.mp3 pilihan sendiri menang; selain itu
-            # lagu event tertanam panel (backsound-natal.ogg lagu Kas).
-            path = (f"backsound-{key}.mp3" if os.path.exists(f"backsound-{key}.mp3")
-                    else f"backsound-{key}.ogg")
-        pcm = _file_music_pcm(path) if os.path.exists(path) else None
+    # v1.0.86: event tidak pernah mengganti backsound.
+    return "kas"
+def _music_pcm_for(key=None):
+    """Satu-satunya backsound: lagu Kas, untuk semua event.
+
+    backsound.mp3 pilihan Kas menang; selain itu backsound-kas.ogg
+    tertanam panel. Keduanya gagal/tidak ada -> None (diam), tidak
+    ada melodi sintesis atau lagu event sebagai pengganti.
+    """
+    if "kas" not in _MUSIC_PCM:
+        pcm = None
+        for path in dict.fromkeys((AUDIO, "backsound-kas.ogg")):
+            if os.path.exists(path):
+                pcm = _file_music_pcm(path)
+                if pcm is not None:
+                    break
         if pcm is None:
-            loop = _seasonal_music_loop(key) if key != "biasa" else _music_loop()
-            pcm = _to_pcm(loop, .8)
-            if key != "biasa":
-                print(f"backsound event {key}: melodi sintesis sendiri", flush=True)
-        _MUSIC_PCM[key] = pcm
-    return _MUSIC_PCM[key]
+            print("backsound Kas tidak terbaca; musik diam.", flush=True)
+        _MUSIC_PCM["kas"] = pcm
+    return _MUSIC_PCM["kas"]
 def _music_pcm():
-    return _music_pcm_for(_music_key())
+    return _music_pcm_for()
 
 class AudioMixer:
     """Menulis PCM s16le mono ke pipe ffmpeg: musik loop + efek event."""
@@ -735,15 +687,8 @@ class AudioMixer:
         for kind in ("comment", "welcome", "like", "subscribe", "share", "superchat", "klunting"):
             if kind not in _SFX_PCM: _SFX_PCM[kind] = _to_pcm(_sfx(kind))
     def set_music(self, key):
-        """Ganti backsound bertahap (crossfade 8 detik) tanpa restart."""
-        if not self.music or key == self.music_key:
-            return
-        new = _music_pcm_for(key)
-        with self.lock:
-            self.music_old, self.music_old_pos = self.music, self.pos
-            self.music, self.pos, self.music_key = new, 0, key
-            self.fade_total = self.fade_left = SR * 8
-        print(f"backsound berganti bertahap ke {key} (crossfade 8 detik)", flush=True)
+        """Kompatibilitas hot-reload: event tidak mengganti backsound Kas."""
+        return
     def trigger(self, kind):
         # Pemberitahuan penting ikut mengecilkan backsound sebentar.
         duck = {"superchat": 0.20, "saweria": 0.15, "gift": 0.20,
@@ -4094,19 +4039,11 @@ class Scene:
 
     def _refresh_event(self, t):
         """Cek pergantian event tiap detik supaya tepat tengah malam
-        WIB; dekorasi crossfade 10 detik, backsound crossfade 8 detik,
+        WIB; dekorasi crossfade 10 detik, backsound tetap lagu Kas,
         live tidak restart."""
         if t < self._event_check_at:
             return
         self._event_check_at = t + 1
-        # Panaskan musik event besok sebelum tengah malam (tanpa lonjakan CPU).
-        now = _now_wib()
-        if now.hour == 23 and now.minute == 59:
-            nxt = seasonal_event(now + timedelta(days=1))
-            nkey = nxt["key"] if nxt and nxt["key"] in ("natal", "tahunbaru") else "biasa"
-            if self._event_prewarmed != nkey:
-                self._event_prewarmed = nkey
-                threading.Thread(target=_music_pcm_for, args=(nkey,), daemon=True).start()
         ev = seasonal_event()
         old = self.event["key"] if self.event else None
         new = ev["key"] if ev else None
@@ -4115,8 +4052,6 @@ class Scene:
             self.event = ev
             self._event_fade_at = t; self._event_bg_swapped = False
             self._event_announced = False
-            if audio:
-                audio.set_music(new if new in ("natal", "tahunbaru") else "biasa")
             print(f"event musiman WIB berganti bertahap: "
                   f"{old or 'biasa'} -> {new or 'biasa'}", flush=True)
         if self.event_prev is not None or not self._event_bg_swapped:
