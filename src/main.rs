@@ -3374,8 +3374,9 @@ fn rain_cmdline(cmd: &str) -> bool {
 /// beberapa, diputar ganti-gantian berurutan lalu loop, dan tiap
 /// sumber bisa dinonaktifkan, mis. sumber 1 dan 3 dari 5).
 /// Tiap unggahan dinormalkan SEKALI saat upload ke format sama
-/// persis (720x1280/20fps H.264 1300k + AAC 128k, tanpa audio
-/// diberi sunyi) lalu disimpan sumber-<id>.mp4. Saat live, yang
+/// persis (720x1280/20fps H.264 1300k + AAC 128k; tanpa audio
+/// diberi suara hujan buatan panel yang sinkron, v1.0.132)
+/// lalu disimpan sumber-<id>.mp4. Saat live, yang
 /// aktif ditulis ke daftar-sumber-hujan.txt dan diputar concat
 /// demuxer -stream_loop -1 -c copy: urutan 1,2,3,... lalu ulang
 /// dari awal, CPU nyaris nol, satu koneksi RTMP terus (tidak
@@ -3418,6 +3419,42 @@ fn rain_source_info_json(st: &Arc<State>, b: &Bakso) -> String {
         jesc(pertama.map(|r| r.info.as_str()).unwrap_or("")),
         aktif, view.len(), items.join(","))
 }
+/// v1.0.132: suara hujan ASMR buatan panel untuk MP4 tanpa
+/// audio (permintaan Kas 27 Des 2026: unggahannya tidak ada
+/// suara, minta dibuatkan dan disinkronkan). Dua derau pink
+/// beda seed jadi kiri/kanan (stereo tidak mono), lapisan
+/// dasar lowpass = hujan di atap, lapisan rintik bandpass
+/// tremolo pelan = tetesan. Mulai di detik 0, durasi persis
+/// video (-shortest + fade 0,25 detik di kedua ujung supaya
+/// sambungan loop/playlist tidak klik), level terukur lokal
+/// mean -19 dB / max -6,4 dB: terdengar jelas, tidak menusuk.
+fn rain_suara_hujan_filter(durasi: f64) -> String {
+    let fade_out = if durasi > 1.0 {
+        format!(",afade=t=out:st={:.3}:d=0.25", (durasi - 0.25).max(0.0))
+    } else { String::new() };
+    format!("[0:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=20[v];[1:a]asplit=2[l1][l2];[2:a]asplit=2[r1][r2];[l1]highpass=f=220,lowpass=f=1500,volume=1.35[lb];[l2]highpass=f=1800,lowpass=f=6500,tremolo=f=11:d=0.35,volume=0.35[lp];[r1]highpass=f=220,lowpass=f=1500,volume=1.35[rb];[r2]highpass=f=1800,lowpass=f=6500,tremolo=f=13:d=0.35,volume=0.35[rp];[lb][lp]amix=inputs=2:normalize=0[L];[rb][rp]amix=inputs=2:normalize=0[R];[L][R]join=inputs=2:channel_layout=stereo,alimiter=limit=0.89,afade=t=in:st=0:d=0.25{}[a]", fade_out)
+}
+/// Seed derau per berkas tujuan: sumber beda bunyinya sedikit
+/// beda, sumber sama selalu sama (deterministik).
+fn rain_suara_seed(dst: &Path) -> u64 {
+    let mut h: u64 = 1469598103934665603;
+    for b in dst.to_string_lossy().bytes() {
+        h ^= b as u64; h = h.wrapping_mul(1099511628211);
+    }
+    h % 900000 + 1000
+}
+fn rain_durasi(path: &Path) -> f64 {
+    let out = run_timeout(&format!(
+        "ffprobe -v error -show_entries format=duration -of csv=p=0 {}",
+        sh_quote(path)), "/root", 30);
+    out.trim().parse().unwrap_or(0.0)
+}
+/// Info sumber lama yang masih sunyi -> label suara hujan.
+fn rain_info_suara_hujan(info: &str) -> String {
+    info.replace("tanpa audio (diberi sunyi)",
+                 "tanpa audio (suara hujan dibuat panel, sinkron)")
+        .replace("diberi sunyi", "suara hujan dibuat panel, sinkron")
+}
 /// Normalkan satu MP4 ke format playlist. nice +10 + 1 thread:
 /// live utama selalu menang CPU selama unggahan diproses.
 fn rain_normalize(src: &Path, dst: &Path, ada_audio: bool) -> Result<(), String> {
@@ -3425,11 +3462,15 @@ fn rain_normalize(src: &Path, dst: &Path, ada_audio: bool) -> Result<(), String>
     let tmp = dst.with_extension(format!("normalisasi-{}.mp4", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let cmd = if ada_audio {
-        format!("nice -n 10 ffmpeg -hide_banner -nostats -loglevel error -threads 1 -i {} -vf scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=20 -c:v libx264 -preset veryfast -b:v 1300k -maxrate 1300k -bufsize 2600k -pix_fmt yuv420p -g 40 -c:a aac -b:a 128k -ar 44100 -ac 2 -movflags +faststart -y {}",
+        format!("nice -n 10 ffmpeg -hide_banner -nostats -loglevel error -threads 1 -i {} -vf scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=20 -af aresample=44100:async=1:first_pts=0,apad -c:v libx264 -preset veryfast -b:v 1300k -maxrate 1300k -bufsize 2600k -pix_fmt yuv420p -bf 0 -g 40 -keyint_min 40 -sc_threshold 0 -c:a aac -b:a 128k -ar 44100 -ac 2 -shortest -movflags +faststart -y {}",
             sh_quote(src), sh_quote(&tmp))
     } else {
-        format!("nice -n 10 ffmpeg -hide_banner -nostats -loglevel error -threads 1 -i {} -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 -map 0:v -map 1:a -vf scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=20 -c:v libx264 -preset veryfast -b:v 1300k -maxrate 1300k -bufsize 2600k -pix_fmt yuv420p -g 40 -c:a aac -b:a 128k -ar 44100 -ac 2 -shortest -movflags +faststart -y {}",
-            sh_quote(src), sh_quote(&tmp))
+        // Tanpa audio: suara hujan buatan panel, sinkron durasi
+        // video (v1.0.132), bukan lagi sunyi.
+        let seed = rain_suara_seed(dst);
+        format!("nice -n 10 ffmpeg -hide_banner -nostats -loglevel error -threads 1 -i {} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed={} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed={} -filter_complex \"{}\" -map \"[v]\" -map \"[a]\" -c:v libx264 -preset veryfast -b:v 1300k -maxrate 1300k -bufsize 2600k -pix_fmt yuv420p -bf 0 -g 40 -keyint_min 40 -sc_threshold 0 -c:a aac -b:a 128k -ar 44100 -ac 2 -shortest -movflags +faststart -y {}",
+            sh_quote(src), seed, seed + 54321,
+            rain_suara_hujan_filter(rain_durasi(src)), sh_quote(&tmp))
     };
     let out = run_timeout(&cmd, "/root", 1500);
     let ok = fs::metadata(&tmp).map(|m| m.len() > 1024).unwrap_or(false)
@@ -3470,6 +3511,31 @@ fn rain_sources_migrate(st: &Arc<State>) -> Result<(), String> {
     elog(st, "sumber MP4 Hujan lama dimigrasi jadi sumber 1 playlist");
     Ok(())
 }
+/// v1.0.132: sumber lama yang terlanjur dinormalkan dengan
+/// audio sunyi (info mengandung "diberi sunyi", mis. unggahan
+/// Kas 1000462041.mp4) dinormalkan ulang sekali dengan suara
+/// hujan sinkron, tanpa Kas harus unggah ulang. Gagal =
+/// dicatat log dan live tetap jalan dengan berkas lama.
+fn rain_sources_suara_hujan(st: &Arc<State>) {
+    let b = st.bakso.lock().unwrap().clone();
+    let sunyi: Vec<RainSource> = b.rain_sources.iter()
+        .filter(|r| r.info.contains("diberi sunyi")).cloned().collect();
+    for r in sunyi {
+        let path = rain_source_file(st, r.id);
+        if !fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false) { continue; }
+        match rain_normalize(&path, &path, false) {
+            Ok(()) => {
+                let mut bb = st.bakso.lock().unwrap();
+                if let Some(x) = bb.rain_sources.iter_mut().find(|x| x.id == r.id) {
+                    x.info = rain_info_suara_hujan(&x.info);
+                }
+                drop(bb); bakso_save(st);
+                elog(st, &format!("sumber Hujan {} ({}) yang sunyi diberi suara hujan sinkron", r.id, r.name));
+            }
+            Err(e) => elog(st, &format!("PERINGATAN gagal memberi suara hujan ke sumber {} ({}): {}", r.id, r.name, e)),
+        }
+    }
+}
 /// Tulis daftar putar yang aktif; kembalikan jumlah aktif yang
 /// berkasnya ada. Semua nonaktif / kosong = 0 (pakai bawaan).
 fn rain_playlist_write(st: &Arc<State>, b: &Bakso) -> usize {
@@ -3489,8 +3555,8 @@ fn rain_playlist_write(st: &Arc<State>, b: &Bakso) -> usize {
 }
 /// Validasi MP4 unggahan dengan ffprobe: harus ada trek video,
 /// durasi > 0. Mengembalikan info ringkas untuk UI. Audio tidak
-/// wajib: saat start, sumber tanpa audio diberi AAC sunyi supaya
-/// YouTube/Telegram tetap menerima trek audio.
+/// wajib: sumber tanpa audio diberi suara hujan buatan panel
+/// yang sinkron (v1.0.132) supaya live kedua tidak bisu.
 fn rain_probe_mp4(path: &Path) -> Result<String, String> {
     if !which("ffprobe") { return Err("ffprobe belum terpasang; pasang lewat menu Pasang Aplikasi".into()); }
     let out = run_timeout(&format!(
@@ -3512,7 +3578,7 @@ fn rain_probe_mp4(path: &Path) -> Result<String, String> {
         .or_else(|| l.trim().strip_prefix("height="))).collect();
     let res = if wh.len() >= 2 { format!("{}x{}", wh[0], wh[1]) } else { String::new() };
     Ok(format!("{} {} \u{00b7} {:.0} detik{}", video, res, dur,
-        if audio.is_empty() { " \u{00b7} tanpa audio (diberi sunyi)" } else { "" }))
+        if audio.is_empty() { " \u{00b7} tanpa audio (suara hujan dibuat panel, sinkron)" } else { "" }))
 }
 fn rain_validate(b: &Bakso) -> Result<(), String> {
     // Keluaran Hujan ASMR: stream key kedua dan/atau Telegram bila
@@ -3569,9 +3635,9 @@ fn rain_write_asset(st: &Arc<State>) -> Result<(), String> {
 fn rain_keluaran(ada_hujan: bool, ada_telegram: bool) -> String { rain_keluaran_map(ada_hujan, ada_telegram, true) }
 fn rain_keluaran_map(ada_hujan: bool, ada_telegram: bool, map_perlu: bool) -> String {
     let mut slaves: Vec<&str> = Vec::new();
-    if ada_hujan { slaves.push("[f=flv:onfail=ignore]$RAIN_RTMP_SERVER/$RAIN_STREAM_KEY"); }
-    if ada_telegram { slaves.push("[f=flv:onfail=ignore]$TG_RTMP_SERVER/$TG_STREAM_KEY"); }
-    format!("{}-tag:v 7 -tag:a 10 -use_fifo 1 -fifo_options queue_size=90:drop_pkts_on_overflow=1:attempt_recovery=1:recover_any_error=1:max_recovery_attempts=1000:recovery_wait_time=1:restart_with_keyframe=1 -f tee \"{}\"", if map_perlu { "-map 0:v -map 0:a " } else { "" }, slaves.join("|"))
+    if ada_hujan { slaves.push("[f=flv:flvflags=no_duration_filesize:onfail=ignore]$RAIN_RTMP_SERVER/$RAIN_STREAM_KEY"); }
+    if ada_telegram { slaves.push("[f=flv:flvflags=no_duration_filesize:onfail=ignore]$TG_RTMP_SERVER/$TG_STREAM_KEY"); }
+    format!("{}-tag:v 7 -tag:a 10 -use_fifo 1 -fifo_options queue_size=600:drop_pkts_on_overflow=1:attempt_recovery=1:recover_any_error=1:max_recovery_attempts=1000:recovery_wait_time=1:restart_with_keyframe=1 -f tee \"{}\"", if map_perlu { "-map 0:v -map 0:a " } else { "" }, slaves.join("|"))
 }
 fn rain_start(st: &Arc<State>) -> Result<(), String> {
     static RAIN_LOCK: Mutex<()> = Mutex::new(());
@@ -3590,6 +3656,7 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
     rain_validate(&b)?;
     if !which("ffmpeg") { return Err("ffmpeg belum terpasang; pasang lewat menu Pasang Aplikasi".into()); }
     rain_sources_migrate(st)?;
+    rain_sources_suara_hujan(st);
     let b = st.bakso.lock().unwrap().clone();
     let aktif = rain_playlist_write(st, &b);
     let custom = aktif > 0;
@@ -3624,18 +3691,28 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
     if khusus(&b.rain_key) || tg.as_ref().map(|d| khusus(&d.key)).unwrap_or(false) {
         return Err("Stream key mengandung karakter khusus (| [ ] dan sejenisnya) sehingga Hujan ASMR tidak bisa mengirim lewat tee pemulihan; buat stream key baru di YouTube Studio/Telegram lalu tempel lagi".into());
     }
-    let keluaran = rain_keluaran(ada_hujan, tg.is_some());
+    // v1.0.133: audio Hujan di-encode ulang AAC 128k terus-
+    // menerus (video tetap -c:v copy, CPU nyaris nol) dicampur
+    // suara hujan sangat pelan. Sebab audio terbaca 0 di
+    // YouTube Studio (screenshot Kas 20.35): AAC sunyi hanya
+    // +-2 kbps walau diset -b:a 128k (terukur lokal), jadi
+    // sumber sunyi/sangat pelan terbaca 0 dan penonton
+    // buffering. Derau hujan pelan membuat AAC benar-benar
+    // +-128 kbps (terukur 127,6 kbps) sekaligus memang bunyi
+    // Hujan ASMR; apad+async menjaga paket audio tidak bolong
+    // di sambungan loop/playlist.
+    let keluaran = rain_keluaran_map(ada_hujan, tg.is_some(), false);
     // nice +5: live utama selalu menang CPU. -re + stream_loop +
     // -c copy: loop pra-render dikirim apa adanya, tanpa encode.
     // Playlist unggahan sudah dinormalkan saat upload; loop
     // bawaan juga -c copy. nice +5: live utama menang CPU.
-    let masukan = if custom {
-        // Playlist sumber aktif: berurutan lalu loop dari awal,
-        // -c copy karena tiap berkas sudah dinormalkan saat upload.
-        "-stream_loop -1 -re -f concat -safe 0 -i daftar-sumber-hujan.txt -c copy".to_string()
+    let sumber = if custom {
+        // Playlist sumber aktif: berurutan lalu loop dari awal.
+        "-stream_loop -1 -re -f concat -safe 0 -i daftar-sumber-hujan.txt".to_string()
     } else {
-        "-stream_loop -1 -re -i hujan-loop.mp4 -c copy".to_string()
+        "-stream_loop -1 -re -i hujan-loop.mp4".to_string()
     };
+    let masukan = format!("-fflags +genpts {} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=424242 -filter_complex \"[0:a]aresample=44100:async=1:first_pts=0,apad[a0];[1:a]highpass=f=220,lowpass=f=6500,volume=0.08,pan=stereo|c0=c0|c1=c0[a1];[a0][a1]amix=inputs=2:normalize=0,alimiter=limit=0.89[a]\" -map 0:v -map \"[a]\" -c:v copy -c:a aac -b:a 128k -ar 44100 -ac 2 -max_muxing_queue_size 2048 -avoid_negative_ts make_zero", sumber);
     let cmd = format!("nice -n 5 ffmpeg -hide_banner -nostats -loglevel warning -threads 1 {} {} 2>&1 | python3 -u -c 'import os,sys; ks=[os.environ.get(n,\"\") for n in (\"RAIN_STREAM_KEY\",\"TG_STREAM_KEY\")]; [print(__import__(\"functools\").reduce(lambda a,k: a.replace(k,\"***\") if k else a, ks, l),end=\"\") for l in sys.stdin]'", masukan, keluaran);
     let r = start_proc_env(st, &format!("app:{}", RAIN_APP),
         // stderr ffmpeg disensor: pesan error RTMP mencetak URL
@@ -3742,6 +3819,23 @@ fn rain_supervisor(st: Arc<State>) {
             continue;
         }
         if running {
+            // v1.0.132: sumber aktif warisan yang masih sunyi
+            // diperbaiki sekali lalu Hujan direstart sekali,
+            // supaya suara hujan langsung terdengar sesudah
+            // update tanpa Kas stop/start manual. Sekali saja
+            // per umur panel: gagal tidak mengulang restart.
+            static SUARA_DICOBA: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !SUARA_DICOBA.load(std::sync::atomic::Ordering::SeqCst)
+                && b.rain_sources.iter().any(|r| r.enabled && r.info.contains("diberi sunyi")) {
+                SUARA_DICOBA.store(true, std::sync::atomic::Ordering::SeqCst);
+                elog(&st, "sumber Hujan aktif masih sunyi; diberi suara hujan sinkron lalu live kedua direstart sekali");
+                rain_stop(&st);
+                rain_sources_suara_hujan(&st);
+                mulai = None;
+                kematian_dihitung = true;
+                continue;
+            }
             // Duplikat ffmpeg hujan (warisan/race) berebut key kedua:
             // sisakan satu yang tertua.
             let mut pids = rain_ffmpeg_pids();
@@ -10517,6 +10611,28 @@ mod tests {
         assert!(!rain_cmdline("ffmpeg -i .unggahan.tmp-1.mp4 .normalisasi-1.mp4"));
     }
 
+
+    #[test]
+    fn suara_hujan_sinkron_untuk_mp4_tanpa_audio() {
+        // v1.0.132: MP4 tanpa audio diberi suara hujan stereo
+        // sinkron, bukan sunyi; fade keluar tepat di ujung video.
+        let f = rain_suara_hujan_filter(10.0);
+        assert!(f.contains("join=inputs=2:channel_layout=stereo"), "{}", f);
+        assert!(f.contains("afade=t=in:st=0:d=0.25"), "{}", f);
+        assert!(f.contains("afade=t=out:st=9.750:d=0.25"), "{}", f);
+        assert!(!f.contains("anullsrc"), "{}", f);
+        // Durasi tidak terbaca: tanpa fade keluar, tetap jalan.
+        assert!(!rain_suara_hujan_filter(0.0).contains("afade=t=out"));
+        // Label info lama sunyi berubah, info lain tidak disentuh.
+        assert_eq!(rain_info_suara_hujan("hevc 704x1248 \u{00b7} 10 detik \u{00b7} tanpa audio (diberi sunyi)"),
+            "hevc 704x1248 \u{00b7} 10 detik \u{00b7} tanpa audio (suara hujan dibuat panel, sinkron)");
+        assert_eq!(rain_info_suara_hujan("h264 720x1280 \u{00b7} 30 detik"),
+            "h264 720x1280 \u{00b7} 30 detik");
+        // Seed deterministik per berkas.
+        assert_eq!(rain_suara_seed(Path::new("sumber-1.mp4")),
+                   rain_suara_seed(Path::new("sumber-1.mp4")));
+    }
+
     #[test]
     fn telegram_server_hanya_rtmp_t_me() {
         assert!(bakso_telegram_server_ok("rtmps://dc4-1.rtmp.t.me/s"));
@@ -10653,7 +10769,7 @@ mod tests {
             assert!(k.contains("recover_any_error=1"), "{}", k);
             assert!(k.contains("max_recovery_attempts=1000"), "{}", k);
             assert!(k.contains("restart_with_keyframe=1"), "{}", k);
-            assert_eq!(k.matches("[f=flv:onfail=ignore]").count(), slaves, "{}", k);
+            assert_eq!(k.matches("[f=flv:flvflags=no_duration_filesize:onfail=ignore]").count(), slaves, "{}", k);
             assert!(!k.contains("-f flv"), "{}", k);
         }
     }

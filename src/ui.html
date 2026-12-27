@@ -1394,7 +1394,7 @@ async function streamkey(){
           <label>File .mp4 sumber live (boleh pilih beberapa)<input id="rain-mp4" type="file" accept="video/mp4,.mp4" multiple></label>
         </div>
         <progress id="rain-mp4-bar" max="100" value="0" style="display:none;width:100%"></progress>
-        <p class="muted" id="rain-mp4-st">Maks 190MB per file (lewat domain Cloudflare ~100MB), maks 20 sumber. Tiap video dinormalkan sekali saat unggah ke 720x1280/20fps (tanpa audio diberi suara sunyi), lalu yang aktif diputar ganti-gantian berurutan dan loop dari awal. Nonaktifkan sumber tertentu lewat centang Aktif. Live utama tidak disentuh.</p>
+        <p class="muted" id="rain-mp4-st">Maks 190MB per file (lewat domain Cloudflare ~100MB), maks 20 sumber. Tiap video dinormalkan sekali saat unggah ke 720x1280/20fps (tanpa audio diberi suara hujan buatan panel yang sinkron dengan videonya), lalu yang aktif diputar ganti-gantian berurutan dan loop dari awal. Nonaktifkan sumber tertentu lewat centang Aktif. Live utama tidak disentuh.</p>
         <div class="row">
           <button class="alt" onclick="rainUpload(this)">Unggah &amp; tambah ke daftar putar</button>
           ${(rain.source&&rain.source.total)?'<button class="alt" onclick="rainSourceClear(this)">Hapus semua, kembali ke loop bawaan</button>':''}

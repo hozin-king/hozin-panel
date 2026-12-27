@@ -8579,9 +8579,18 @@ def cleanup_orphans():
             continue
         if not cmd:
             continue
-        # ffmpeg Hujan ASMR (live kedua, penanda hujan-loop.mp4)
-        # sah bersamaan; jangan dibersihkan sebagai yatim bakso.
-        is_ffmpeg = "hujan-loop.mp4" not in cmd and "ffmpeg" in cmd and (
+        # ffmpeg Hujan ASMR (live kedua) sah bersamaan; jangan
+        # dibersihkan sebagai yatim bakso. Penanda bukan cuma loop
+        # bawaan: playlist unggahan memakai daftar-sumber-hujan.txt
+        # + sumber-<id>.mp4 (v1.0.131) dan sumber tunggal lama
+        # sumber-live.mp4. Dulu hanya hujan-loop.mp4 yang
+        # dikecualikan, jadi start Bakso membunuh Hujan playlist
+        # (log Kas 27 Des 2026 20.27: pid 64 dibersihkan, live
+        # Hujan putus/buffering dan audio terbaca 0).
+        hujan = any(x in cmd for x in ("hujan-loop.mp4",
+                    "daftar-sumber-hujan.txt", "sumber-live.mp4",
+                    "sumber-"))
+        is_ffmpeg = not hujan and "ffmpeg" in cmd and (
             "a.rtmp.youtube.com" in cmd or "tiktokcdn" in cmd
             or ("tee" in cmd and "flv" in cmd))
         is_bakso_py = "main.py" in cmd and "python" in cmd
