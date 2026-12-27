@@ -626,8 +626,9 @@ def ffmpeg_cmd(dests):
            "-shortest"]
     if OUT_FILE:
         return cmd + ["-y", OUT_FILE]
-    if len(dests) == 1:
-        return cmd + ["-rtmp_buffer", "1000", "-tcp_nodelay", "1", "-f", "flv", dests[0][1]]
+    # v1.0.122: tujuan tunggal juga tee+fifo recovery (lihat
+    # warung_bakso.py) supaya putus sesaat menyambung ulang
+    # key sama, bukan membunuh ffmpeg scene.
     def esc(u):
         return (u.replace("\\", "\\\\").replace(":", "\\:").replace("|", "\\|")
                  .replace("[", "\\[").replace("]", "\\]"))
@@ -636,7 +637,8 @@ def ffmpeg_cmd(dests):
         for _name, url in dests)
     return cmd + ["-use_fifo", "1", "-fifo_options",
                   "queue_size=60:drop_pkts_on_overflow=1:attempt_recovery=1:"
-                  "recovery_wait_time=2:restart_with_keyframe=1",
+                  "recover_any_error=1:max_recovery_attempts=1000:"
+                  "recovery_wait_time=1:restart_with_keyframe=1",
                   "-f", "tee", slaves]
 
 def main():

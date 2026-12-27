@@ -1153,6 +1153,19 @@ async function streamkey(){
       membaca live chat; kosongkan untuk deteksi otomatis dari handle channel.
       <b>Delay paling kecil:</b> di YouTube Studio pilih <b>Latensi ultra-rendah</b> saat membuat live
       (pengaturan itu hanya ada di YouTube, panel sudah menekan delay dari sisi pengiriman).</p>
+      <p class="muted"><b>Biar live tetap jalan walau sumber terputus sejenak</b> (panel menyambung ulang
+      sendiri ke key yang sama, tapi siarannya hanya tetap terbuka kalau setting YouTube ini benar):
+      di YouTube Studio (buka <b>studio.youtube.com</b>, di HP pakai mode desktop) &gt; <b>Buat &gt; Go live</b>
+      &gt; pilih live-nya &gt; <b>Edit</b> &gt; pengaturan stream: <b>Enable auto-start = NYALA</b> dan
+      <b>Enable auto-stop = MATI</b>. Auto-stop nyala membuat YouTube menutup siaran sekitar 1 menit
+      sesudah kiriman berhenti, jadi sambungan ulang masuk live baru; auto-stop mati membuat siaran
+      yang sama menunggu dan lanjut lagi begitu panel menyambung. Pakai <b>stream key persisten yang
+      sama</b> terus (jangan ganti key di tengah live), dan jangan tekan <b>End Stream/Akhiri</b> di
+      YouTube selama hanya terputus sejenak. Latensi <b>Normal</b> memberi buffer lebih besar untuk
+      melewati gangguan singkat tetapi delay penonton lebih panjang; latensi ultra-rendah delay paling
+      kecil tetapi gangguan langsung terasa buffering. Selama terputus penonton melihat buffering/
+      layar tunggu YouTube, bukan gambar bergerak — yang diselamatkan adalah siarannya tidak berakhir
+      dan link/chat yang sama lanjut.</p>
       <div class="grid">
         <input id="baksokey" type="password" autocomplete="new-password"
           placeholder="${bk.has_key?'stream key YouTube (kosongkan bila tidak diganti)':'stream key YouTube'}">

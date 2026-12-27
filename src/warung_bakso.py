@@ -313,7 +313,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 33  # v1.0.117 sinkronisasi live terbaru + v1.0.118 optimal live (bitrate per tujuan, delay dipangkas); restart game SEKALI sesudah update. Basis SESSION 32 v1.0.109.
+SESSION_VERSION = 34  # v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -8798,34 +8798,32 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
         cmd += ["-shortest", "pratinjau.mp4"]
         return cmd
     dests = live_destinations()
-    if len(dests) <= 1:
-        # v1.0.118 delay dipangkas: rtmp_buffer 1000 -> 200ms dan
-        # muxer FLV tidak menahan paket (flush_packets + muxdelay/
-        # muxpreload 0). Sisa delay penonton adalah buffer ingest
-        # + pemutar YouTube, di luar panel.
-        cmd += ["-rtmp_buffer", "200", "-tcp_nodelay", "1",
-                "-flush_packets", "1", "-muxdelay", "0",
-                "-muxpreload", "0",
-                "-f", "flv", dests[0][1]]
-    else:
-        # Multi stream key: SATU encode utama, tee muxer menyalin
-        # paket yang sama ke semua tujuan RTMP aktif. Semua tujuan
-        # onfail=ignore + fifo drop: satu tujuan menolak/macet tidak
-        # menjatuhkan tujuan lain.
-        def _esc(u):
-            return (u.replace("\\", "\\\\").replace(":", "\\:")
-                     .replace("|", "\\|").replace("[", "\\[")
-                     .replace("]", "\\]"))
-        slaves = "|".join(
-            f"[f=flv:rtmp_buffer=200:tcp_nodelay=1:flush_packets=1:"  # muxdelay/muxpreload BUKAN opsi slave tee (ffmpeg menolak, teruji lokal)
-            f"onfail=ignore]"
-            f"{_esc(url)}" for name, url in dests)
-        cmd += ["-use_fifo", "1",
-                "-fifo_options",
-                "queue_size=90:drop_pkts_on_overflow=1:"
-                "attempt_recovery=1:recovery_wait_time=2:"
-                "restart_with_keyframe=1",
-                "-f", "tee", slaves]
+    # v1.0.122 live tahan putus sesaat: SEMUA tujuan, termasuk
+    # tunggal (YouTube saja), lewat tee + fifo recovery. Dulu
+    # tujuan tunggal FLV langsung: RTMP putus = ffmpeg mati =
+    # sesi restart. Sekarang kaki yang putus menyambung ulang
+    # sendiri tiap 1 detik ke server+key YANG SAMA (recover
+    # semua error, percobaan besar) tanpa membunuh render/game;
+    # dipasangkan setting YouTube auto-stop MATI supaya siaran
+    # yang sama tetap terbuka dan lanjut, bukan live baru.
+    # Satu encode utama, tee menyalin ke semua tujuan aktif;
+    # onfail=ignore + fifo drop: satu tujuan menolak/macet
+    # tidak menjatuhkan tujuan lain.
+    def _esc(u):
+        return (u.replace("\\", "\\\\").replace(":", "\\:")
+                 .replace("|", "\\|").replace("[", "\\[")
+                 .replace("]", "\\]"))
+    slaves = "|".join(
+        f"[f=flv:rtmp_buffer=200:tcp_nodelay=1:flush_packets=1:"  # muxdelay/muxpreload BUKAN opsi slave tee (ffmpeg menolak, teruji lokal)
+        f"onfail=ignore]"
+        f"{_esc(url)}" for name, url in dests)
+    cmd += ["-use_fifo", "1",
+            "-fifo_options",
+            "queue_size=90:drop_pkts_on_overflow=1:"
+            "attempt_recovery=1:recover_any_error=1:"
+            "max_recovery_attempts=1000:recovery_wait_time=1:"
+            "restart_with_keyframe=1",
+            "-f", "tee", slaves]
     if web:
         wk = web_live_kbps(bitrate_kbps)
         print(f"live web publik: HLS 270x480 6fps {wk}k + AAC 48k "

@@ -4683,8 +4683,8 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     if got > 0 { rtmp_zero_since = None; }
                     if want > 0 && got == 0 {
                         let since = *scene_conn_bad_since.get_or_insert(Instant::now());
-                        if since.elapsed() > Duration::from_secs(180) {
-                            fallback = format!("koneksi RTMP scene {}/{} tujuan aktif menetap 3 menit", got, want);
+                        if since.elapsed() > Duration::from_secs(90) {
+                            fallback = format!("koneksi RTMP scene {}/{} tujuan aktif menetap 90 detik", got, want);
                         }
                     } else {
                         scene_conn_bad_since = None;
@@ -4794,8 +4794,8 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                         // benar-benar mati menetap 10 menit penuh
                         // baru direstart sekali.
                         let since = *rtmp_zero_since.get_or_insert(Instant::now());
-                        if since.elapsed() > Duration::from_secs(600) {
-                            sebab = format!("koneksi RTMP {}/{} tujuan aktif menetap 10 menit (kaki ingest mati)", got, want);
+                        if since.elapsed() > Duration::from_secs(90) {
+                            sebab = format!("koneksi RTMP {}/{} tujuan aktif menetap 90 detik (kaki ingest mati, restart menyambung key sama)", got, want);
                         } else if flush_tick % 120 == 0 {
                             elog(&st, &format!("peringatan keluaran: koneksi RTMP {}/{} terbaca 0 tetapi frame ffmpeg maju; live tidak direstart (penghitung TCP bisa salah baca)", got, want));
                         }
