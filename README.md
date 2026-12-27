@@ -7,6 +7,27 @@ tapi jalan di Linux x86_64 mana pun.
 
 UI bahasa Indonesia.
 
+**v1.0.84:** perbaikan live YouTube Warung Bakso berhenti terus
+(log Kas 27 Des 2026: speed ffmpeg 0,82–0,98x, frame duplikat
+16%, cache/RAM aman). Sebab: di 24fps render unik sandbox hanya
+~20fps sehingga timestamp video tertinggal waktu nyata makin jauh
+sampai ingest memutus live. Sekarang keluaran 20fps (render +
+encode + pipe −17%, gerakan yang terlihat sama karena sebelumnya
+16% frame memang duplikat), live web publik 12fps, cek frame
+hitam maks 1x/detik (sebelumnya tiap frame), dan salinan bytes
+frame ganda dihilangkan. Bitrate/resolusi tidak berubah. Crash loop `php:laswate` mati
+kode 1 tiap 4 detik diperbaiki: php yatim di port situs yang sama
+diadopsi (tidak distart ulang sampai gagal bind), port sibuk bukan
+PHP = error jelas, supervisor memakai backoff 4→60 detik. Watchdog
+panel tidak lagi membunuh panel sehat yang lambat menjawab saat CPU
+jenuh (curl 5 detik, 6x gagal/30 detik, tenggang 60 detik sesudah
+start) dan konfirmasi kesehatan live 60 detik, supaya restart
+panel/live palsu tidak memutus live. Halaman Sistem: tombol besar
+**Update manual sekarang** selalu tampil (cek GitHub dulu, pasang
+bila ada versi baru) dan tombol **Auto-update AKTIF/MATI** yang
+jelas, menggantikan tombol yang hanya muncul saat update tersedia
+dan checkbox kecil.
+
 **v1.0.83:** perbaikan UI panel berkedip seperti refresh di semua
 halaman (bukti video Kas 26 Des 2026). Katalog Live tidak lagi
 membangun ulang seluruh halaman tiap 2 detik (hanya bila struktur
