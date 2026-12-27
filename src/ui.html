@@ -18,6 +18,7 @@ table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px so
 pre{background:#05080f;padding:12px;border-radius:8px;overflow:auto;max-height:420px;white-space:pre-wrap;word-break:break-all;font-size:13px}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row>*{flex:0 1 auto}
 a{color:#7fb0ff;cursor:pointer}.muted{color:#8fa3c4;font-size:13px}.ok{color:#4ade80}.bad{color:#f87171}
+.warn{color:#fbbf24}
 #login{max-width:360px;margin:12vh auto}
 .skel{border-radius:8px;background:linear-gradient(90deg,#1d2942 25%,#2c3d63 50%,#1d2942 75%);background-size:200% 100%;animation:shim 1.2s infinite}
 @keyframes shim{to{background-position:-200% 0}}
@@ -1097,7 +1098,47 @@ function rainStatus(r){
     const lama=r.uptime_detik>60?' \u00b7 sudah '+fmtUp(r.uptime_detik):'';
     return '<span class="ok">\u25cf Live kedua jalan</span><span class="muted">'+esc(sejak+lama)+' \u00b7 '+key+'</span>';
   }
+  if(r.enabled){
+    // v1.0.124: Hujan diaktifkan tapi proses sesaat tidak terbaca
+    // (menyambung ulang/backoff penjaga) bukan "berhenti" merah
+    // yang kedip bergantian dengan "jalan" tiap polling.
+    return '<span class="warn">\u25cf Live kedua menyambung ulang\u2026</span><span class="muted"> penjaga menghidupkan lagi otomatis \u00b7 '+key+'</span>';
+  }
   return '<span class="bad">\u25cb Live kedua berhenti</span><span class="muted"> \u00b7 '+key+'</span>';
+}
+function rainSourceHtml(r){
+  const s=(r&&r.source)||{};
+  if(s.custom)return '<span class="ok">● Sumber MP4 unggahan aktif</span> <b>'+esc(s.name)+'</b> <span class="muted">'+esc(s.info||'')+' · '+fmt(s.size||0)+' · di-loop terus 720x1280</span>';
+  return '<span class="muted">○ Sumber: loop Hujan ASMR bawaan. Unggah file .mp4 untuk mengganti sumber live kedua (di-loop terus).</span>';
+}
+function rainUpload(btn){
+  const inp=$('rain-mp4');const f=inp&&inp.files&&inp.files[0];
+  if(!f){alert('Pilih file .mp4 dulu.');return}
+  if(!/\.mp4$/i.test(f.name)){alert('Sumber live harus file .mp4.');return}
+  if(f.size>190*1024*1024){alert('File terlalu besar (maks 190MB; lewat domain Cloudflare maks ~100MB).');return}
+  const bar=$('rain-mp4-bar'),st=$('rain-mp4-st');
+  if(btn)btn.disabled=true;
+  const xhr=new XMLHttpRequest();
+  xhr.open('POST','/api/rain-live/source?name='+encodeURIComponent(f.name));
+  xhr.timeout=10*60*1000;
+  xhr.upload.onprogress=e=>{if(e.lengthComputable){const pc=Math.round(e.loaded*100/e.total);
+    if(bar){bar.style.display='block';bar.value=pc}
+    if(st)st.textContent='Mengunggah '+f.name+'… '+pc+'% ('+fmt(e.loaded)+' / '+fmt(e.total)+')'}};
+  xhr.onload=()=>{if(btn)btn.disabled=false;if(bar)bar.style.display='none';
+    let j={};try{j=JSON.parse(xhr.responseText)}catch(_){}
+    if(xhr.status===200&&j.ok){toast(j.msg||'Sumber MP4 terpasang.');if(inp)inp.value='';pollKeyTab()}
+    else alert(j.error||('Unggah gagal (HTTP '+xhr.status+')'))};
+  xhr.onerror=()=>{if(btn)btn.disabled=false;alert('Unggah gagal: koneksi ke panel putus.')};
+  xhr.ontimeout=()=>{if(btn)btn.disabled=false;alert('Unggah terlalu lama (10 menit). Coba file lebih kecil.')};
+  if(st)st.textContent='Mengunggah '+f.name+'…';
+  xhr.send(f);
+}
+async function rainSourceClear(btn){
+  if(btn)btn.disabled=true;
+  try{const j=await apiJ('POST','/api/rain-live/source-clear',{});
+    toast(j.msg||'Kembali ke loop bawaan.');pollKeyTab();}
+  catch(e){alert(e.message)}
+  finally{if(btn)btn.disabled=false}
 }
 async function rainSave(btn){
   if(btn)btn.disabled=true;
@@ -1289,6 +1330,19 @@ async function streamkey(){
         <label>Pilih dari daftar stream key
           <select id="rain-key-pilih">${rainKeyOptions(bk)}</select></label>
       </div>
+      <div style="border-top:1px solid #243354;margin-top:10px;padding-top:10px">
+        <b>Sumber live MP4 (di-loop)</b>
+        <p id="rain-source-st">${rainSourceHtml(rain)}</p>
+        <div class="grid">
+          <label>File .mp4 sumber live<input id="rain-mp4" type="file" accept="video/mp4,.mp4"></label>
+        </div>
+        <progress id="rain-mp4-bar" max="100" value="0" style="display:none;width:100%"></progress>
+        <p class="muted" id="rain-mp4-st">Maks 190MB (lewat domain Cloudflare ~100MB). Video dinormalkan ke 720x1280/20fps dan di-loop terus; tanpa audio diberi suara sunyi. Live utama tidak disentuh.</p>
+        <div class="row">
+          <button class="alt" onclick="rainUpload(this)">Unggah &amp; pakai sumber MP4</button>
+          ${(rain.source&&rain.source.custom)?'<button class="alt" onclick="rainSourceClear(this)">Kembali ke loop Hujan bawaan</button>':''}
+        </div>
+      </div>
       <div class="row">
         <button class="alt" onclick="rainPilihKey(this)">Pakai key terpilih untuk Hujan</button>
         <button class="alt" onclick="rainSave(this)">Simpan</button>
@@ -1321,7 +1375,7 @@ async function pollStreamKey(){
     const rp=$('rain-key-pilih');
     if(rp&&document.activeElement!==rp){const v=rp.value;const h=rainKeyOptions(bk);
       if(rp.innerHTML!==h){rp.innerHTML=h;rp.value=v}}
-    if(bk.rain){setHtml($('rain-st'),rainStatus(bk.rain));
+    if(bk.rain){setHtml($('rain-st'),rainStatus(bk.rain));setHtml($('rain-source-st'),rainSourceHtml(bk.rain));
       const bs=$('btn-rain-start'),bt=$('btn-rain-stop');
       if(bs)bs.disabled=!!bk.rain.running;
       if(bt)bt.disabled=!bk.rain.running;}
@@ -1536,7 +1590,8 @@ async function pasang(){
     ke sini \u2014 <b>jangan pakai key Warung Bakso</b>, dua live dengan key sama saling menendang.
     Simpan/Start/Stop di sini tidak me-restart live utama.</p>
     <p id="rain-st">${rainStatus(rain)}</p>
-    <p class="muted">Stream key kedua Hujan ASMR diganti di menu <b>Stream Key</b> bagian 5.
+    <p id="rain-source-st">${rainSourceHtml(rain)}</p>
+    <p class="muted">Stream key kedua dan sumber MP4 Hujan ASMR diganti di menu <b>Stream Key</b> bagian 5.
     Start/Stop live kedua bisa dari sini atau dari sana.</p>
     <div class="row">
       <button id="btn-rain-start" ${rain.running?'disabled':''} onclick="rainAct('start')">Start live kedua</button>
@@ -1629,7 +1684,7 @@ async function pollPasang(){
     }
     if($('rain-st')){
       const bk2=await apiJ('GET','/api/bakso').catch(()=>null);
-      if(bk2&&bk2.rain){setHtml($('rain-st'),rainStatus(bk2.rain));
+      if(bk2&&bk2.rain){setHtml($('rain-st'),rainStatus(bk2.rain));setHtml($('rain-source-st'),rainSourceHtml(bk2.rain));
         const bs=$('btn-rain-start'),bt=$('btn-rain-stop');
         if(bs)bs.disabled=!!bk2.rain.running;
         if(bt)bt.disabled=!bk2.rain.running;}
@@ -1760,16 +1815,17 @@ async function aplikasi(){
     <label><input type="checkbox" id="aauto" style="width:auto"> Auto-start saat panel/server menyala</label>
   </div><p><button onclick="addApp()">Tambah</button></p>
   <p class="muted">Proses jalan di latar belakang, log tercatat. Yang ditandai auto-start dijalankan panel otomatis setelah restart sandbox/server. <b>Stop manual dihormati:</b> aplikasi tetap berhenti (termasuk Warung Bakso) sampai kamu tekan Start/Restart lagi. Matikan auto-start langsung berlaku dan tidak dipaksa aktif lagi; proses yang sedang jalan tidak ikut berhenti.</p></div>
-  ${j.items.map((a,idx)=>`<div class="card"><b>${esc(a.name)}</b> ${a.running?'<span class="ok">● jalan</span>':'<span class="muted">○ berhenti</span>'} ${a.autostart?'<span class="ok">· auto-start</span>':''} ${a.manual_off&&!a.running?'<span style="color:#fbbf24">· dihentikan manual</span>':''}
+  ${j.items.map((a,idx)=>`<div class="card"><b>${esc(a.label||a.name)}</b> ${a.running?'<span class="ok">● jalan</span>':'<span class="muted">○ berhenti</span>'} ${a.autostart?'<span class="ok">· auto-start</span>':''} ${a.manual_off&&!a.running?'<span style="color:#fbbf24">· dihentikan manual</span>':''}
     <p class="muted" style="font-family:monospace">${esc(a.command)}<br>di ${esc(a.cwd)}</p>
+    ${a.note?`<p class="muted">${esc(a.note)}</p>`:''}
     <div class="row">
       <button onclick="appAct(${jsArg(a.name)},'start')">Start</button>
       <button class="alt" onclick="appAct(${jsArg(a.name)},'restart')">Restart</button>
       <button class="alt" onclick="appAct(${jsArg(a.name)},'stop')">Stop</button>
       <button class="alt" onclick="appLog(${jsArg(a.name)})">Log</button>
       <button class="alt" onclick="appAuto(${jsArg(a.name)},${a.autostart?0:1})">${a.autostart?'Matikan auto-start':'Aktifkan auto-start'}</button>
-      <button class="alt" onclick="editApp(${idx})">Edit</button>
-      <button class="danger" onclick="delApp(${jsArg(a.name)})">Hapus</button>
+      ${a.builtin?'':`<button class="alt" onclick="editApp(${idx})">Edit</button>
+      <button class="danger" onclick="delApp(${jsArg(a.name)})">Hapus</button>`}
     </div>
     <div id="editapp-${idx}" style="display:none;margin-top:10px">
       <div class="grid">
