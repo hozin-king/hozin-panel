@@ -283,6 +283,27 @@ Aturan mutlak tidak berubah: render 720x1280/20fps, audio
 popup tepat 3,0 detik sekali per orang, NPC adaptif
 >=6/<=2 45 dtk, Hujan ASMR live kedua, QR Saweria, hook
 penonton.
+v1.0.117 sinkronisasi otomatis video live terbaru (minta Kas
+27 Des 2026, screenshot panel masih menunjuk video lama): chat,
+penonton, mahkota Penggemar Teratas selalu mengikuti live yang
+BENAR-BENAR sedang live / paling baru di @handle. Deteksi
+@handle/live tiap 5 detik (dulu 15), tiap kandidat diverifikasi
+lewat Innertube player (videoDetails.isLive +
+liveBroadcastDetails.startTimestamp, tanpa login; terbukti dari
+VM 27 Des: live Kas sekarang isLive=True + startTimestamp,
+live sebelumnya isLive kosong/LIVE_STREAM_OFFLINE). Aturan
+pilih: live terverifikasi dengan waktu mulai paling baru menang;
+video tersimpan manual hanya cadangan bila deteksi kosong dan
+ia masih live; live yang sudah berakhir tidak pernah dipilih
+selama ada kandidat lain / deteksi bisa diulang. Selama sesi:
+live sekarang berakhir -> langsung lepas dan cari live terbaru
+(tanpa menunggu 2x deteksi); live lain yang LEBIH BARU terlihat
+2x berturut (10 detik) -> pindah; live lain yang lebih tua
+(mis. Hujan ASMR mulai duluan, @handle/live berkedip ke sana)
+tidak menarik chat pergi dari live utama yang lebih baru.
+Status sinkron (tersinkron/mencari, video terdeteksi, live
+sejak, terakhir dicek) masuk CHAT_STATUS dan ditampilkan panel.
+SESSION_VERSION 32 -> 33.
 Stream key hanya dari env, tidak pernah ditulis ke log.
 """
 import array, fcntl, hashlib, importlib.util, io, json, math, os, queue, random, re, shutil, signal, sqlite3, struct, subprocess, sys, threading, time, wave
@@ -292,7 +313,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 32  # v1.0.109: gabungan Penggemar Teratas (v1.0.107) + perintah harga pemilik dari komentar live chat (v1.0.108) + naikkan SEMUA harga dari panel web (persen/nominal, main.rs+ui.html); parser chat lama tidak hot-reload: restart game SEKALI sesudah update. (Basis v1.0.106 SESSION 30)
+SESSION_VERSION = 33  # v1.0.117 sinkronisasi live terbaru + v1.0.118 optimal live (bitrate per tujuan, delay dipangkas); restart game SEKALI sesudah update. Basis SESSION 32 v1.0.109.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -2127,6 +2148,7 @@ def _detect_live_api(handle):
     vid = str(((data.get("endpoint") or {}).get("watchEndpoint") or {})
               .get("videoId", ""))
     return vid if re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) else ""
+_detect_html_at = [0.0]
 def detect_live_id(handle):
     try:
         vid = _detect_live_api(handle)
@@ -2134,6 +2156,12 @@ def detect_live_id(handle):
             return vid
     except Exception as e:
         _chat_error("deteksi-api", e)
+    # v1.0.117 deteksi jalan tiap 5 detik: fallback halaman HTML
+    # (unduh s.d. 2 MB) dibatasi 30 detik sekali supaya jalur API
+    # yang macet tidak membebani CPU/uplink sandbox.
+    if time.monotonic() - _detect_html_at[0] < 30:
+        return ""
+    _detect_html_at[0] = time.monotonic()
     for url in (f"https://www.youtube.com/@{handle}/live",
                 f"https://www.youtube.com/@{handle}/live?app=desktop"):
         try:
@@ -2184,7 +2212,14 @@ CHAT_STATUS = {"video_id": "", "source": "", "readers": {},
                "top_fans": [], "top_fans_at": 0,
                # Mahkota resmi YouTube #1-#3 yang terlihat dari
                # badge chat: [{rank, name, seen_at}], maks 3.
-               "crowns": []}
+               "crowns": [],
+               # v1.0.117 sinkron live terbaru: keadaan sinkron,
+               # video hasil deteksi @handle/live terakhir, bukti
+               # video sekarang masih live, waktu mulai live, dan
+               # kapan sinkron terakhir dicek (epoch detik).
+               "sync_state": "mencari", "detected_video_id": "",
+               "is_live": None, "live_started_at": 0,
+               "sync_checked_at": 0}
 _chat_status_lock = threading.Lock()
 def _chat_status(**kw):
     with _chat_status_lock:
@@ -2437,6 +2472,58 @@ def _chat_candidates(detected, stored):
     for v in (detected, stored):
         if v and v not in out: out.append(v)
     return out
+def _parse_live_info(data):
+    """(is_live, started_at_epoch) dari respons Innertube player.
+
+    is_live True hanya bila videoDetails.isLive benar; False bila
+    video live-content tetapi sudah tidak live (berakhir/offline);
+    None bila respons tidak membuktikan apa-apa (jangan hukum
+    kandidat karena jaringan/YouTube diam). started_at dari
+    liveBroadcastDetails.startTimestamp, 0 bila tidak ada."""
+    vd = (data or {}).get("videoDetails") or {}
+    mf = ((data or {}).get("microformat") or {}).get(
+        "playerMicroformatRenderer") or {}
+    lb = mf.get("liveBroadcastDetails") or {}
+    started = 0
+    raw = str(lb.get("startTimestamp") or "").strip()
+    if raw:
+        try:
+            started = int(datetime.fromisoformat(
+                raw.replace("Z", "+00:00")).timestamp())
+        except (ValueError, OverflowError, OSError):
+            started = 0
+    if vd.get("isLive"):
+        return True, started
+    if vd.get("isLiveContent") or lb.get("endTimestamp"):
+        return False, started
+    return None, started
+def _live_info(vid):
+    """Verifikasi satu video: (is_live, started_at). Gagal jaringan
+    = (None, 0), bukan bukti live berakhir."""
+    if not vid:
+        return None, 0
+    try:
+        return _parse_live_info(_yt_api("player", {"videoId": vid},
+                                        timeout=8))
+    except Exception as e:
+        _chat_error("verifikasi-live", e)
+        return None, 0
+def _pilih_live_terbaru(infos):
+    """Pilih video dari [(vid, is_live, started_at), ...] urut
+    prioritas asal (deteksi dulu, tersimpan kemudian).
+
+    Live terverifikasi menang, yang waktu mulainya paling baru;
+    seri/tidak diketahui -> urutan asal. Berikutnya kandidat yang
+    statusnya tidak terbukti (None). Kandidat yang terbukti sudah
+    berakhir hanya dipilih bila tidak ada pilihan lain sama
+    sekali -- pemanggil yang memutuskan menunggu deteksi ulang."""
+    for want in (True, None, False):
+        grup = [(vid, started or 0) for vid, live, started in infos
+                if vid and live is want]
+        if grup:
+            # max stabil: started terbesar, seri = yang pertama.
+            return max(grup, key=lambda x: x[1])[0]
+    return ""
 def _chat_session_stale(now, started, inner_ok, pyt_ok, api_ok=0):
     """Sesi chat dianggap macet: 20 detik tanpa satu pun pembaca
     sukses, atau keduanya tidak sukses >45 detik. Chat sepi bukan
@@ -2757,15 +2844,18 @@ def _pytchat_reader(vid, stop, health, pytchat):
         stop.wait(wait)
 
 def yt_chat():
-    """Supervisor pembaca live chat YouTube.
+    """Supervisor pembaca live chat YouTube + sinkron live terbaru.
 
-    Sesudah restart sandbox/game, live bisa pindah video ID atau
-    pembaca lama menggantung diam-diam. Supervisor ini mendeteksi
-    ulang live dari handle tiap 15 detik, menggilir kandidat video
-    ID (deteksi handle <-> tersimpan di panel) bila satu sesi tidak
-    pernah sukses, dan me-reconnect kedua pembaca (pytchat +
-    Innertube) bila kesehatan polling macet. Dedupe persisten
-    mencegah pesan lama terputar ulang sesudah reconnect."""
+    v1.0.117: chat/penonton/mahkota selalu mengikuti live yang
+    benar-benar sedang live / paling baru di @HANDLE. Deteksi
+    @handle/live tiap 5 detik; kandidat (deteksi + tersimpan
+    manual) diverifikasi isLive + waktu mulai lewat Innertube
+    player, yang paling baru menang. Live sekarang berakhir =
+    langsung lepas cari live terbaru; live lain lebih baru
+    terlihat 2x berturut (10 detik) = pindah; live lain lebih
+    tua tidak menarik chat dari live utama. Pembaca macet tetap
+    di-reconnect seperti dulu; dedupe persisten mencegah pesan
+    lama terputar ulang sesudah reconnect/pindah."""
     try:
         import pytchat
     except ImportError:
@@ -2780,28 +2870,57 @@ def yt_chat():
         except Exception as e:
             print(f"Deteksi live @{HANDLE} gagal ({e}).", flush=True)
         candidates = _chat_candidates(detected, VIDEO_ID)
+        _chat_status(detected_video_id=detected,
+                     sync_checked_at=int(time.time()))
         if not candidates:
-            print(f"Belum ada live terdeteksi di @{HANDLE}; coba lagi "
+            _chat_status(sync_state="mencari", is_live=None)
+            print(f"Belum ada live terdeteksi di @{HANDLE}; "
+                  "sinkronisasi mencari live terbaru, coba lagi "
                   "5 detik.", flush=True)
             time.sleep(5); continue
-        # Kandidat yang barusan gagal total digeser ke belakang:
-        # video ID basi tidak boleh mengunci pembaca selamanya.
-        if failed_vid and len(candidates) > 1 and candidates[0] == failed_vid:
-            candidates = candidates[1:] + candidates[:1]
-        vid = candidates[0]
-        sumber = f"deteksi @{HANDLE}" if vid == detected else "tersimpan di panel"
-        print(f"Pembaca live chat untuk video {vid} ({sumber}).",
-              flush=True)
+        # Verifikasi tiap kandidat benar-benar live + waktu mulai:
+        # video tersimpan/deteksi yang sudah berakhir tidak boleh
+        # mengunci chat, penonton, dan mahkota ke live lama.
+        infos = [(v, *_live_info(v)) for v in candidates]
+        # Kandidat yang barusan gagal total digeser ke belakang
+        # di dalam kelompok status yang sama.
+        if failed_vid and len(infos) > 1 and infos[0][0] == failed_vid:
+            infos = infos[1:] + infos[:1]
+        vid = _pilih_live_terbaru(infos)
+        info = {v: (live, started) for v, live, started in infos}
+        vid_live, vid_started = info.get(vid, (None, 0))
+        if vid_live is False:
+            # Semua kandidat terbukti berakhir: jangan tempel chat
+            # ke VOD/live lama, tunggu live terbaru muncul.
+            _chat_status(sync_state="mencari", is_live=False,
+                         detected_video_id=detected,
+                         sync_checked_at=int(time.time()))
+            print(f"Live @{HANDLE} yang terdeteksi/tersimpan sudah "
+                  f"berakhir ({', '.join(candidates)}); sinkronisasi "
+                  "menunggu live terbaru, coba lagi 5 detik.",
+                  flush=True)
+            time.sleep(5); continue
+        sumber = (f"sinkron otomatis @{HANDLE}" if vid == detected
+                  else "tersimpan di panel (deteksi kosong)")
+        print(f"Pembaca live chat tersinkron ke video {vid} "
+              f"({sumber}"
+              + (f", live sejak {datetime.fromtimestamp(vid_started).strftime('%H:%M:%S')}"
+                 if vid_started else "")
+              + ").", flush=True)
         stop = threading.Event()
         health = {"inner_ok": 0.0, "pyt_ok": 0.0, "api_ok": 0.0}
         # Mahkota resmi milik live/video tertentu: pindah video
         # = daftar lama dibuang, jangan tampil sebagai milik
         # live baru. Reconnect video yang sama mempertahankannya.
         if CHAT_STATUS.get("video_id") != vid:
-            _chat_status(crowns=[])
+            _chat_status(crowns=[], last_text="")
         _chat_status(video_id=vid, source=sumber, readers={},
                      viewers_youtube=None, viewers_youtube_at=0,
-                     viewers_youtube_peak=0)
+                     viewers_youtube_peak=0,
+                     sync_state="tersinkron",
+                     detected_video_id=detected,
+                     is_live=vid_live, live_started_at=vid_started,
+                     sync_checked_at=int(time.time()))
         _fetch_viewers_youtube(vid)
         threading.Thread(target=innertube_api_chat,
                          args=(vid, stop, health), daemon=True).start()
@@ -2811,33 +2930,76 @@ def yt_chat():
             threading.Thread(target=_pytchat_reader,
                              args=(vid, stop, health, pytchat),
                              daemon=True).start()
-        started = last_detect = time.monotonic()
+        started = last_detect = last_viewers = last_verify = time.monotonic()
         reason = ""; pending_vid = ""; pending_n = 0
         while not stop.is_set():
             time.sleep(1)
             now = time.monotonic()
-            if now - last_detect >= 15:
-                last_detect = now
+            if now - last_viewers >= 15:
+                last_viewers = now
                 _fetch_viewers_youtube(vid)
+            if now - last_detect >= 5:
+                last_detect = now
                 try:
                     now_vid = detect_live_id(HANDLE)
                 except Exception:
                     now_vid = ""
+                _chat_status(detected_video_id=now_vid or detected,
+                             sync_checked_at=int(time.time()))
                 if now_vid and now_vid != vid:
-                    # Deteksi berkedip tidak boleh me-restart pembaca:
-                    # video baru harus terlihat 2x berturut (30 dtk),
-                    # kecuali sesi sekarang memang sudah macet.
                     if now_vid == pending_vid:
                         pending_n += 1
                     else:
                         pending_vid, pending_n = now_vid, 1
-                    if pending_n >= 2 or _chat_session_stale(
-                            now, started, health["inner_ok"],
-                            health["pyt_ok"], health["api_ok"]):
-                        reason = f"live aktif pindah ke video {now_vid}"
-                        break
-                else:
+                    # Pindah hanya ke live yang terbukti live dan
+                    # lebih baru dari live sekarang (atau live
+                    # sekarang tidak terbukti live / sesi macet),
+                    # sesudah terlihat 2x berturut (10 detik)
+                    # supaya deteksi berkedip tidak me-restart
+                    # pembaca. Live lebih tua (mis. Hujan ASMR
+                    # mulai duluan) tidak menarik chat pergi.
+                    if pending_n >= 2:
+                        baru_live, baru_started = _live_info(now_vid)
+                        kini_live, kini_started = _live_info(vid)
+                        _chat_status(is_live=kini_live,
+                                     live_started_at=(kini_started
+                                                      or vid_started))
+                        lebih_baru = (
+                            baru_live and (
+                                kini_live is not True
+                                or not kini_started
+                                or baru_started > kini_started))
+                        if lebih_baru or _chat_session_stale(
+                                now, started, health["inner_ok"],
+                                health["pyt_ok"], health["api_ok"]):
+                            reason = (f"live terbaru pindah ke video "
+                                      f"{now_vid}")
+                            break
+                        if baru_live:
+                            print(f"Deteksi @{HANDLE} menunjuk video "
+                                  f"{now_vid} yang lebih tua dari live "
+                                  f"sekarang {vid}; tetap tersinkron "
+                                  "ke live terbaru.", flush=True)
+                            pending_vid, pending_n = "", 0
+                elif now - last_verify >= 15:
                     pending_vid, pending_n = "", 0
+                    last_verify = now
+                    # Live sekarang masih yang terdeteksi: verifikasi
+                    # berkala (15 dtk) ia belum berakhir. Berakhir =
+                    # langsung lepas, cari live terbaru tanpa
+                    # menunggu pembaca macet. Deteksi live baru di
+                    # atas tetap tiap 5 detik.
+                    kini_live, kini_started = _live_info(vid)
+                    _chat_status(is_live=kini_live,
+                                 live_started_at=(kini_started
+                                                  or vid_started),
+                                 sync_state=("tersinkron"
+                                             if kini_live is not False
+                                             else "mencari"))
+                    if kini_live is False:
+                        reason = (f"live {vid} sudah berakhir; "
+                                  "sinkronisasi mencari live terbaru")
+                        break
             if _chat_session_stale(now, started, health["inner_ok"],
                                    health["pyt_ok"], health["api_ok"]):
                 reason = "kedua pembaca chat tidak sukses polling"
@@ -8422,8 +8584,19 @@ class AdaptiveBitrate:
     v1.0.57: restart ffmpeg untuk speed rendah sesaat justru membuat
     celah hitam di penonton, jadi ambangnya diperketat; jeda 30 dtk
     antar penurunan supaya restart tidak beruntun."""
-    LEVELS = [600, 900, 1200, 1600]
-    def __init__(self, start_kbps=1600):
+    # v1.0.118: 1600k untuk 720x1280/20fps itu ujung bawah
+    # rekomendasi YouTube (720p: 1500-4000k) dan terlihat lunak/
+    # berblok saat ramai. Satu tujuan naik ke 2200k (total keluar
+    # ~2,63Mbps termasuk audio 128k + web 298k, di bawah uplink
+    # sandbox teramati ~3,3Mbps). Tiap tujuan tee MENGGANDAKAN
+    # egress, jadi bitrate awal turun mengikuti jumlah tujuan
+    # supaya multi-key/Telegram tidak menjenuhkan uplink dan
+    # membuat semua live buffering: 2 tujuan 1300k (~3,15Mbps),
+    # 3+ tujuan 700k. FPS TETAP 20: frame unik terukur Kas
+    # ~15/dtk, menaikkan ke 24/30 menambah beban render+encode
+    # 20-50% dan gerakan justru makin patah, bukan makin mulus.
+    LEVELS = [700, 1000, 1300, 1600, 1900, 2200]
+    def __init__(self, start_kbps=2200):
         self.idx = self.LEVELS.index(start_kbps)
         self.low_streak = 0
         self.severe_streak = 0
@@ -8608,7 +8781,11 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
             "-colorspace", "bt709", "-color_range", "tv",
             "-b:v", f"{bitrate_kbps}k",
             "-maxrate", f"{bitrate_kbps}k",
-            "-bufsize", f"{bitrate_kbps}k", "-threads", "1",  # v1.0.92: 1 thread lebih cepat di 1,25 core (tanpa overhead frame-threading)
+            # v1.0.118 VBV 1,5 dtk (dulu 1 dtk): keyframe tiap 2 dtk
+            # tidak lagi dipaksa sekurus frame biasa, kualitas tidak
+            # berdenyut tiap keyframe. maxrate tetap = bitrate, jadi
+            # puncak jaringan tidak naik.
+            "-bufsize", f"{int(bitrate_kbps * 1.5)}k", "-threads", "1",  # v1.0.92: 1 thread lebih cepat di 1,25 core (tanpa overhead frame-threading)
             "-g", str(2 * FPS), "-keyint_min", str(2 * FPS),
             "-sc_threshold", "0",
             "-x264-params",
@@ -8622,7 +8799,13 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
         return cmd
     dests = live_destinations()
     if len(dests) <= 1:
-        cmd += ["-rtmp_buffer", "1000", "-tcp_nodelay", "1",
+        # v1.0.118 delay dipangkas: rtmp_buffer 1000 -> 200ms dan
+        # muxer FLV tidak menahan paket (flush_packets + muxdelay/
+        # muxpreload 0). Sisa delay penonton adalah buffer ingest
+        # + pemutar YouTube, di luar panel.
+        cmd += ["-rtmp_buffer", "200", "-tcp_nodelay", "1",
+                "-flush_packets", "1", "-muxdelay", "0",
+                "-muxpreload", "0",
                 "-f", "flv", dests[0][1]]
     else:
         # Multi stream key: SATU encode utama, tee muxer menyalin
@@ -8634,7 +8817,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
                      .replace("|", "\\|").replace("[", "\\[")
                      .replace("]", "\\]"))
         slaves = "|".join(
-            f"[f=flv:rtmp_buffer=1000:tcp_nodelay=1:"
+            f"[f=flv:rtmp_buffer=200:tcp_nodelay=1:flush_packets=1:"  # muxdelay/muxpreload BUKAN opsi slave tee (ffmpeg menolak, teruji lokal)
             f"onfail=ignore]"
             f"{_esc(url)}" for name, url in dests)
         cmd += ["-use_fifo", "1",
@@ -8909,6 +9092,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             seed = seed_img.tobytes()
         pacer.update(seed)
     _last_stats_print = [0.0]
+    _prev_unique = [None]  # v1.0.118: unik/dtk antar log, hakim kemulusan
     _render_ms = [0.0]  # EMA waktu render unik, untuk log anti-buffering
     _render_max = [0.0]  # v1.0.100: spike render terburuk antar log (EMA menyembunyikan stall 1 dtk)
     _inst = {"frame": None, "at": 0.0}
@@ -8932,6 +9116,11 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
         if now - _last_stats_print[0] >= 10:
             _last_stats_print[0] = now
             _rmax = _render_max[0]; _render_max[0] = 0.0
+            _uniq_rate = "-"
+            if pacer and _prev_unique[0] is not None:
+                _uniq_rate = f"{(pacer.unique_sent - _prev_unique[0]) / 10:.1f}"
+            if pacer:
+                _prev_unique[0] = pacer.unique_sent
             _wmax = pacer.write_ms_max if pacer else 0.0
             if pacer: pacer.write_ms_max = 0.0
             spd = f"{stats['speed']:.2f}" if stats["speed"] is not None else "?"
@@ -8939,7 +9128,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                   f"bitrate={stats['bitrate_kbps']:.0f}kbps speed={spd}x "
                   f"pacer_sent={pacer.sent if pacer else '-'} unik={pacer.unique_sent if pacer else '-'} "
                   f"duplikat={pacer.duplicated if pacer else '-'} slot_terlewat={pacer.skipped if pacer else '-'} "
-                  f"keepalive={(pacer.sent - pacer.unique_sent) if pacer else '-'} write_max={_wmax:.0f}ms restart={restart_count} "
+                  f"keepalive={(pacer.sent - pacer.unique_sent) if pacer else '-'} unik_per_detik={_uniq_rate} target={kbps}k write_max={_wmax:.0f}ms restart={restart_count} "
                   f"cache_ram={scene.cache_mb()}MB/{CACHE_BUDGET // 1048576}MB "
                   f"rss={_rss_mb()}MB kontainer={_container_pct()}% render={_render_ms[0]:.0f}ms render_max={_rmax:.0f}ms",
                   flush=True)
@@ -9164,7 +9353,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k + audio AAC 128k (v1.0.100 anti lag-ngebut + v1.0.99 audio 128k + v1.0.98 marquee: total uplink ~2,33Mbps)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 20fps audio AAC 128k (v1.0.118 optimal live: bitrate mengikuti jumlah tujuan, lihat baris optimal live)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
@@ -9181,6 +9370,17 @@ def main():
             readers.append(tiktok_chat)
         for fn in readers:
             threading.Thread(target=fn, daemon=True).start()
+    if live:
+        # v1.0.118: proses live (render + ffmpeg anaknya) prioritas
+        # di atas WordPress/MariaDB/panel di 1,25 core sandbox;
+        # frame unik terukur ~15/dtk dari target 20, sebagian
+        # karena berebut CPU. nice -5 ringan, tidak mengunci panel.
+        try:
+            os.nice(-5)
+            print("optimal live: prioritas proses live dinaikkan (nice -5)",
+                  flush=True)
+        except OSError:
+            pass
     prewarm_sprites()
     scene, start, fired = Scene(), time.time(), set()
     if not live:
@@ -9190,7 +9390,17 @@ def main():
     restarts = 0
     consecutive = 0
     restart_times = []
-    adaptive = AdaptiveBitrate(1600)
+    _ndest = max(1, len(live_destinations()))
+    _start_kbps = 2200 if _ndest == 1 else 1300 if _ndest == 2 else 700
+    try:
+        _env_kbps = int(os.environ.get("BAKSO_BITRATE_KBPS", "0"))
+        if _env_kbps in AdaptiveBitrate.LEVELS:
+            _start_kbps = _env_kbps
+    except ValueError:
+        pass
+    print(f"optimal live v1.0.118: {_ndest} tujuan, bitrate awal "
+          f"{_start_kbps}k, 720x1280/20fps, audio 128k", flush=True)
+    adaptive = AdaptiveBitrate(_start_kbps)
     while True:
         session_start = time.monotonic()
         try:

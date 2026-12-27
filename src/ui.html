@@ -358,12 +358,12 @@ async function loginOtp(){
   catch(e){$('lerr').textContent=e.message}
 }
 async function logout(){await api('POST','/api/logout');setLive(false);showLogin()}
-const TABS=[['beranda','Beranda'],['katalog','Katalog Live'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
+const TABS=[['beranda','Beranda'],['katalog','Katalog Live'],['streamkey','Stream Key'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
 let cur='';
 let updAvail=false,updLatest='';
 let fxSeenTabs=new Set(),fxTabAt=0,fxFirstVisit=true;
 function tab(t){cur=t;viewKey=t;fxFirstVisit=!fxSeenTabs.has(t);fxSeenTabs.add(t);fxTabAt=performance.now();rememberTab();$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}${x[0]==='sistem'?`<span id="upd-badge" class="upd-badge${updAvail?' show':''}" title="Update panel tersedia">● baru</span>`:''}</button>`).join('');
-  ({beranda,katalog,file,terminal,pasang,situs,aplikasi,backup,agen,sistem,log}[t])();
+  ({beranda,katalog,streamkey,file,terminal,pasang,situs,aplikasi,backup,agen,sistem,log}[t])();
   restoreScroll(t);restoreOpenLog(t)}
 // ---- update tanpa refresh halaman sama sekali ----
 // Polling versi tiap 2 detik (di poll()). Bila panel restart dengan versi
@@ -504,6 +504,7 @@ async function poll(){
     if(cur==='beranda'){fillStatus(s);fillBanners(w||{items:[]},u)}
     setUpdBadge(u);
     if(cur==='pasang')pollPasang();
+    if(cur==='streamkey')pollStreamKey();
     if(cur==='log'&&pollTick%2===0){
       const j=await apiJ('GET','/api/logs');
       const pre=$('logpre');
@@ -596,7 +597,7 @@ async function beranda(){
       <div class="net-legend"><b class="net-rx" id="st-net-rx"></b><b class="net-tx" id="st-net-tx"></b></div>
       <canvas id="net-chart" height="120"></canvas>
       <p class="muted" id="st-net-total"></p></div>`
-    +`<div class="card"><b>Cara pakai cepat</b><p class="muted">Pasang aplikasi dari menu Pasang Aplikasi. Buat situs di menu Situs Web (statis, PHP, atau proxy ke app lokal), lalu buka lewat alamat /s/nama-situs/ atau domain yang diarahkan ke server ini. Proses lama (bot, server game) jalankan dari menu Aplikasi supaya tetap jalan dan log-nya tercatat.</p></div>`;
+    +`<div class="card"><b>Cara pakai cepat</b><p class="muted">Pasang aplikasi dari menu Pasang Aplikasi. Ganti stream key semua platform di menu Stream Key. Buat situs di menu Situs Web (statis, PHP, atau proxy ke app lokal), lalu buka lewat alamat /s/nama-situs/ atau domain yang diarahkan ke server ini. Proses lama (bot, server game) jalankan dari menu Aplikasi supaya tetap jalan dan log-nya tercatat.</p></div>`;
   lastWarn='\u0000';
   fillStatus(s);
   poll();
@@ -691,19 +692,34 @@ function recipeStatus(r){
   if(r.state==='error')return '<span class="bad">● Gagal dipasang — lihat Log</span>';
   return '<span class="muted">○ Belum terpasang</span>';
 }
+function fmtDur(d){d=Math.max(0,Math.round(d||0));const m=Math.floor(d/60);return m?m+' mnt '+(d%60)+' dtk':d+' dtk'}
+function installLogBox(log,id){return log?'<pre id="'+id+'" style="max-height:190px;margin:8px 0 0;padding:8px;font-size:11px;line-height:1.45">'+esc(log)+'</pre>':''}
 function baksoStatus(bk){
-  if(bk.state==='running')return '<span>⏳ Memasang… '+(bk.progress||0)+'%</span><div style="height:12px;background:#1e293b;border-radius:6px;overflow:hidden;margin:8px 0"><div style="height:100%;width:'+(bk.progress||0)+'%;background:#2563eb;transition:width .5s"></div></div><span class="muted">'+esc(bk.stage||'')+'</span>';
+  if(bk.state==='running'){
+    const el=bk.install_elapsed?' · sudah '+fmtDur(bk.install_elapsed):'';
+    const age=(bk.install_age>2)?' · baris terakhir '+bk.install_age+' dtk lalu':' · log jalan terus';
+    return '<span>⏳ Memasang… '+(bk.progress||0)+'%'+el+'</span><div style="height:12px;background:#1e293b;border-radius:6px;overflow:hidden;margin:8px 0"><div style="height:100%;width:'+(bk.progress||0)+'%;background:#2563eb;transition:width .5s"></div></div>'
+      +'<span class="muted">Lagi: '+esc(bk.stage||'menyiapkan')+age+'</span>'
+      +installLogBox(bk.install_log,'bk-install-log');
+  }
   if(bk.running)return '<span class="ok">● Live jalan</span>'+(bk.video_id?' <span class="muted">video '+esc(bk.video_id)+'</span>':' <span class="muted">(live chat belum aktif: isi video ID)</span>');
   if(bk.installed)return '<span class="bad">○ Terpasang, live berhenti</span>';
-  if(bk.state==='error')return '<span class="bad">● Gagal dipasang — lihat Log pasang</span>';
+  if(bk.state==='error')return '<span class="bad">● Gagal dipasang — baris terakhir:</span>'+installLogBox(bk.install_log,'bk-install-log');
   return '<span class="muted">○ Belum terpasang</span>';
 }
+// Auto-scroll log hanya bila pembaca memang di dasar; yang sedang
+// membaca ke atas tidak direbut posisinya tiap polling.
+function logNearBottom(el){return !el||el.scrollTop+el.clientHeight>=el.scrollHeight-40}
+function logToBottom(el){if(el)el.scrollTop=el.scrollHeight}
+function val(id){const e=$(id);return e?e.value:''}
 function bkSaved(ok,yes,no){return ok?'<span class="ok">● '+yes+'</span>':'<span class="bad">○ '+no+'</span>'}
 function bkVoiceLabel(v){return {'ardi':'Ardi (pria natural)','gadis':'Gadis (wanita natural)','ardi-pelan':'Ardi pelan & dalam','gadis-pelan':'Gadis pelan'}[v]||'Ardi (pria natural)'}
 async function installBakso(){
-  try{await apiJ('POST','/api/install',{id:'bakso',stream_key:$('baksokey').value,video_id:$('baksovid').value.trim(),handle:$('baksohandle').value.trim(),tiktok_server:$('ttserver').value.trim(),tiktok_key:$('ttkey').value.trim(),tiktok_user:$('ttuser').value.trim()})}
+  // Kolom key ada di menu Stream Key; dari Pasang Aplikasi kolomnya tidak
+  // ada, jadi baca lewat val() (kosong = key lama tetap dipakai).
+  try{await apiJ('POST','/api/install',{id:'bakso',stream_key:val('baksokey'),video_id:val('baksovid').trim(),handle:val('baksohandle').trim(),tiktok_server:val('ttserver').trim(),tiktok_key:val('ttkey').trim(),tiktok_user:val('ttuser').trim()})}
   catch(e){alert(e.message);return}
-  $('baksokey').value='';$('ttkey').value='';
+  if($('baksokey'))$('baksokey').value='';if($('ttkey'))$('ttkey').value='';
   const btn=$('btn-bakso');if(btn)btn.disabled=true;
   installLog('bakso');
 }
@@ -723,10 +739,10 @@ async function tiktokSave(clear){
   if(clear){
     let hasil;
     if(!await konfirmasiHapus('Matikan TikTok?','Server dan stream key TikTok tersimpan akan dihapus, tujuan TikTok dicabut, dan live yang sedang jalan direstart sekali (lanjut ke YouTube saja).','TikTok','Ya, matikan',async()=>{hasil=await kirim()},'Mematikan\u2026'))return;
-    $('ttkey').value='';alert((hasil&&hasil.msg)||'TikTok dimatikan.');pollPasang();return;
+    $('ttkey').value='';alert((hasil&&hasil.msg)||'TikTok dimatikan.');pollKeyTab();return;
   }
   try{const j=await kirim();
-    $('ttkey').value='';alert(j.msg||'TikTok tersimpan.');pollPasang();}
+    $('ttkey').value='';alert(j.msg||'TikTok tersimpan.');pollKeyTab();}
   catch(e){alert(e.message)}
 }
 async function telegramSave(clear){
@@ -734,9 +750,9 @@ async function telegramSave(clear){
   try{
     if(clear){let hasil=null;
       if(!await konfirmasiHapus('Matikan Telegram?','Server URL dan stream key Telegram tersimpan akan dihapus, tujuan Telegram dicabut, dan live yang sedang jalan direstart sekali (lanjut ke tujuan lain).','Telegram','Ya, matikan',async()=>{hasil=await kirim()},'Mematikan\u2026'))return;
-      $('tgkey').value='';alert((hasil&&hasil.msg)||'Telegram dimatikan.');pollPasang();return;}
+      $('tgkey').value='';alert((hasil&&hasil.msg)||'Telegram dimatikan.');pollKeyTab();return;}
     const j=await kirim();
-    $('tgkey').value='';alert(j.msg||'Telegram tersimpan.');pollPasang();
+    $('tgkey').value='';alert(j.msg||'Telegram tersimpan.');pollKeyTab();
   }catch(e){alert('Gagal: '+e.message)}
 }
 async function saweriaSave(){
@@ -843,11 +859,17 @@ function bkViewersLabel(bk){const c=bk&&bk.chat;if(!c)return '<span class="muted
   if(!bagian.length)return '<span class="muted">👀 Penonton live: belum terbaca (live belum terdeteksi / YouTube belum menjawab)</span>';
   const segar=[c.viewers_youtube_at,c.viewers_tiktok_at].some(at=>at&&now-at<180);
   return (segar?'<span class="ok">👀 Penonton sekarang:</span> ':'<span class="muted">👀 Penonton terakhir terbaca:</span> ')+bagian.join(' · ')}
+function bkSyncLabel(c,now){if(!c||!c.sync_state)return '';
+  const cek=c.sync_checked_at?Math.max(0,now-c.sync_checked_at):null;
+  const sejak=c.live_started_at?new Date(c.live_started_at*1000).toLocaleTimeString('id-ID',{hour:'2-digit',minute:'2-digit'}):'';
+  if(c.sync_state==='tersinkron')return '<span class="ok">🔄 Tersinkron live terbaru:</span> <span class="muted">video '+esc(c.video_id||'?')+(sejak?' · live sejak '+sejak:'')+(cek!==null?' · dicek '+cek+' dtk lalu':'')+'</span><br>';
+  return '<span class="muted">🔄 Sinkronisasi mencari live terbaru…'+(c.detected_video_id?' terdeteksi video '+esc(c.detected_video_id):'')+(cek!==null?' · dicek '+cek+' dtk lalu':'')+'</span><br>'}
 function bkChatLabel(bk){const c=bk&&bk.chat;if(!c)return '<span class="muted">● Chat live: status belum terbaca (game belum jalan?)</span>';
   const now=Math.floor(Date.now()/1000),poll=c.last_poll?now-c.last_poll:9999,msg=c.last_msg?now-c.last_msg:null;
   const readers=Object.keys(c.readers||{}).filter(k=>now-c.readers[k]<30);
-  if(poll<30)return '<span class="ok">● Chat live terbaca</span> <span class="muted">video '+(c.video_id||'?')+' · pembaca: '+(readers.join('+')||'-')+' · polling '+poll+' dtk lalu'+(msg!==null?' · pesan terakhir '+msg+' dtk lalu: '+esc(c.last_text||''):' · belum ada pesan')+' · total '+(c.count||0)+'</span>';
-  return '<span class="bad">● Chat live TIDAK terbaca</span> <span class="muted">video '+(c.video_id||'?')+(c.error?' · error: '+esc(c.error):' · belum ada polling sukses')+'</span>'}
+  const sinkron=bkSyncLabel(c,now);
+  if(poll<30)return sinkron+'<span class="ok">● Chat live terbaca</span> <span class="muted">video '+(c.video_id||'?')+' · pembaca: '+(readers.join('+')||'-')+' · polling '+poll+' dtk lalu'+(msg!==null?' · pesan terakhir '+msg+' dtk lalu: '+esc(c.last_text||''):' · belum ada pesan')+' · total '+(c.count||0)+'</span>';
+  return sinkron+'<span class="bad">● Chat live TIDAK terbaca</span> <span class="muted">video '+(c.video_id||'?')+(c.error?' · error: '+esc(c.error):' · belum ada polling sukses')+'</span>'}
 function bkTopFansLabel(bk){const c=bk&&bk.chat;
   const judul='🏆 <b>Penggemar Teratas (versi panel)</b>';
   const catatan='<span class="muted">Poin panel ≠ XP resmi YouTube. Daftar top 50 + XP resmi YouTube tidak bisa dibaca panel tanpa login YouTube; mahkota resmi #1–#3 hanya terlihat saat pemegangnya chat dan bisa basi.</span>';
@@ -906,8 +928,8 @@ async function katalog(){
     <p class="muted">Pindah langsung antar aplikasi: tekan <b>Pindah ke sini</b>, live lama berhenti
     bersih dan aplikasi baru jalan, tanpa Stop dulu. <b>Warung Bakso adalah default</b>:
     sesudah update/restart, scene stuck/gagal, atau durasi habis, live otomatis balik ke Warung Bakso.
-    Satu live interaktif berjalan pada satu waktu (server 1,25 core) dan dikirim ke semua tujuan aktif sekaligus. Pengecualian: <b>Live Kedua Hujan ASMR</b> di menu Pasang Aplikasi jalan bersamaan karena hanya loop video
-    (${dests.length?esc(dests.map(d=>d.name).join(', ')):'belum ada tujuan aktif — isi di menu Pasang Aplikasi'}).</p>
+    Satu live interaktif berjalan pada satu waktu (server 1,25 core) dan dikirim ke semua tujuan aktif sekaligus. Pengecualian: <b>Live Kedua Hujan ASMR</b> (key-nya di menu Stream Key) jalan bersamaan karena hanya loop video
+    (${dests.length?esc(dests.map(d=>d.name).join(', ')):'belum ada tujuan aktif — isi di menu Stream Key'}).</p>
     <p>${(()=>{const ks=(bk.stream_keys||[]).filter(k=>k.status==='dipakai');
       return ks.length?'<span class="ok">● Stream key aktif sekarang: '
         +esc(ks.map(k=>k.name+' ('+k.platform+') → '+k.used_by).join(' · '))+'</span>'
@@ -957,13 +979,13 @@ async function sceneAct(scene,action){
   }catch(e){showRestartStatus('Aplikasi live '+scene,'gagal: '+e.message,'err')}
   if(cur==='katalog')katalog();
 }
-async function destHapus(id,name){if(await konfirmasiHapus('Hapus tujuan live?','Tujuan live ini beserta stream key tersimpannya akan dihapus. Bila live sedang jalan, live direstart sekali supaya perubahan berlaku.',name,null,()=>apiJ('POST','/api/bakso/destinations',{action:'delete',id}))){toast('Tujuan live terhapus');pasang()}}
+async function destHapus(id,name){if(await konfirmasiHapus('Hapus tujuan live?','Tujuan live ini beserta stream key tersimpannya akan dihapus. Bila live sedang jalan, live direstart sekali supaya perubahan berlaku.',name,null,()=>apiJ('POST','/api/bakso/destinations',{action:'delete',id}))){toast('Tujuan live terhapus');refreshKeyTab()}}
 async function destAct(action,id){
   const body={action,id:id||''};
   if(action==='add'){body.name=$('destname').value;body.server=$('destserver').value;body.key=$('destkey').value}
   try{const j=await apiJ('POST','/api/bakso/destinations',body);toast(j.msg||'Tersimpan')}
   catch(e){alert(e.message);return}
-  pasang();
+  refreshKeyTab();
 }
 
 function streamKeyBadge(k){
@@ -1010,22 +1032,22 @@ async function ytKeyAdd(btn){
   const body={action:'add',name:$('ytkeyname').value.trim(),key:$('ytkeynew').value.trim(),assign:$('ytkeyassign').value};
   if(!body.key){alert('Tempel stream key YouTube yang baru dulu.');return}
   if(btn)btn.disabled=true;
-  try{const j=await apiJ('POST','/api/bakso/stream-keys',body);$('ytkeynew').value='';toast(j.msg||'Stream key tersimpan');pasang()}
+  try{const j=await apiJ('POST','/api/bakso/stream-keys',body);$('ytkeynew').value='';toast(j.msg||'Stream key tersimpan');refreshKeyTab()}
   catch(e){alert(e.message)}
   finally{if(btn)btn.disabled=false}
 }
 async function ytKeyAssign(id,assign){
-  try{const j=await apiJ('POST','/api/bakso/stream-keys',{action:'assign',id,assign});toast(j.msg||'Berhasil');pasang()}
-  catch(e){alert(e.message);pollPasang()}
+  try{const j=await apiJ('POST','/api/bakso/stream-keys',{action:'assign',id,assign});toast(j.msg||'Berhasil');refreshKeyTab()}
+  catch(e){alert(e.message);pollKeyTab()}
 }
 async function ytKeyHapus(id,name){
-  if(await konfirmasiHapus('Hapus stream key?','Stream key ini akan dihapus dari daftar panel. Live di YouTube Studio tidak ikut terhapus.',name,null,()=>apiJ('POST','/api/bakso/stream-keys',{action:'delete',id}))){toast('Stream key terhapus');pasang()}
+  if(await konfirmasiHapus('Hapus stream key?','Stream key ini akan dihapus dari daftar panel. Live di YouTube Studio tidak ikut terhapus.',name,null,()=>apiJ('POST','/api/bakso/stream-keys',{action:'delete',id}))){toast('Stream key terhapus');refreshKeyTab()}
 }
 async function rainPilihKey(btn){
   const id=$('rain-key-pilih')?$('rain-key-pilih').value:'';
   if(!id){alert('Pilih dulu stream key yang bebas. Key yang sudah dipakai live lain tidak bisa dipilih.');return}
   if(btn)btn.disabled=true;
-  try{const j=await apiJ('POST','/api/bakso/stream-keys',{action:'assign',id,assign:'hujan'});toast(j.msg||'Key terpasang untuk Hujan ASMR');pasang()}
+  try{const j=await apiJ('POST','/api/bakso/stream-keys',{action:'assign',id,assign:'hujan'});toast(j.msg||'Key terpasang untuk Hujan ASMR');refreshKeyTab()}
   catch(e){alert(e.message)}
   finally{if(btn)btn.disabled=false}
 }
@@ -1042,7 +1064,7 @@ function rainStatus(r){
 async function rainSave(btn){
   if(btn)btn.disabled=true;
   try{const j=await apiJ('POST','/api/rain-live',{action:'save',server:$('rainserver').value.trim(),key:$('rainkey').value.trim()});
-    $('rainkey').value='';alert(j.msg||'Pengaturan Hujan ASMR tersimpan.');pollPasang();}
+    $('rainkey').value='';alert(j.msg||'Pengaturan Hujan ASMR tersimpan.');pollKeyTab();}
   catch(e){alert(e.message)}
   finally{if(btn)btn.disabled=false}
 }
@@ -1051,22 +1073,187 @@ async function rainAct(action){
   showRestartStatus(title,action==='start'?'memulai live kedua\u2026':'menghentikan live kedua\u2026','wait');
   try{
     const body={action};
-    if(action==='start'){body.server=$('rainserver').value.trim();body.key=$('rainkey').value.trim()}
+    if(action==='start'){body.server=val('rainserver').trim();body.key=val('rainkey').trim()}
     const j=await apiJ('POST','/api/rain-live',body);
-    if(action==='start')$('rainkey').value='';
+    if(action==='start'&&$('rainkey'))$('rainkey').value='';
     toast(j.msg||'Berhasil');
-  }catch(e){showRestartStatus(title,'gagal: '+e.message,'err');pollPasang();return}
+  }catch(e){showRestartStatus(title,'gagal: '+e.message,'err');pollKeyTab();return}
   await watchRestartStatus(title,async()=>{
     const bk=await apiJ('GET','/api/bakso');
     const r=bk.rain||{};
     return {running:!!r.running,extra:r.running?'live kedua aktif':'live kedua berhenti'};
   },action!=='stop',45000);
-  pollPasang();
+  pollKeyTab();
 }
 async function rainHapus(){
   let hasil;
   if(!await konfirmasiHapus('Hapus stream key kedua?','Stream key kedua Hujan ASMR akan dihapus dan live kedua berhenti. Live utama tidak disentuh.','Hujan ASMR',null,async()=>{hasil=await apiJ('POST','/api/rain-live',{action:'clear'})},'Menghapus\u2026'))return;
-  $('rainkey').value='';toast((hasil&&hasil.msg)||'Stream key kedua terhapus');pollPasang();
+  $('rainkey').value='';toast((hasil&&hasil.msg)||'Stream key kedua terhapus');pollKeyTab();
+}
+
+// ---- Menu Stream Key (v1.0.114): semua ganti stream key dipisah ke sini ----
+// Dulu nyampur di kartu Warung Bakso menu Pasang Aplikasi (YouTube, daftar
+// key, TikTok, Telegram, tujuan lain, key kedua Hujan). Sekarang Pasang
+// Aplikasi hanya menampilkan status ringkas + tombol ke menu ini.
+function refreshKeyTab(){if(cur==='streamkey')streamkey();else if(cur==='pasang')pasang()}
+function pollKeyTab(){if(cur==='streamkey')pollStreamKey();else if(cur==='pasang')pollPasang()}
+async function streamkey(){
+  skeleton(5);
+  const bk=await apiJ('GET','/api/bakso').catch(()=>({installed:false,has_key:false,video_id:'',running:false,state:''}));
+  const rain=bk.rain||{enabled:false,server:'rtmp://a.rtmp.youtube.com/live2',has_key:false,running:false};
+  $('main').innerHTML=`<div class="card"><b>Stream Key</b>
+    <p class="muted">Semua ganti stream key di menu ini, terpisah dari Pasang Aplikasi:
+    <b>1</b> YouTube live utama + daftar semua key, <b>2</b> TikTok, <b>3</b> Telegram,
+    <b>4</b> tujuan live lain, <b>5</b> key kedua Hujan ASMR.
+    Satu key hanya untuk satu live \u2014 key yang sudah terpasang tidak bisa dipilih untuk live lain.
+    Key asli tidak pernah ditampilkan lagi; kolom key dikosongkan berarti key lama tetap dipakai.</p></div>
+  <div class="card">    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>1. YouTube \u2014 live utama Warung Bakso</b>
+      <p id="bk-yt-st">${bkSaved(bk.has_key,'Stream key YouTube tersimpan','Stream key YouTube belum diisi')}
+      ${bk.video_id?' · video tersimpan: <code>'+esc(bk.video_id)+'</code>':' · video: deteksi otomatis'}
+      ${bk.handle?' · handle tersimpan: <code>@'+esc(bk.handle)+'</code>':' · handle: default hozinwate'}</p>
+      <p class="muted">Ambil stream key di YouTube Studio &gt; Go Live &gt; Stream settings. URL/ID live opsional untuk
+      membaca live chat; kosongkan untuk deteksi otomatis dari handle channel.
+      <b>Delay paling kecil:</b> di YouTube Studio pilih <b>Latensi ultra-rendah</b> saat membuat live
+      (pengaturan itu hanya ada di YouTube, panel sudah menekan delay dari sisi pengiriman).</p>
+      <div class="grid">
+        <input id="baksokey" type="password" autocomplete="new-password"
+          placeholder="${bk.has_key?'stream key YouTube (kosongkan bila tidak diganti)':'stream key YouTube'}">
+        <input id="baksovid" placeholder="URL/ID live (opsional; kosong = deteksi otomatis)" value="${esc(bk.video_id||'')}">
+        <input id="baksohandle" placeholder="handle channel (opsional, default hozinwate)" value="${esc(bk.handle||'')}">
+      </div>
+      <p class="muted">Ganti stream key YouTube di sini: tempel key baru lalu tekan <b>Simpan &amp; Start live utama</b>. Kolom key dikosongkan = key lama tetap dipakai. URL/ID live dan handle ikut tersimpan.</p>
+      <div class="row"><button id="btn-bakso" onclick="installBakso()">Simpan &amp; Start live utama</button></div>
+      <div style="border-top:1px solid #243354;margin-top:10px;padding-top:10px"><b>Daftar stream key (semua live)</b>
+        <p class="muted">Semua key dalam satu daftar — YouTube, TikTok, Telegram, tujuan lain, dan key kedua
+        Hujan ASMR — lengkap dengan platform asal, server tujuan, dan sumber live yang memakainya:
+        <b>sedang dipakai</b> (live-nya jalan), <b>terpasang</b> (siap, live-nya berhenti),
+        <b>bebas/cadangan</b>, atau <b>belum ada key</b>. Satu key hanya untuk satu live —
+        key yang sudah terpasang tidak bisa dipilih untuk live lain, panel menolaknya. Key asli tidak pernah
+        ditampilkan lagi; yang tampil hanya nama + sidik jari pendek untuk membedakan.</p>
+        <div id="bk-stream-keys">${streamKeysHtml(bk)}</div>
+        <div class="grid" style="margin-top:10px">
+          <label>Nama key baru<input id="ytkeyname" placeholder="contoh: Live hujan / Akun kedua"></label>
+          <label>Stream key YouTube baru<input id="ytkeynew" type="password" autocomplete="new-password" placeholder="tempel stream key dari live baru di YouTube Studio"></label>
+          <label>Langsung dipakai untuk
+            <select id="ytkeyassign">
+              <option value="bebas">Simpan saja (cadangan bebas)</option>
+              <option value="utama">Live utama — Warung Bakso</option>
+              <option value="hujan">Live kedua — Hujan ASMR</option>
+            </select></label>
+        </div>
+        <div class="row"><button class="alt" onclick="ytKeyAdd(this)">Tambah stream key</button></div>
+      </div>
+    </div>
+</div>
+  <div class="card">    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>2. TikTok</b>
+      <p id="bk-tt-st">${bkSaved(bk.has_tiktok_key,'TikTok aktif (server+key tersimpan)','TikTok belum diisi')}
+      ${bk.tiktok_server?' · server tersimpan: <code>'+esc(bk.tiktok_server)+'</code>':''}
+      ${bk.tiktok_user?' · username tersimpan: <code>@'+esc(bk.tiktok_user)+'</code>':''}</p>
+      <p class="muted">Isi <b>server RTMP + stream key TikTok</b> dari TikTok LIVE Studio / Cast to PC
+      (key bisa berganti tiap sesi live) dan <b>username TikTok</b> untuk membaca chat/gift.
+      Satu render dikirim ke YouTube+TikTok sekaligus; chat jadi pelanggan/pesanan, gift hujan bakso, follow menyalakan lampu.</p>
+      <div class="grid">
+        <input id="ttserver" placeholder="server RTMP TikTok (rtmp://...)" value="${esc(bk.tiktok_server||'')}">
+        <input id="ttkey" type="password" autocomplete="new-password"
+          placeholder="${bk.has_tiktok_key?'stream key TikTok (kosongkan bila tidak diganti)':'stream key TikTok'}">
+        <input id="ttuser" placeholder="username TikTok untuk chat/gift (tanpa @)" value="${esc(bk.tiktok_user||'')}">
+      </div>
+      <div class="row">
+        <button class="alt" onclick="tiktokSave(false)">Simpan TikTok</button>
+        <button class="alt" onclick="tiktokSave(true)">Matikan TikTok</button>
+      </div>
+    </div>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>3. Telegram (channel/grup)</b>
+      <p id="bk-tg-st">${bkSaved(bk.has_telegram_key,bk.telegram_enabled===false?'Telegram tersimpan tapi dimatikan di daftar tujuan':'Telegram aktif (server+key tersimpan)','Telegram belum diisi')}
+      ${bk.telegram_server?' · server tersimpan: <code>'+esc(bk.telegram_server)+'</code>':''}</p>
+      <p class="muted">Bisa: live Warung Bakso yang sama dikirim juga ke <b>channel/grup Telegram</b>.
+      Caranya: di Telegram buka channel/grupmu (harus admin) \u2192 <b>Live Stream</b> (grup: Video Chat)
+      \u2192 <b>Stream with\u2026</b> \u2192 salin <b>Server URL</b> dan <b>Stream Key</b> yang ditampilkan
+      \u2192 tempel di bawah lalu <b>Simpan Telegram</b> \u2192 Start live di panel \u2192 kembali ke Telegram
+      dan tekan <b>Start Streaming</b> di jendela live itu. Key Telegram tetap sama untuk live berikutnya
+      sampai kamu cabut/ganti di Telegram; jangan bagikan key ini ke siapa pun.
+      Satu render disalin ke Telegram tanpa encode ulang (CPU tidak bertambah), tetapi tiap tujuan
+      menambah uplink \u00b11,7 Mbps \u2014 YouTube+Telegram bersamaan bisa membuat buffering di uplink sandbox;
+      bila buffering, matikan salah satu tujuan di daftar Tujuan live lain di bawah.</p>
+      <div class="grid">
+        <input id="tgserver" placeholder="Server URL Telegram (rtmps://dcN-1.rtmp.t.me/s/)" value="${esc(bk.telegram_server||'')}">
+        <input id="tgkey" type="password" autocomplete="new-password"
+          placeholder="${bk.has_telegram_key?'stream key Telegram (kosongkan bila tidak diganti)':'stream key Telegram'}">
+      </div>
+      <div class="row">
+        <button class="alt" onclick="telegramSave(false)">Simpan Telegram</button>
+        <button class="alt" onclick="telegramSave(true)">Matikan Telegram</button>
+      </div>
+    </div>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>4. Tujuan live lain (multi stream key)</b>
+      <p class="muted">Satu render dikirim ke semua tujuan aktif sekaligus: YouTube, TikTok, Telegram, dan tujuan lain
+      (akun kedua, Facebook, Twitch, dan sebagainya). Satu tujuan gagal tidak menjatuhkan tujuan lain.
+      Stream key tersimpan aman dan tidak pernah ditampilkan lagi. Pengaturan YouTube/TikTok/Telegram di atas
+      otomatis menjadi tujuan di daftar ini. Perubahan me-restart live yang sedang jalan sekali.</p>
+      ${(bk.destinations||[]).map(d=>`<div class="row" style="justify-content:space-between;border-top:1px solid #243354;padding:8px 0">
+        <span><b>${esc(d.name)}</b> <span class="muted">${esc(d.server)}</span>
+        ${d.enabled?'<span class="ok">● aktif</span>':'<span class="muted">○ mati</span>'}
+        ${d.has_key?'':'<span class="bad">key belum diisi</span>'}</span>
+        <span class="row"><button class="alt" onclick="destAct('toggle',${jsArg(d.id)})">${d.enabled?'Matikan':'Aktifkan'}</button>
+        <button class="danger" onclick="destHapus(${jsArg(d.id)},${jsArg(d.name)})">Hapus</button></span></div>`).join('')
+        ||'<p class="muted">Belum ada tujuan. Isi stream key YouTube atau TikTok di atas, atau tambah tujuan di bawah.</p>'}
+      <div class="grid" style="margin-top:10px">
+        <input id="destname" placeholder="nama tujuan (contoh: YouTube kedua)">
+        <input id="destserver" placeholder="server RTMP (rtmp://...)">
+        <input id="destkey" type="password" autocomplete="new-password" placeholder="stream key tujuan">
+      </div>
+      <div class="row"><button class="alt" onclick="destAct('add')">Tambah tujuan live</button></div>
+    </div>
+</div>
+  <div class="card">    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>5. Hujan ASMR \u2014 stream key kedua</b>
+      <p class="muted">Live kedua Hujan ASMR memakai <b>stream key kedua</b> sendiri, jangan pakai key
+      Warung Bakso \u2014 dua live dengan key sama saling menendang. Buat live baru kedua di YouTube Studio,
+      salin stream key-nya ke sini, atau pilih key bebas dari daftar di bagian 1.
+      Simpan/Start/Stop di sini tidak me-restart live utama.</p>
+      <p id="rain-st">${rainStatus(rain)}</p>
+      <div class="grid">
+        <label>Server RTMP<input id="rainserver" value="${esc(rain.server||'rtmp://a.rtmp.youtube.com/live2')}"></label>
+        <label>Stream key kedua<input id="rainkey" type="password" autocomplete="new-password" placeholder="${rain.has_key?'tersimpan (kosongkan bila tidak ganti)':'tempel stream key live kedua'}"></label>
+      </div>
+      <div class="grid">
+        <label>Pilih dari daftar stream key
+          <select id="rain-key-pilih">${rainKeyOptions(bk)}</select></label>
+      </div>
+      <div class="row">
+        <button class="alt" onclick="rainPilihKey(this)">Pakai key terpilih untuk Hujan</button>
+        <button class="alt" onclick="rainSave(this)">Simpan</button>
+        <button id="btn-rain-start" ${rain.running?'disabled':''} onclick="rainAct('start')">Start live kedua</button>
+        <button class="alt" id="btn-rain-stop" ${rain.running?'':'disabled'} onclick="rainAct('stop')">Stop</button>
+        ${rain.has_key?`<button class="alt" onclick="rainHapus()">Hapus stream key kedua</button>`:''}
+      </div>
+    </div>
+</div><div id="ilog"></div>`;
+}
+// Perbarui status di menu Stream Key tanpa render ulang (isian key tidak hilang).
+async function pollStreamKey(){
+  if(cur!=='streamkey')return;
+  try{
+    const bk=await apiJ('GET','/api/bakso').catch(()=>null);
+    if(!bk)return;
+    const setSt=(id,html)=>setHtml($(id),html);
+    setSt('bk-yt-st',bkSaved(bk.has_key,'Stream key YouTube tersimpan','Stream key YouTube belum diisi')
+      +(bk.video_id?' · video tersimpan: <code>'+esc(bk.video_id)+'</code>':' · video: deteksi otomatis')
+      +(bk.handle?' · handle tersimpan: <code>@'+esc(bk.handle)+'</code>':' · handle: default hozinwate'));
+    setSt('bk-tt-st',bkSaved(bk.has_tiktok_key,'TikTok aktif (server+key tersimpan)','TikTok belum diisi')
+      +(bk.tiktok_server?' · server tersimpan: <code>'+esc(bk.tiktok_server)+'</code>':'')
+      +(bk.tiktok_user?' · username tersimpan: <code>@'+esc(bk.tiktok_user)+'</code>':''));
+    setSt('bk-tg-st',bkSaved(bk.has_telegram_key,bk.telegram_enabled===false?'Telegram tersimpan tapi dimatikan di daftar tujuan':'Telegram aktif (server+key tersimpan)','Telegram belum diisi')
+      +(bk.telegram_server?' · server tersimpan: <code>'+esc(bk.telegram_server)+'</code>':''));
+    const sk=$('bk-stream-keys');
+    if(sk&&!(document.activeElement&&sk.contains(document.activeElement)))setHtml(sk,streamKeysHtml(bk));
+    const rp=$('rain-key-pilih');
+    if(rp&&document.activeElement!==rp){const v=rp.value;const h=rainKeyOptions(bk);
+      if(rp.innerHTML!==h){rp.innerHTML=h;rp.value=v}}
+    if(bk.rain){setHtml($('rain-st'),rainStatus(bk.rain));
+      const bs=$('btn-rain-start'),bt=$('btn-rain-stop');
+      if(bs)bs.disabled=!!bk.rain.running;
+      if(bt)bt.disabled=!bk.rain.running;}
+  }catch(e){}
 }
 async function pasang(){
   skeleton(6);
@@ -1138,7 +1325,7 @@ async function pasang(){
 
   const bkCard=`<div class="card"><b>Warung Bakso Live (YouTube Shorts + TikTok)</b>
     <p class="muted">Live interaktif siap pakai: komentar penonton jadi pelanggan warung, LIKE bikin kuah ngebul,
-    SUBSCRIBE menyalakan lampu, Super Chat hujan bakso. Pengaturan dipisah per bagian di bawah;
+    SUBSCRIBE menyalakan lampu, Super Chat hujan bakso. Pengaturan dipisah per bagian di bawah; stream key punya menu sendiri (Stream Key);
     tiap bagian menampilkan status yang sudah tersimpan. Kunci/token tersimpan aman dan tidak ditampilkan lagi —
     kosongkan kolom kunci bila tidak diganti.</p>
     <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>Status &amp; kontrol live</b>
@@ -1162,43 +1349,20 @@ async function pasang(){
       Uji Ramai hanya hidup bila tombol ini ditekan (tidak otomatis sesudah update);
       mati otomatis 10 menit atau tekan <b>Matikan Uji Ramai</b>.</p>
     </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>1. YouTube</b>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>Stream key</b>
       <p id="bk-yt-st">${bkSaved(bk.has_key,'Stream key YouTube tersimpan','Stream key YouTube belum diisi')}
       ${bk.video_id?' · video tersimpan: <code>'+esc(bk.video_id)+'</code>':' · video: deteksi otomatis'}
       ${bk.handle?' · handle tersimpan: <code>@'+esc(bk.handle)+'</code>':' · handle: default hozinwate'}</p>
-      <p class="muted">Ambil stream key di YouTube Studio &gt; Go Live &gt; Stream settings. URL/ID live opsional untuk
-      membaca live chat; kosongkan untuk deteksi otomatis dari handle channel.
-      <b>Delay paling kecil:</b> di YouTube Studio pilih <b>Latensi ultra-rendah</b> saat membuat live
-      (pengaturan itu hanya ada di YouTube, panel sudah menekan delay dari sisi pengiriman).</p>
-      <div class="grid">
-        <input id="baksokey" type="password" autocomplete="new-password"
-          placeholder="${bk.has_key?'stream key YouTube (kosongkan bila tidak diganti)':'stream key YouTube'}">
-        <input id="baksovid" placeholder="URL/ID live (opsional; kosong = deteksi otomatis)" value="${esc(bk.video_id||'')}">
-        <input id="baksohandle" placeholder="handle channel (opsional, default hozinwate)" value="${esc(bk.handle||'')}">
-      </div>
-      <p class="muted">Simpan bagian ini dengan tombol <b>Pasang ulang &amp; Start</b> di Status &amp; kontrol.</p>
-      <div style="border-top:1px solid #243354;margin-top:10px;padding-top:10px"><b>Daftar stream key (semua live)</b>
-        <p class="muted">Semua key dalam satu daftar — YouTube, TikTok, Telegram, tujuan lain, dan key kedua
-        Hujan ASMR — lengkap dengan platform asal, server tujuan, dan sumber live yang memakainya:
-        <b>sedang dipakai</b> (live-nya jalan), <b>terpasang</b> (siap, live-nya berhenti),
-        <b>bebas/cadangan</b>, atau <b>belum ada key</b>. Satu key hanya untuk satu live —
-        key yang sudah terpasang tidak bisa dipilih untuk live lain, panel menolaknya. Key asli tidak pernah
-        ditampilkan lagi; yang tampil hanya nama + sidik jari pendek untuk membedakan.</p>
-        <div id="bk-stream-keys">${streamKeysHtml(bk)}</div>
-        <div class="grid" style="margin-top:10px">
-          <label>Nama key baru<input id="ytkeyname" placeholder="contoh: Live hujan / Akun kedua"></label>
-          <label>Stream key YouTube baru<input id="ytkeynew" type="password" autocomplete="new-password" placeholder="tempel stream key dari live baru di YouTube Studio"></label>
-          <label>Langsung dipakai untuk
-            <select id="ytkeyassign">
-              <option value="bebas">Simpan saja (cadangan bebas)</option>
-              <option value="utama">Live utama — Warung Bakso</option>
-              <option value="hujan">Live kedua — Hujan ASMR</option>
-            </select></label>
-        </div>
-        <div class="row"><button class="alt" onclick="ytKeyAdd(this)">Tambah stream key</button></div>
-      </div>
+      <p id="bk-tt-st">${bkSaved(bk.has_tiktok_key,'TikTok aktif (server+key tersimpan)','TikTok belum diisi')}
+      ${bk.tiktok_server?' · server tersimpan: <code>'+esc(bk.tiktok_server)+'</code>':''}
+      ${bk.tiktok_user?' · username tersimpan: <code>@'+esc(bk.tiktok_user)+'</code>':''}</p>
+      <p id="bk-tg-st">${bkSaved(bk.has_telegram_key,bk.telegram_enabled===false?'Telegram tersimpan tapi dimatikan di daftar tujuan':'Telegram aktif (server+key tersimpan)','Telegram belum diisi')}
+      ${bk.telegram_server?' · server tersimpan: <code>'+esc(bk.telegram_server)+'</code>':''}</p>
+      <p class="muted">Ganti stream key YouTube, TikTok, Telegram, tujuan lain, dan key kedua Hujan ASMR
+      sekarang di menu sendiri, tidak nyampur di sini lagi.</p>
+      <div class="row"><button onclick="tab('streamkey')">Ganti stream key</button></div>
     </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>2. Harga tiap menu</b>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>1. Harga tiap menu</b>
       <p id="bk-price-st">${bkSaved(true,'Harga tersimpan terpisah untuk tiap menu','')}</p>
       <p class="muted">Atur sendiri-sendiri: Mie Ayam, Es Teh, dan menu lain tidak ikut harga Bakso Biasa. Satuan rupiah, kelipatan Rp500.</p><p class="muted"><b>Dari komentar live chat</b> (akun pemilik saja): ketik <code>harga naik 1rb</code> untuk <b>menambah</b> Rp1.000 (mis. Rp10rb jadi Rp11rb, bukan jadi 1rb), <code>harga turun 1rb</code> untuk mengurangi, <code>harga mie ayam naik 2rb</code> untuk satu menu, <code>harga semua naik 500</code> untuk semua menu. Bentuk <code>harga +1rb</code> / <code>harga tambah 1rb</code> juga bisa. Penonton biasa tidak bisa mengubah harga.</p>
       <div class="grid">${(bk.menu_prices||[]).map(m=>`<label>${esc(m.label)}<input data-menu-price="${esc(m.slug)}" type="number" min="500" max="100000" step="500" value="${m.price}" aria-label="Harga ${esc(m.label)}"></label>`).join('')}</div>
@@ -1218,66 +1382,7 @@ async function pasang(){
         <button class="alt" onclick="baksoPrices(true,this)">Reset harga bawaan</button>
       </div>
     </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>3. TikTok</b>
-      <p id="bk-tt-st">${bkSaved(bk.has_tiktok_key,'TikTok aktif (server+key tersimpan)','TikTok belum diisi')}
-      ${bk.tiktok_server?' · server tersimpan: <code>'+esc(bk.tiktok_server)+'</code>':''}
-      ${bk.tiktok_user?' · username tersimpan: <code>@'+esc(bk.tiktok_user)+'</code>':''}</p>
-      <p class="muted">Isi <b>server RTMP + stream key TikTok</b> dari TikTok LIVE Studio / Cast to PC
-      (key bisa berganti tiap sesi live) dan <b>username TikTok</b> untuk membaca chat/gift.
-      Satu render dikirim ke YouTube+TikTok sekaligus; chat jadi pelanggan/pesanan, gift hujan bakso, follow menyalakan lampu.</p>
-      <div class="grid">
-        <input id="ttserver" placeholder="server RTMP TikTok (rtmp://...)" value="${esc(bk.tiktok_server||'')}">
-        <input id="ttkey" type="password" autocomplete="new-password"
-          placeholder="${bk.has_tiktok_key?'stream key TikTok (kosongkan bila tidak diganti)':'stream key TikTok'}">
-        <input id="ttuser" placeholder="username TikTok untuk chat/gift (tanpa @)" value="${esc(bk.tiktok_user||'')}">
-      </div>
-      <div class="row">
-        <button class="alt" onclick="tiktokSave(false)">Simpan TikTok</button>
-        <button class="alt" onclick="tiktokSave(true)">Matikan TikTok</button>
-      </div>
-    </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>3b. Telegram (channel/grup)</b>
-      <p id="bk-tg-st">${bkSaved(bk.has_telegram_key,bk.telegram_enabled===false?'Telegram tersimpan tapi dimatikan di daftar tujuan':'Telegram aktif (server+key tersimpan)','Telegram belum diisi')}
-      ${bk.telegram_server?' \u00b7 server tersimpan: <code>'+esc(bk.telegram_server)+'</code>':''}</p>
-      <p class="muted">Bisa: live Warung Bakso yang sama dikirim juga ke <b>channel/grup Telegram</b>.
-      Caranya: di Telegram buka channel/grupmu (harus admin) \u2192 <b>Live Stream</b> (grup: Video Chat)
-      \u2192 <b>Stream with\u2026</b> \u2192 salin <b>Server URL</b> dan <b>Stream Key</b> yang ditampilkan
-      \u2192 tempel di bawah lalu <b>Simpan Telegram</b> \u2192 Start live di panel \u2192 kembali ke Telegram
-      dan tekan <b>Start Streaming</b> di jendela live itu. Key Telegram tetap sama untuk live berikutnya
-      sampai kamu cabut/ganti di Telegram; jangan bagikan key ini ke siapa pun.
-      Satu render disalin ke Telegram tanpa encode ulang (CPU tidak bertambah), tetapi tiap tujuan
-      menambah uplink \u00b11,7 Mbps \u2014 YouTube+Telegram bersamaan bisa membuat buffering di uplink sandbox;
-      bila buffering, matikan salah satu tujuan di daftar 3c.</p>
-      <div class="grid">
-        <input id="tgserver" placeholder="Server URL Telegram (rtmps://dcN-1.rtmp.t.me/s/)" value="${esc(bk.telegram_server||'')}">
-        <input id="tgkey" type="password" autocomplete="new-password"
-          placeholder="${bk.has_telegram_key?'stream key Telegram (kosongkan bila tidak diganti)':'stream key Telegram'}">
-      </div>
-      <div class="row">
-        <button class="alt" onclick="telegramSave(false)">Simpan Telegram</button>
-        <button class="alt" onclick="telegramSave(true)">Matikan Telegram</button>
-      </div>
-    </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>3c. Tujuan live (multi stream key)</b>
-      <p class="muted">Satu render dikirim ke semua tujuan aktif sekaligus: YouTube, TikTok, Telegram, dan tujuan lain
-      (akun kedua, Facebook, Twitch, dan sebagainya). Satu tujuan gagal tidak menjatuhkan tujuan lain.
-      Stream key tersimpan aman dan tidak pernah ditampilkan lagi. Pengaturan YouTube/TikTok/Telegram di atas
-      otomatis menjadi tujuan di daftar ini. Perubahan me-restart live yang sedang jalan sekali.</p>
-      ${(bk.destinations||[]).map(d=>`<div class="row" style="justify-content:space-between;border-top:1px solid #243354;padding:8px 0">
-        <span><b>${esc(d.name)}</b> <span class="muted">${esc(d.server)}</span>
-        ${d.enabled?'<span class="ok">● aktif</span>':'<span class="muted">○ mati</span>'}
-        ${d.has_key?'':'<span class="bad">key belum diisi</span>'}</span>
-        <span class="row"><button class="alt" onclick="destAct('toggle',${jsArg(d.id)})">${d.enabled?'Matikan':'Aktifkan'}</button>
-        <button class="danger" onclick="destHapus(${jsArg(d.id)},${jsArg(d.name)})">Hapus</button></span></div>`).join('')
-        ||'<p class="muted">Belum ada tujuan. Isi stream key YouTube atau TikTok di atas, atau tambah tujuan di bawah.</p>'}
-      <div class="grid" style="margin-top:10px">
-        <input id="destname" placeholder="nama tujuan (contoh: YouTube kedua)">
-        <input id="destserver" placeholder="server RTMP (rtmp://...)">
-        <input id="destkey" type="password" autocomplete="new-password" placeholder="stream key tujuan">
-      </div>
-      <div class="row"><button class="alt" onclick="destAct('add')">Tambah tujuan live</button></div>
-    </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>4. Donasi Saweria</b>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>2. Donasi Saweria</b>
       <p id="bk-sw-st">${bkSaved(bk.has_saweria_token,'Token Saweria tersimpan — webhook aktif','Token Saweria belum diisi')}
       ${bk.saweria_qr?' · QR tersimpan: <code>saweria.co/'+esc(bk.saweria_qr)+'</code>':' · QR donasi belum diisi'}</p>
       <p class="muted">Pasang URL webhook <code>${location.origin}/webhook/saweria</code> di Saweria &gt; Integrations &gt; Webhook,
@@ -1295,7 +1400,7 @@ async function pasang(){
         <button class="alt" onclick="saweriaTest(this)">Tes Donasi</button>
       </div>
     </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>5. Suara narator</b>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>3. Suara narator</b>
       <p id="bk-voice-st">${bkSaved(true,'Narator tersimpan: '+bkVoiceLabel(bk.tts_voice),'')}</p>
       <div class="grid">
         <select id="ttsvoice" title="Suara narator manusia Indonesia">
@@ -1310,7 +1415,7 @@ async function pasang(){
         <button class="alt" onclick="baksoTts(true,this)">Tes suara</button>
       </div>
     </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>6. Bot Chat (gaya Nightbot)</b>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>4. Bot Chat (gaya Nightbot)</b>
       <p id="bk-bot-st">${bkBotLabel(bk)}</p>
       <p class="muted"><b>Default MATI dan tidak langsung aktif</b> sesudah update/restart.
       Bot hanya hidup bila kamu sendiri mencentang <b>Aktifkan bot chat</b> lalu menekan Simpan.
@@ -1333,7 +1438,7 @@ async function pasang(){
         <textarea id="botcustom" rows="4" style="width:100%" placeholder="!jadwal=Live tiap hari, mampir ya {nama}!">${esc((bk.bot&&bk.bot.custom)||'')}</textarea></label>
       <div class="row"><button class="alt" onclick="baksoBotSave(this)">Simpan Bot Chat</button></div>
     </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>7. Pratinjau &amp; halaman publik</b>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>5. Pratinjau &amp; halaman publik</b>
       <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-start;margin:10px 0">
         <div style="width:min(72vw,270px);aspect-ratio:9/16;background:#141a30;border:2px solid #2c3a66;border-radius:16px;overflow:hidden">
           <img id="bakso-preview" alt="Pratinjau langsung Warung Bakso" style="width:100%;height:100%;object-fit:cover;display:block;opacity:.35">
@@ -1360,20 +1465,12 @@ async function pasang(){
     ke sini \u2014 <b>jangan pakai key Warung Bakso</b>, dua live dengan key sama saling menendang.
     Simpan/Start/Stop di sini tidak me-restart live utama.</p>
     <p id="rain-st">${rainStatus(rain)}</p>
-    <div class="grid">
-      <label>Server RTMP<input id="rainserver" value="${esc(rain.server||'rtmp://a.rtmp.youtube.com/live2')}"></label>
-      <label>Stream key kedua<input id="rainkey" type="password" autocomplete="new-password" placeholder="${rain.has_key?'tersimpan (kosongkan bila tidak ganti)':'tempel stream key live kedua'}"></label>
-    </div>
-    <div class="grid">
-      <label>Pilih dari daftar stream key
-        <select id="rain-key-pilih">${rainKeyOptions(bk)}</select></label>
-    </div>
+    <p class="muted">Stream key kedua Hujan ASMR diganti di menu <b>Stream Key</b> bagian 5.
+    Start/Stop live kedua bisa dari sini atau dari sana.</p>
     <div class="row">
-      <button class="alt" onclick="rainPilihKey(this)">Pakai key terpilih untuk Hujan</button>
-      <button class="alt" onclick="rainSave(this)">Simpan</button>
       <button id="btn-rain-start" ${rain.running?'disabled':''} onclick="rainAct('start')">Start live kedua</button>
       <button class="alt" id="btn-rain-stop" ${rain.running?'':'disabled'} onclick="rainAct('stop')">Stop</button>
-      ${rain.has_key?`<button class="alt" onclick="rainHapus()">Hapus stream key kedua</button>`:''}
+      <button class="alt" onclick="tab('streamkey')">Ganti stream key kedua</button>
     </div></div>`;
   $('main').innerHTML=bkCard+rainCard+wpCard+`<div class="grid">${j.items.filter(r=>r.id!=='wordpress'&&r.id!=='bakso').map(r=>`<div class="card"><b>${esc(r.name)}</b>
     <p class="muted">${esc(r.note)}</p>
@@ -1434,7 +1531,7 @@ async function pollPasang(){
     }
     if($('bakso-st')){
       const bk=await apiJ('GET','/api/bakso').catch(()=>null);
-      if(bk){setHtml($('bakso-st'),baksoStatus(bk));
+      if(bk){const ikutiLog=logNearBottom($('bk-install-log'));setHtml($('bakso-st'),baksoStatus(bk));if(ikutiLog)logToBottom($('bk-install-log'));
         const bb=$('btn-bakso');if(bb)bb.disabled=bk.state==='running';
         const setSt=(id,html)=>setHtml($(id),html);
         setSt('bk-yt-st',bkSaved(bk.has_key,'Stream key YouTube tersimpan','Stream key YouTube belum diisi')
@@ -1522,12 +1619,16 @@ async function installLog(id,keep){rememberOpenLog('install',id);
   const label={running:'⏳ memasang…',done:'<span class="ok">● berhasil</span>',error:'<span class="bad">● gagal</span>'};
   const show=async()=>{const j=await apiJ('GET','/api/install-log?id='+id);
     const box=$('ilog');if(!box){clearInterval(logTimer);return}
-    setHtml(box,`<div class="card"><b>Log pasang ${esc(id)}</b> ${label[j.state]||''} ${copyBtn}<pre>${esc(j.log)}</pre></div>`);
+    const ikuti=logNearBottom($('ilog-pre'));
+    const info=j.state==='running'?` <span class="muted">sudah ${fmtDur(j.elapsed)} · ${j.age>2?'baris terakhir '+j.age+' dtk lalu':'log jalan terus'}${j.last?' · lagi: '+esc(j.last):''}</span>`:'';
+    setHtml(box,`<div class="card"><b>Log pasang ${esc(id)}</b> ${label[j.state]||''}${info} ${copyBtn}<pre id="ilog-pre">${esc(j.log)}</pre></div>`);
+    if(ikuti)logToBottom($('ilog-pre'));
     if(j.state!=='running'){
       clearInterval(logTimer);
       if(cur==='pasang')pollPasang();
       // WordPress baru selesai: render ulang jadi kartu ringkas, log tetap dibuka.
-      if((id==='wordpress'||id==='bakso')&&!keep&&cur==='pasang'){await pasang();installLog(id,true)}
+      if(id==='bakso'&&!keep&&cur==='streamkey'){await streamkey();installLog(id,true)}
+      else if((id==='wordpress'||id==='bakso')&&!keep&&cur==='pasang'){await pasang();installLog(id,true)}
     }};
   show();logTimer=setInterval(show,1000);
 }
@@ -1588,8 +1689,8 @@ async function aplikasi(){
     <input id="acwd" placeholder="folder kerja (kosong = /root)">
     <label><input type="checkbox" id="aauto" style="width:auto"> Auto-start saat panel/server menyala</label>
   </div><p><button onclick="addApp()">Tambah</button></p>
-  <p class="muted">Proses jalan di latar belakang, log tercatat. Yang ditandai auto-start dijalankan panel otomatis setelah restart sandbox/server (hook .sandbox/start.sh menjalankan panel, panel menjalankan WordPress + aplikasi auto-start).</p></div>
-  ${j.items.map((a,idx)=>`<div class="card"><b>${esc(a.name)}</b> ${a.running?'<span class="ok">● jalan</span>':'<span class="muted">○ berhenti</span>'} ${a.autostart?'<span class="ok">· auto-start</span>':''}
+  <p class="muted">Proses jalan di latar belakang, log tercatat. Yang ditandai auto-start dijalankan panel otomatis setelah restart sandbox/server. <b>Stop manual dihormati:</b> aplikasi tetap berhenti (termasuk Warung Bakso) sampai kamu tekan Start/Restart lagi. Matikan auto-start langsung berlaku dan tidak dipaksa aktif lagi; proses yang sedang jalan tidak ikut berhenti.</p></div>
+  ${j.items.map((a,idx)=>`<div class="card"><b>${esc(a.name)}</b> ${a.running?'<span class="ok">● jalan</span>':'<span class="muted">○ berhenti</span>'} ${a.autostart?'<span class="ok">· auto-start</span>':''} ${a.manual_off&&!a.running?'<span style="color:#fbbf24">· dihentikan manual</span>':''}
     <p class="muted" style="font-family:monospace">${esc(a.command)}<br>di ${esc(a.cwd)}</p>
     <div class="row">
       <button onclick="appAct(${jsArg(a.name)},'start')">Start</button>
@@ -1618,7 +1719,7 @@ function editApp(idx){const d=$('editapp-'+idx);d.style.display=d.style.display=
 async function saveApp(idx){const old=window._apps[idx].name;
   try{const j=await apiJ('POST','/api/apps/update',{old_name:old,name:$('ename-'+idx).value,command:$('ecmd-'+idx).value,cwd:$('ecwd-'+idx).value,autostart:$('eauto-'+idx).checked?'1':'0'});
   alert(j.msg);aplikasi()}catch(e){alert(e.message)}}
-async function appAuto(n,on){await apiJ('POST','/api/apps/autostart',{name:n,autostart:on?'1':'0'});aplikasi()}
+async function appAuto(n,on){try{await apiJ('POST','/api/apps/autostart',{name:n,autostart:on?'1':'0'});toast('Auto-start '+n+(on?' diaktifkan':' dimatikan'));aplikasi()}catch(e){toast('Gagal: '+e.message);aplikasi()}}
 async function delApp(n){if(await konfirmasiHapus('Hapus aplikasi?','Aplikasi ini dicabut dari panel dan prosesnya yang sedang jalan dihentikan.',n,null,()=>apiJ('POST','/api/apps/delete',{name:n}))){toast('Aplikasi terhapus');aplikasi()}}
 async function appAct(n,a){
   showRestartStatus('Aplikasi '+n,a==='restart'?'restart dimulai: menghentikan proses lalu memulai lagi\u2026':a==='start'?'memulai proses\u2026':'menghentikan proses\u2026','wait');
@@ -1627,8 +1728,9 @@ async function appAct(n,a){
   await watchRestartStatus('Aplikasi '+n,async()=>{
     const j=await apiJ('GET','/api/apps');
     const it=(j.items||[]).find(x=>x.name===n);
-    return {running:!!(it&&it.running),pid:it&&it.pid,extra:it?(it.running?'proses jalan':'proses belum jalan'):'aplikasi tidak ditemukan'};
+    return {running:!!(it&&it.running),pid:it&&it.pid,extra:it?(it.running?'proses jalan':(it.manual_off?'berhenti (manual) — tidak dihidupkan lagi sampai Start':'proses belum jalan')):'aplikasi tidak ditemukan'};
   },a!=='stop',45000);
+  if(a==='stop')toast(n+' berhenti — tidak dihidupkan lagi sampai Start');
   aplikasi();
 }
 async function appLog(n){rememberOpenLog('app',n);const j=await apiJ('GET','/api/apps/log?name='+encodeURIComponent(n));

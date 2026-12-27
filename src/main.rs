@@ -3,7 +3,7 @@
 // manajer proses, status CPU/RAM/disk. UI bahasa Indonesia tertanam.
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -124,7 +124,8 @@ struct State {
     web_viewers: Mutex<HashMap<String, Instant>>, // penonton HLS publik aktif (id -> terakhir minta playlist)
     web_downloads: Mutex<usize>, // unduhan segmen HLS bersamaan
     stats_cache: Mutex<Option<(Instant, SysStats)>>,
-    supervisor_off: Mutex<HashSet<String>>, // dihentikan manual: supervisor umum tidak menghidupkan lagi (Warung Bakso brutal tetap paksa)
+    supervisor_off: Mutex<HashSet<String>>, // dihentikan internal/manual sesi ini: supervisor umum tidak menghidupkan lagi
+    manual_off: Mutex<HashSet<String>>, // v1.0.119: Stop MANUAL persisten (manual-off.txt); supervisor/brutal/auto-start menghormati sampai Start manual
     net: Mutex<NetState>,
     github_webhook_last: Mutex<u64>, // terakhir webhook GitHub valid diterima (unix)
     github_deliveries: Mutex<Vec<String>>, // id pengiriman webhook terakhir (anti dobel)
@@ -1232,6 +1233,10 @@ fn ensure_bakso_active(st: &Arc<State>) -> bool {
             return true;
         }
     }
+    if manual_off_contains(st, &key) {
+        elog(st, "Warung Bakso dihentikan manual; tidak dihidupkan otomatis (tekan Start untuk jalan lagi)");
+        return false;
+    }
     let b = st.bakso.lock().unwrap().clone();
     if bakso_active_destinations(&b).is_empty() { return false; }
     if !bakso_deps_ok() {
@@ -1283,7 +1288,8 @@ fn autostart_all(st: Arc<State>) {
         elog(&st, &format!("menjalankan lagi aplikasi dari sebelum restart/update: {}", restart_names.join(", ")));
     }
     let apps: Vec<App> = st.apps.lock().unwrap().iter()
-        .filter(|a| a.autostart || a.name == BAKSO_APP || restart_names.contains(&a.name))
+        .filter(|a| (a.autostart || restart_names.contains(&a.name))
+            && !manual_off_contains(&st, &format!("app:{}", a.name)))
         .map(|a| App { name: a.name.clone(), command: a.command.clone(), cwd: a.cwd.clone(), autostart: true })
         .collect();
     for a in apps {
@@ -1399,6 +1405,10 @@ fn start_proc(st: &Arc<State>, key: &str, command: &str, cwd: &str) -> Result<()
 }
 fn start_proc_env(st: &Arc<State>, key: &str, command: &str, cwd: &str, envs: &[(String, String)]) -> Result<(), String> {
     st.supervisor_off.lock().unwrap().remove(key);
+    // Start eksplisit menghapus Stop manual. Jalur otomatis
+    // (supervisor/auto-start) memeriksa manual_off SEBELUM sampai
+    // ke sini, jadi penghapusan ini tidak membatalkan Stop manual.
+    manual_off_set(st, key, false);
     if proc_running(st, key) { return Err("Sudah jalan".into()); }
     {
         let mut p = st.procs.lock().unwrap();
@@ -1533,6 +1543,47 @@ fn bakso_cleanup_old(st: &Arc<State>) {
         for _ in 0..8 { if bakso_old_pids(st).is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
     }
 }
+// ---------- Stop manual persisten (v1.0.119) ----------
+// Bukti Kas 27 Des 2026: tombol Stop + Matikan auto-start di menu
+// Aplikasi tidak berpengaruh (refresh pun sama) karena mode brutal
+// menghidupkan Warung Bakso lagi <2 detik dan memaksa auto-start
+// aktif lagi tiap 500ms. Perintah eksplisit Kas sekarang menang:
+// Stop manual dicatat persisten di manual-off.txt, supervisor
+// (umum + brutal) dan auto-start panel menghormatinya melewati
+// refresh/restart panel/sandbox, sampai Kas menekan Start/Restart.
+// Crash/kematian sendiri tetap dihidupkan lagi seperti sebelumnya;
+// stop INTERNAL (watchdog, ganti scene, simpan pengaturan) tidak
+// menyentuh catatan ini.
+fn manual_off_load(home: &Path) -> HashSet<String> {
+    fs::read_to_string(home.join("manual-off.txt")).unwrap_or_default()
+        .lines().map(|l| l.trim().to_string())
+        .filter(|l| l.starts_with("app:")).collect()
+}
+fn manual_off_contains(st: &Arc<State>, key: &str) -> bool {
+    st.manual_off.lock().unwrap().contains(key)
+}
+fn manual_off_set(st: &Arc<State>, key: &str, on: bool) {
+    if !key.starts_with("app:") { return; }
+    let mut set = st.manual_off.lock().unwrap();
+    let changed = if on { set.insert(key.to_string()) } else { set.remove(key) };
+    if on { st.supervisor_off.lock().unwrap().insert(key.to_string()); }
+    else { st.supervisor_off.lock().unwrap().remove(key); }
+    if changed {
+        let mut lines: Vec<String> = set.iter().cloned().collect();
+        lines.sort();
+        let _ = fs::write(st.home.join("manual-off.txt"),
+            if lines.is_empty() { String::new() } else { lines.join("\n") + "\n" });
+    }
+}
+/// Stop dari tombol panel/agen: langsung berhenti DAN tetap berhenti.
+/// Idempotent: aplikasi yang sudah berhenti pun sukses (tetap off).
+fn app_stop_manual(st: &Arc<State>, name: &str) -> Result<(), String> {
+    manual_off_set(st, &format!("app:{}", name), true);
+    if name == BAKSO_APP { bakso_cleanup_old(st); }
+    else { let _ = stop_proc(st, &format!("app:{}", name)); }
+    elog(st, &format!("aplikasi '{}' dihentikan manual dari panel; supervisor tidak menghidupkan lagi sampai Start manual", name));
+    Ok(())
+}
 fn bakso_stop(st: &Arc<State>) -> Result<(), String> {
     bakso_cleanup_old(st);
     Ok(())
@@ -1638,16 +1689,38 @@ fn proc_running(st: &Arc<State>, key: &str) -> bool {
 }
 /// Perkiraan progres pasang dari log apt: antre 5%, apt update 15%,
 /// unduh paket 40%, unpack/setup dihitung dari jumlah paket.
+/// Progres pasang Warung Bakso dari baris penanda "[bakso NN%] ..."
+/// TERAKHIR di log. Tahapnya teks log apa adanya, bukan label statis.
+fn bakso_progress_from_log(t: &str) -> Option<(u32, String)> {
+    let mut last = None;
+    for line in t.lines() {
+        if let Some(rest) = line.trim().strip_prefix("[bakso ") {
+            if let Some((pct, stage)) = rest.split_once("%] ") {
+                if let Ok(pct) = pct.parse::<u32>() {
+                    last = Some((pct.min(100), stage.chars().take(90).collect()));
+                }
+            }
+        }
+    }
+    last
+}
 fn install_progress(st: &Arc<State>, id: &str, state: &str) -> (u32, String) {
     if state == "done" { return (100, "Selesai".into()); }
     if state == "error" { return (100, "Gagal".into()); }
     if state != "running" { return (0, String::new()); }
     let t = fs::read_to_string(st.home.join("logs").join(format!("install-{}.log", id))).unwrap_or_default();
     if id == "bakso" {
-        for (mark, pct, stage) in [("[bakso 95%]",95,"Menjalankan live"),("[bakso 80%]",80,"Menulis aplikasi"),
-            ("[bakso 55%]",55,"Memasang Pillow + pytchat"),("[bakso 25%]",25,"Memasang Python + FFmpeg"),
-            ("[bakso 10%]",10,"Menyiapkan")] {
-            if t.contains(mark) { return (pct, stage.into()); }
+        // v1.0.115+116: persen/tahap dari baris penanda TERAKHIR di
+        // log pasang; tahap ditimpa baris log terakhir yang berarti
+        // (Downloading..., Get:..., Setting up...) supaya Kas lihat
+        // lagi ngapain sekarang, bukan label membeku.
+        if let Some((pct, stage)) = bakso_progress_from_log(&t) {
+            let last = t.lines().rev().map(clean_log_line)
+                .find(|l| !l.is_empty()).unwrap_or_default();
+            if !last.is_empty() && !last.starts_with("[bakso") {
+                return (pct, last.chars().take(90).collect());
+            }
+            return (pct, stage);
         }
     }
     if t.contains("Menunggu antrean") && !t.contains("Giliran") { return (5, "Menunggu antrean".into()); }
@@ -1676,6 +1749,54 @@ fn tail_log(st: &Arc<State>, key: &str, lines: usize) -> String {
     let ls: Vec<&str> = t.lines().collect();
     let start = ls.len().saturating_sub(lines);
     ls[start..].join("\n")
+}
+/// Satu baris log dibersihkan untuk ditampilkan: kode ANSI dibuang,
+/// sisa progress apt/pip yang memakai \r sudah dipisah pemanggil.
+fn clean_log_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // Lewati urutan CSI: ESC [ ... huruf akhir.
+            let mut it = chars.by_ref();
+            if it.next() == Some('[') {
+                for c2 in it { if c2.is_ascii_alphabetic() { break; } }
+            }
+            continue;
+        }
+        if c != '\u{8}' { out.push(c); }
+    }
+    out.trim().to_string()
+}
+/// Ekor log install yang siap tampil: baris kosong dibuang, progress
+/// \r apt/pip jadi baris sendiri-sendiri (yang terakhir = keadaan
+/// sekarang), hanya `lines` baris terakhir. Murni, bisa diuji.
+fn log_tail_text(raw: &str, lines: usize) -> (String, String) {
+    let ls: Vec<String> = raw.split(|c| c == '\n' || c == '\r')
+        .map(clean_log_line).filter(|l| !l.is_empty()).collect();
+    let last = ls.last().cloned().unwrap_or_default();
+    let start = ls.len().saturating_sub(lines);
+    (ls[start..].join("\n"), last)
+}
+/// Baca ekor log install-<id>.log tanpa membaca seluruh berkas
+/// (dipanggil polling panel 2x/detik): 64 KiB terakhir saja.
+/// Balikan: (ekor log bersih, baris terakhir, umur baris terakhir
+/// dalam detik dari mtime berkas; 0 = baru saja / tidak ada berkas).
+fn install_log_tail(st: &Arc<State>, id: &str, lines: usize) -> (String, String, u64) {
+    let path = st.home.join("logs").join(format!("install-{}.log", id));
+    let age = fs::metadata(&path).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|t| now().saturating_sub(t.as_secs())).unwrap_or(0);
+    let raw = (|| -> Option<String> {
+        let mut f = File::open(&path).ok()?;
+        let len = f.metadata().ok()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(64 * 1024))).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    })().unwrap_or_default();
+    let (tail, last) = log_tail_text(&raw, lines);
+    (tail, last, age)
 }
 
 // ---------- Hosting ----------
@@ -2611,6 +2732,11 @@ fn bakso_run(st: &Arc<State>, label: &str, cmd: &str) -> Result<(), String> {
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
     let status = Command::new("sh").arg("-c").arg(cmd)
         .env("DEBIAN_FRONTEND", "noninteractive").env("PATH", full_path())
+        // Log progres real-time: Python/pip tanpa buffer dan tanpa
+        // progress bar \r, supaya tiap baris (Collecting/Downloading/
+        // Installing) langsung masuk log dan tampil di panel.
+        .env("PYTHONUNBUFFERED", "1").env("PIP_PROGRESS_BAR", "off")
+        .env("PIP_DISABLE_PIP_VERSION_CHECK", "1")
         .stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(log2))
         .status().map_err(|e| e.to_string())?;
     if status.success() { Ok(()) } else { Err(format!("{} gagal (cek Log Warung Bakso)", label)) }
@@ -2661,6 +2787,69 @@ fn bakso_parse_video_id(v: &str) -> String {
         }
     }
     if valid(v) { v.to_string() } else { String::new() }
+}
+/// Versi Python terpasang, mis. "3.12". Kosong bila python3 tidak ada.
+fn py_version() -> String {
+    Command::new("python3").args(["-c", "import sys;print('%d.%d'%sys.version_info[:2])"])
+        .output().ok().filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+/// Folder paket Python PERSISTEN di panel-data, per versi Python.
+/// v1.0.115: pip dulu memasang ke sistem sandbox; sandbox restart =
+/// semua paket hilang = install ulang semuanya (lama). Paket di sini
+/// selamat melewati restart sandbox/update panel, jadi yang dipasang
+/// hanya yang benar-benar kurang/berubah.
+fn py_pkg_dir(home: &Path) -> PathBuf {
+    let v = py_version();
+    if v.is_empty() { home.join("python-packages") }
+    else { home.join(format!("python-packages-py{}", v)) }
+}
+/// Pasang PYTHONPATH panel ke folder paket persisten; semua proses
+/// anak (game, scene, cek dependensi) mewarisinya.
+fn py_pkg_env(home: &Path) {
+    let dir = py_pkg_dir(home);
+    let _ = fs::create_dir_all(&dir);
+    let old = std::env::var("PYTHONPATH").unwrap_or_default();
+    let dir_s = dir.to_string_lossy().into_owned();
+    if !old.split(':').any(|x| x == dir_s) {
+        std::env::set_var("PYTHONPATH", if old.is_empty() { dir_s } else { format!("{}:{}", dir_s, old) });
+    }
+}
+/// Paket Python yang dibutuhkan game: (modul import, nama pip).
+const BAKSO_PY_PKGS: [(&str, &str); 4] = [
+    ("PIL", "Pillow"), ("pytchat", "pytchat"),
+    ("edge_tts", "edge-tts"), ("qrcode", "qrcode"),
+];
+/// Nama pip yang BELUM bisa di-import, dicek dalam SATU proses python
+/// (dulu satu spawn per modul, import pytchat/TikTokLive berat di
+/// sandbox jenuh). TikTokLive hanya dicek bila TikTok memang diatur.
+fn bakso_py_missing(need_tiktok: bool) -> Vec<&'static str> {
+    let mut pkgs: Vec<(&str, &str)> = BAKSO_PY_PKGS.to_vec();
+    if need_tiktok { pkgs.push(("TikTokLive", "TikTokLive")); }
+    let list = pkgs.iter().map(|(m, n)| format!("('{}','{}')", m, n)).collect::<Vec<_>>().join(",");
+    let code = format!(
+        "import importlib
+for m,n in [{}]:
+    try: importlib.import_module(m)
+    except Exception: print(n)",
+        list);
+    match Command::new("python3").args(["-c", &code]).output() {
+        Ok(o) if o.status.success() => {
+            let out = String::from_utf8_lossy(&o.stdout).into_owned();
+            pkgs.iter().map(|(_, n)| *n).filter(|n| out.lines().any(|l| l.trim() == *n)).collect()
+        }
+        // python3 rusak/tidak ada: anggap semua kurang, jalur apt/pip
+        // di bakso_install yang membereskan dan melaporkan errornya.
+        _ => pkgs.iter().map(|(_, n)| *n).collect(),
+    }
+}
+/// Perintah pip: hanya paket yang disebut, ke folder persisten,
+/// cache wheel juga persisten (unduh ulang tidak perlu).
+fn pip_install_cmd(home: &Path, pkgs: &[&str]) -> String {
+    let target = shell_quote(&py_pkg_dir(home).to_string_lossy());
+    let cache = shell_quote(&home.join("pip-cache").to_string_lossy());
+    let list = pkgs.join(" ");
+    format!("python3 -m pip install --break-system-packages --no-input --disable-pip-version-check --cache-dir {cache} --target {target} --ignore-installed --upgrade {list} || python3 -m pip install --no-input --disable-pip-version-check --cache-dir {cache} --target {target} --ignore-installed --upgrade {list}")
 }
 fn bakso_deps_ok() -> bool {
     // v1.0.110: hasil OK di-cache 10 menit. Import PIL+pytchat di
@@ -2920,6 +3109,10 @@ fn force_bakso_on_panel_start(st: &Arc<State>) {
         { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
         bakso_save(st);
         elog(st, &format!("panel v{} menyala: Warung Bakso yang hidup diadopsi (sebelumnya '{}', live tidak diputus)", VERSION, lama));
+        return;
+    }
+    if manual_off_contains(st, &format!("app:{}", BAKSO_APP)) {
+        elog(st, &format!("panel v{} menyala: Warung Bakso dihentikan manual, dibiarkan berhenti (tekan Start untuk jalan lagi)", VERSION));
         return;
     }
     // Tidak ada live yang hidup (sandbox/panel restart): penjaga
@@ -3879,8 +4072,21 @@ fn handle_saweria_webhook(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     elog(st, &format!("donasi Saweria masuk Rp{} dari {}", amount, donor));
     json(stream, 200, "{\"ok\":true}".into());
 }
+static BAKSO_INSTALL_START: Mutex<Option<Instant>> = Mutex::new(None);
+fn bakso_install_elapsed() -> u64 {
+    BAKSO_INSTALL_START.lock().unwrap()
+        .map(|t| t.elapsed().as_secs()).unwrap_or(0)
+}
 fn bakso_install(st: Arc<State>) {
     let _antre = st.install_lock.lock().unwrap();
+    *BAKSO_INSTALL_START.lock().unwrap() = Some(Instant::now());
+    // v1.0.115: log pasang = pemasangan TERAKHIR saja (yang lama
+    // disimpan sebagai .prev).
+    {
+        let logdir = st.home.join("logs");
+        let _ = fs::create_dir_all(&logdir);
+        let _ = fs::rename(logdir.join("install-bakso.log"), logdir.join("install-bakso.prev.log"));
+    }
     bakso_log(&st, "Giliran pasang Warung Bakso jalan sekarang.");
     let r = (|| -> Result<(), String> {
         bakso_log(&st, "[bakso 10%] Menyiapkan Warung Bakso Live...");
@@ -3901,41 +4107,53 @@ fn bakso_install(st: Arc<State>) {
             bakso_log(&st, "[bakso 25%] Python 3 + pip + FFmpeg + font + TTS sudah terpasang, apt dilewati.");
         } else {
             bakso_log(&st, &format!("[bakso 25%] Memasang yang kurang saja: {}...", apt_missing.join(" ")));
-            bakso_run(&st, &format!("apt install {}", apt_missing.join(" ")),
-                &format!("(apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update || echo apt-update-sebagian-gagal-lanjut) && DEBIAN_FRONTEND=noninteractive apt-get install -y {}", apt_missing.join(" ")))?;
+            // v1.0.115: coba pasang langsung dulu (daftar paket yang
+            // sudah ada biasanya cukup); apt-get update yang lama
+            // hanya bila pasang langsung gagal. --no-install-recommends
+            // supaya tidak ikut memasang paket saran yang tidak dipakai.
+            let pkgs = apt_missing.join(" ");
+            bakso_run(&st, &format!("apt install {}", pkgs),
+                &format!("DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {pkgs} || ((apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update || echo apt-update-sebagian-gagal-lanjut) && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {pkgs})"))?;
         }
-        let py_import_ok = |m: &str| Command::new("python3").args(["-c", &format!("import {}", m)])
-            .stdout(Stdio::null()).stderr(Stdio::null())
-            .status().map(|x| x.success()).unwrap_or(false);
-        let mut pip_missing: Vec<&str> = Vec::new();
-        if !py_import_ok("PIL") { pip_missing.push("Pillow"); }
-        if !py_import_ok("pytchat") { pip_missing.push("pytchat"); }
-        if !py_import_ok("edge_tts") { pip_missing.push("edge-tts"); }
-        if !py_import_ok("qrcode") { pip_missing.push("qrcode"); }
-        if pip_missing.is_empty() {
-            bakso_log(&st, "[bakso 55%] Pillow + pytchat + edge-tts + qrcode sudah terpasang, pip dilewati.");
+        // v1.0.115: hanya yang kurang/berubah yang dipasang.
+        // - Cek semua modul dalam satu proses python.
+        // - Paket dipasang ke folder persisten panel-data
+        //   (py_pkg_dir), selamat melewati restart sandbox, jadi
+        //   pemasangan berikutnya melewati pip sama sekali.
+        // - TikTokLive hanya bila TikTok diatur (username/key), dan
+        //   dipasang di LATAR BELAKANG sesudah live jalan: pohon
+        //   dependensinya besar dan dulu memblokir start live.
+        py_pkg_env(&st.home);
+        let need_tiktok = {
+            let b = st.bakso.lock().unwrap();
+            !b.tiktok_user.trim().is_empty() || bakso_tiktok_ready(&b)
+        };
+        let missing = bakso_py_missing(need_tiktok);
+        let core_missing: Vec<&str> = missing.iter().copied().filter(|n| *n != "TikTokLive").collect();
+        let tiktok_missing = missing.iter().any(|n| *n == "TikTokLive");
+        if core_missing.is_empty() {
+            bakso_log(&st, "[bakso 55%] Paket Python sudah lengkap (Pillow, pytchat, edge-tts, qrcode), pip dilewati.");
         } else {
-            bakso_log(&st, &format!("[bakso 55%] Memasang yang kurang saja: {}...", pip_missing.join(" ")));
-            bakso_run(&st, &format!("pip install {}", pip_missing.join(" ")),
-                &format!("python3 -m pip install --break-system-packages {0} || python3 -m pip install {0}", pip_missing.join(" ")))?;
+            bakso_log(&st, &format!("[bakso 55%] Memasang yang kurang saja: {}...", core_missing.join(", ")));
+            bakso_run(&st, &format!("pip install {}", core_missing.join(" ")),
+                &pip_install_cmd(&st.home, &core_missing))?;
         }
-        // TikTokLive untuk chat/gift TikTok: opsional, gagal pasang
-        // tidak menggagalkan live (game mencoba lagi di latar).
-        if !py_import_ok("TikTokLive") {
-            bakso_log(&st, "[bakso 65%] Memasang TikTokLive (chat/gift TikTok)...");
-            if bakso_run(&st, "pip install TikTokLive",
-                "python3 -m pip install --break-system-packages TikTokLive || python3 -m pip install TikTokLive").is_err() {
-                bakso_log(&st, "[bakso 65%] TikTokLive gagal dipasang; live tetap jalan, chat/gift TikTok menyusul otomatis.");
-            }
+        if !need_tiktok {
+            bakso_log(&st, "[bakso 65%] TikTokLive dilewati (TikTok belum diatur di panel).");
+        } else if !tiktok_missing {
+            bakso_log(&st, "[bakso 65%] TikTokLive sudah terpasang, dilewati.");
         }
         bakso_log(&st, "[bakso 80%] Menulis aplikasi warung bakso...");
         let dir = bakso_dir(&st);
         bakso_write_main(&st)?;
         {
             let mut apps = st.apps.lock().unwrap();
+            // Pasang ulang tidak menimpa pilihan auto-start Kas.
+            let auto_lama = apps.iter().find(|a| a.name == BAKSO_APP)
+                .map(|a| a.autostart).unwrap_or(true);
             apps.retain(|a| a.name != BAKSO_APP);
             apps.push(App { name: BAKSO_APP.into(), command: "python3 main.py".into(),
-                            cwd: dir.to_string_lossy().into_owned(), autostart: true });
+                            cwd: dir.to_string_lossy().into_owned(), autostart: auto_lama });
         }
         st.save_apps();
         { st.bakso.lock().unwrap().installed = true; }
@@ -3944,8 +4162,26 @@ fn bakso_install(st: Arc<State>) {
         bakso_cleanup_old(&st);
         bakso_start(&st)?;
         bakso_log(&st, "=== BERHASIL: Warung Bakso Live jalan (auto-start aktif) ===");
+        if tiktok_missing {
+            // Live sudah jalan; TikTokLive menyusul di latar belakang
+            // dan terbaca game pada start berikutnya (chat/gift TikTok
+            // memang opsional, kegagalannya tidak menggagalkan live).
+            bakso_log(&st, "[bakso 100%] TikTokLive dipasang di latar belakang, live tidak ditahan.");
+            let st_bg = st.clone();
+            std::thread::spawn(move || {
+                let _antre = st_bg.install_lock.lock().unwrap();
+                if bakso_py_missing(true).iter().any(|n| *n == "TikTokLive") {
+                    match bakso_run(&st_bg, "pip install TikTokLive (latar belakang)",
+                        &pip_install_cmd(&st_bg.home, &["TikTokLive"])) {
+                        Ok(()) => bakso_log(&st_bg, "TikTokLive terpasang (latar belakang)."),
+                        Err(e) => bakso_log(&st_bg, &format!("TikTokLive gagal dipasang di latar belakang: {}; live tetap jalan.", e)),
+                    }
+                }
+            });
+        }
         Ok(())
     })();
+    *BAKSO_INSTALL_START.lock().unwrap() = None;
     match r {
         Ok(()) => {
             elog(&st, "Warung Bakso Live terpasang dan jalan");
@@ -4070,7 +4306,7 @@ fn autostart_supervisor(st: Arc<State>) {
         for a in apps {
             let key = format!("app:{}", a.name);
             if proc_running(&st, &key) { fails.remove(&key); }
-            if off.contains(&key) || proc_running(&st, &key) { continue; }
+            if off.contains(&key) || manual_off_contains(&st, &key) || proc_running(&st, &key) { continue; }
             if next_try.get(&key).map(|t| Instant::now() < *t).unwrap_or(false) { continue; }
             let f = fails.entry(key.clone()).or_insert(0);
             next_try.insert(key.clone(), Instant::now() + backoff(*f));
@@ -4085,11 +4321,11 @@ fn autostart_supervisor(st: Arc<State>) {
 }
 
 /// MODE BRUTAL Warung Bakso: selama stream key tersimpan, aplikasi
-/// TIDAK BOLEH menetap berhenti. Supervisor ini mengecek tiap 500ms dan
-/// menghidupkan lagi apa pun sebab berhentinya (crash, dibunuh, Stop
-/// manual, habis update/restart panel/sandbox, entri aplikasi terhapus,
-/// auto-start dimatikan) dengan jeda maks 2 detik (tidak boleh mati >5 detik). Satu-satunya
-/// cara menghentikannya permanen: kosongkan stream key / hapus bakso.conf.
+/// tidak boleh menetap berhenti karena crash/dibunuh/update/restart.
+/// Supervisor mengecek tiap 500ms dan menghidupkan lagi dengan jeda
+/// maks 2 detik. PENGECUALIAN v1.0.119: Stop manual Kas (manual_off)
+/// dihormati — tetap berhenti sampai Start/Restart manual; pilihan
+/// auto-start juga tidak dipaksa aktif lagi.
 
 // ---------- Pengaman keluaran live (v1.0.81 layar hitam) ----------
 // Bukti Kas 26 Des 2026: YouTube hitam total padahal pratinjau
@@ -4376,23 +4612,20 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             }
             was_running = false; started = None; continue;
         }
-        // Paksa entri aplikasi ada dan auto-start selalu aktif.
+        // Stop manual Kas menang atas mode brutal (v1.0.119):
+        // tidak dihidupkan lagi sampai Start/Restart manual.
+        if manual_off_contains(&st, &key) {
+            was_running = false; started = None; continue;
+        }
+        // Entri aplikasi dipastikan ada; pilihan auto-start Kas
+        // TIDAK dipaksa aktif lagi (dulu tiap 500ms ditimpa).
         {
             let mut apps = st.apps.lock().unwrap();
-            match apps.iter_mut().find(|a| a.name == BAKSO_APP) {
-                Some(a) => {
-                    if !a.autostart {
-                        a.autostart = true;
-                        drop(apps); st.save_apps();
-                        elog(&st, "mode brutal: auto-start Warung Bakso dipaksa aktif lagi");
-                    }
-                }
-                None => {
-                    apps.push(App { name: BAKSO_APP.into(), command: "python3 main.py".into(),
-                        cwd: bakso_dir(&st).to_string_lossy().into_owned(), autostart: true });
-                    drop(apps); st.save_apps();
-                    elog(&st, "mode brutal: entri aplikasi Warung Bakso dibuat lagi (auto-start paksa)");
-                }
+            if !apps.iter().any(|a| a.name == BAKSO_APP) {
+                apps.push(App { name: BAKSO_APP.into(), command: "python3 main.py".into(),
+                    cwd: bakso_dir(&st).to_string_lossy().into_owned(), autostart: true });
+                drop(apps); st.save_apps();
+                elog(&st, "entri aplikasi Warung Bakso dibuat lagi (auto-start aktif bawaan)");
             }
         }
         if proc_running(&st, &key) {
@@ -4964,8 +5197,10 @@ fn wp_install(st: Arc<State>, name: String, choice: WpDbChoice) {
             } else {
                 "php php-cli php-mysql php-curl php-gd php-mbstring php-xml php-zip php-intl php-bcmath php-soap mariadb-server curl ca-certificates tar"
             };
+            // v1.0.115: pasang langsung dulu, apt-get update hanya
+            // bila gagal (daftar paket lama biasanya masih cukup).
             wp_run(&st, if external { "Pasang PHP & ekstensi (tanpa MariaDB lokal)" } else { "Pasang PHP, ekstensi & MariaDB" },
-                &format!("(apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update || echo apt-update-sebagian-gagal-lanjut) && DEBIAN_FRONTEND=noninteractive apt-get install -y {}", pkgs),
+                &format!("DEBIAN_FRONTEND=noninteractive apt-get install -y {pkgs} || ((apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update || echo apt-update-sebagian-gagal-lanjut) && DEBIAN_FRONTEND=noninteractive apt-get install -y {pkgs})"),
                 &[])?;
         } else {
             wp_log(&st, if external { "PHP sudah ada, lewati apt. MariaDB lokal tidak dipasang/dijalankan (database eksternal)." }
@@ -6631,8 +6866,7 @@ fn handle_agent(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                     let r = match action.as_str() {
                         "start" if name == BAKSO_APP => bakso_start(st),
                         "start" => start_proc(st, &key, &cmd, &cwd),
-                        "stop" if name == BAKSO_APP => bakso_stop(st),
-                        "stop" => stop_proc(st, &key),
+                        "stop" => app_stop_manual(st, &name),
                         "restart" if name == BAKSO_APP => { let _ = bakso_stop(st); bakso_start(st) }
                         "restart" => { let _ = stop_proc(st, &key); start_proc(st, &key, &cmd, &cwd) }
                         _ => Err("Aksi tidak dikenal".into()),
@@ -7375,17 +7609,26 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         ("GET", "/api/install-log") => {
             let id = q.get("id").cloned().unwrap_or_default();
             let state = st.install_state.lock().unwrap().get(&id).cloned().unwrap_or_default();
-            let log = tail_log(st, &format!("install-{}", id), 200);
-            json(stream, 200, format!("{{\"ok\":true,\"state\":\"{}\",\"log\":\"{}\"}}", state, jesc(&log)));
+            let (log, last, age) = install_log_tail(st, &id, 200);
+            let elapsed = if id == "bakso" { bakso_install_elapsed() } else { 0 };
+            json(stream, 200, format!("{{\"ok\":true,\"state\":\"{}\",\"log\":\"{}\",\"last\":\"{}\",\"age\":{},\"elapsed\":{}}}",
+                state, jesc(&log), jesc(&last), age, elapsed));
         }
         ("GET", "/api/bakso") => {
             let b = st.bakso.lock().unwrap().clone();
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
+            // Log progres real-time langsung di status: Kas tidak perlu
+            // menekan "Log pasang" dulu untuk tahu lagi ngapain.
+            let (ilog, ilast, iage) = if state == "running" || state == "error" {
+                install_log_tail(st, "bakso", 40)
+            } else { (String::new(), String::new(), 0) };
+            let ielapsed = bakso_install_elapsed();
             let uji_sisa = (*st.bakso_uji_until.lock().unwrap()).saturating_sub(now());
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"telegram_server\":\"{}\",\"has_telegram_key\":{},\"telegram_enabled\":{},\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{},\"rain\":{},\"stream_keys\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"install_log\":\"{}\",\"install_last\":\"{}\",\"install_elapsed\":{},\"install_age\":{},\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"telegram_server\":\"{}\",\"has_telegram_key\":{},\"telegram_enabled\":{},\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{},\"rain\":{},\"stream_keys\":{}}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
+                jesc(&ilog), jesc(&ilast), ielapsed, iage,
                 !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_json(&b),
                 jesc(&b.tiktok_server), !b.tiktok_key.is_empty(), jesc(&b.tiktok_user),
                 jesc(&bakso_telegram_dest(&b).map(|d| d.server).unwrap_or_default()),
@@ -8060,7 +8303,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let action = f.get("action").cloned().unwrap_or_default();
                         let r = match action.as_str() {
                 "start" => bakso_start(st),
-                "stop" => bakso_stop(st),
+                "stop" => app_stop_manual(st, BAKSO_APP),
                 "restart" => { let _ = bakso_stop(st); bakso_start(st) }
                 _ => Err("Aksi tidak dikenal".into()),
             };
@@ -8324,8 +8567,8 @@ add_action('init', function () {{
         ("GET", "/api/apps") => {
             let apps = st.apps.lock().unwrap();
             let items: Vec<String> = apps.iter().map(|a| format!(
-                "{{\"name\":\"{}\",\"command\":\"{}\",\"cwd\":\"{}\",\"running\":{},\"pid\":{},\"autostart\":{}}}",
-                jesc(&a.name), jesc(&a.command), jesc(&a.cwd), proc_running(st, &format!("app:{}", a.name)), proc_pid(st, &format!("app:{}", a.name)), a.autostart)).collect();
+                "{{\"name\":\"{}\",\"command\":\"{}\",\"cwd\":\"{}\",\"running\":{},\"pid\":{},\"autostart\":{},\"manual_off\":{}}}",
+                jesc(&a.name), jesc(&a.command), jesc(&a.cwd), proc_running(st, &format!("app:{}", a.name)), proc_pid(st, &format!("app:{}", a.name)), a.autostart, manual_off_contains(st, &format!("app:{}", a.name)))).collect();
             json(stream, 200, format!("{{\"ok\":true,\"items\":[{}]}}", items.join(",")));
         }
         ("POST", "/api/apps") => {
@@ -8377,6 +8620,7 @@ add_action('init', function () {{
         ("POST", "/api/apps/delete") => {
             let name = f.get("name").cloned().unwrap_or_default();
             let _ = stop_proc(st, &format!("app:{}", name));
+            manual_off_set(st, &format!("app:{}", name), false);
             st.apps.lock().unwrap().retain(|a| a.name != name);
             st.save_apps();
             json(stream, 200, "{\"ok\":true}".into());
@@ -8407,8 +8651,7 @@ add_action('init', function () {{
                     let r = match action.as_str() {
                         "start" if name == BAKSO_APP => bakso_start(st),
                         "start" => start_proc(st, &key, &cmd, &cwd),
-                        "stop" if name == BAKSO_APP => bakso_stop(st),
-                        "stop" => stop_proc(st, &key),
+                        "stop" => app_stop_manual(st, &name),
                         "restart" if name == BAKSO_APP => { let _ = bakso_stop(st); bakso_start(st) }
                         "restart" => { let _ = stop_proc(st, &key); start_proc(st, &key, &cmd, &cwd) }
                         _ => Err("Aksi tidak dikenal".into()),
@@ -8920,6 +9163,8 @@ fn main() {
         .unwrap_or_else(|_| PathBuf::from("/root/panel-data"));
     let _ = fs::create_dir_all(home.join("sites"));
     let _ = fs::create_dir_all(home.join("logs"));
+    // v1.0.115: paket Python persisten di panel-data (lihat py_pkg_dir).
+    py_pkg_env(&home);
     // Port: env PANEL_PORT > panel.conf tersimpan > 7681. Untuk --update,
     // port tersimpan menang supaya update manual tanpa env tidak pindah port.
     let conf = panel_conf(&home);
@@ -9012,6 +9257,7 @@ fn main() {
         web_downloads: Mutex::new(0),
         stats_cache: Mutex::new(None),
         supervisor_off: Mutex::new(HashSet::new()),
+        manual_off: Mutex::new(manual_off_load(&home)),
         github_webhook_last: Mutex::new(github_webhook_last_load(&home)),
         github_deliveries: Mutex::new(Vec::new()),
         last_updated: Mutex::new((String::new(), 0)),
@@ -9109,6 +9355,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_off_persisten_hanya_app() {
+        // Regresi v1.0.119: Stop manual harus terbaca lagi sesudah
+        // panel restart; baris asing/php tidak ikut memblokir.
+        let dir = std::env::temp_dir().join(format!("hozin-manual-off-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(dir.join("manual-off.txt"), "app:warung-bakso\napp:bot-wa\nphp:laswate\n\n").unwrap();
+        let set = manual_off_load(&dir);
+        assert!(set.contains("app:warung-bakso"));
+        assert!(set.contains("app:bot-wa"));
+        assert!(!set.contains("php:laswate"));
+        assert_eq!(set.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn bulk_persen_naik_benar_bukan_noop() {
@@ -9254,6 +9515,18 @@ mod tests {
     }
 
     #[test]
+    fn progres_pasang_dari_penanda_terakhir() {
+        // Label harus mengikuti log terakhir: pip dilewati tidak boleh
+        // tampil "Memasang Pillow + pytchat" seperti label statis lama.
+        let log = "[bakso 10%] Menyiapkan\n[bakso 55%] Paket Python sudah lengkap, pip dilewati.\n";
+        assert_eq!(bakso_progress_from_log(log),
+                   Some((55, "Paket Python sudah lengkap, pip dilewati.".into())));
+        let log2 = "[bakso 55%] Memasang yang kurang saja: qrcode...\nnoise\n";
+        assert_eq!(bakso_progress_from_log(log2).unwrap().1,
+                   "Memasang yang kurang saja: qrcode...");
+        assert_eq!(bakso_progress_from_log("tanpa penanda"), None);
+    }
+    #[test]
     fn telegram_server_hanya_rtmp_t_me() {
         assert!(bakso_telegram_server_ok("rtmps://dc4-1.rtmp.t.me/s"));
         assert!(bakso_telegram_server_ok("rtmps://dc1-1.rtmp.t.me/s/"));
@@ -9361,5 +9634,20 @@ mod tests {
         let stat = "123 (python3) S 1 123 123 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 3 0 987654 1000000";
         assert_eq!(proc_starttime_from_stat(stat), "987654");
         assert_eq!(proc_starttime_from_stat("rusak"), "");
+    }
+
+    #[test]
+    fn log_install_realtime_bersih_dan_ekor() {
+        // Progress apt/pip memakai \r + ANSI: yang tampil harus baris
+        // bersih terakhir = keadaan sekarang, bukan satu baris raksasa.
+        let raw = "[bakso 55%] Memasang yang kurang saja: Pillow\n$ pip install Pillow\nCollecting Pillow\n\u{1b}[32mDownloading pillow.whl (6.9 MB)\u{1b}[0m\r  10%\r  90%\n\nInstalling collected packages: Pillow\n";
+        let (tail, last) = log_tail_text(raw, 3);
+        assert_eq!(last, "Installing collected packages: Pillow");
+        assert_eq!(tail.lines().count(), 3);
+        assert!(!tail.contains('\u{1b}') && !tail.contains('\r'), "{:?}", tail);
+        assert!(tail.contains("90%"), "{:?}", tail);
+        let (tail2, last2) = log_tail_text("", 40);
+        assert!(tail2.is_empty() && last2.is_empty());
+        assert_eq!(clean_log_line("  Get:3 http://deb.debian.org  "), "Get:3 http://deb.debian.org");
     }
 }
