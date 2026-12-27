@@ -138,6 +138,25 @@ live_chat lama, (3) pytchat; dedupe ID mencegah dobel. Status chat
 (video, pembaca sehat, polling/pesan terakhir, error terakhir)
 tersedia di 127.0.0.1:8765/chat-status.json dan ditampilkan panel,
 jadi kegagalan sandbox terlihat, bukan diam. SESSION_VERSION 9->10.
+v1.0.85 NPC adaptif (minta Kas 27 Des 2026, screenshot live ramai
+pelanggan uji + penonton asli): penonton asli aktif >= 6 (tampil +
+daftar tunggu + aktif chat 2 menit terakhir, dihitung per orang)
+-> NPC dimatikan: pelanggan uji/contoh dan NPC biasa pulang jalan
+keluar, daftar tunggu contoh dibuang, mode Uji Ramai jeda (durasi
+tidak hangus), tempat penuh untuk orang asli. Sepi lagi (asli
+<= 2 selama 45 detik berturut) -> NPC hidup lagi dan Uji Ramai
+yang tadi jeda lanjut mengisi. Ambang beda (6 mati / 2 hidup)
+supaya tidak kedip-kedip di batas. SESSION_VERSION tetap 16
+(hot-reload, live tidak restart).
+v1.0.85 chat hemat CPU (log Kas 27 Des: pytchat reconnect tiap
+2 detik membebani, video ID berpindah, speed live membaik 1,00x
+di v1.0.84): pytchat gagal cepat beruntun memakai backoff
+2->5->10->20->40->60 detik, error invalid/tidak live atau 5x
+gagal cepat = pytchat dimatikan untuk video itu (Innertube API +
+halaman tetap membaca chat, live tidak berhenti). Pembaca
+Innertube juga backoff 5->60 detik. Video ID baru dari deteksi
+harus terlihat 2x berturut sebelum sesi chat pindah, supaya
+deteksi berkedip tidak me-restart pembaca berulang.
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -1929,11 +1948,15 @@ def _chat_session_stale(now, started, inner_ok, pyt_ok, api_ok=0):
     if not last_ok:
         return now - started > 20
     return now - last_ok > 45
+def _chat_backoff(fails):
+    return (5, 10, 20, 40, 60)[min(fails, 4)]
+
 def innertube_chat(vid, stop, health=None):
     """Fallback ringan baca live chat langsung dari YouTube:
     halaman live_chat popout (pesan awal ikut terbaca) lalu polling
     youtubei get_live_chat dengan continuation. Jalan paralel dengan
     pytchat; dedupe ID mencegah dobel."""
+    fails = 0
     while not stop.is_set():
         try:
             req = urllib.request.Request(
@@ -1960,7 +1983,7 @@ def innertube_chat(vid, stop, health=None):
             print(f"Pembaca chat fallback jalan untuk video {vid} "
                   f"({len(awal)} pesan awal, {baru} baru).", flush=True)
             if health is not None: health["inner_ok"] = time.monotonic()
-            _chat_reader_ok("halaman")
+            _chat_reader_ok("halaman"); fails = 0
             cont = cont0
             ctx_m = re.search(r'"INNERTUBE_CONTEXT":(\{.*?\}),"INNERTUBE_CONTEXT_CLIENT_NAME"',
                               html, re.S)
@@ -2016,9 +2039,10 @@ def innertube_chat(vid, stop, health=None):
         except Exception as e:
             _chat_error("halaman", e)
             if not stop.is_set():
+                wait = _chat_backoff(fails); fails += 1
                 print(f"Pembaca chat fallback terputus ({e}); "
-                      "coba lagi 5 detik.", flush=True)
-                stop.wait(5)
+                      f"coba lagi {wait} detik.", flush=True)
+                stop.wait(wait)
 
 def _livechat_continuation(data):
     found = []
@@ -2041,6 +2065,7 @@ def innertube_api_chat(vid, stop, health=None):
     liveChatRenderer -> get_live_chat. Jalur utama dari sandbox:
     halaman live_chat/pytchat dari IP datacenter bisa diblokir
     YouTube, API ini terbukti membaca pesan live Kas dari luar."""
+    fails = 0
     while not stop.is_set():
         try:
             cont = _livechat_continuation(
@@ -2053,7 +2078,7 @@ def innertube_api_chat(vid, stop, health=None):
                                {"continuation": cont}, timeout=20)
                 if health is not None:
                     health["api_ok"] = time.monotonic()
-                _chat_reader_ok("api")
+                _chat_reader_ok("api"); fails = 0
                 for mid, name, msg, cid, kind, owner in \
                         parse_chat_actions(resp):
                     _emit_chat(name, msg,
@@ -2077,23 +2102,39 @@ def innertube_api_chat(vid, stop, health=None):
         except Exception as e:
             _chat_error("api", e)
             if not stop.is_set():
+                wait = _chat_backoff(fails); fails += 1
                 print(f"Pembaca chat API terputus ({e}); coba lagi "
-                      "5 detik.", flush=True)
-                stop.wait(5)
+                      f"{wait} detik.", flush=True)
+                stop.wait(wait)
+def _pytchat_invalid(err):
+    e = str(err).lower()
+    return any(k in e for k in ("invalid", "not live", "unavailable",
+                                "private", "404", "does not exist",
+                                "chat is disabled", "live stream recording"))
+
 def _pytchat_reader(vid, stop, health, pytchat):
-    """pytchat di thread sendiri dengan reconnect: sync_items yang
-    menggantung tidak lagi mengunci supervisor pembaca chat."""
+    """pytchat thread sendiri, hemat CPU: reconnect TIDAK tiap
+    2 detik. Gagal cepat beruntun backoff 2->5->10->20->40->60
+    detik; video invalid/tidak live atau 5x gagal cepat =
+    pytchat dimatikan untuk video ini saja. Innertube API +
+    halaman tetap membaca chat, live tidak pernah berhenti
+    karena pytchat."""
+    fails = 0
     while not stop.is_set():
+        started = time.monotonic(); got_items = False
         try:
             try:
                 chat = pytchat.create(video_id=vid, interruptable=False)
             except TypeError:
                 chat = pytchat.create(video_id=vid)
-            print(f"pytchat jalan untuk video {vid}.", flush=True)
+            if fails == 0:
+                print(f"pytchat jalan untuk video {vid}.", flush=True)
             while chat.is_alive() and not stop.is_set():
                 items = chat.get().sync_items()
                 health["pyt_ok"] = time.monotonic()
                 _chat_reader_ok("pytchat")
+                if items:
+                    got_items = True
                 for c in items:
                     author = c.author
                     identity = {
@@ -2110,14 +2151,34 @@ def _pytchat_reader(vid, stop, health, pytchat):
                                "superchat" if getattr(c, "type", "")
                                == "superChat" else "",
                                str(getattr(c, "id", "") or ""))
-            if not stop.is_set():
-                print("pytchat berakhir; reconnect 2 detik.", flush=True)
+            if stop.is_set():
+                return
+            err = "berakhir (video tidak live/chat ditutup)"
         except Exception as e:
+            if stop.is_set():
+                return
             _chat_error("pytchat", e)
-            if not stop.is_set():
-                print(f"pytchat terputus ({e}); reconnect 2 detik.",
+            err = str(e)
+            if _pytchat_invalid(e):
+                print(f"pytchat dimatikan untuk video {vid} "
+                      f"(invalid/tidak live: {e}); chat tetap dibaca "
+                      "Innertube API + halaman, live lanjut.",
                       flush=True)
-        stop.wait(2)
+                return
+        # Sesi panjang / sempat dapat pesan = sehat, reset backoff.
+        if got_items or time.monotonic() - started > 60:
+            fails = 0
+        else:
+            fails += 1
+        if fails >= 5:
+            print(f"pytchat dimatikan untuk video {vid} sesudah "
+                  f"5x gagal cepat ({err}); chat tetap dibaca "
+                  "Innertube API + halaman, live lanjut.", flush=True)
+            return
+        wait = (2, 5, 10, 20, 40, 60)[min(max(fails - 1, 0), 5)]
+        print(f"pytchat terputus ({err}); reconnect {wait} detik.",
+              flush=True)
+        stop.wait(wait)
 
 def yt_chat():
     """Supervisor pembaca live chat YouTube.
@@ -2167,7 +2228,7 @@ def yt_chat():
                              args=(vid, stop, health, pytchat),
                              daemon=True).start()
         started = last_detect = time.monotonic()
-        reason = ""
+        reason = ""; pending_vid = ""; pending_n = 0
         while not stop.is_set():
             time.sleep(1)
             now = time.monotonic()
@@ -2178,8 +2239,20 @@ def yt_chat():
                 except Exception:
                     now_vid = ""
                 if now_vid and now_vid != vid:
-                    reason = f"live aktif pindah ke video {now_vid}"
-                    break
+                    # Deteksi berkedip tidak boleh me-restart pembaca:
+                    # video baru harus terlihat 2x berturut (30 dtk),
+                    # kecuali sesi sekarang memang sudah macet.
+                    if now_vid == pending_vid:
+                        pending_n += 1
+                    else:
+                        pending_vid, pending_n = now_vid, 1
+                    if pending_n >= 2 or _chat_session_stale(
+                            now, started, health["inner_ok"],
+                            health["pyt_ok"], health["api_ok"]):
+                        reason = f"live aktif pindah ke video {now_vid}"
+                        break
+                else:
+                    pending_vid, pending_n = "", 0
             if _chat_session_stale(now, started, health["inner_ok"],
                                    health["pyt_ok"], health["api_ok"]):
                 reason = "kedua pembaca chat tidak sukses polling"
@@ -3055,6 +3128,9 @@ class Scene:
         self.last_seat = -1      # kursi terakhir, dihindari berikutnya
         self.last_real_at = -999 # komentar/pesanan penonton terakhir
         self.next_npc_at = 14    # sepi: NPC datang sesekali
+        self.npc_enabled = True  # v1.0.85: mati saat penonton asli ramai
+        self._real_active = {}   # viewer_key -> t aktivitas asli terakhir
+        self._npc_quiet_since = None  # mulai sepi (untuk hidup lagi)
         self.crowd_ema = 0.0
         self.upgrade_tier = 0    # 0..4 dari level + keramaian
         self.helper_active = False
@@ -3998,6 +4074,8 @@ class Scene:
                               or (self.level >= 2 and bool(dirty)))
 
     def _npc_maybe(self, t):
+        if not getattr(self, "npc_enabled", True):
+            return  # penonton asli ramai: NPC dimatikan (v1.0.85)
         if getattr(self, "uji_ramai", False):
             return  # sudah ramai oleh pelanggan uji
         """Sepi tetap hidup: penonton lama tidak komentar -> pelanggan
@@ -4134,6 +4212,116 @@ class Scene:
                  "Kopi Susu", "Bakso Beranak", "Es Jeruk", "Bakso Telur",
                  "Mie Bakso")
 
+    # ---------- NPC adaptif: asli ramai -> contoh mundur ----------
+    NPC_OFF_REAL = 6    # penonton asli aktif sebanyak ini: NPC mati
+    NPC_ON_REAL = 2     # sepi sampai sebanyak ini: NPC hidup lagi
+    NPC_QUIET_S = 45    # sepi harus bertahan selama ini (anti kedip)
+    REAL_ACTIVE_S = 120  # jendela aktivitas chat penonton asli
+
+    def _real_count(self, t):
+        """Penonton asli aktif, dihitung per orang: tampil di warung
+        + daftar tunggu + yang aktif chat dalam 2 menit terakhir.
+        Pelanggan uji/NPC tidak pernah dihitung."""
+        keys = set()
+        for c in self.customers:
+            if c.get("npc") or c.get("uji") or c["state"] in ("leaving", "gone"):
+                continue
+            keys.add(c.get("viewer_key") or c["name"])
+        for pd in getattr(self, "pending_orders", []):
+            if pd.get("npc") or pd.get("uji"):
+                continue
+            keys.add(pd.get("viewer_key") or pd["name"])
+        aktif = getattr(self, "_real_active", {})
+        for k, at in list(aktif.items()):
+            if t - at <= self.REAL_ACTIVE_S:
+                keys.add(k)
+            elif len(aktif) > 500:
+                del aktif[k]  # pangkas supaya tidak membengkak
+        return len(keys)
+
+    def _send_home(self, c, t):
+        """Satu pelanggan contoh/NPC pulang jalan keluar (tidak lenyap
+        mendadak, kursi/antrean dilepas untuk penonton asli)."""
+        if c in self.queue:
+            self.queue.remove(c)
+        c["server"] = None; c["seat"] = None
+        c["dirty_left"] = True; c["delivered"] = True
+        side = -1 if c["pos"][0] < W / 2 else 1
+        c["state"] = "leaving"; c["state_at"] = t
+        self._move_to(c, t, (-90 if side < 0 else W + 90,
+                             max(946, min(1230, c["pos"][1]
+                                          + random.uniform(-24, 60))),
+                             c["scale"]),
+                      next_state="gone",
+                      waypoint=(random.uniform(90, 630),
+                                c["pos"][1] + random.uniform(16, 76)))
+
+    def _npc_set_enabled(self, on, t, real):
+        if on == getattr(self, "npc_enabled", True):
+            return
+        self.npc_enabled = on
+        self._npc_quiet_since = None
+        if not on:
+            # Asli ramai: contoh mundur semua, tempat untuk orang asli.
+            self.pending_orders = [pd for pd in
+                                   getattr(self, "pending_orders", [])
+                                   if not pd.get("uji") and not pd.get("npc")]
+            self.dirty_dishes = [dd for dd in
+                                 getattr(self, "dirty_dishes", [])
+                                 if not dd.get("uji")]
+            task = getattr(self, "helper_task", None)
+            if task and ((task.get("customer") or {}).get("uji")
+                         or (task.get("customer") or {}).get("npc")):
+                task["customer"]["delivered"] = True
+                task.update({"phase": "return", "start": t,
+                             "from": task.get("to", (462, 756)),
+                             "to": (462, 756), "dur": 1.2})
+            pulang = 0
+            for c in list(self.customers):
+                if (c.get("uji") or c.get("npc")) \
+                        and c["state"] not in ("leaving", "gone"):
+                    self._send_home(c, t); pulang += 1
+            self.banner_queue = [b for b in self.banner_queue
+                                 if "(uji)" not in b[1]]
+            self.set_banner(
+                "level",
+                "Penonton asli ramai, pelanggan contoh mundur dulu", t)
+            print(f"NPC adaptif MATI: penonton asli aktif {real} "
+                  f">= {self.NPC_OFF_REAL}; {pulang} pelanggan "
+                  "contoh/NPC pulang, daftar tunggu contoh dibuang"
+                  + ("; mode Uji Ramai jeda" if self.uji_ramai else ""),
+                  flush=True)
+        else:
+            # Sepi lagi: NPC boleh datang, Uji Ramai yang jeda lanjut.
+            self.next_npc_at = min(getattr(self, "next_npc_at", t + 5),
+                                   t + 5)
+            if getattr(self, "uji_ramai", False):
+                self._uji_next_at = t
+                self._uji_fx_at = t + 3
+            self.set_banner(
+                "level",
+                "Warung sepi, pelanggan contoh datang lagi", t)
+            print(f"NPC adaptif HIDUP lagi: penonton asli aktif {real} "
+                  f"<= {self.NPC_ON_REAL} selama {self.NPC_QUIET_S} "
+                  "detik; NPC/Uji Ramai boleh mengisi lagi",
+                  flush=True)
+
+    def _npc_adapt_tick(self, t):
+        real = self._real_count(t)
+        if getattr(self, "npc_enabled", True):
+            if real >= self.NPC_OFF_REAL:
+                self._npc_set_enabled(False, t, real)
+            return
+        # NPC sedang mati: hidup lagi hanya bila benar-benar sepi
+        # dan bertahan, bukan sesaat (histeresis 6 mati / 2 hidup).
+        if real <= self.NPC_ON_REAL:
+            if self._npc_quiet_since is None:
+                self._npc_quiet_since = t
+            elif t - self._npc_quiet_since >= self.NPC_QUIET_S:
+                self._npc_set_enabled(True, t, real)
+        else:
+            self._npc_quiet_since = None
+
     def _uji_orders(self):
         labels = list(self._UJI_MENU)
         if self.event:
@@ -4224,21 +4412,8 @@ class Scene:
                          "from": task.get("to", (462, 756)),
                          "to": (462, 756), "dur": 1.2})
         for c in list(self.customers):
-            if not c.get("uji") or c["state"] in ("leaving", "gone"):
-                continue
-            if c in self.queue:
-                self.queue.remove(c)
-            c["server"] = None; c["seat"] = None
-            c["dirty_left"] = True; c["delivered"] = True
-            side = -1 if c["pos"][0] < W / 2 else 1
-            c["state"] = "leaving"; c["state_at"] = t
-            self._move_to(c, t, (-90 if side < 0 else W + 90,
-                                 max(946, min(1230, c["pos"][1]
-                                              + random.uniform(-24, 60))),
-                                 c["scale"]),
-                          next_state="gone",
-                          waypoint=(random.uniform(90, 630),
-                                    c["pos"][1] + random.uniform(16, 76)))
+            if c.get("uji") and c["state"] not in ("leaving", "gone"):
+                self._send_home(c, t)
         self.banner_queue = [b for b in self.banner_queue
                              if "(uji)" not in b[1]]
         self.set_banner(
@@ -4253,6 +4428,11 @@ class Scene:
 
     def _uji_tick(self, t):
         if not getattr(self, "uji_ramai", False):
+            return
+        if not getattr(self, "npc_enabled", True):
+            # Jeda karena penonton asli ramai: durasi uji tidak
+            # hangus, lanjut mengisi lagi saat warung sepi.
+            self._uji_until = getattr(self, "_uji_until", t) + 1 / FPS
             return
         if t >= getattr(self, "_uji_until", 0):
             self._uji_stop(t, otomatis=True)
@@ -4284,8 +4464,11 @@ class Scene:
         if not getattr(self, "uji_ramai", False):
             return
         sisa = max(0, int(getattr(self, "_uji_until", t) - t))
-        txt = (f"MODE UJI RAMAI \u2022 pelanggan contoh \u2022 "
-               f"{sisa // 60}:{sisa % 60:02d}")
+        if not getattr(self, "npc_enabled", True):
+            txt = "MODE UJI RAMAI \u2022 jeda, penonton asli ramai"
+        else:
+            txt = (f"MODE UJI RAMAI \u2022 pelanggan contoh \u2022 "
+                   f"{sisa // 60}:{sisa % 60:02d}")
         tw = text_w(d, txt, F_SMALL)
         x0, x1 = 360 - tw / 2 - 22, 360 + tw / 2 + 22
         d.rounded_rectangle([x0, 1062, x1, 1114], 26,
@@ -4296,6 +4479,7 @@ class Scene:
 
 
     def _update_customers(self, t):
+        self._npc_adapt_tick(t)
         self._uji_tick(t)
         if t >= getattr(self, "quiz_next_at", 75) and t >= self.banner_until:
             self.quiz_next_at = t + 120
@@ -4657,6 +4841,13 @@ class Scene:
                 print("harga menu diubah dari panel", flush=True)
             return
         key, rec, greeting = self.viewers.touch(name, ev.get("identity"))
+        if kind in ("comment", "order", "like", "subscribe", "share",
+                    "follow", "superchat", "gift", "saweria"):
+            # Penonton asli aktif (v1.0.85 NPC adaptif): dihitung
+            # per orang selama 2 menit sejak aktivitas terakhir.
+            if not hasattr(self, "_real_active"):
+                self._real_active = {}
+            self._real_active[key or name] = t
         regular = greeting == "regular" or rec["visits"] >= 5 or rec["orders"] >= 5
         if greeting and kind not in ("saweria", "gift"):
             # Tiap penonton masuk/komentar pertama: klunting + TTS

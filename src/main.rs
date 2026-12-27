@@ -703,7 +703,9 @@ fn net_apply(st: &Arc<State>, ss: &mut SysStats) {
     ss.net_rx_total = trx; ss.net_tx_total = ttx;
     ss.net_rx_hist = hrx; ss.net_tx_hist = htx;
 }
-/// Statistik dari cache sampler latar (diperbarui tiap 250 ms):
+/// Statistik dari cache sampler latar (diperbarui tiap 1 detik;
+/// v1.0.85: 250 ms membuang CPU sandbox 1,25 core yang dibutuhkan
+/// live, grafik jaringan tetap cukup halus di 1 detik):
 /// /api/status menjawab dari RAM dalam <1 ms, polling cepat UI tidak
 /// membebani CPU (tidak ada df/du/tidur di jalur request).
 fn stats_cached(st: &Arc<State>) -> SysStats {
@@ -723,7 +725,7 @@ fn stats_sampler(st: Arc<State>) {
         let mut ss = sys_stats(&st.home);
         net_apply(&st, &mut ss);
         *st.stats_cache.lock().unwrap() = Some((Instant::now(), ss));
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 fn stats_json(s: &SysStats) -> String {
@@ -2023,6 +2025,8 @@ fn ensure_php(st: &Arc<State>, site: &Site) -> Result<(), String> {
         }
         match yatim {
             Some(pid) => {
+                let _ = Command::new("renice").args(["-n", "5", "-p", &pid.to_string()])
+                    .stdout(Stdio::null()).stderr(Stdio::null()).status();
                 st.adopted.lock().unwrap().insert(key.clone(), pid);
                 proc_pid_write(&st.home, &key, pid);
                 elog(st, &format!("php situs '{}' sudah jalan sebagai proses yatim pid {} di port {}; diambil alih, tidak distart ulang", site.name, pid, site.port));
@@ -2032,7 +2036,9 @@ fn ensure_php(st: &Arc<State>, site: &Site) -> Result<(), String> {
         }
     }
     if !which("php") { return Err("PHP belum terpasang. Pasang dulu dari menu Pasang Aplikasi.".into()); }
-    let cmd = format!("php -S 127.0.0.1:{} -t {}", site.port, shell_quote(&site.folder));
+    // v1.0.85 prioritas CPU: PHP/WordPress nice +10 supaya
+    // panel+live selalu menang di kuota 1,25 core.
+    let cmd = format!("nice -n 10 php -S 127.0.0.1:{} -t {}", site.port, shell_quote(&site.folder));
     start_proc(st, &key, &cmd, &site.folder)?;
     // tunggu siap
     for _ in 0..30 {
@@ -2487,6 +2493,26 @@ fn live_scene_cleanup_old(st: &Arc<State>) {
 /// tidak cukup di sandbox Kas: layar scene lama stuck melewati update.
 fn force_bakso_on_panel_start(st: &Arc<State>) {
     let lama = st.bakso.lock().unwrap().active_live.clone();
+    // v1.0.85: panel restart TIDAK memutus scene katalog yang
+    // sehat. Scene jalan + denyut segar (<30 detik) dipertahankan;
+    // hanya scene macet/tidak ada denyut yang dipaksa balik bakso
+    // (kasus macet v1.0.79 tetap tertangani).
+    if LIVE_SCENE_IDS.contains(&lama.as_str()) {
+        let status = fs::read_to_string(
+            live_scene_dir(st).join("scene-status.json")).unwrap_or_default();
+        let ts = status.split("\"ts\":").nth(1)
+            .and_then(|t| t.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.')).next())
+            .and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let running = proc_running(st, &format!("app:{}", LIVE_SCENE_APP))
+            || !live_scene_old_pids(st).is_empty();
+        if running && ts > 0.0 && now_s - ts < 30.0 {
+            elog(st, &format!("panel v{} menyala: scene katalog '{}' sehat (denyut segar), dipertahankan, live tidak diputus", VERSION, lama));
+            return;
+        }
+    }
     { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
     bakso_save(st);
     live_scene_cleanup_old(st);
@@ -3356,14 +3382,17 @@ fn ensure_panel_watchdog(st: &Arc<State>) {
     // Selain proses hidup, panel harus MENJAWAB HTTP. Proses yang hidup
     // tapi macet/tidak listen membuat gateway membalas HTML 502 dan
     // login terlihat rusak; watchdog lama hanya mengecek pgrep.
-    // Cek /api/version tiap ~5 detik, 6x gagal berturut-turut (30 detik,
-    // curl maks 5 detik) -> restart. v1.0.84: ambang lama 3x/2 detik
-    // membunuh panel sehat yang lambat menjawab saat CPU sandbox jenuh
-    // live + crash loop PHP, restart panel berulang memutus live.
-    // Masa tenggang 60 detik sesudah panel (re)start.
+    // v1.0.85: watchdog TIDAK PERNAH membunuh panel yang masih
+    // hidup. Bukti 27 Des: /api/version menjawab 17 detik saat CPU
+    // jenuh, curl -m 5 gagal 6x -> watchdog pkill panel -> panel
+    // restart sendiri berulang dan memutus live. Panel lambat
+    // bukan panel mati: HTTP lambat hanya dicatat peringatan
+    // (maks 1x/5 menit), restart hanya bila proses benar-benar
+    // mati. Panel macet total tanpa mati jauh lebih jarang
+    // daripada CPU jenuh, dan membunuhnya memutus live.
     let script = format!(
         "exec 9>{home}/watchdog-fast.lock; if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi; \
-         echo \"$$ {ver}\" > {home}/watchdog.pid; _fail=0; _tick=0; _grace=120; \
+         echo \"$$ {ver}\" > {home}/watchdog.pid; _fail=0; _tick=0; _grace=120; _warn=0; \
          while :; do \
            if [ -f {home}/update-in-progress ]; then _now=$(date +%s); _mt=$(stat -c %Y {home}/update-in-progress 2>/dev/null || echo 0); \
              if [ $((_now-_mt)) -lt 180 ]; then sleep 0.5; continue; fi; fi; \
@@ -3371,8 +3400,8 @@ fn ensure_panel_watchdog(st: &Arc<State>) {
            elif command -v curl >/dev/null 2>&1; then _tick=$((_tick+1)); \
              if [ $_grace -gt 0 ]; then _grace=$((_grace-1)); _fail=0; \
              elif [ $((_tick % 10)) -eq 0 ]; then \
-               if curl -fsS -m 5 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then _fail=0; else _fail=$((_fail+1)); fi; \
-               if [ $_fail -ge 6 ]; then echo \"[watchdog] panel hidup tapi tidak menjawab HTTP, restart\" >> {home}/panel.log; pkill -x hozin-panel 2>/dev/null; sleep 1; pkill -9 -x hozin-panel 2>/dev/null; _fail=0; fi; \
+               if curl -fsS -m 10 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then _fail=0; else _fail=$((_fail+1)); fi; \
+               if [ $_fail -ge 6 ] && [ $((_tick-_warn)) -ge 600 ]; then _warn=$_tick; echo \"[watchdog] panel lambat menjawab HTTP (CPU jenuh?), TIDAK direstart supaya live tidak putus\" >> {home}/panel.log; fi; \
              fi; fi; \
            sleep 0.5; done",
         home = shell_quote(&st.home.to_string_lossy()),
@@ -3392,7 +3421,9 @@ fn autostart_supervisor(st: Arc<State>) {
     let mut fails: HashMap<String, u32> = HashMap::new();
     let backoff = |f: u32| Duration::from_secs((4u64 << f.min(4)).min(60));
     loop {
-        std::thread::sleep(Duration::from_millis(500));
+        // v1.0.85: 2 detik cukup (backoff start min 4 detik);
+        // 500 ms hanya membuang CPU live.
+        std::thread::sleep(Duration::from_secs(2));
         let off = st.supervisor_off.lock().unwrap().clone();
         // WordPress
         let wp = st.wp.lock().unwrap().clone();
@@ -3595,7 +3626,8 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
         let b = st.bakso.lock().unwrap().clone();
         // Penjaga yatim: active bakso tetapi proses scene katalog
         // masih hidup (warisan update/ffmpeg memegang RTMP) -> bunuh.
-        if !LIVE_SCENE_IDS.contains(&b.active_live.as_str())
+        if flush_tick % 10 == 0
+            && !LIVE_SCENE_IDS.contains(&b.active_live.as_str())
             && !live_scene_old_pids(&st).is_empty() {
             elog(&st, "watchdog: proses scene katalog yatim saat active_live bakso, dibersihkan paksa");
             live_scene_cleanup_old(&st);
@@ -3704,7 +3736,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     kill_extra_live_ffmpeg(&st, &b.active_live);
                     let want = bakso_active_destinations(&b).len();
                     let got = rtmp_conn_count(&dest_ports(&b));
-                    if want > 0 && (got == 0 || got > want) {
+                    if want > 0 && got == 0 {
                         let since = *scene_conn_bad_since.get_or_insert(Instant::now());
                         if since.elapsed() > Duration::from_secs(30) {
                             fallback = format!("koneksi RTMP scene {}/{} tujuan aktif", got, want);
@@ -3780,8 +3812,13 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                         }
                         if umur > 20.0 && umur_proses > 180 {
                             sebab = format!("denyut Warung Bakso basi {:.0} detik", umur);
-                        } else if hitam {
-                            sebab = "frame keluaran Warung Bakso hitam".into();
+                        } else if hitam && ff >= 0
+                            && last_ffmpeg_frame_at.elapsed() > Duration::from_secs(30) {
+                            // Hitam SENDIRI bukan sebab restart
+                            // (v1.0.85): frame malam/deteksi sesaat
+                            // bisa hitam padahal live sehat dan frame
+                            // maju. Hitam + frame macet = bukti kuat.
+                            sebab = "frame Warung Bakso hitam dan frame ffmpeg macet >30 detik".into();
                         } else if ff >= 0
                             && last_ffmpeg_frame_at.elapsed() > Duration::from_secs(30) {
                             sebab = "frame ffmpeg Warung Bakso macet >30 detik".into();
@@ -3799,8 +3836,12 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                 if sebab.is_empty() {
                     let want = bakso_active_destinations(&b).len();
                     let got = rtmp_conn_count(&dest_ports(&b));
-                    if want > 0 && (got == 0 || got > want) {
-                        sebab = format!("koneksi RTMP {}/{} tujuan aktif (kaki ingest mati/berebut)", got, want);
+                    if want > 0 && got == 0 {
+                        // got > want BUKAN sebab (v1.0.85): koneksi
+                        // tumpang tindih saat reconnect normal, dan
+                        // ffmpeg ekstra sudah dibunuh terpisah.
+                        // Menghitungnya membunuh live sehat berulang.
+                        sebab = format!("koneksi RTMP {}/{} tujuan aktif (kaki ingest mati)", got, want);
                     } else if want > 1 && got < want && flush_tick % 120 == 0 {
                         // Satu tujuan sekunder mati tidak boleh
                         // mematikan live utama yang sehat.
@@ -3817,20 +3858,23 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                 } else {
                     health_good_since = None;
                     if health_bad_since.is_none() {
-                        elog(&st, &format!("watchdog keluaran: terdeteksi tidak sehat ({}); menunggu 60 detik sebelum restart", sebab));
+                        elog(&st, &format!("watchdog keluaran: terdeteksi tidak sehat ({}); menunggu 120 detik sebelum restart", sebab));
                     }
                     let since = *health_bad_since.get_or_insert(Instant::now());
-                    // v1.0.84: konfirmasi 60 detik (sebelumnya 30):
-                    // CPU jenuh sesaat membuat denyut/frame terlihat
-                    // macet padahal live sehat; restart palsu memutus
-                    // live yang sebelumnya jalan berjam-jam.
-                    if since.elapsed() > Duration::from_secs(60) {
+                    // v1.0.85: konfirmasi 120 detik (v1.0.84: 60):
+                    // CPU jenuh membuat denyut/frame/RTMP terlihat
+                    // macet padahal live sehat (speed kembali
+                    // 1,00x sendiri); restart palsu berulang memutus
+                    // live yang sebelumnya jalan berjam-jam. Live
+                    // benar-benar mati tetap direstart, hanya 1
+                    // menit lebih lambat.
+                    if since.elapsed() > Duration::from_secs(120) {
                         health_restarts.retain(|t| t.elapsed() < Duration::from_secs(600));
                         // Batas anti-loop, tetapi tidak pernah
                         // menyerah permanen: sesudah 5 menit tanpa
                         // restart pengaman, satu restart lagi boleh.
-                        if health_restarts.len() < 3
-                            || health_restarts.last().map(|t| t.elapsed() > Duration::from_secs(300)).unwrap_or(true) {
+                        if health_restarts.len() < 2
+                            || health_restarts.last().map(|t| t.elapsed() > Duration::from_secs(600)).unwrap_or(true) {
                             health_restarts.push(Instant::now());
                             elog(&st, &format!("watchdog keluaran: {}; Warung Bakso direstart bersih supaya live tampil lagi", sebab));
                             health_bad_since = None;
@@ -3841,7 +3885,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                             was_running = false; started = None; next = Instant::now();
                             continue;
                         } else if flush_tick % 120 == 0 {
-                            elog(&st, &format!("watchdog keluaran: {} tetapi batas restart 3x/10 menit tercapai; menunggu", sebab));
+                            elog(&st, &format!("watchdog keluaran: {} tetapi batas restart 2x/10 menit tercapai; menunggu 10 menit", sebab));
                         }
                     }
                 }
@@ -3880,7 +3924,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     // jalan; restart hanya membuat celah hitam.
                     hot_pending = None;
                     elog(&st, "hot-reload Warung Bakso gagal muat; kode lama tetap live, tidak direstart");
-                } else if since.elapsed() > Duration::from_secs(10) {
+                } else if since.elapsed() > Duration::from_secs(30) {
                     hot_pending = None;
                     if bakso_preview_frame().is_some() {
                         // Game terbukti hidup dan frame segar (<5 dtk di
@@ -4118,7 +4162,7 @@ fn ensure_mariadb(st: &Arc<State>) -> Result<(), String> {
             return Err("Datadir MariaDB belum dibuat. Pasang WordPress dari menu Pasang Aplikasi.".into());
         }
         let bin = if which("mariadbd") { "mariadbd" } else { "mysqld" };
-        let cmd = format!("{} --datadir={} --socket={} --pid-file={} --bind-address=127.0.0.1 --port=3306 --user=root --skip-name-resolve",
+        let cmd = format!("nice -n 10 {} --datadir={} --socket={} --pid-file={} --bind-address=127.0.0.1 --port=3306 --user=root --skip-name-resolve",
             bin, shell_quote(&datadir.to_string_lossy()), shell_quote(&mariadb_socket(st).to_string_lossy()),
             shell_quote(&st.home.join("mariadb.pid").to_string_lossy()));
         start_proc(st, "mariadb", &cmd, &st.home.to_string_lossy())?;
@@ -7426,6 +7470,15 @@ fn bind_panel(st: &Arc<State>, port: u16) -> TcpListener {
     std::process::exit(1);
 }
 fn main() {
+    // v1.0.85 prioritas CPU: panel dicoba nice -5 (anak live
+    // mewarisi), PHP/MariaDB nice +10. /api/version 17 detik +
+    // live buffering 27 Des = CPU jenuh dibagi rata; panel+live
+    // harus menang. Container bisa menolak nice negatif
+    // (CAP_SYS_NICE, terukur di VM uji): keunggulan relatif tetap
+    // didapat dari PHP/MariaDB +10. Gagal renice diabaikan.
+    let _ = Command::new("renice")
+        .args(["-n", "-5", "-p", &std::process::id().to_string()])
+        .stdout(Stdio::null()).stderr(Stdio::null()).status();
     let _ = panel_started();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") { println!("hozin-panel v{}", VERSION); return; }
