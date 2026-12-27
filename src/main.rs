@@ -154,9 +154,11 @@ struct Otp { email: String, enabled: bool, devices: Vec<(String, u64, String)>, 
 impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enabled: false, devices: Vec::new(),
     smtp_host: String::new(), smtp_port: 587, smtp_user: String::new(), smtp_pass: String::new(), smtp_from: String::new() } } }
 #[derive(Clone, Default)]
+struct RainSource { id: u64, name: String, info: String, enabled: bool }
+#[derive(Clone, Default)]
 struct LiveDest { id: String, name: String, server: String, key: String, enabled: bool }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_enabled: bool, rain_server: String, rain_key: String, rain_started: u64, rain_name: String, rain_source_name: String, rain_source_info: String, telegram_source: String }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_enabled: bool, rain_server: String, rain_key: String, rain_started: u64, rain_name: String, rain_source_name: String, rain_source_info: String, rain_sources: Vec<RainSource>, telegram_source: String }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -1391,7 +1393,7 @@ fn adopt_procs(st: &Arc<State>) {
             } else if key == format!("app:{}", LIVE_SCENE_APP) {
                 cmd.contains("live_scenes.py")
             } else if key == format!("app:{}", RAIN_APP) {
-                cmd.contains("hujan-loop.mp4") || cmd.contains("sumber-live.mp4") || cmd.contains("ffmpeg")
+                rain_cmdline(&cmd) || cmd.contains("ffmpeg")
             } else { true };
             let id_ok = starttime.is_empty() || starttime == proc_starttime(pid);
             if pid_alive(pid) && cmd_ok && id_ok {
@@ -1514,7 +1516,7 @@ fn bakso_old_pids(st: &Arc<State>) -> Vec<u32> {
                 && (cwd == dir || cmd.contains(&dir));
             // ffmpeg Hujan ASMR (live kedua) bukan yatim bakso:
             // penanda berkas loop-nya; jangan dibunuh cleanup bakso.
-            let is_orphan_ffmpeg = !cmd.contains("hujan-loop.mp4") && !cmd.contains("sumber-live.mp4")
+            let is_orphan_ffmpeg = !rain_cmdline(&cmd)
                 && cmdline_is_ffmpeg(&cmd) && (cmd.contains("-f flv") || cmd.contains("-f tee")) && {
                 let stat = fs::read_to_string(e.path().join("stat")).unwrap_or_default();
                 let ppid: u32 = stat.rsplit(") ").next().unwrap_or("")
@@ -2460,6 +2462,10 @@ fn bakso_load(st: &Arc<State>) {
                       "rain_name" => b.rain_name = v.into(),
                       "rain_source_name" => b.rain_source_name = v.into(),
                       "rain_source_info" => b.rain_source_info = v.into(),
+                      "rain_source" => { let f: Vec<&str> = v.split('\t').collect();
+                          if f.len() == 4 { if let Ok(id) = f[0].parse::<u64>() {
+                              b.rain_sources.push(RainSource { id, enabled: f[1] == "1",
+                                  name: f[2].into(), info: f[3].into() }); } } },
                       "telegram_source" => b.telegram_source = v.into(),
                       "price" => b.price = v.parse().unwrap_or(10000),
                       "menu_prices" => { for part in v.split(',') { if let Some((slug, price)) = part.split_once(':') {
@@ -2686,6 +2692,11 @@ fn bakso_save(st: &Arc<State>) {
         bakso_dest_clean(&b.rain_server), bakso_dest_clean(&b.rain_key),
         b.rain_started, bakso_dest_clean(&b.rain_name),
         bakso_dest_clean(&b.rain_source_name), bakso_dest_clean(&b.rain_source_info)));
+    for r in &b.rain_sources {
+        txt.push_str(&format!("rain_source={}\t{}\t{}\t{}\n", r.id,
+            if r.enabled { 1 } else { 0 },
+            bakso_dest_clean(&r.name), bakso_dest_clean(&r.info)));
+    }
     txt.push_str(&format!("telegram_source={}\n", bakso_telegram_source(&b)));
     for d in &b.destinations {
         txt.push_str(&format!("dest={}\t{}\t{}\t{}\t{}\n", bakso_dest_clean(&d.id),
@@ -3181,7 +3192,7 @@ fn live_scene_old_pids(st: &Arc<State>) -> Vec<u32> {
             // ffmpeg scene yatim yang tetap memegang RTMP: tee flv
             // tanpa induk scene hidup. Cmdline mengandung stream key:
             // hanya dicocokkan, tidak pernah dicatat.
-            if !cmd.contains("hujan-loop.mp4") && !cmd.contains("sumber-live.mp4")
+            if !rain_cmdline(&cmd)
                 && cmdline_is_ffmpeg(&cmd) && cmd.contains("tee") && cmd.contains("flv") {
                 let stat = fs::read_to_string(e.path().join("stat")).unwrap_or_default();
                 let ppid: u32 = stat.rsplit(") ").next().unwrap_or("")
@@ -3348,22 +3359,133 @@ fn rain_dir(st: &Arc<State>) -> PathBuf { st.home.join("apps").join(RAIN_APP) }
 fn rain_ffmpeg_pids() -> Vec<u32> {
     live_ffmpeg_pids().into_iter()
         .filter(|pid| { let c = proc_cmdline(*pid);
-            c.contains("hujan-loop.mp4") || c.contains("sumber-live.mp4") }).collect()
+            rain_cmdline(&c) }).collect()
 }
-/// v1.0.125: sumber live MP4 unggahan Kas. Berkas disimpan
-/// persisten di folder Hujan sebagai sumber-live.mp4 (nama asli
-/// hanya untuk tampilan di bakso.conf); tanpa unggahan, loop
-/// Hujan ASMR bawaan tetap dipakai seperti sebelumnya.
-fn rain_source_path(st: &Arc<State>) -> PathBuf { rain_dir(st).join("sumber-live.mp4") }
-fn rain_source_active(st: &Arc<State>, b: &Bakso) -> bool {
-    !b.rain_source_name.is_empty()
-        && fs::metadata(rain_source_path(st)).map(|m| m.len() > 0).unwrap_or(false)
+/// Penanda cmdline ffmpeg Hujan: loop bawaan, sumber tunggal
+/// lama (v1.0.125), atau daftar putar sumber (v1.0.131).
+/// Proses normalisasi unggahan sengaja TIDAK memakai nama ini
+/// supaya tidak dikira ffmpeg live dan dibunuh watchdog.
+fn rain_cmdline(cmd: &str) -> bool {
+    cmd.contains("hujan-loop.mp4") || cmd.contains("sumber-live.mp4")
+        || cmd.contains("daftar-sumber-hujan.txt")
+}
+/// v1.0.131: sumber live Hujan berupa DAFTAR video MP4 unggahan
+/// Kas (permintaan 27 Des 2026: tidak cuma 1 sumber, bisa upload
+/// beberapa, diputar ganti-gantian berurutan lalu loop, dan tiap
+/// sumber bisa dinonaktifkan, mis. sumber 1 dan 3 dari 5).
+/// Tiap unggahan dinormalkan SEKALI saat upload ke format sama
+/// persis (720x1280/20fps H.264 1300k + AAC 128k, tanpa audio
+/// diberi sunyi) lalu disimpan sumber-<id>.mp4. Saat live, yang
+/// aktif ditulis ke daftar-sumber-hujan.txt dan diputar concat
+/// demuxer -stream_loop -1 -c copy: urutan 1,2,3,... lalu ulang
+/// dari awal, CPU nyaris nol, satu koneksi RTMP terus (tidak
+/// putus-sambung tiap ganti video). Concat demuxer mentah tanpa
+/// normalisasi terbukti rusak lokal: codec beda (HEVC) membuat
+/// decoder gagal dan segmen tanpa audio hilang durasinya.
+fn rain_source_file(st: &Arc<State>, id: u64) -> PathBuf {
+    rain_dir(st).join(format!("sumber-{}.mp4", id))
+}
+fn rain_legacy_path(st: &Arc<State>) -> PathBuf { rain_dir(st).join("sumber-live.mp4") }
+fn rain_sources_enabled(b: &Bakso) -> Vec<RainSource> {
+    b.rain_sources.iter().filter(|r| r.enabled).cloned().collect()
+}
+/// Daftar tampil: sumber tersimpan; sumber tunggal lama yang
+/// belum dimigrasi tampil sebagai sumber 1 aktif.
+fn rain_sources_view(b: &Bakso) -> Vec<RainSource> {
+    if !b.rain_sources.is_empty() { return b.rain_sources.clone(); }
+    if !b.rain_source_name.is_empty() {
+        return vec![RainSource { id: 1, name: b.rain_source_name.clone(),
+            info: b.rain_source_info.clone(), enabled: true }];
+    }
+    Vec::new()
 }
 fn rain_source_info_json(st: &Arc<State>, b: &Bakso) -> String {
-    let size = fs::metadata(rain_source_path(st)).map(|m| m.len()).unwrap_or(0);
-    format!("{{\"custom\":{},\"name\":\"{}\",\"info\":\"{}\",\"size\":{}}}",
-        rain_source_active(st, b), jesc(&b.rain_source_name),
-        jesc(&b.rain_source_info), size)
+    let view = rain_sources_view(b);
+    let items: Vec<String> = view.iter().enumerate().map(|(i, r)| {
+        let path = if b.rain_sources.is_empty() { rain_legacy_path(st) }
+            else { rain_source_file(st, r.id) };
+        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        format!("{{\"id\":{},\"no\":{},\"name\":\"{}\",\"info\":\"{}\",\"size\":{},\"enabled\":{}}}",
+            r.id, i + 1, jesc(&r.name), jesc(&r.info), size, r.enabled)
+    }).collect();
+    let aktif = view.iter().filter(|r| r.enabled).count();
+    // custom/name/info lama dipertahankan untuk UI lama: nama
+    // sumber aktif pertama.
+    let pertama = view.iter().find(|r| r.enabled);
+    format!("{{\"custom\":{},\"name\":\"{}\",\"info\":\"{}\",\"size\":0,\"aktif\":{},\"total\":{},\"items\":[{}]}}",
+        aktif > 0,
+        jesc(pertama.map(|r| r.name.as_str()).unwrap_or("")),
+        jesc(pertama.map(|r| r.info.as_str()).unwrap_or("")),
+        aktif, view.len(), items.join(","))
+}
+/// Normalkan satu MP4 ke format playlist. nice +10 + 1 thread:
+/// live utama selalu menang CPU selama unggahan diproses.
+fn rain_normalize(src: &Path, dst: &Path, ada_audio: bool) -> Result<(), String> {
+    if !which("ffmpeg") { return Err("ffmpeg belum terpasang; pasang lewat menu Pasang Aplikasi".into()); }
+    let tmp = dst.with_extension(format!("normalisasi-{}.mp4", std::process::id()));
+    let _ = fs::remove_file(&tmp);
+    let cmd = if ada_audio {
+        format!("nice -n 10 ffmpeg -hide_banner -nostats -loglevel error -threads 1 -i {} -vf scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=20 -c:v libx264 -preset veryfast -b:v 1300k -maxrate 1300k -bufsize 2600k -pix_fmt yuv420p -g 40 -c:a aac -b:a 128k -ar 44100 -ac 2 -movflags +faststart -y {}",
+            sh_quote(src), sh_quote(&tmp))
+    } else {
+        format!("nice -n 10 ffmpeg -hide_banner -nostats -loglevel error -threads 1 -i {} -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 -map 0:v -map 1:a -vf scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=20 -c:v libx264 -preset veryfast -b:v 1300k -maxrate 1300k -bufsize 2600k -pix_fmt yuv420p -g 40 -c:a aac -b:a 128k -ar 44100 -ac 2 -shortest -movflags +faststart -y {}",
+            sh_quote(src), sh_quote(&tmp))
+    };
+    let out = run_timeout(&cmd, "/root", 1500);
+    let ok = fs::metadata(&tmp).map(|m| m.len() > 1024).unwrap_or(false)
+        && rain_probe_mp4(&tmp).is_ok();
+    if !ok {
+        let _ = fs::remove_file(&tmp);
+        let sebab: String = out.lines().last().unwrap_or("").chars().take(200).collect();
+        return Err(format!("gagal menormalkan MP4 sumber{}",
+            if sebab.is_empty() { String::new() } else { format!(": {}", sebab) }));
+    }
+    fs::rename(&tmp, dst).map_err(|e| format!("gagal memasang sumber MP4: {}", e))
+}
+/// Migrasi sumber tunggal lama (sumber-live.mp4) menjadi sumber
+/// 1 playlist, dinormalkan sekali. Dipanggil sebelum start /
+/// upload / ubah daftar, bukan dari polling JSON.
+fn rain_sources_migrate(st: &Arc<State>) -> Result<(), String> {
+    let b = st.bakso.lock().unwrap().clone();
+    if !b.rain_sources.is_empty() || b.rain_source_name.is_empty() { return Ok(()); }
+    let legacy = rain_legacy_path(st);
+    if !fs::metadata(&legacy).map(|m| m.len() > 0).unwrap_or(false) {
+        // Nama lama tanpa berkas: buang supaya tidak menggantung.
+        let mut bb = st.bakso.lock().unwrap();
+        bb.rain_source_name.clear(); bb.rain_source_info.clear();
+        drop(bb); bakso_save(st); return Ok(());
+    }
+    ensure_dir(&rain_dir(st))?;
+    let ada_audio = !b.rain_source_info.contains("tanpa audio");
+    rain_normalize(&legacy, &rain_source_file(st, 1), ada_audio)?;
+    {
+        let mut bb = st.bakso.lock().unwrap();
+        bb.rain_sources = vec![RainSource { id: 1,
+            name: b.rain_source_name.clone(), info: b.rain_source_info.clone(),
+            enabled: true }];
+        bb.rain_source_name.clear(); bb.rain_source_info.clear();
+    }
+    bakso_save(st);
+    let _ = fs::remove_file(&legacy);
+    elog(st, "sumber MP4 Hujan lama dimigrasi jadi sumber 1 playlist");
+    Ok(())
+}
+/// Tulis daftar putar yang aktif; kembalikan jumlah aktif yang
+/// berkasnya ada. Semua nonaktif / kosong = 0 (pakai bawaan).
+fn rain_playlist_write(st: &Arc<State>, b: &Bakso) -> usize {
+    let mut lines: Vec<String> = Vec::new();
+    for r in rain_sources_enabled(b) {
+        if fs::metadata(rain_source_file(st, r.id)).map(|m| m.len() > 0).unwrap_or(false) {
+            lines.push(format!("file 'sumber-{}.mp4'", r.id));
+        }
+    }
+    let n = lines.len();
+    if n > 0 {
+        let _ = ensure_dir(&rain_dir(st));
+        let _ = fs::write(rain_dir(st).join("daftar-sumber-hujan.txt"),
+            lines.join("\n") + "\n");
+    }
+    n
 }
 /// Validasi MP4 unggahan dengan ffprobe: harus ada trek video,
 /// durasi > 0. Mengembalikan info ringkas untuk UI. Audio tidak
@@ -3467,7 +3589,10 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
     let b = st.bakso.lock().unwrap().clone();
     rain_validate(&b)?;
     if !which("ffmpeg") { return Err("ffmpeg belum terpasang; pasang lewat menu Pasang Aplikasi".into()); }
-    let custom = rain_source_active(st, &b);
+    rain_sources_migrate(st)?;
+    let b = st.bakso.lock().unwrap().clone();
+    let aktif = rain_playlist_write(st, &b);
+    let custom = aktif > 0;
     if !custom { rain_write_asset(st)?; }
     // Keluaran: stream key kedua dan/atau Telegram (bila sumber
     // Telegram = Hujan ASMR). Dua keluaran = tee -c copy, tetap
@@ -3499,22 +3624,15 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
     if khusus(&b.rain_key) || tg.as_ref().map(|d| khusus(&d.key)).unwrap_or(false) {
         return Err("Stream key mengandung karakter khusus (| [ ] dan sejenisnya) sehingga Hujan ASMR tidak bisa mengirim lewat tee pemulihan; buat stream key baru di YouTube Studio/Telegram lalu tempel lagi".into());
     }
-    let keluaran = rain_keluaran_map(ada_hujan, tg.is_some(), !(custom && b.rain_source_info.contains("tanpa audio")));
+    let keluaran = rain_keluaran(ada_hujan, tg.is_some());
     // nice +5: live utama selalu menang CPU. -re + stream_loop +
     // -c copy: loop pra-render dikirim apa adanya, tanpa encode.
-    // Sumber unggahan di-loop dan dinormalkan sekali jalan ke
-    // 720x1280/20fps H.264+AAC 128k (crop tengah, tanpa distorsi)
-    // supaya MP4 apa pun diterima YouTube/Telegram; loop bawaan
-    // tetap -c copy CPU nyaris nol. Audio sumber dipakai bila ada,
-    // bila tidak ada diberi AAC sunyi (anullsrc) agar trek audio
-    // selalu ada. nice +5: live utama tetap menang CPU.
-    let ada_audio = !b.rain_source_info.contains("tanpa audio");
+    // Playlist unggahan sudah dinormalkan saat upload; loop
+    // bawaan juga -c copy. nice +5: live utama menang CPU.
     let masukan = if custom {
-        if ada_audio {
-            "-stream_loop -1 -re -i sumber-live.mp4 -vf scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=20 -c:v libx264 -preset veryfast -b:v 1300k -maxrate 1300k -bufsize 2600k -pix_fmt yuv420p -g 40 -c:a aac -b:a 128k -ar 44100 -ac 2".to_string()
-        } else {
-            "-stream_loop -1 -re -i sumber-live.mp4 -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 -map 0:v -map 1:a -vf scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=20 -c:v libx264 -preset veryfast -b:v 1300k -maxrate 1300k -bufsize 2600k -pix_fmt yuv420p -g 40 -c:a aac -b:a 128k -shortest".to_string()
-        }
+        // Playlist sumber aktif: berurutan lalu loop dari awal,
+        // -c copy karena tiap berkas sudah dinormalkan saat upload.
+        "-stream_loop -1 -re -f concat -safe 0 -i daftar-sumber-hujan.txt -c copy".to_string()
     } else {
         "-stream_loop -1 -re -i hujan-loop.mp4 -c copy".to_string()
     };
@@ -3557,7 +3675,7 @@ fn rain_json(st: &Arc<State>) -> String {
 /// Aplikasi (server/key diatur di menu Stream Key), dan tidak
 /// pernah memuat stream key.
 fn rain_app_json_inner(enabled: bool, running: bool, pid: u32, manual_off: bool, cwd: &str) -> String {
-    format!("{{\"name\":\"{}\",\"label\":\"hujan-asmr (Live kedua \u{2014} Hujan ASMR)\",\"command\":\"ffmpeg loop hujan-loop.mp4 ke stream key kedua (-c copy, tanpa encode ulang)\",\"cwd\":\"{}\",\"running\":{},\"pid\":{},\"autostart\":{},\"manual_off\":{},\"builtin\":true,\"note\":\"Live kedua bawaan panel. Server + stream key kedua diatur di menu Stream Key; key tidak ditampilkan di sini. Auto-start Hujan = rain_enabled: mengaktifkan auto-start langsung menghidupkan live kedua, mematikannya ikut menghentikan live kedua.\"}}",
+    format!("{{\"name\":\"{}\",\"label\":\"hujan-asmr (Live kedua \u{2014} Hujan ASMR)\",\"command\":\"ffmpeg daftar putar sumber Hujan (berurutan, loop, -c copy) / loop bawaan ke stream key kedua\",\"cwd\":\"{}\",\"running\":{},\"pid\":{},\"autostart\":{},\"manual_off\":{},\"builtin\":true,\"note\":\"Live kedua bawaan panel. Server + stream key kedua diatur di menu Stream Key; key tidak ditampilkan di sini. Auto-start Hujan = rain_enabled: mengaktifkan auto-start langsung menghidupkan live kedua, mematikannya ikut menghentikan live kedua.\"}}",
         RAIN_APP, jesc(cwd), running, pid, enabled, manual_off)
 }
 fn rain_app_json(st: &Arc<State>) -> String {
@@ -4730,8 +4848,7 @@ fn kill_extra_live_ffmpeg(st: &Arc<State>, active: &str) {
         // Live kedua Hujan ASMR sah bersamaan dengan live utama
         // selama rain_enabled; mati = ffmpeg-nya ekstra.
         let cmd_pid = proc_cmdline(pid);
-        let milik_hujan = (cmd_pid.contains("hujan-loop.mp4")
-            || cmd_pid.contains("sumber-live.mp4"))
+        let milik_hujan = rain_cmdline(&cmd_pid)
             && st.bakso.lock().unwrap().rain_enabled;
         let ekstra = !milik_hujan
             && if active == "bakso" { !milik_bakso } else { !milik_scene };
@@ -4774,7 +4891,7 @@ fn rtmp_conn_count(ports: &[u16]) -> usize {
     // bisa menutupi kaki bakso/scene yang mati.
     for pid in live_ffmpeg_pids().into_iter()
         .filter(|pid| { let c = proc_cmdline(*pid);
-            !c.contains("hujan-loop.mp4") && !c.contains("sumber-live.mp4") }) {
+            !rain_cmdline(&c) }) {
         if let Ok(rd) = fs::read_dir(format!("/proc/{}/fd", pid)) {
             for e in rd.flatten() {
                 if let Ok(target) = fs::read_link(e.path()) {
@@ -8694,10 +8811,12 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             }
         }
         ("POST", "/api/rain-live/source") => {
-            // v1.0.125: unggah sumber live MP4 (body mentah,
-            // ?name=nama.mp4). Disimpan persisten, divalidasi
-            // ffprobe, lalu di-loop live kedua. Batas 190MB
-            // (body panel 200MB; lewat Cloudflare ~100MB).
+            // v1.0.131: unggah TAMBAH sumber live MP4 ke daftar
+            // putar Hujan (body mentah, ?name=nama.mp4). Divalidasi
+            // ffprobe lalu dinormalkan sekali ke format playlist;
+            // live kedua yang sedang jalan tidak dihentikan selama
+            // proses normalisasi, direstart sekali sesudah terpasang.
+            // Batas 190MB (body panel 200MB; Cloudflare ~100MB).
             let name = q.get("name").cloned().unwrap_or_default();
             let safe = Path::new(&name).file_name()
                 .map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -8710,9 +8829,14 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             if req.body.len() > 190_000_000 {
                 err(stream, 400, "File MP4 terlalu besar (maks 190MB; lewat domain Cloudflare maks ~100MB)"); return;
             }
+            if let Err(e) = rain_sources_migrate(st) { err(stream, 400, &e); return; }
+            let jumlah = st.bakso.lock().unwrap().rain_sources.len();
+            if jumlah >= 20 {
+                err(stream, 400, "Daftar sumber Hujan sudah 20 video; hapus yang tidak dipakai dulu"); return;
+            }
             let dir = rain_dir(st);
             if let Err(e) = ensure_dir(&dir) { err(stream, 400, &e); return; }
-            let tmp = dir.join(format!(".sumber-live.tmp-{}.mp4", std::process::id()));
+            let tmp = dir.join(format!(".unggahan.tmp-{}.mp4", std::process::id()));
             if let Err(e) = fs::write(&tmp, &req.body) {
                 err(stream, 400, &format!("gagal menyimpan unggahan: {}", e)); return;
             }
@@ -8720,41 +8844,152 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 Ok(i) => i,
                 Err(e) => { let _ = fs::remove_file(&tmp); err(stream, 400, &e); return; }
             };
-            let was_running = proc_running(st, &format!("app:{}", RAIN_APP));
-            if was_running { rain_stop(st); }
-            if let Err(e) = fs::rename(&tmp, rain_source_path(st)) {
-                let _ = fs::remove_file(&tmp);
-                err(stream, 400, &format!("gagal memasang sumber MP4: {}", e)); return;
+            let new_id = st.bakso.lock().unwrap().rain_sources.iter()
+                .map(|r| r.id).max().unwrap_or(0) + 1;
+            let ada_audio = !info.contains("tanpa audio");
+            if let Err(e) = rain_normalize(&tmp, &rain_source_file(st, new_id), ada_audio) {
+                let _ = fs::remove_file(&tmp); err(stream, 400, &e); return;
             }
-            {
+            let _ = fs::remove_file(&tmp);
+            let no = {
                 let mut b = st.bakso.lock().unwrap();
-                b.rain_source_name = safe.clone();
-                b.rain_source_info = info.clone();
-            }
+                b.rain_sources.push(RainSource { id: new_id, name: safe.clone(),
+                    info: info.clone(), enabled: true });
+                b.rain_sources.len()
+            };
             bakso_save(st);
-            let mut msg = format!("Sumber live MP4 terpasang: {} ({}). Di-loop terus oleh live kedua.", safe, info);
-            if was_running {
+            let mut msg = format!("Sumber {} terpasang: {} ({}). Diputar berurutan dalam daftar putar Hujan lalu loop.", no, safe, info);
+            if proc_running(st, &format!("app:{}", RAIN_APP)) {
+                rain_stop(st);
                 match rain_start(st) {
-                    Ok(()) => msg.push_str(" Live kedua direstart sekali dengan sumber baru."),
+                    Ok(()) => msg.push_str(" Live kedua direstart sekali dengan daftar baru."),
                     Err(e) => msg.push_str(&format!(" Live kedua belum jalan lagi: {}", e)),
                 }
             }
-            elog(st, &format!("sumber live MP4 diunggah: {} ({})", safe, info));
+            elog(st, &format!("sumber Hujan {} diunggah: {} ({})", no, safe, info));
+            json(stream, 200, format!("{{\"ok\":true,\"rain\":{},\"msg\":\"{}\"}}",
+                rain_json(st), jesc(&msg)));
+        }
+        ("POST", "/api/rain-live/source-toggle") => {
+            // Aktif/nonaktif satu sumber (mis. sumber 1 dan 3 dari
+            // 5 dimatikan, sisanya tetap bergantian berurutan).
+            if let Err(e) = rain_sources_migrate(st) { err(stream, 400, &e); return; }
+            let id: u64 = f.get("id").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let enabled = f.get("enabled").map(|v| v == "1").unwrap_or(false);
+            let sebelum: Vec<u64> = rain_sources_enabled(&st.bakso.lock().unwrap())
+                .iter().map(|r| r.id).collect();
+            let hasil = {
+                let mut b = st.bakso.lock().unwrap();
+                match b.rain_sources.iter().position(|r| r.id == id) {
+                    Some(i) => { b.rain_sources[i].enabled = enabled;
+                        Some((i + 1, b.rain_sources[i].name.clone())) }
+                    None => None,
+                }
+            };
+            let Some((no, nama)) = hasil else {
+                err(stream, 400, "Sumber Hujan itu tidak ditemukan"); return;
+            };
+            bakso_save(st);
+            let sesudah: Vec<u64> = rain_sources_enabled(&st.bakso.lock().unwrap())
+                .iter().map(|r| r.id).collect();
+            let mut msg = if enabled {
+                format!("Sumber {} ({}) diaktifkan; ikut diputar berurutan.", no, nama)
+            } else if sesudah.is_empty() {
+                format!("Sumber {} ({}) dinonaktifkan. Semua sumber nonaktif, live kedua memakai loop Hujan ASMR bawaan.", no, nama)
+            } else {
+                format!("Sumber {} ({}) dinonaktifkan; dilewati dalam daftar putar.", no, nama)
+            };
+            if sebelum != sesudah && proc_running(st, &format!("app:{}", RAIN_APP)) {
+                rain_stop(st);
+                match rain_start(st) {
+                    Ok(()) => msg.push_str(" Live kedua direstart sekali."),
+                    Err(e) => msg.push_str(&format!(" Live kedua belum jalan lagi: {}", e)),
+                }
+            }
+            json(stream, 200, format!("{{\"ok\":true,\"rain\":{},\"msg\":\"{}\"}}",
+                rain_json(st), jesc(&msg)));
+        }
+        ("POST", "/api/rain-live/source-move") => {
+            // Naik/turun urutan putar.
+            if let Err(e) = rain_sources_migrate(st) { err(stream, 400, &e); return; }
+            let id: u64 = f.get("id").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let naik = f.get("dir").map(|v| v == "naik").unwrap_or(false);
+            let sebelum: Vec<u64> = rain_sources_enabled(&st.bakso.lock().unwrap())
+                .iter().map(|r| r.id).collect();
+            let hasil = {
+                let mut b = st.bakso.lock().unwrap();
+                match b.rain_sources.iter().position(|r| r.id == id) {
+                    Some(i) => {
+                        let j = if naik { i.checked_sub(1) }
+                            else if i + 1 < b.rain_sources.len() { Some(i + 1) } else { None };
+                        match j {
+                            Some(j) => { b.rain_sources.swap(i, j);
+                                Some((j + 1, b.rain_sources[j].name.clone())) }
+                            None => Some((i + 1, b.rain_sources[i].name.clone())),
+                        }
+                    }
+                    None => None,
+                }
+            };
+            let Some((no, nama)) = hasil else {
+                err(stream, 400, "Sumber Hujan itu tidak ditemukan"); return;
+            };
+            bakso_save(st);
+            let sesudah: Vec<u64> = rain_sources_enabled(&st.bakso.lock().unwrap())
+                .iter().map(|r| r.id).collect();
+            let mut msg = format!("{} sekarang sumber {}.", nama, no);
+            if sebelum != sesudah && proc_running(st, &format!("app:{}", RAIN_APP)) {
+                rain_stop(st);
+                match rain_start(st) {
+                    Ok(()) => msg.push_str(" Live kedua direstart sekali dengan urutan baru."),
+                    Err(e) => msg.push_str(&format!(" Live kedua belum jalan lagi: {}", e)),
+                }
+            }
+            json(stream, 200, format!("{{\"ok\":true,\"rain\":{},\"msg\":\"{}\"}}",
+                rain_json(st), jesc(&msg)));
+        }
+        ("POST", "/api/rain-live/source-delete") => {
+            if let Err(e) = rain_sources_migrate(st) { err(stream, 400, &e); return; }
+            let id: u64 = f.get("id").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let target = st.bakso.lock().unwrap().rain_sources.iter()
+                .find(|r| r.id == id).cloned();
+            let Some(target) = target else {
+                err(stream, 400, "Sumber Hujan itu tidak ditemukan"); return;
+            };
+            let was_running = proc_running(st, &format!("app:{}", RAIN_APP));
+            if was_running && target.enabled { rain_stop(st); }
+            let _ = fs::remove_file(rain_source_file(st, id));
+            {
+                let mut b = st.bakso.lock().unwrap();
+                b.rain_sources.retain(|r| r.id != id);
+            }
+            bakso_save(st);
+            let mut msg = format!("Sumber {} dihapus dari daftar putar Hujan.", target.name);
+            if was_running && target.enabled {
+                match rain_start(st) {
+                    Ok(()) => msg.push_str(" Live kedua direstart sekali."),
+                    Err(e) => msg.push_str(&format!(" Live kedua belum jalan lagi: {}", e)),
+                }
+            }
             json(stream, 200, format!("{{\"ok\":true,\"rain\":{},\"msg\":\"{}\"}}",
                 rain_json(st), jesc(&msg)));
         }
         ("POST", "/api/rain-live/source-clear") => {
-            // Kembali ke loop Hujan ASMR bawaan.
+            // Hapus semua sumber, kembali ke loop Hujan bawaan.
             let was_running = proc_running(st, &format!("app:{}", RAIN_APP));
             if was_running { rain_stop(st); }
-            let _ = fs::remove_file(rain_source_path(st));
+            let ids: Vec<u64> = st.bakso.lock().unwrap().rain_sources.iter()
+                .map(|r| r.id).collect();
+            for id in ids { let _ = fs::remove_file(rain_source_file(st, id)); }
+            let _ = fs::remove_file(rain_legacy_path(st));
             {
                 let mut b = st.bakso.lock().unwrap();
+                b.rain_sources.clear();
                 b.rain_source_name.clear();
                 b.rain_source_info.clear();
             }
             bakso_save(st);
-            let mut msg = "Sumber MP4 dihapus; live kedua kembali memakai loop Hujan ASMR bawaan.".to_string();
+            let mut msg = "Semua sumber MP4 dihapus; live kedua kembali memakai loop Hujan ASMR bawaan.".to_string();
             if was_running {
                 match rain_start(st) {
                     Ok(()) => msg.push_str(" Live kedua direstart sekali."),
@@ -10254,6 +10489,32 @@ mod tests {
             "python3 -u -c import os,sys; sensor RAIN_STREAM_KEY"));
         assert!(!cmdline_is_ffmpeg("python3 main.py"));
         assert!(!cmdline_is_ffmpeg(""));
+    }
+
+    #[test]
+    fn playlist_hujan_nonaktif_dilewati_berurutan() {
+        // v1.0.131: 5 sumber, sumber 1 dan 3 dinonaktifkan,
+        // yang diputar berurutan tinggal 2, 4, 5.
+        let mut b = Bakso::default();
+        for i in 1..=5u64 {
+            b.rain_sources.push(RainSource { id: i,
+                name: format!("hujan{}.mp4", i), info: String::new(),
+                enabled: i != 1 && i != 3 });
+        }
+        let aktif: Vec<u64> = rain_sources_enabled(&b).iter().map(|r| r.id).collect();
+        assert_eq!(aktif, vec![2, 4, 5]);
+        // Semua nonaktif = daftar kosong (fallback loop bawaan).
+        for r in &mut b.rain_sources { r.enabled = false; }
+        assert!(rain_sources_enabled(&b).is_empty());
+        // Sumber tunggal lama tampil sebagai sumber 1 aktif.
+        let mut lama = Bakso::default();
+        lama.rain_source_name = "lama.mp4".into();
+        let view = rain_sources_view(&lama);
+        assert_eq!(view.len(), 1);
+        assert!(view[0].enabled && view[0].name == "lama.mp4");
+        // Penanda cmdline playlist; normalisasi unggahan bukan live.
+        assert!(rain_cmdline("ffmpeg -f concat -safe 0 -i daftar-sumber-hujan.txt -c copy -f tee x"));
+        assert!(!rain_cmdline("ffmpeg -i .unggahan.tmp-1.mp4 .normalisasi-1.mp4"));
     }
 
     #[test]

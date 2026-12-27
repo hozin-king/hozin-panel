@@ -1124,38 +1124,78 @@ function rainStatus(r){
   return '<span class="bad">\u25cb Live kedua berhenti</span><span class="muted"> \u00b7 '+key+'</span>';
 }
 function rainSourceHtml(r){
-  const s=(r&&r.source)||{};
-  if(s.custom)return '<span class="ok">● Sumber MP4 unggahan aktif</span> <b>'+esc(s.name)+'</b> <span class="muted">'+esc(s.info||'')+' · '+fmt(s.size||0)+' · di-loop terus 720x1280</span>';
-  return '<span class="muted">○ Sumber: loop Hujan ASMR bawaan. Unggah file .mp4 untuk mengganti sumber live kedua (di-loop terus).</span>';
+  const s=(r&&r.source)||{};const items=s.items||[];
+  if(!items.length)return '<span class="muted">○ Sumber: loop Hujan ASMR bawaan. Unggah satu atau beberapa file .mp4 untuk daftar putar live kedua (diputar berurutan lalu loop).</span>';
+  const aktif=items.filter(x=>x.enabled).length;
+  let h='<span class="'+(aktif?'ok':'warn')+'">● Daftar putar Hujan: '+aktif+' dari '+items.length+' sumber aktif</span> <span class="muted">diputar berurutan (1, 2, 3, …) lalu loop dari awal; yang nonaktif dilewati'+(aktif?'':' — semua nonaktif, memakai loop bawaan')+'</span>';
+  h+=items.map((x,i)=>'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;border:1px solid #243354;border-radius:10px;padding:8px;margin-top:8px;opacity:'+(x.enabled?'1':'.55')+'">'
+    +'<label style="display:flex;gap:6px;align-items:center"><input type="checkbox" '+(x.enabled?'checked':'')+' onchange="rainSourceToggle('+x.id+',this.checked,this)"> Aktif</label>'
+    +'<b>Sumber '+(i+1)+'</b> <span>'+esc(x.name)+'</span> <span class="muted">'+esc(x.info||'')+' · '+fmt(x.size||0)+'</span>'
+    +'<span style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap">'
+    +'<button class="alt" '+(i===0?'disabled':'')+' onclick="rainSourceMove('+x.id+',\'naik\',this)">↑ Naik</button>'
+    +'<button class="alt" '+(i===items.length-1?'disabled':'')+' onclick="rainSourceMove('+x.id+',\'turun\',this)">↓ Turun</button>'
+    +'<button class="danger" onclick="rainSourceDelete('+x.id+','+jsArg(x.name)+')">Hapus</button></span></div>').join('');
+  return h;
 }
-function rainUpload(btn){
-  const inp=$('rain-mp4');const f=inp&&inp.files&&inp.files[0];
-  if(!f){alert('Pilih file .mp4 dulu.');return}
-  if(!/\.mp4$/i.test(f.name)){alert('Sumber live harus file .mp4.');return}
-  if(f.size>190*1024*1024){alert('File terlalu besar (maks 190MB; lewat domain Cloudflare maks ~100MB).');return}
-  const bar=$('rain-mp4-bar'),st=$('rain-mp4-st');
-  if(btn)btn.disabled=true;
-  const xhr=new XMLHttpRequest();
-  xhr.open('POST','/api/rain-live/source?name='+encodeURIComponent(f.name));
-  xhr.timeout=10*60*1000;
-  xhr.upload.onprogress=e=>{if(e.lengthComputable){const pc=Math.round(e.loaded*100/e.total);
-    if(bar){bar.style.display='block';bar.value=pc}
-    if(st)st.textContent='Mengunggah '+f.name+'… '+pc+'% ('+fmt(e.loaded)+' / '+fmt(e.total)+')'}};
-  xhr.onload=()=>{if(btn)btn.disabled=false;if(bar)bar.style.display='none';
-    let j={};try{j=JSON.parse(xhr.responseText)}catch(_){}
-    if(xhr.status===200&&j.ok){toast(j.msg||'Sumber MP4 terpasang.');if(inp)inp.value='';pollKeyTab()}
-    else alert(j.error||('Unggah gagal (HTTP '+xhr.status+')'))};
-  xhr.onerror=()=>{if(btn)btn.disabled=false;alert('Unggah gagal: koneksi ke panel putus.')};
-  xhr.ontimeout=()=>{if(btn)btn.disabled=false;alert('Unggah terlalu lama (10 menit). Coba file lebih kecil.')};
-  if(st)st.textContent='Mengunggah '+f.name+'…';
-  xhr.send(f);
+async function rainSourceToggle(id,enabled,el){
+  if(el)el.disabled=true;
+  try{const j=await apiJ('POST','/api/rain-live/source-toggle',{id:String(id),enabled:enabled?'1':'0'});
+    toast(j.msg||'Sumber diperbarui.');pollKeyTab();}
+  catch(e){alert(e.message);pollKeyTab();}
+  finally{if(el)el.disabled=false}
 }
-async function rainSourceClear(btn){
+async function rainSourceMove(id,dir,btn){
   if(btn)btn.disabled=true;
-  try{const j=await apiJ('POST','/api/rain-live/source-clear',{});
-    toast(j.msg||'Kembali ke loop bawaan.');pollKeyTab();}
+  try{const j=await apiJ('POST','/api/rain-live/source-move',{id:String(id),dir});
+    toast(j.msg||'Urutan diperbarui.');pollKeyTab();}
   catch(e){alert(e.message)}
   finally{if(btn)btn.disabled=false}
+}
+async function rainSourceDelete(id,name){
+  if(await konfirmasiHapus('Hapus sumber Hujan?','Video ini dihapus dari daftar putar Hujan. Bila live kedua sedang jalan dan sumber ini aktif, live kedua direstart sekali.',name,null,
+    ()=>apiJ('POST','/api/rain-live/source-delete',{id:String(id)}))){
+    toast('Sumber Hujan terhapus');pollKeyTab();}
+}
+function rainUploadOne(f,idx,total){
+  return new Promise((resolve,reject)=>{
+    const bar=$('rain-mp4-bar'),st=$('rain-mp4-st');
+    const xhr=new XMLHttpRequest();
+    xhr.open('POST','/api/rain-live/source?name='+encodeURIComponent(f.name));
+    xhr.timeout=30*60*1000;
+    xhr.upload.onprogress=e=>{if(e.lengthComputable){const pc=Math.round(e.loaded*100/e.total);
+      if(bar){bar.style.display='block';bar.value=pc}
+      if(st)st.textContent='Mengunggah '+(idx+1)+'/'+total+' '+f.name+'… '+pc+'% ('+fmt(e.loaded)+' / '+fmt(e.total)+')'}};
+    xhr.onload=()=>{let j={};try{j=JSON.parse(xhr.responseText)}catch(_){}
+      if(xhr.status===200&&j.ok)resolve(j);
+      else reject(new Error(j.error||('Unggah '+f.name+' gagal (HTTP '+xhr.status+')')))};
+    xhr.onerror=()=>reject(new Error('Unggah '+f.name+' gagal: koneksi ke panel putus.'));
+    xhr.ontimeout=()=>reject(new Error('Unggah '+f.name+' terlalu lama (30 menit). Coba file lebih kecil.'));
+    const st2=$('rain-mp4-st');if(st2)st2.textContent='Mengunggah '+(idx+1)+'/'+total+' '+f.name+'… sesudah terunggah video dinormalkan sekali, tunggu sampai selesai.';
+    xhr.send(f);
+  });
+}
+async function rainUpload(btn){
+  const inp=$('rain-mp4');const files=inp&&inp.files?Array.from(inp.files):[];
+  if(!files.length){alert('Pilih file .mp4 dulu (boleh beberapa sekaligus).');return}
+  for(const f of files){
+    if(!/\.mp4$/i.test(f.name)){alert('Sumber live harus file .mp4: '+f.name);return}
+    if(f.size>190*1024*1024){alert('File terlalu besar (maks 190MB; lewat domain Cloudflare maks ~100MB): '+f.name);return}
+  }
+  if(btn)btn.disabled=true;
+  const bar=$('rain-mp4-bar'),st=$('rain-mp4-st');
+  try{
+    let last=null;
+    for(let i=0;i<files.length;i++){last=await rainUploadOne(files[i],i,files.length);pollKeyTab();}
+    toast(last&&last.msg?last.msg:'Sumber MP4 terpasang.');
+    if(inp)inp.value='';
+    if(st)st.textContent='Semua sumber terpasang dan aktif dalam daftar putar.';
+  }catch(e){alert(e.message);pollKeyTab();}
+  finally{if(btn)btn.disabled=false;if(bar)bar.style.display='none'}
+}
+async function rainSourceClear(btn){
+  if(await konfirmasiHapus('Hapus semua sumber Hujan?','Semua video daftar putar dihapus dan live kedua kembali memakai loop Hujan ASMR bawaan.','Semua sumber MP4 Hujan',null,
+    ()=>apiJ('POST','/api/rain-live/source-clear',{}))){
+    toast('Kembali ke loop bawaan.');pollKeyTab();}
 }
 async function rainSave(btn){
   if(btn)btn.disabled=true;
@@ -1348,16 +1388,16 @@ async function streamkey(){
           <select id="rain-key-pilih">${rainKeyOptions(bk)}</select></label>
       </div>
       <div style="border-top:1px solid #243354;margin-top:10px;padding-top:10px">
-        <b>Sumber live MP4 (di-loop)</b>
+        <b>Sumber video Hujan — daftar putar (berurutan, loop)</b>
         <p id="rain-source-st">${rainSourceHtml(rain)}</p>
         <div class="grid">
-          <label>File .mp4 sumber live<input id="rain-mp4" type="file" accept="video/mp4,.mp4"></label>
+          <label>File .mp4 sumber live (boleh pilih beberapa)<input id="rain-mp4" type="file" accept="video/mp4,.mp4" multiple></label>
         </div>
         <progress id="rain-mp4-bar" max="100" value="0" style="display:none;width:100%"></progress>
-        <p class="muted" id="rain-mp4-st">Maks 190MB (lewat domain Cloudflare ~100MB). Video dinormalkan ke 720x1280/20fps dan di-loop terus; tanpa audio diberi suara sunyi. Live utama tidak disentuh.</p>
+        <p class="muted" id="rain-mp4-st">Maks 190MB per file (lewat domain Cloudflare ~100MB), maks 20 sumber. Tiap video dinormalkan sekali saat unggah ke 720x1280/20fps (tanpa audio diberi suara sunyi), lalu yang aktif diputar ganti-gantian berurutan dan loop dari awal. Nonaktifkan sumber tertentu lewat centang Aktif. Live utama tidak disentuh.</p>
         <div class="row">
-          <button class="alt" onclick="rainUpload(this)">Unggah &amp; pakai sumber MP4</button>
-          ${(rain.source&&rain.source.custom)?'<button class="alt" onclick="rainSourceClear(this)">Kembali ke loop Hujan bawaan</button>':''}
+          <button class="alt" onclick="rainUpload(this)">Unggah &amp; tambah ke daftar putar</button>
+          ${(rain.source&&rain.source.total)?'<button class="alt" onclick="rainSourceClear(this)">Hapus semua, kembali ke loop bawaan</button>':''}
         </div>
       </div>
       <div class="row">
