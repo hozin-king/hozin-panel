@@ -1,5 +1,18 @@
 # Hozin Panel
 
+**v1.0.92:** Warung Bakso ringan + gerakan/suara mulus, live tidak
+berhenti (Kas 27 Des 13:31 gerakan+suara patah-patah). Audio PTS dari
+jumlah sampel kontinu (bukan waktu tiba chunk RTCTIME yang membuat
+celah suara); pacer mengirim tiap slot 20fps dengan PTS video
+terkuantisasi grid slot (duplikat merata, media time = waktu nyata,
+speed 1,00x). Render/resolusi/fps/bitrate TIDAK diturunkan; CPU
+dipangkas: x264 threads 1 + aq-mode 0, web sekunder 270x480 6fps,
+kanvas frame RGB, chunk mixer audio 1024. SESSION_VERSION 20:
+pacing baru berlaku saat Warung Bakso start berikutnya, yang aktif
+tidak ditimpa (restart Warung Bakso sekali dari panel sesudah update
+untuk menerapkannya). Bot Chat tetap default MATI, backsound hanya
+lagu Kas.
+
 **v1.0.91:** Warung Bakso tetap 20fps, pacing disinkronkan ke
 jam dinding (RTCTIME + fps=20) supaya speed 1,00x tanpa
 menurunkan render; restart panel target 1 detik maks 10 detik;
