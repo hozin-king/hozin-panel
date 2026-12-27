@@ -2003,6 +2003,34 @@ fn ensure_php(st: &Arc<State>, site: &Site) -> Result<(), String> {
     }
     let key = format!("php:{}", site.name);
     if proc_running(st, &key) { return Ok(()); }
+    // v1.0.84 crash loop php:laswate kode 1 tiap 4 detik: port situs
+    // sudah dipegang php yatim dari panel sebelumnya, php baru gagal
+    // bind (Address already in use) dan supervisor mengulanginya
+    // selamanya. Adopsi php yatim di port yang sama; port sibuk oleh
+    // proses bukan php = error jelas, bukan start berulang.
+    if TcpStream::connect(("127.0.0.1", site.port)).is_ok() {
+        let mut yatim: Option<u32> = None;
+        if let Ok(rd) = fs::read_dir("/proc") {
+            for e in rd.flatten() {
+                let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+                if pid == std::process::id() { continue; }
+                let cmd = proc_cmdline(pid);
+                if cmd.contains("php") && cmd.contains("-S")
+                    && cmd.contains(&format!("127.0.0.1:{}", site.port)) {
+                    yatim = Some(pid); break;
+                }
+            }
+        }
+        match yatim {
+            Some(pid) => {
+                st.adopted.lock().unwrap().insert(key.clone(), pid);
+                proc_pid_write(&st.home, &key, pid);
+                elog(st, &format!("php situs '{}' sudah jalan sebagai proses yatim pid {} di port {}; diambil alih, tidak distart ulang", site.name, pid, site.port));
+                return Ok(());
+            }
+            None => return Err(format!("Port {} situs '{}' sudah dipakai proses lain (bukan PHP panel); PHP tidak distart berulang", site.port, site.name)),
+        }
+    }
     if !which("php") { return Err("PHP belum terpasang. Pasang dulu dari menu Pasang Aplikasi.".into()); }
     let cmd = format!("php -S 127.0.0.1:{} -t {}", site.port, shell_quote(&site.folder));
     start_proc(st, &key, &cmd, &site.folder)?;
@@ -3328,18 +3356,23 @@ fn ensure_panel_watchdog(st: &Arc<State>) {
     // Selain proses hidup, panel harus MENJAWAB HTTP. Proses yang hidup
     // tapi macet/tidak listen membuat gateway membalas HTML 502 dan
     // login terlihat rusak; watchdog lama hanya mengecek pgrep.
-    // Cek /api/version tiap ~5 detik, 3x gagal berturut-turut -> restart.
+    // Cek /api/version tiap ~5 detik, 6x gagal berturut-turut (30 detik,
+    // curl maks 5 detik) -> restart. v1.0.84: ambang lama 3x/2 detik
+    // membunuh panel sehat yang lambat menjawab saat CPU sandbox jenuh
+    // live + crash loop PHP, restart panel berulang memutus live.
+    // Masa tenggang 60 detik sesudah panel (re)start.
     let script = format!(
         "exec 9>{home}/watchdog-fast.lock; if command -v flock >/dev/null 2>&1; then flock -n 9 || exit 0; fi; \
-         echo \"$$ {ver}\" > {home}/watchdog.pid; _fail=0; _tick=0; \
+         echo \"$$ {ver}\" > {home}/watchdog.pid; _fail=0; _tick=0; _grace=120; \
          while :; do \
            if [ -f {home}/update-in-progress ]; then _now=$(date +%s); _mt=$(stat -c %Y {home}/update-in-progress 2>/dev/null || echo 0); \
              if [ $((_now-_mt)) -lt 180 ]; then sleep 0.5; continue; fi; fi; \
-           if ! pgrep -x hozin-panel >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & sleep 1 ); _fail=0; \
+           if ! pgrep -x hozin-panel >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & sleep 1 ); _fail=0; _grace=120; \
            elif command -v curl >/dev/null 2>&1; then _tick=$((_tick+1)); \
-             if [ $((_tick % 10)) -eq 0 ]; then \
-               if curl -fsS -m 2 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then _fail=0; else _fail=$((_fail+1)); fi; \
-               if [ $_fail -ge 3 ]; then echo \"[watchdog] panel hidup tapi tidak menjawab HTTP, restart\" >> {home}/panel.log; pkill -x hozin-panel 2>/dev/null; sleep 1; pkill -9 -x hozin-panel 2>/dev/null; _fail=0; fi; \
+             if [ $_grace -gt 0 ]; then _grace=$((_grace-1)); _fail=0; \
+             elif [ $((_tick % 10)) -eq 0 ]; then \
+               if curl -fsS -m 5 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then _fail=0; else _fail=$((_fail+1)); fi; \
+               if [ $_fail -ge 6 ]; then echo \"[watchdog] panel hidup tapi tidak menjawab HTTP, restart\" >> {home}/panel.log; pkill -x hozin-panel 2>/dev/null; sleep 1; pkill -9 -x hozin-panel 2>/dev/null; _fail=0; fi; \
              fi; fi; \
            sleep 0.5; done",
         home = shell_quote(&st.home.to_string_lossy()),
@@ -3353,6 +3386,11 @@ fn ensure_panel_watchdog(st: &Arc<State>) {
 /// lewat panel tidak dihidupkan lagi (kecuali Warung Bakso mode brutal).
 fn autostart_supervisor(st: Arc<State>) {
     let mut next_try: HashMap<String, Instant> = HashMap::new();
+    // v1.0.84: crash loop (php mati kode 1 tiap 4 detik) tidak boleh
+    // dicoba ulang dengan jeda tetap selamanya: jeda naik 4->8->16->
+    // 32->60 detik, reset bila proses terbukti jalan.
+    let mut fails: HashMap<String, u32> = HashMap::new();
+    let backoff = |f: u32| Duration::from_secs((4u64 << f.min(4)).min(60));
     loop {
         std::thread::sleep(Duration::from_millis(500));
         let off = st.supervisor_off.lock().unwrap().clone();
@@ -3361,9 +3399,12 @@ fn autostart_supervisor(st: Arc<State>) {
         if !wp.site.is_empty() {
             if let Some(site) = st.sites.lock().unwrap().iter().find(|x| x.name == wp.site).cloned() {
                 let php_key = format!("php:{}", wp.site);
+                if proc_running(&st, &php_key) { fails.remove(&php_key); }
                 if !off.contains(&php_key) && !proc_running(&st, &php_key)
                     && next_try.get(&php_key).map(|t| Instant::now() >= *t).unwrap_or(true) {
-                    next_try.insert(php_key.clone(), Instant::now() + Duration::from_secs(4));
+                    let f = fails.entry(php_key.clone()).or_insert(0);
+                    next_try.insert(php_key.clone(), Instant::now() + backoff(*f));
+                    *f += 1;
                     let st9 = st.clone(); let site9 = site.clone(); let name9 = wp.site.clone();
                     std::thread::spawn(move || {
                         match ensure_wp_db(&st9, &site9).and_then(|_| ensure_php(&st9, &site9)) {
@@ -3373,7 +3414,9 @@ fn autostart_supervisor(st: Arc<State>) {
                     });
                 } else if !wp.external() && !off.contains("mariadb") && !mariadb_running()
                     && next_try.get("mariadb").map(|t| Instant::now() >= *t).unwrap_or(true) {
-                    next_try.insert("mariadb".into(), Instant::now() + Duration::from_secs(4));
+                    let f = fails.entry("mariadb".into()).or_insert(0);
+                    next_try.insert("mariadb".into(), Instant::now() + backoff(*f));
+                    *f += 1;
                     let st9 = st.clone();
                     std::thread::spawn(move || {
                         if let Err(e) = ensure_mariadb(&st9) {
@@ -3392,9 +3435,12 @@ fn autostart_supervisor(st: Arc<State>) {
             .collect();
         for a in apps {
             let key = format!("app:{}", a.name);
+            if proc_running(&st, &key) { fails.remove(&key); }
             if off.contains(&key) || proc_running(&st, &key) { continue; }
             if next_try.get(&key).map(|t| Instant::now() < *t).unwrap_or(false) { continue; }
-            next_try.insert(key.clone(), Instant::now() + Duration::from_secs(2));
+            let f = fails.entry(key.clone()).or_insert(0);
+            next_try.insert(key.clone(), Instant::now() + backoff(*f));
+            *f += 1;
             match start_proc(&st, &key, &a.command, &a.cwd) {
                 Ok(()) => elog(&st, &format!("supervisor: aplikasi auto-start '{}' dihidupkan lagi", a.name)),
                 Err(e) if e.contains("Sudah jalan") => {}
@@ -3771,10 +3817,14 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                 } else {
                     health_good_since = None;
                     if health_bad_since.is_none() {
-                        elog(&st, &format!("watchdog keluaran: terdeteksi tidak sehat ({}); menunggu 30 detik sebelum restart", sebab));
+                        elog(&st, &format!("watchdog keluaran: terdeteksi tidak sehat ({}); menunggu 60 detik sebelum restart", sebab));
                     }
                     let since = *health_bad_since.get_or_insert(Instant::now());
-                    if since.elapsed() > Duration::from_secs(30) {
+                    // v1.0.84: konfirmasi 60 detik (sebelumnya 30):
+                    // CPU jenuh sesaat membuat denyut/frame terlihat
+                    // macet padahal live sehat; restart palsu memutus
+                    // live yang sebelumnya jalan berjam-jam.
+                    if since.elapsed() > Duration::from_secs(60) {
                         health_restarts.retain(|t| t.elapsed() < Duration::from_secs(600));
                         // Batas anti-loop, tetapi tidak pernah
                         // menyerah permanen: sesudah 5 menit tanpa

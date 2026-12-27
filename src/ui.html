@@ -1097,12 +1097,13 @@ async function sistem(){
   ${u.checked?`<p class="muted">Terakhir dicek: ${new Date(u.checked*1000).toLocaleString('id-ID')}</p>`:''}
   ${u.error?`<p class="bad">Update terakhir gagal: ${esc(u.error)}</p>`:''}
   ${u.notes?`<p class="muted">Catatan rilis:</p><pre>${esc(u.notes)}</pre>`:''}
-  <div class="row">
+  <div class="row" style="gap:10px;flex-wrap:wrap;margin:12px 0">
+    <button onclick="updateManual()" style="font-size:16px;padding:12px 20px">⬆ Update manual sekarang</button>
     <button class="alt" onclick="cekUpdate()">Cek update</button>
-    ${u.available?'<button onclick="updateNow()">Update sekarang</button>':''}
+    <button class="${u.auto_update?'':'alt'}" onclick="saveAutoUpdate(${u.auto_update?'false':'true'})" style="font-size:16px;padding:12px 20px">${u.auto_update?'✓ Auto-update: AKTIF (ketuk untuk matikan)':'Auto-update: MATI (ketuk untuk aktifkan)'}</button>
     <span id="umsg"></span>
   </div>
-  <label style="display:block;margin:10px 0"><input type="checkbox" style="width:auto" ${u.auto_update?'checked':''} onchange="saveAutoUpdate(this.checked)"> <b>Auto-update panel</b> (default aktif)</label>
+  <p class="muted">${u.available?'Update v'+esc(u.latest)+' tersedia — tekan <b>Update manual sekarang</b>, atau biarkan auto-update memasangnya sendiri.':'Sudah versi terbaru. Tombol <b>Update manual sekarang</b> tetap bisa ditekan: panel mengecek GitHub dulu, dan hanya memasang bila ada versi lebih baru.'} Auto-update ${u.auto_update?'<b>aktif</b>: versi baru langsung diunduh, diverifikasi SHA-256, dipasang, panel restart sendiri, aplikasi yang jalan tidak dimatikan.':'<b>mati</b>: versi baru hanya ditandai badge ● baru sampai kamu menekan Update manual sekarang.'}</p>
   <p class="muted"><b>Komunikasi dua arah panel ↔ GitHub:</b> ${u.webhook_configured
     ? 'webhook rilis <b>aktif</b>'+(u.webhook_last?' (terakhir diterima '+new Date(u.webhook_last*1000).toLocaleString('id-ID')+')':' (menunggu ping pertama dari GitHub)')
     : 'webhook rilis <b>belum dipasang</b>'} — polling fallback tiap ${Math.round((u.poll_secs||60)/60)} menit lewat halaman rilis (tanpa kuota API GitHub, tidak kena limit/HTTP 403). Bila webhook dipasang, GitHub memberi tahu panel seketika saat rilis terbit dan panel membalas tanda terima; tag tetap diverifikasi ulang ke GitHub dan checksum binary tetap dicek sebelum update.</p>
@@ -1148,12 +1149,19 @@ async function sistem(){
 }
 async function saveOtp(){try{await apiJ('POST','/api/otp-settings',{email:$('otpemail').value,enabled:$('otpenabled').checked?'1':'0',smtp_host:$('smtphost').value,smtp_port:$('smtpport').value,smtp_user:$('smtpuser').value,smtp_pass:$('smtppass').value,smtp_from:$('smtpfrom').value});$('smtppass').value='';$('otpmsg2').textContent='Tersimpan ✓'}catch(e){$('otpmsg2').textContent=e.message;throw e}}
 async function testOtp(){await saveOtp();$('otpmsg2').textContent='Mengirim…';try{const j=await apiJ('POST','/api/otp-test');$('otpmsg2').textContent=j.msg}catch(e){$('otpmsg2').textContent=e.message}}
-async function saveAutoUpdate(on){try{await apiJ('POST','/api/update/auto',{enabled:on?'1':'0'});$('umsg').textContent=on?'Auto-update aktif ✓':'Auto-update mati';if(on)setTimeout(sistem,1500)}catch(e){$('umsg').textContent=e.message}}
+async function saveAutoUpdate(on){try{await apiJ('POST','/api/update/auto',{enabled:on?'1':'0'});$('umsg').textContent=on?'Auto-update aktif ✓':'Auto-update mati';setTimeout(sistem,600)}catch(e){$('umsg').textContent=e.message}}
 async function buatWebhookSecret(){try{const j=await apiJ('POST','/api/update/webhook-secret');$('whmsg').innerHTML='Secret (salin sekarang, tampil sekali): <code>'+esc(j.secret)+'</code>'}catch(e){$('whmsg').textContent=e.message}}
 async function hapusWebhookSecret(){if(!confirm('Hapus secret webhook GitHub? Webhook rilis nonaktif, polling fallback tetap jalan.'))return;try{await apiJ('POST','/api/update/webhook-secret/delete');sistem()}catch(e){$('whmsg').textContent=e.message}}
 async function cekUpdate(){$('umsg').textContent='Mengecek GitHub…';try{await apiJ('POST','/api/update/check');sistem()}catch(e){$('umsg').textContent=e.message}}
+async function updateManual(){
+  $('umsg').textContent='Mengecek GitHub…';
+  try{await apiJ('POST','/api/update/check');const u=await apiJ('GET','/api/update');setUpdBadge(u);
+    if(!u.available){$('umsg').textContent='Sudah versi terbaru v'+u.version+' ✓';return}
+    updateNow();
+  }catch(e){$('umsg').textContent=e.message}
+}
 async function updateNow(){
-  if(!confirm('Update panel sekarang? Panel restart sebentar, aplikasi yang jalan dihentikan lalu dijalankan lagi otomatis dengan versi baru.'))return;
+  if(!confirm('Update panel sekarang? Panel restart sebentar; aplikasi yang jalan (termasuk live Warung Bakso) tidak dimatikan dan diambil alih panel baru.'))return;
   $('umsg').textContent='Mengunduh & memverifikasi…';
   try{await apiJ('POST','/api/update/apply');
     const bar=document.createElement('div');

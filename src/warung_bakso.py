@@ -148,8 +148,8 @@ import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-W, H, FPS = 720, 1280, 24  # v1.0.68: 24fps unik; 30fps+encode ganda tetap buffering di sandbox Kas (CPU sandbox jauh lebih lambat dari VM uji), 24fps memotong render+encode 20%
-SESSION_VERSION = 15  # v1.0.82: denyut berbasis waktu dinding, eskalasi kegagalan slave tee, tutup fd audio; berubah = game wajib restart sekali
+W, H, FPS = 720, 1280, 20  # v1.0.84: log Kas 27 Des speed 0,82-0,98x + duplikat 16% di 24fps = render unik hanya ~20fps dan timestamp tertinggal waktu nyata sampai live berhenti; 20fps memotong render+encode+pipe 17% tanpa mengubah gerakan yang benar-benar terlihat
+SESSION_VERSION = 16  # v1.0.84: fps 20 + web 12fps wajib sesi ffmpeg baru; v1.0.82: denyut berbasis waktu dinding, eskalasi kegagalan slave tee, tutup fd audio; berubah = game wajib restart sekali
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -6516,6 +6516,7 @@ class Scene:
 # cache yang mungkin rusak dibuang, error dicatat terbatas.
 _LAST_GOOD_FRAME = None
 _LAST_GOOD_BYTES = None
+_BLACK_CHECK_AT = [0.0]  # v1.0.84: cek hitam maks 1x/detik, bukan tiap frame
 _RENDER_ERROR_AT = 0.0
 _EVENT_ERROR_AT = 0.0
 def _emergency_frame():
@@ -6565,8 +6566,11 @@ def _safe_draw(scene, t):
             img = img.convert("RGB").resize((OUT_W, OUT_H))
         elif img.mode != "RGB":
             img = img.convert("RGB")
-        if _frame_is_black(img):
-            raise RuntimeError("frame render hitam")
+        _now_bc = time.monotonic()
+        if _now_bc - _BLACK_CHECK_AT[0] >= 1.0:
+            _BLACK_CHECK_AT[0] = _now_bc
+            if _frame_is_black(img):
+                raise RuntimeError("frame render hitam")
         img = _apply_update_transition(img, t)
         _LAST_GOOD_FRAME = img
         _LAST_GOOD_BYTES = img.tobytes()
@@ -6932,7 +6936,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
                 "[0:v]scale=in_range=pc:out_range=tv:"
                 "out_color_matrix=bt709,format=yuv420p,"
                 "split=2[mainv][webv];"
-                "[webv]scale=360:640:flags=bilinear[web30]"]
+                "[webv]fps=12,scale=360:640:flags=bilinear[web30]"]
         main_video = "[mainv]"
     else:
         main_video = "0:v"
@@ -6996,7 +7000,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
                 "-f", "tee", slaves]
     if web:
         wk = web_live_kbps(bitrate_kbps)
-        print(f"live web publik: HLS 360x640 24fps {wk}k + AAC 48k "
+        print(f"live web publik: HLS 360x640 12fps {wk}k + AAC 48k "
               "di /live (suara aktif setelah penonton mengetuk tombol).",
               flush=True)
         # HLS fMP4 segmen 2 detik, playlist 10 segmen, segmen lama
@@ -7013,11 +7017,11 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
                 # bitrate sesaat yang membuat unduhan segmen >2 detik.
                 "-b:v", f"{wk}k", "-maxrate", f"{wk}k",
                 "-bufsize", f"{wk}k", "-threads", "1",
-                "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+                "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
                 "-x264-params",
-                "force-cfr=1:keyint=48:min-keyint=48"
+                "force-cfr=1:keyint=24:min-keyint=24"
                 ":bframes=0:rc-lookahead=0:aq-mode=1",
-                _fps_mode_opt(), "cfr", "-r", str(FPS),
+                _fps_mode_opt(), "cfr", "-r", "12",
                 "-c:a", "aac", "-b:a", "48k", "-ar", "44100", "-ac", "2",
                 "-af", "aresample=async=1:first_pts=0",
                 "-f", "hls", "-hls_time", "2", "-hls_list_size", "10",
@@ -7336,7 +7340,11 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             if live and time.monotonic() - _last_status_at[0] >= 2:
                 _last_status_at[0] = time.monotonic()
                 _write_bakso_status(_frame_img, watchdog.last_frame)
-            frame_bytes = _frame_img.tobytes()
+            # v1.0.84: _safe_draw sudah membuat bytes frame bagus;
+            # jangan salin 2,7MB lagi tiap frame.
+            frame_bytes = (_LAST_GOOD_BYTES
+                           if _frame_img is _LAST_GOOD_FRAME
+                           and _LAST_GOOD_BYTES else _frame_img.tobytes())
             frame += 1
             if pacer:
                 pacer.update(frame_bytes)
@@ -7384,7 +7392,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 24fps bitrate 1600k (v1.0.68 anti-buffering: total uplink ~1,96Mbps)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.84 anti-buffering: total uplink ~1,96Mbps)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
