@@ -165,6 +165,33 @@ dan musik sintesis cadangan dihapus. Berkas backsound Kas gagal
 dibaca = musik diam, bukan diganti melodi lain. SESSION_VERSION
 16 -> 17 supaya sesi audio lama restart sekali sesudah update dan
 melodi sintesis yang sedang bunyi benar-benar berhenti.
+v1.0.87 popup subscriber baru (minta Kas 27 Des 2026): popup
+tampil TOTAL tepat 3,0 detik sudah termasuk animasi muncul
+(0,4 detik meluncur naik) dan animasi menghilang (0,4 detik
+meluncur turun di akhir), jadi diam penuhnya 2,2 detik di
+tengah. Berlaku untuk event subscribe YouTube dan follow
+TikTok, tunggal maupun gabungan massal; popup langsung tampil
+memotong banner lain (banner lama antre sesudahnya), bukan
+menunggu giliran. Subscriber baru berikutnya LANGSUNG menimpa
+popup subscriber sebelumnya: popup lama dibuang (tidak antre,
+tidak diputar ulang), timer 3,0 detik mulai lagi dari nol untuk
+nama terbaru, dan popup subscriber yang sempat antre juga
+dibuang supaya tidak ada tumpukan popup basi. Popup hanya
+SEKALI per orang selamanya (minta Kas): penanda persisten di
+tabel sub_popup_shown database penonton (tidak ikut terhapus
+prune retensi), unsubscribe TIDAK mereset penanda, jadi
+unsubscribe lalu subscribe lagi tidak memunculkan popup lagi.
+Subscribe massal: yang dihitung/ditampilkan hanya orang yang
+belum pernah popup; bila semua sudah pernah, tidak ada popup.
+Like juga popup yang sama persis (susulan Kas): total 3,0
+detik termasuk animasi masuk+keluar, like baru langsung
+menimpa popup sebelumnya (popup lama dibuang), dan hanya
+sekali per orang selamanya -- unlike lalu like lagi tidak
+ditampilkan lagi. Penanda like terpisah dari penanda
+subscriber (orang yang sama boleh popup like sekali DAN
+popup subscriber sekali). Popup like/subscriber/follower
+saling menimpa: yang terbaru menang, yang lama dibuang.
+SESSION_VERSION tetap 17 (hot-reload).
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -177,6 +204,14 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.84: log Kas 27 Des speed 0,82-0,98x + duplikat 16% di 24fps = render unik hanya ~20fps dan timestamp tertinggal waktu nyata sampai live berhenti; 20fps memotong render+encode+pipe 17% tanpa mengubah gerakan yang benar-benar terlihat
 SESSION_VERSION = 17  # v1.0.86: backsound hanya lagu Kas, sesi audio lama wajib restart sekali; v1.0.84: fps 20 + web 12fps wajib sesi ffmpeg baru; v1.0.82: denyut berbasis waktu dinding, eskalasi kegagalan slave tee, tutup fd audio; berubah = game wajib restart sekali
+# v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
+# termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
+# sudah dihitung sama pop up muncul dan pop up menghilangnya").
+SUB_POPUP_TOTAL = 3.0
+SUB_POPUP_IN = 0.4
+SUB_POPUP_OUT = 0.4
+# Popup like/subscribe/follow: aturan sama persis.
+POPUP_KINDS = ("like", "subscribe", "follow")
 OUT_W, OUT_H = 720, 1280  # keluaran ffmpeg; render supersampling lalu downscale (anti bergerigi)
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
 KEY = os.environ.get("YT_STREAM_KEY", "").strip()
@@ -2737,6 +2772,10 @@ class ViewerStore:
             CREATE TABLE IF NOT EXISTS donations(
               id TEXT PRIMARY KEY, viewer_key TEXT, amount INTEGER,
               message TEXT, created_at INTEGER);
+            CREATE TABLE IF NOT EXISTS sub_popup_shown(
+              key TEXT PRIMARY KEY, name TEXT, shown_at INTEGER);
+            CREATE TABLE IF NOT EXISTS like_popup_shown(
+              key TEXT PRIMARY KEY, name TEXT, shown_at INTEGER);
         """)
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(viewers)")}
         for col in ("unlikes", "unsubscribes", "donations", "donation_total"):
@@ -2766,6 +2805,16 @@ class ViewerStore:
         name_key = _identity_key(name, {"username": identity.get("username") or name})
         if name_key == key:
             return
+        # Penanda popup subscriber sekali-per-orang ikut pindah ke
+        # kunci channel id, supaya ganti kunci tidak menghidupkan
+        # popup untuk orang yang sama.
+        for tbl in ("sub_popup_shown", "like_popup_shown"):
+            self.db.execute(
+                f"INSERT OR IGNORE INTO {tbl}(key,name,shown_at) "
+                f"SELECT ?,name,shown_at FROM {tbl} WHERE key=?",
+                (key, name_key))
+            self.db.execute(f"DELETE FROM {tbl} WHERE key=?",
+                            (name_key,))
         old = self.db.execute("SELECT * FROM viewers WHERE key=?",
                               (name_key,)).fetchone()
         if old is None:
@@ -2862,6 +2911,33 @@ class ViewerStore:
             elif pts:
                 self.db.execute("UPDATE viewers SET points=MAX(0,points+?), "
                                 "last_seen=? WHERE key=?", (pts, now, key))
+
+    def claim_popup(self, kind, key, name):
+        """True hanya SEKALI per orang selamanya per jenis popup:
+        klaim penanda persisten (like terpisah dari subscriber).
+        Unlike/unsubscribe tidak pernah menghapus penanda, jadi
+        unlike -> like lagi dan unsubscribe -> subscribe lagi
+        tetap False (popup tidak tampil lagi). Tabel terpisah
+        dari viewers supaya prune retensi tidak menghidupkan
+        popup untuk orang yang sama."""
+        tbl = {"like": "like_popup_shown"}.get(kind, "sub_popup_shown")
+        if not key:
+            return False
+        with self.db:
+            cur = self.db.execute(
+                f"INSERT OR IGNORE INTO {tbl}(key,name,shown_at) "
+                "VALUES(?,?,?)", (key, name, int(time.time())))
+            return cur.rowcount == 1
+
+    def claim_popups(self, kind, entries):
+        """Nama-nama yang baru pertama kali popup dari daftar
+        agregat like/subscribe/follow (sisanya dibuang)."""
+        first = []
+        for entry in entries:
+            key = _identity_key(entry["name"], entry.get("identity") or {})
+            if self.claim_popup(kind, key, entry["name"]):
+                first.append(entry["name"])
+        return first
 
     def record_orders(self, key, orders):
         """Catat semua item satu pesanan dalam SATU transaksi.
@@ -4855,12 +4931,17 @@ class Scene:
         elif kind == "like":
             self._points(key, kind, 1); self.likes += 1
             self.steam_until = t + 5; self.hearts_until = t + 4
-            self.set_banner("like", greet_text[greeting] if greeting
-                            else f"{name} LIKE! Kuah ngebul!", t)
+            # Popup like hanya sekali per orang selamanya; unlike
+            # lalu like lagi tidak ditampilkan lagi.
+            if self.viewers.claim_popup("like", key, name):
+                self.set_banner("like", f"LIKE DARI {short_name(name)}!", t)
         elif kind == "subscribe":
             self._points(key, kind, 5); self.subs += 1; self.lamp_until = t + 9
-            self.set_banner("subscribe", greet_text[greeting] if greeting
-                            else f"{name} SUBSCRIBE! Lampu nyala!", t)
+            # Popup hanya sekali per orang selamanya; unsubscribe
+            # lalu subscribe lagi tidak ditampilkan lagi.
+            if self.viewers.claim_popup("subscribe", key, name):
+                self.set_banner("subscribe",
+                                f"SUBSCRIBER BARU: {short_name(name)}!", t)
         elif kind == "share":
             self._points(key, kind, 3); self.shares += 1; self.share_until = t + 5
             self.set_banner("share", greet_text[greeting] if greeting
@@ -4947,23 +5028,65 @@ class Scene:
                                 _identity_key(entry["name"], entry["identity"]), t)
             text = (f"{n} UNLIKE... lampu redup" if kind == "unlike"
                     else f"{n} UNSUBSCRIBE... lampu padam")
-        elif kind == "like":
-            self.likes += n; self.steam_until = t + big; self.hearts_until = t + big
-            text = f"{n} LIKE sekaligus! Kuah ngebul besar!" if n > 1 else f"{who} LIKE! Kuah ngebul!"
-        elif kind == "subscribe":
-            self.subs += n; self.lamp_until = t + max(9, big)
-            text = f"{n} SUBSCRIBE sekaligus! Lampu menyala semua!" if n > 1 else f"{who} SUBSCRIBE! Lampu nyala!"
-        elif kind == "follow":
-            self.subs += n; self.lamp_until = t + max(9, big)
-            text = f"{n} FOLLOW TikTok sekaligus! Lampu menyala semua!" if n > 1 else f"{who} FOLLOW TikTok! Lampu nyala!"
+        elif kind in POPUP_KINDS:
+            if kind == "like":
+                self.likes += n
+                self.steam_until = t + big; self.hearts_until = t + big
+            else:
+                self.subs += n; self.lamp_until = t + max(9, big)
+            # Popup hanya sekali per orang selamanya: dari gabungan
+            # massal hanya yang belum pernah popup yang ditampilkan;
+            # unlike/unsubscribe lalu like/subscribe lagi tidak
+            # tampil lagi. Bila semua sudah pernah, tanpa popup.
+            first = self.viewers.claim_popups(
+                kind, list(agg["points"].values()))
+            label = {"like": "LIKE", "subscribe": "SUBSCRIBER",
+                     "follow": "FOLLOWER"}[kind]
+            if not first:
+                text = None
+            elif len(first) > 1:
+                text = f"{len(first)} {label} BARU sekaligus!"
+            elif kind == "like":
+                text = f"LIKE DARI {short_name(first[0])}!"
+            else:
+                text = f"{label} BARU: {short_name(first[0])}!"
         else:
             self.shares += n; self.share_until = t + big
             text = f"{n} SHARE sekaligus! Terima kasih semua!" if n > 1 else f"{who} SHARE! Terima kasih!"
+        if text is None:
+            return  # semua sudah pernah popup: tanpa popup/jingle
         if audio and t - self._last_audio >= 0.4:
             self._last_audio = t; audio.trigger(kind)
         self.set_banner(kind, text, t)
 
+    @staticmethod
+    def _banner_dur(kind):
+        # Popup subscriber/follower: total tepat 3,0 detik termasuk
+        # animasi muncul+menghilang. Banner prioritas lain 3,2,
+        # banner biasa 2,2 (perilaku lama).
+        if kind in POPUP_KINDS:
+            return SUB_POPUP_TOTAL
+        if kind in ("level", "superchat", "saweria", "gift", "order"):
+            return 3.2
+        return 2.2
+
     def set_banner(self, kind, text, t):
+        # Popup baru (like/subscriber/follower) LANGSUNG menimpa
+        # popup sebelumnya (minta Kas): popup lama dibuang, tidak
+        # antre dan tidak diputar ulang; timer 3,0 detik mulai lagi
+        # untuk nama terbaru. Popup yang sempat antre juga dibuang.
+        if kind in POPUP_KINDS:
+            self.banner_queue = [b for b in self.banner_queue
+                                 if b[0] not in POPUP_KINDS]
+            if t < self.banner_until and self.banner and \
+                    self.banner_kind not in POPUP_KINDS:
+                # Memotong banner lain: banner itu antre sesudahnya.
+                self.banner_queue.insert(0, (self.banner_kind, self.banner))
+                del self.banner_queue[8:]
+            self.banner_kind, self.banner = kind, text
+            self.banner_at = t
+            self.banner_until = t + SUB_POPUP_TOTAL
+            return
         # Banner bergilir: yang sedang tampil tidak ditimpa banjir event.
         if t < self.banner_until and self.banner:
             if any(b[1] == text for b in self.banner_queue):
@@ -4972,7 +5095,8 @@ class Scene:
                 # Donasi/level langsung tampil, banner lama antre sesudahnya.
                 self.banner_queue.insert(0, (self.banner_kind, self.banner))
                 self.banner_kind, self.banner = kind, text
-                self.banner_at, self.banner_until = t, t + 3.2
+                self.banner_at = t
+                self.banner_until = t + self._banner_dur(kind)
                 del self.banner_queue[8:]
                 return
             elif len(self.banner_queue) < 8:
@@ -4980,13 +5104,15 @@ class Scene:
             del self.banner_queue[8:]
             return
         self.banner_kind, self.banner = kind, text
-        self.banner_at, self.banner_until = t, t + 2.2
+        self.banner_at = t
+        self.banner_until = t + self._banner_dur(kind)
 
     def _rotate_banner(self, t):
         if t >= self.banner_until and self.banner_queue:
             kind, text = self.banner_queue.pop(0)
             self.banner_kind, self.banner = kind, text
-            self.banner_at, self.banner_until = t, t + 2.2
+            self.banner_at = t
+            self.banner_until = t + self._banner_dur(kind)
 
     # ---------- komponen ----------
     def _sign_board(self, img, d):
@@ -6551,7 +6677,17 @@ class Scene:
     def banner_draw(self, img, d, t):
         if t >= self.banner_until or not self.banner:
             return
-        slide = ease((t - self.banner_at) / .5)
+        if self.banner_kind in POPUP_KINDS:
+            # Total 3,0 dtk: 0,4 masuk + 2,2 diam + 0,4 keluar.
+            umur = t - self.banner_at
+            if umur < SUB_POPUP_IN:
+                slide = ease(umur / SUB_POPUP_IN)
+            elif umur > SUB_POPUP_TOTAL - SUB_POPUP_OUT:
+                slide = ease((SUB_POPUP_TOTAL - umur) / SUB_POPUP_OUT)
+            else:
+                slide = 1.0
+        else:
+            slide = ease((t - self.banner_at) / .5)
         dy = lerp(H + 40, 1180, slide) - 1180
         key = ("banner", self.banner_kind, self.banner)
         spr = _SPRITE_CACHE.get(key)
