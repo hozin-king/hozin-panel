@@ -254,7 +254,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 22  # v1.0.94: PTS video PREV_OUTPTS anti float-truncasi/jitter; audio PTS sampel tetap
+SESSION_VERSION = 23  # v1.0.95: gerakan pose 12 + easing linear + tanpa fps filter; narator Indonesia saja
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -1026,6 +1026,35 @@ def _ensure_edge_tts():
         time.sleep(300)
         pasang()
     threading.Thread(target=pasang, daemon=True).start()
+def _edge_upgrade_once():
+    """Upgrade edge-tts sekali per proses sesudah sintesis gagal."""
+    global _EDGE_OK
+    if _EDGE_UPGRADE_TRIED[0]:
+        return
+    _EDGE_UPGRADE_TRIED[0] = True
+    def naik():
+        global _EDGE_OK
+        for cmd in ([sys.executable, "-m", "pip", "install", "-q", "-U",
+                     "--break-system-packages", "edge-tts"],
+                    [sys.executable, "-m", "pip", "install", "-q", "-U",
+                     "edge-tts"]):
+            try:
+                r = subprocess.run(cmd, capture_output=True, timeout=180)
+                if r.returncode == 0:
+                    import importlib
+                    importlib.invalidate_caches()
+                    _EDGE_OK = None
+                    if _edge_available():
+                        _EDGE_FAIL_UNTIL[0] = 0.0
+                        print("TTS narator: edge-tts di-upgrade, "
+                              "suara Indonesia natural dicoba lagi.",
+                              flush=True)
+                        return
+            except Exception:
+                pass
+        print("TTS narator: upgrade edge-tts gagal; klunting saja "
+              "sampai edge pulih (bukan suara robot).", flush=True)
+    threading.Thread(target=naik, daemon=True).start()
 _TTS_BIN = shutil.which("espeak-ng") or shutil.which("espeak")
 _PIPER = shutil.which("piper")
 _PIPER_MODEL = os.environ.get("PIPER_MODEL", "")
@@ -1055,11 +1084,13 @@ def _espeak_indonesian():
                 _ESPEAK_ID = False
     return _ESPEAK_ID
 _TTS_CACHE = ByteLRU(TTS_BUDGET)
+_EDGE_FAIL_UNTIL = [0.0]  # circuit breaker edge-tts (monotonic)
+_EDGE_UPGRADE_TRIED = [False]
 def tts_available():
     if _TTS_MODE == "off":
         return False
     return bool(_edge_available() or _piper_indonesian()
-                or _espeak_indonesian())
+                or (_TTS_MODE == "espeak" and _espeak_indonesian()))
 def _edge_tts_samples(text):
     """Suara neural Indonesia via edge-tts -> PCM. Timeout 10 detik;
     gagal (internet/endpoint) -> None, fallback yang bicara."""
@@ -1112,7 +1143,11 @@ def short_name(name):
     raw = (name or "").strip().lstrip("@")
     raw = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", raw)
     words = re.findall(r"[^\W_]+", raw, flags=re.UNICODE)
-    words = [w[:16] for w in words if any(c.isalpha() for c in w) or w.isdigit()]
+    # v1.0.95: digit nempel dibuang supaya narator tidak membaca
+    # "user delapan delapan dua..." / "x X"; nama murni digit
+    # jadi "penonton".
+    words = [re.sub(r"\d+", "", w)[:16] for w in words]
+    words = [w for w in words if len(w) > 1 or w.isalpha()]
     return " ".join(words[:2]) or "penonton"
 def welcome_text(name):
     return f"Selamat datang {short_name(name)}"
@@ -1121,12 +1156,17 @@ def _tts_text_samples(text):
     suara robot fallback yang ter-cache TIDAK boleh terus dipakai
     sesudah narator natural tersedia / suara diganti di panel."""
     mesin = []
-    if _TTS_MODE in ("auto", "edge") and _edge_available():
+    if (_TTS_MODE in ("auto", "edge") and _edge_available()
+            and time.monotonic() >= _EDGE_FAIL_UNTIL[0]):
         mesin.append(("edge-tts", _edge_tts_samples,
                       f"edge|{_TTS_VOICE}|{_TTS_RATE}|{_TTS_PITCH}|{text}"))
     if _TTS_MODE in ("auto", "piper") and _piper_indonesian():
         mesin.append(("piper", _piper_samples, f"piper|{text}"))
-    if _TTS_MODE in ("auto", "espeak") and _espeak_indonesian():
+    # v1.0.95: espeak robot TIDAK lagi fallback otomatis. Kas
+    # dengar suara aneh bukan Indonesia saat edge-tts gagal
+    # diam-diam; lebih baik klunting saja daripada robot.
+    # espeak hanya bila BAKSO_TTS=espeak dipilih eksplisit.
+    if _TTS_MODE == "espeak" and _espeak_indonesian():
         mesin.append(("espeak", _espeak_samples, f"espeak|{text}"))
     for nama, fn, kunci in mesin:
         hit = _TTS_CACHE.get(kunci)
@@ -1138,6 +1178,13 @@ def _tts_text_samples(text):
             print(f"TTS {nama} gagal ({e}); coba fallback berikutnya.",
                   flush=True)
             samples = None
+            if nama == "edge-tts":
+                # v1.0.95: jangan coba endpoint gagal 2x12 detik di
+                # tiap sapaan (narator telat + akhirnya robot).
+                # Istirahat 5 menit, upgrade edge-tts sekali di
+                # latar (versi lama sering ditolak endpoint).
+                _EDGE_FAIL_UNTIL[0] = time.monotonic() + 300
+                _edge_upgrade_once()
         if samples is not None and len(samples) > SR // 4:
             print(f"TTS bicara via {nama}"
                   + (f" {_TTS_VOICE} rate {_TTS_RATE}" if nama == "edge-tts" else "")
@@ -2661,6 +2708,13 @@ def lerp(a, b, k): return a + (b - a) * k
 def mix(c1, c2, k): return tuple(int(lerp(a, b, k)) for a, b in zip(c1, c2))
 def clamp01(x): return max(0.0, min(1.0, x))
 def ease(x): x = clamp01(x); return x * x * (3 - 2 * x)
+def move_ease(x):
+    # v1.0.95: easing jalan setengah linear. Smoothstep murni
+    # kecepatan awal nol (karakter terasa delay berangkat) lalu
+    # melonjak 1,5x di tengah; campuran ini mulai 50% dan
+    # puncak 1,25x, langkah per frame lebih rata. ease()
+    # global untuk popup/banner tidak diubah.
+    x = clamp01(x); return 0.5 * x + 0.5 * ease(x)
 
 def glow_sprite(r, color, peak=110):
     s = Image.new("RGBA", (r * 2, r * 2), (0, 0, 0, 0))
@@ -3785,8 +3839,14 @@ class Scene:
             dur = max(0.9, min(5.5, dist / random.uniform(82, 108)))  # jalan wajar ~90px/dtk, bukan lari
         if waypoint is None:
             mx, my = (c["pos"][0] + tx) / 2, (c["pos"][1] + ty) / 2
-            waypoint = (mx + random.uniform(-70, 70),
-                        my + random.uniform(-16, 64))
+            # v1.0.95: waypoint sebanding jarak. Offset tetap +-70px
+            # membuat gerak pendek (antrean maju) melangkah mundur
+            # dulu; gerak <=120px lurus lewat titik tengah.
+            if dist <= 120:
+                waypoint = (mx, my)
+            else:
+                waypoint = (mx + random.uniform(-1, 1) * min(35, dist * 0.2),
+                            my + random.uniform(-8, min(32, dist * 0.15)))
         c.update({"from_pos": c["pos"], "to_pos": (tx, ty),
                   "from_scale": c["scale"], "to_scale": ts,
                   "waypoint": waypoint, "move_start": t, "move_dur": dur,
@@ -3795,7 +3855,7 @@ class Scene:
     def _pos_at(self, c, t):
         if not c["moving"]:
             return
-        k = ease((t - c["move_start"]) / max(0.01, c["move_dur"]))
+        k = move_ease((t - c["move_start"]) / max(0.01, c["move_dur"]))
         (x0, y0), (wx, wy), (x1, y1) = c["from_pos"], c["waypoint"], c["to_pos"]
         c["pos"] = ((1 - k) ** 2 * x0 + 2 * (1 - k) * k * wx + k * k * x1,
                     (1 - k) ** 2 * y0 + 2 * (1 - k) * k * wy + k * k * y1)
@@ -6068,7 +6128,7 @@ class Scene:
             return
         task = getattr(self, "helper_task", None)
         if task:
-            k = ease((t - task["start"]) / max(0.01, task["dur"]))
+            k = move_ease((t - task["start"]) / max(0.01, task["dur"]))
             gx = lerp(task["from"][0], task["to"][0], k)
             gy = lerp(task["from"][1], task["to"][1], k)
             x, y = gx, gy - 96
@@ -6241,12 +6301,14 @@ class Scene:
         carrying = c["state"] in ("wait_seat", "to_seat", "seated") and c.get("delivered", True)
         bag = bool(c.get("bag"))  # kantong bungkus dibawa pulang
         if walking:
-            pose_q = int(((t * 5.6 + c["phase"]) % 6.2832) / 6.2832 * 6) % 6
-            ang = pose_q / 6 * 6.2832
+            # v1.0.95: 12 pose (dulu 6): kaki melompat ~21px lalu
+            # diam 3-4 frame; sekarang ~12px tiap ~2 frame.
+            pose_q = int(((t * 5.6 + c["phase"]) % 6.2832) / 6.2832 * 12) % 12
+            ang = pose_q / 12 * 6.2832
             step = math.sin(ang); bob = abs(math.sin(ang)) * 5; lift = 0
         else:
-            pose_q = int(((t * 1.5 + c["phase"]) % 6.2832) / 6.2832 * 6) % 6
-            ang = pose_q / 6 * 6.2832
+            pose_q = int(((t * 1.5 + c["phase"]) % 6.2832) / 6.2832 * 12) % 12
+            ang = pose_q / 12 * 6.2832
             step = 0; bob = 2.5 * math.sin(ang)
             lift = 6 * s * max(0, math.sin(ang * 1.7 / 1.5)) if seated else 0
         menu = c.get("menu")
@@ -7538,7 +7600,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
                 "-filter_complex",
                 f"[0:v]{vpts}scale=in_range=pc:out_range=tv:"
                 "out_color_matrix=bt709,format=yuv420p,"
-                f"fps={FPS},split=2[mainv][webv];"
+                "split=2[mainv][webv];"
                 "[webv]fps=6,scale=270:480:flags=bilinear[web30]"]
         main_video = "[mainv]"
     else:
@@ -7558,7 +7620,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
     # 1000ms, total bitrate tidak naik (web diturunkan).
     if not web:
         cmd += ["-vf", f"{vpts}scale=in_range=pc:out_range=tv:"
-                       f"out_color_matrix=bt709,format=yuv420p,fps={FPS}"]
+                       "out_color_matrix=bt709,format=yuv420p"]
     cmd += ["-map", main_video, "-map", "1:a",
             "-c:v", "libx264", "-preset", "ultrafast", "-tune", "animation",  # v1.0.93: headroom encode +21% di 1 core, render/fps/bitrate tetap
             "-pix_fmt", "yuv420p", "-profile:v", "high",
@@ -7807,6 +7869,13 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps, sync_start), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                             pass_fds=(audio.rfd,))
+    try:
+        # v1.0.95: pipe video 1MB (< 1 frame 2,76MB, tidak bisa
+        # mengantre frame basi): serah-terima pacer->ffmpeg lebih
+        # halus, write terblokir lebih jarang = slot terlewat turun.
+        fcntl.fcntl(proc.stdin.fileno(), 1031, 1048576)  # F_SETPIPE_SZ
+    except Exception:
+        pass
     try: os.close(audio.rfd)  # ujung baca milik ffmpeg sekarang
     except OSError: pass
     audio.rfd = -1
@@ -7998,10 +8067,6 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             _frame_img = _safe_draw(scene, t)
             _rd_ms = (time.perf_counter() - _rd_t0) * 1000
             _render_ms[0] = _rd_ms if not _render_ms[0] else _render_ms[0] * 0.9 + _rd_ms * 0.1
-            _set_preview_frame(_frame_img)
-            if live and time.monotonic() - _last_status_at[0] >= 2:
-                _last_status_at[0] = time.monotonic()
-                _write_bakso_status(_frame_img, watchdog.last_frame)
             # v1.0.84: _safe_draw sudah membuat bytes frame bagus;
             # jangan salin 2,7MB lagi tiap frame.
             frame_bytes = (_LAST_GOOD_BYTES
@@ -8010,6 +8075,14 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             frame += 1
             if pacer:
                 pacer.update(frame_bytes)
+            # v1.0.95: pratinjau + status SESUDAH pacer.update:
+            # keduanya tidak lagi memakan anggaran 45ms sebelum
+            # slot (penyebab duplikat periodik tiap 2 detik).
+            _set_preview_frame(_frame_img)
+            if live and time.monotonic() - _last_status_at[0] >= 2:
+                _last_status_at[0] = time.monotonic()
+                _write_bakso_status(_frame_img, watchdog.last_frame)
+            if pacer:
                 # Pacing render berbasis deadline: periode frame tepat
                 # 1/FPS termasuk waktu render (bukan render + sleep,
                 # yang membuat frame unik cuma ~15fps dan gerakan patah).
@@ -8058,7 +8131,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.94 PTS PREV_OUTPTS anti-truncasi/jitter + audio PTS sampel: total uplink ~1,96Mbps)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.95 gerakan pose 12/easing linear/tanpa fps filter + narator Indonesia: total uplink ~1,96Mbps)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
