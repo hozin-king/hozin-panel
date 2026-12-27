@@ -1,5 +1,16 @@
 # Hozin Panel
 
+**v1.0.90:** live awet, speed 1,00x, panel tidak restart sendiri
+(log Kas 27 Des 2026: speed 0,93-0,94x menetap, duplikat 15,7%,
+live putus ±1 jam, panel restart berulang, watchdog RTMP 0).
+Warung Bakso 15fps superfast 1600k + live web 8fps (benchmark
+1 core render+encode 1,72x -> 2,20x, +28% headroom; preset dan
+bitrate tidak turun), SESSION_VERSION 18 (restart sesi sekali).
+Watchdog RTMP terbaca 0 tidak lagi me-restart live yang frame
+ffmpeg-nya maju (restart hanya bila menetap 10 menit), dan
+instance panel duplikat versi sama keluar diam tanpa membunuh
+panel sehat. Bot Chat tetap default MATI.
+
 **v1.0.89:** auto-update tidak lagi terlambat terpasang (audit
 27 Des 2026: v1.0.88 rilis + aset siap 09:22 WIB, panel v1.0.87
 baru naik ~09:27 walau auto-update aktif). Tiga sumber jeda
