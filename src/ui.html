@@ -930,7 +930,7 @@ function bkTopFansLabel(bk){const c=bk&&bk.chat;
   return html+'<br>'+catatan}
 function bkUjiLabel(bk){
   if(bk&&bk.uji_ramai){const m=Math.floor((bk.uji_sisa_detik||0)/60),d=(bk.uji_sisa_detik||0)%60;
-    return '<span class="ok">● Uji Ramai HIDUP</span> <span class="muted">sisa '+m+':'+String(d).padStart(2,'0')+' — pelanggan contoh berlabel (uji), data asli aman</span>'}
+    return '<span class="ok">● Uji Ramai HIDUP</span> <span class="muted">sisa '+m+':'+String(d).padStart(2,'0')+' — pelanggan contoh, data asli aman</span>'}
   return '<span class="muted">○ Uji Ramai mati</span>';
 }
 async function baksoTest(btn){
@@ -1470,7 +1470,7 @@ async function pasang(){
       <p id="bk-chat-st">${bkViewersLabel(bk)}<br>${bkChatLabel(bk)}</p>
       <div id="bk-top-fans" style="margin:8px 0;line-height:1.55">${bkTopFansLabel(bk)}</div>
       <p class="muted"><b>Uji Ramai</b> membuat live asli langsung sangat ramai sementara dengan pelanggan
-      contoh berlabel <b>(uji)</b> (pil MODE UJI RAMAI tampil di layar). Uang, terlayani, level, stok,
+      contoh (pil MODE UJI RAMAI tampil di layar). Uang, terlayani, level, stok,
       poin, dan database penonton asli <b>tidak berubah</b>; pesanan penonton asli didahulukan.
       Uji Ramai hanya hidup bila tombol ini ditekan (tidak otomatis sesudah update);
       mati otomatis 10 menit atau tekan <b>Matikan Uji Ramai</b>.</p>

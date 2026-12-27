@@ -4961,8 +4961,6 @@ class Scene:
         label = " + ".join(m[0] + (f" x{q}" if q > 1 else "") for m, q in orders)
         suffix = (" (bungkus, meja penuh)" if c.get("takeaway_reason") == "penuh"
                   else " (dibungkus)" if c.get("takeaway") else "")
-        if c.get("uji"):
-            suffix += " (uji, tidak dihitung)"
         if not c.get("uji"):  # banner uji tidak menimpa chat asli
             self.set_banner("order", f"{c['name']} pesan {label} {fmt_rb(total)}{suffix}", t)
         if audio and t - self._last_audio >= 0.4:
@@ -5333,7 +5331,7 @@ class Scene:
         catatan pesanan yang bisa tercemar."""
         self._uji_seq = getattr(self, "_uji_seq", 0) + 1
         nama = (f"{self._UJI_NAMA[self._uji_seq % len(self._UJI_NAMA)]} "
-                f"{self._uji_seq:02d} (uji)")
+                f"{self._uji_seq:02d}")
         orders = self._uji_orders()
         return self._spawn_or_pending(
             nama, t, orders[0][0], orders=orders, uji=True,
@@ -5357,7 +5355,7 @@ class Scene:
                 break
             self._uji_seq = getattr(self, "_uji_seq", 0) + 1
             nama = (f"{self._UJI_NAMA[self._uji_seq % len(self._UJI_NAMA)]} "
-                    f"{self._uji_seq:02d} (uji)")
+                    f"{self._uji_seq:02d}")
             orders = self._uji_orders()
             if not self._spawn(nama, t, orders[0][0], orders=orders,
                                uji=True):

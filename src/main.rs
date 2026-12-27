@@ -8790,7 +8790,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         }
         ("POST", "/api/bakso/uji-ramai") => {
             // Mode Uji Ramai: live asli langsung sangat ramai sementara
-            // dengan pelanggan contoh berlabel (uji). Game menjamin data
+            // dengan pelanggan contoh (tanpa label (uji) sejak v1.0.126). Game menjamin data
             // asli tidak berubah (uang/terlayani/level/stok/poin/database
             // penonton/state tersimpan tidak disentuh pelanggan uji) dan
             // mati otomatis 10 menit. Payload juga membawa name/text
@@ -8804,7 +8804,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             }
             json(stream, 200, format!("{{\"ok\":true,\"uji_ramai\":{},\"uji_sisa_detik\":{},\"msg\":\"{}\"}}",
                 on, if on { 600 } else { 0 },
-                if on { "Uji Ramai hidup: live langsung sangat ramai dengan pelanggan contoh berlabel (uji). Uang, poin, dan data penonton asli tidak berubah. Mati otomatis 10 menit, atau tekan tombolnya lagi untuk mematikan." }
+                if on { "Uji Ramai hidup: live langsung sangat ramai dengan pelanggan contoh. Uang, poin, dan data penonton asli tidak berubah. Mati otomatis 10 menit, atau tekan tombolnya lagi untuk mematikan." }
                 else { "Uji Ramai dimatikan: pelanggan contoh pulang, warung kembali normal." }));
         }
         ("GET", "/api/wordpress") => {
