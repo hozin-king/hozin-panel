@@ -260,6 +260,29 @@ panel berlaku langsung di live. Aturan mutlak tidak berubah: render
 Chat DEFAULT MATI dan tidak aktif otomatis sesudah update/restart,
 popup tepat 3,0 detik sekali per orang, NPC hysteresis >=6 mati
 <=2 selama 45 detik hidup.
+v1.0.107 Penggemar Teratas (minta Kas, screenshot YouTube
+"Penggemar teratas" @handle + XP): daftar top50 + XP resmi
+YouTube TIDAK tersedia via API resmi/Innertube tanpa login, jadi
+angka XP resmi tidak pernah dikarang/ditampilkan. Yang bisa:
+(1) badge mahkota peringkat #1-#3 resmi YouTube yang ikut di
+authorBadges payload chat Innertube kini diparse (selain OWNER,
+tanpa salah tangkap member/moderator/owner), diteruskan sebagai
+identity["fan_rank"] ke event penonton dan dicatat di
+CHAT_STATUS["crowns"] (nama/handle, rank, waktu terakhir
+terlihat; hanya terlihat saat orangnya chat, bisa basi);
+(2) daftar penggemar teratas versi panel top 10 nama/@handle +
+poin SQLite penonton diterbitkan ke CHAT_STATUS["top_fans"]
+menumpang refresh leaderboard ter-throttle yang ada (satu query
+top(10), papan live tetap top3, labelnya "Penggemar Teratas").
+Poin panel bukan XP resmi YouTube. SESSION_VERSION 30 -> 31:
+parser chat di thread Innertube lama tidak ikut hot-reload,
+jadi restart game SEKALI sesudah update supaya badge mahkota
+mulai terbaca; sesudah itu tidak ada restart tambahan.
+Aturan mutlak tidak berubah: render 720x1280/20fps, audio
+128k, backsound hanya Kas (gagal=diam), Bot Chat default MATI,
+popup tepat 3,0 detik sekali per orang, NPC adaptif
+>=6/<=2 45 dtk, Hujan ASMR live kedua, QR Saweria, hook
+penonton.
 Stream key hanya dari env, tidak pernah ditulis ke log.
 """
 import array, fcntl, hashlib, importlib.util, io, json, math, os, queue, random, re, shutil, signal, sqlite3, struct, subprocess, sys, threading, time, wave
@@ -269,7 +292,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 30  # v1.0.104: hook penonton >=2, respons chat cepat (polling API maks 0,5 dtk, banner chat prioritas, klunting langsung + prefetch TTS), pendatang TikTok JoinEvent + sapaan komentar pertama YouTube/TikTok; thread chat lama tidak hot-reload: restart game SEKALI sesudah update. (Basis v1.0.103 SESSION 29; v1.0.103: deteksi jumlah penonton live (YouTube updated_metadata + TikTok RoomUserSeq) ditampilkan panel; thread chat lama tidak hot-reload: restart game SEKALI sesudah update. (Basis v1.0.102 SESSION 28; v1.0.101: T18 bot_config diteruskan ke Scene/BOT + kind tak dikenal 400, T16 is_owner ketat, cap menu dinamis 50. Handler HTTP lama tidak hot-reload: restart game SEKALI sesudah update, sesudah itu sakelar bot panel berlaku tanpa restart live. (Basis v1.0.100 SESSION 27)
+SESSION_VERSION = 32  # v1.0.109: gabungan Penggemar Teratas (v1.0.107) + perintah harga pemilik dari komentar live chat (v1.0.108) + naikkan SEMUA harga dari panel web (persen/nominal, main.rs+ui.html); parser chat lama tidak hot-reload: restart game SEKALI sesudah update. (Basis v1.0.106 SESSION 30)
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -1620,8 +1643,10 @@ def parse_orders(msg):
             found[menu[0]] = (menu, qty)
     return list(found.values())
 # ---------- perintah harga dari pemilik di chat live ----------
-# Pemilik mengetik di live chat, mis. "harga naik 1rb" / "harga turun
-# 1rb" / "harga mie ayam naik 2rb" / "harga semua turun 500": harga
+# Pemilik mengetik di komentar live chat, mis. "harga naik 1rb"
+# (TAMBAH 1rb: Rp10rb -> Rp11rb, bukan jadi 1rb) / "harga +1rb" /
+# "harga tambah 1rb" / "harga turun 1rb" / "harga mie ayam naik 2rb"
+# / "harga semua turun 500": harga
 # langsung berubah di live dan tersinkron ke panel (bakso.conf),
 # jadi tidak hilang saat game restart. Penonton biasa yang mengetik
 # perintah sama TIDAK mengubah harga.
@@ -1682,38 +1707,63 @@ def is_owner(name, identity=None):
             return True
     return False
 
+def _price_cmd_amount(raw, m):
+    """Nominal perintah harga dari teks mentah (koma desimal dan titik
+    ribuan Indonesia tidak boleh hilang oleh normalisasi chat:
+    '1,5rb' = 1500 bukan 5000, '1.000' = 1000 bukan 500)."""
+    raw = (raw or "").lower()
+    mm = re.search(r"(\d+(?:[.,]\d+)?)\s*(rb|ribu|k)\b", raw)
+    if mm:
+        return int(float(mm.group(1).replace(",", ".")) * 1000)
+    if re.search(r"\bseribu\b", m):
+        return 1000
+    mm = re.search(r"\b(satu|dua|tiga|empat|lima|enam|tujuh|"
+                   r"delapan|sembilan|sepuluh)\s*(rb|ribu)\b", m)
+    if mm:
+        return _QTY_WORDS[mm.group(1)] * 1000
+    mm = re.search(r"\brp\s*(\d[\d.]*)", raw)
+    if mm:
+        return int(mm.group(1).replace(".", ""))
+    mm = re.search(r"\b\d{1,3}(?:\.\d{3})+\b", raw)
+    if mm:
+        return int(mm.group(0).replace(".", ""))
+    mm = re.search(r"\b(\d{3,6})\b", m)
+    if mm:
+        return int(mm.group(1))
+    mm = re.search(r"\b(\d{1,2})\b", m)
+    if mm:  # 'harga naik 1' di konteks ini = 1rb
+        return int(mm.group(1)) * 1000
+    return 1000
+
 def parse_owner_price_cmd(text):
     """(delta_rupiah, [label menu] | 'semua') atau None.
 
-    Pola: kata 'harga' + naik/turun (termasuk naikkan/turunkan).
-    Nominal: '1rb', '2 ribu', '500', '1000', 'satu ribu'; tanpa
-    nominal = 1rb. Menu disebut -> menu itu saja (boleh beberapa);
-    'semua' -> semua menu; tanpa menu -> Bakso Biasa (harga utama
-    di papan, sama seperti tombol Harga +/-1rb di panel)."""
+    Ini TAMBAHAN/KURANGAN harga, bukan harga jadi: "harga naik 1rb"
+    pada Bakso Rp10rb menghasilkan Rp11rb. Pola yang diterima pemilik
+    di komentar live chat YouTube/TikTok:
+      harga naik 1rb | harga tambah 1rb | harga +1rb
+      harga turun 1rb | harga kurang 1rb | harga -1rb
+      naikkan harga mie ayam 2rb | harga semua naik 500
+      harga naik rp2.000 | harga naik 1,5rb | harga naik seribu
+    Tanpa nominal = 1rb. Menu disebut -> menu itu saja (boleh
+    beberapa); 'semua' -> semua menu; tanpa menu -> Bakso Biasa
+    (harga utama di papan). Kata 'harga' wajib ada supaya komentar
+    penonton biasa tidak terseret; haknya tetap hanya pemilik
+    terbukti (lihat is_owner)."""
     m = _norm_order(text)
     if "harga" not in m.split():
         return None
-    naik = bool(re.search(r"\bnaik(?:kan)?\b|\bnaikin\b", m))
-    turun = bool(re.search(r"\bturun(?:kan)?\b|\bturunin\b", m))
+    raw = (text or "").lower()
+    naik = bool(re.search(
+        r"\bnaik(?:kan)?\b|\bnaikin\b|\btambah(?:kan)?\b|\bnambah\b",
+        m)) or bool(re.search(r"harga[^0-9a-z]{0,12}\+", raw))
+    turun = bool(re.search(
+        r"\bturun(?:kan)?\b|\bturunin\b|\bkurang(?:i|kan)?\b|"
+        r"\bngurang\b", m)) or bool(
+        re.search(r"harga[^0-9a-z]{0,12}-(?![a-z])", raw))
     if naik == turun:
         return None
-    amount = 1000
-    mm = re.search(r"(\d+(?:[.,]\d+)?)\s*(rb|ribu|k)\b", m)
-    if mm:
-        amount = int(float(mm.group(1).replace(",", ".")) * 1000)
-    else:
-        mm = re.search(r"\b(satu|dua|tiga|empat|lima|enam|tujuh|"
-                       r"delapan|sembilan|sepuluh)\s*(rb|ribu)\b", m)
-        if mm:
-            amount = _QTY_WORDS[mm.group(1)] * 1000
-        else:
-            mm = re.search(r"\b(\d{3,6})\b", m)
-            if mm:
-                amount = int(mm.group(1))
-            else:
-                mm = re.search(r"\b(\d{1,2})\b", m)
-                if mm:  # 'harga naik 1' di konteks ini = 1rb
-                    amount = int(mm.group(1)) * 1000
+    amount = _price_cmd_amount(raw, m)
     amount = max(500, min(50000, round(amount / 500) * 500))
     if re.search(r"\bsemua\b|\bseluruh\b", m):
         return (amount if naik else -amount), "semua"
@@ -1722,6 +1772,15 @@ def parse_owner_price_cmd(text):
         if menu[0] in MENU_LABEL_SLUG and menu[0] not in labels:
             labels.append(menu[0])
     return (amount if naik else -amount), labels or ["Bakso Biasa"]
+
+def owner_price_hint_needed(text):
+    """Pemilik mengetik 'harga 1rb' tanpa naik/turun: ambigu (tambah
+    atau harga jadi), jadi jangan diubah diam-diam; Scene membalas
+    petunjuk sintaksnya di banner live."""
+    m = _norm_order(text)
+    return ("harga" in m.split()
+            and parse_owner_price_cmd(text) is None
+            and bool(re.search(r"\d|\bseribu\b|\brb\b|\bribu\b", m)))
 
 def sync_prices_to_panel():
     """Kirim harga terkini ke panel (localhost) supaya tersimpan di
@@ -1898,7 +1957,13 @@ def file_watcher():
 
 def classify(name, msg, identity=None):
     m = _norm_chat(msg)
-    if "superchat" in m or "super chat" in m: push("superchat", name, msg, identity)
+    if parse_owner_price_cmd(msg):
+        # Perintah harga pemilik (atau percobaan penonton, ditolak di
+        # Scene) harus sampai ke _interactive utuh: tanpa ini kata
+        # "subscribe/share/like/menu" di kalimat yang sama membuat
+        # perintahnya hilang jadi event lain.
+        push("comment", name, msg, identity)
+    elif "superchat" in m or "super chat" in m: push("superchat", name, msg, identity)
     elif any(w in m for w in ("unsubscribe", "unsub", "batal subscribe",
                               "berhenti langganan")):
         push("unsubscribe", name, msg, identity)
@@ -2112,7 +2177,14 @@ CHAT_STATUS = {"video_id": "", "source": "", "readers": {},
                "viewers_youtube": None, "viewers_youtube_at": 0,
                "viewers_youtube_peak": 0,
                "viewers_tiktok": None, "viewers_tiktok_at": 0,
-               "viewers_tiktok_peak": 0}
+               "viewers_tiktok_peak": 0,
+               # v1.0.107 Penggemar Teratas versi panel: top 10
+               # nama/@handle + poin SQLite (BUKAN XP resmi
+               # YouTube, yang tidak terbaca tanpa login).
+               "top_fans": [], "top_fans_at": 0,
+               # Mahkota resmi YouTube #1-#3 yang terlihat dari
+               # badge chat: [{rank, name, seen_at}], maks 3.
+               "crowns": []}
 _chat_status_lock = threading.Lock()
 def _chat_status(**kw):
     with _chat_status_lock:
@@ -2124,6 +2196,45 @@ def _chat_reader_ok(name):
 def _chat_error(name, err):
     with _chat_status_lock:
         CHAT_STATUS["error"] = f"{name}: {err}"[:220]
+def _record_crown(name, identity):
+    """Catat mahkota resmi YouTube #1-#3 yang terlihat saat chat.
+
+    Hanya pemegang terakhir tiap rank yang disimpan (maks 3
+    baris: rank, nama/handle, waktu terakhir terlihat). Orang
+    yang sama pindah rank = baris lamanya dibuang. Ini BUKAN
+    daftar penggemar teratas resmi: badge hanya ikut saat
+    orangnya chat, jadi baris bisa basi bila peringkat berubah
+    dan pemegang barunya belum chat. Return True bila pemegang
+    rank berubah (untuk log sekali, bukan tiap pesan)."""
+    identity = identity or {}
+    try:
+        rank = int(identity.get("fan_rank") or 0)
+    except (TypeError, ValueError):
+        return False
+    if rank not in (1, 2, 3) or not name:
+        return False
+    # Kunci orang di-hash: CHAT_STATUS diteruskan apa adanya ke
+    # panel, channel_id mentah tidak perlu ikut tampil.
+    who = hashlib.sha1((str(identity.get("channel_id") or "").strip()
+                        or str(name).strip().lstrip("@").lower()
+                        ).encode()).hexdigest()[:16]
+    now = int(time.time())
+    with _chat_status_lock:
+        crowns = [c for c in (CHAT_STATUS.get("crowns") or [])
+                  if isinstance(c, dict)]
+        lama = next((c for c in crowns if c.get("rank") == rank),
+                    None)
+        berubah = not lama or lama.get("who") != who
+        crowns = [c for c in crowns
+                  if c.get("rank") != rank and c.get("who") != who]
+        crowns.append({"rank": rank, "name": str(name)[:40],
+                       "who": who, "seen_at": now})
+        crowns.sort(key=lambda c: c["rank"])
+        CHAT_STATUS["crowns"] = crowns[:3]
+    if berubah:
+        print(f"mahkota resmi YouTube #{rank} terlihat saat chat: "
+              f"{name}", flush=True)
+    return berubah
 def _chat_seen_writer():
     # Menulis chat-seen.txt tiap pesan memblokir event chat di disk;
     # sekarang digabung: tulis maks 1x/detik di thread latar.
@@ -2141,6 +2252,11 @@ def _chat_seen_writer():
             pass
 threading.Thread(target=_chat_seen_writer, daemon=True).start()
 def _emit_chat(name, msg, identity=None, kind="", mid=""):
+    # Mahkota dicatat SEBELUM dedupe: pembaca lain (pytchat,
+    # tanpa badge) bisa memenangkan pesan yang sama lebih dulu,
+    # dan salinan Innertube yang membawa badge tidak boleh
+    # hilang hanya karena pesannya dobel.
+    _record_crown(name, identity)
     key = mid or f"{name}|{msg}"
     with _chat_lock:
         if key in _chat_seen_set:
@@ -2155,7 +2271,9 @@ def _emit_chat(name, msg, identity=None, kind="", mid=""):
         CHAT_STATUS["last_msg"] = int(time.time())
         CHAT_STATUS["last_text"] = f"{name}: {msg[:80]}"
     print(f"chat masuk: {name}: {msg[:80]}", flush=True)
-    if kind in ("superchat", "member"):
+    if kind == "superchat" and parse_owner_price_cmd(msg):
+        push("comment", name, msg, identity)
+    elif kind in ("superchat", "member"):
         push(kind, name, msg, identity)
     else:
         classify(name, msg, identity)
@@ -2175,8 +2293,67 @@ def _runs_text(obj):
                 parts.append(str(sc[0]) if sc else "[stiker]")
         return "".join(parts)
     return ""
+# Badge yang JELAS bukan mahkota penggemar teratas: jangan pernah
+# salah tangkap jadi peringkat (per badge, bukan per orang --
+# pemegang mahkota boleh juga punya badge member terpisah).
+_BADGE_BUKAN_MAHKOTA = ("owner", "pemilik", "moderator", "member",
+                        "anggota", "sponsor", "verified",
+                        "terverifikasi", "artist", "official")
+_BADGE_MAHKOTA_KATA = ("top fan", "top fans", "penggemar teratas",
+                       "viewer leaderboard", "fan leaderboard",
+                       "leaderboard rank", "peringkat penggemar",
+                       "top viewer", "penonton teratas", "crown",
+                       "mahkota", "\U0001f451")
+def _fan_rank_badge(icon, tooltip, label):
+    """Rank mahkota #1-#3 dari SATU badge authorBadges, atau 0.
+
+    Bentuk payload Innertube tidak didokumentasikan resmi untuk
+    badge ini (library YTLiveChat membuktikan peringkat
+    ViewerLeaderboardRank ikut di authorBadges), jadi pola
+    dilonggarkan di iconType/tooltip/label aksesibilitas --
+    tetapi hanya diterima bila ada kata mahkota/penggemar
+    teratas/leaderboard ATAU tooltip/label persis "#N", dan
+    rank-nya 1-3. Badge member/moderator/owner/verified selalu
+    ditolak lebih dulu, walau tooltipnya mengandung angka."""
+    icon = str(icon or "").upper()
+    teks = f"{tooltip or ''} {label or ''}".strip().lower()
+    gabung = f"{icon.lower()} {teks}"
+    if icon in ("OWNER", "MODERATOR", "VERIFIED", "MEMBER") \
+            or any(k in gabung for k in _BADGE_BUKAN_MAHKOTA):
+        return 0
+    kata = any(k in gabung for k in _BADGE_MAHKOTA_KATA) \
+        or "top_fan" in icon.lower() \
+        or "leaderboard" in icon.lower() \
+        or "crown" in icon.lower()
+    m = re.search(r"#\s*([123])\b", teks)
+    if not m and kata:
+        m = re.search(r"(?:rank|peringkat|nomor|no\.?)\s*#?\s*([123])\b",
+                      teks) \
+            or re.search(r"[_\- ]([123])$", icon)
+    if m and (kata or re.fullmatch(r"#\s*[123]", teks)):
+        return int(m.group(1))
+    return 0
+def _fan_rank_from_badges(badges):
+    """Rank mahkota resmi tertinggi (angka terkecil) dari
+    authorBadges satu pesan, atau 0 bila tidak ada."""
+    ranks = []
+    for b in badges or []:
+        if not isinstance(b, dict):
+            continue
+        br = b.get("liveChatAuthorBadgeRenderer") or {}
+        if not isinstance(br, dict):
+            continue
+        label = (((br.get("accessibility") or {})
+                  .get("accessibilityData") or {}).get("label", ""))
+        rank = _fan_rank_badge(
+            (br.get("icon") or {}).get("iconType", ""),
+            br.get("tooltip", ""), label)
+        if rank:
+            ranks.append(rank)
+    return min(ranks) if ranks else 0
 def parse_chat_actions(data):
-    """Ambil (id, nama, pesan, channel_id, jenis, pemilik) dari struktur
+    """Ambil (id, nama, pesan, channel_id, jenis, pemilik,
+    rank_mahkota) dari struktur
     liveChatTextMessageRenderer/liveChatPaidMessageRenderer di mana
     pun di JSON Innertube (halaman awal maupun polling)."""
     out = []
@@ -2208,11 +2385,16 @@ def parse_chat_actions(data):
                             if icon == "OWNER" or "owner" in tip \
                                     or "pemilik" in tip:
                                 owner = True
+                        # v1.0.107: mahkota penggemar teratas
+                        # resmi #1-#3 (0 = tidak ada/tidak
+                        # terbaca; XP resmi tidak ikut payload).
+                        fan_rank = _fan_rank_from_badges(
+                            r.get("authorBadges"))
                         out.append((str(r.get("id", "")), name, msg,
                                     str(r.get("authorExternalChannelId", "")),
                                     ("superchat" if "Paid" in k else
                                      "member" if "Membership" in k else ""),
-                                    owner))
+                                    owner, fan_rank))
             for v in o.values(): walk(v)
         elif isinstance(o, list):
             for v in o: walk(v)
@@ -2290,10 +2472,12 @@ def innertube_chat(vid, stop, health=None):
                     "continuation live chat tidak ditemukan "
                     f"(judul halaman: {title_m.group(1) if title_m else '?'})")
             awal = parse_chat_actions(initial)
-            baru = sum(1 for mid, name, msg, cid, kind, owner in awal
+            baru = sum(1 for mid, name, msg, cid, kind, owner,
+                       fan_rank in awal
                        if _emit_chat(name, msg,
                                      {"channel_id": cid, "username": name,
-                                      "owner": owner},
+                                      "owner": owner,
+                                      "fan_rank": fan_rank},
                                      kind, mid))
             print(f"Pembaca chat fallback jalan untuk video {vid} "
                   f"({len(awal)} pesan awal, {baru} baru).", flush=True)
@@ -2326,10 +2510,11 @@ def innertube_chat(vid, stop, health=None):
                     resp = json.loads(r.read().decode("utf-8", "ignore"))
                 if health is not None: health["inner_ok"] = time.monotonic()
                 _chat_reader_ok("halaman")
-                for mid, name, msg, cid, kind, owner in parse_chat_actions(resp):
+                for mid, name, msg, cid, kind, owner, fan_rank \
+                        in parse_chat_actions(resp):
                     _emit_chat(name, msg,
                                {"channel_id": cid, "username": name,
-                                "owner": owner},
+                                "owner": owner, "fan_rank": fan_rank},
                                kind, mid)
                 conts = ((resp.get("continuationContents") or {})
                          .get("liveChatContinuation") or {}).get(
@@ -2466,11 +2651,12 @@ def innertube_api_chat(vid, stop, health=None):
                 if health is not None:
                     health["api_ok"] = time.monotonic()
                 _chat_reader_ok("api"); fails = 0
-                for mid, name, msg, cid, kind, owner in \
+                for mid, name, msg, cid, kind, owner, fan_rank in \
                         parse_chat_actions(resp):
                     _emit_chat(name, msg,
                                {"channel_id": cid, "username": name,
-                                "owner": owner}, kind, mid)
+                                "owner": owner, "fan_rank": fan_rank},
+                               kind, mid)
                 conts = ((resp.get("continuationContents") or {})
                          .get("liveChatContinuation") or {}).get(
                              "continuations") or []
@@ -2608,6 +2794,11 @@ def yt_chat():
               flush=True)
         stop = threading.Event()
         health = {"inner_ok": 0.0, "pyt_ok": 0.0, "api_ok": 0.0}
+        # Mahkota resmi milik live/video tertentu: pindah video
+        # = daftar lama dibuang, jangan tampil sebagai milik
+        # live baru. Reconnect video yang sama mempertahankannya.
+        if CHAT_STATUS.get("video_id") != vid:
+            _chat_status(crowns=[])
         _chat_status(video_id=vid, source=sumber, readers={},
                      viewers_youtube=None, viewers_youtube_at=0,
                      viewers_youtube_peak=0)
@@ -3610,9 +3801,14 @@ class ViewerStore:
             (key,)).fetchone()
         return [(menu_by_label(row["label"]), 1)] if row else []
     def top(self, limit=3):
-        return [(r["name"], r["points"]) for r in self.db.execute(
-            "SELECT name, points FROM viewers WHERE points>0 "
-            "ORDER BY points DESC, last_seen DESC LIMIT ?", (limit,))]
+        # (nama, poin, username) -- username untuk @handle di
+        # daftar Penggemar Teratas panel (v1.0.107); papan live
+        # tetap memakai nama+poin top3 apa adanya.
+        return [(r["name"], r["points"], r["username"] or "")
+                for r in self.db.execute(
+                    "SELECT name, points, username FROM viewers "
+                    "WHERE points>0 ORDER BY points DESC, "
+                    "last_seen DESC LIMIT ?", (limit,))]
 
     def _prune(self):
         """Bersihkan pelanggan lama tidak aktif >retention_days dan
@@ -5472,14 +5668,26 @@ class Scene:
         # lihat is_owner); nama tampil mirip handle tanpa badge dan
         # penonton biasa tidak bisa mengubah harga.
         price_cmd = parse_owner_price_cmd(text)
+        if not price_cmd and is_owner(name, identity) and \
+                owner_price_hint_needed(text):
+            # Pemilik mengetik "harga 1rb" tanpa naik/turun: itu
+            # tambahan atau harga jadi? Jangan ditebak; ajari
+            # sintaksnya langsung di live.
+            banner("Naik harga: ketik harga naik 1rb "
+                   "(tambah 1rb, bukan jadi 1rb)")
+            return True
         if price_cmd:
             delta, targets = price_cmd
             if not is_owner(name, identity):
-                banner(f"{short_name(name)}, harga hanya bisa diubah pemilik warung ya")
-                print(f"perintah harga ditolak (bukan pemilik): "
-                      f"{name} owner={bool((identity or {}).get('owner'))} "
-                      f"channel_id={(identity or {}).get('channel_id') or '-'} "
-                      f"handle_panel=@{HANDLE}: {text[:60]}", flush=True)
+                # Banner+log penolakan maks 1x/30 dtk: banjir penonton
+                # mengetik perintah harga tidak menenggelamkan live.
+                if t - getattr(self, "_price_reject_at", -999) >= 30:
+                    self._price_reject_at = t
+                    banner(f"{short_name(name)}, harga hanya bisa diubah pemilik warung ya")
+                    print(f"perintah harga ditolak (bukan pemilik): "
+                          f"{name} owner={bool((identity or {}).get('owner'))} "
+                          f"channel_id={(identity or {}).get('channel_id') or '-'} "
+                          f"handle_panel=@{HANDLE}: {text[:60]}", flush=True)
                 return True
             labels = ([lab for _slug, lab, _p in MENU_ITEMS]
                       if targets == "semua" else targets)
@@ -5502,18 +5710,23 @@ class Scene:
             self._save_state(t, force=True)
             sync_prices_to_panel()
             arah = "naik" if delta > 0 else "turun"
+            # Banner menunjukkan tambahan DAN lama->baru, supaya
+            # jelas "naik 1rb" itu ditambah, bukan harga jadi 1rb.
             if targets == "semua":
                 banner(f"Harga semua menu {arah} {fmt_rb(abs(delta))} • "
-                       f"Bakso {fmt_rb(BAKSO_PRICE)}")
+                       f"Bakso {fmt_rb(sebelum['bakso-biasa'])}"
+                       f"→{fmt_rb(BAKSO_PRICE)}")
                 speak_text(f"Harga semua menu {arah} "
                            f"{abs(delta) // 1000} ribu rupiah")
             else:
                 banner(" • ".join(
-                    f"Harga {lab} {arah} jadi {fmt_rb(menu_price(lab))}"
+                    f"Harga {lab} {arah} {fmt_rb(abs(delta))}: "
+                    f"{fmt_rb(sebelum[MENU_LABEL_SLUG[lab]])}"
+                    f"→{fmt_rb(menu_price(lab))}"
                     for lab in labels))
                 speak_text(" dan ".join(
-                    f"Harga {lab} {arah} jadi "
-                    f"{menu_price(lab) // 1000} ribu rupiah"
+                    f"Harga {lab} {arah} {abs(delta) // 1000} ribu, "
+                    f"jadi {menu_price(lab) // 1000} ribu rupiah"
                     for lab in labels))
             print(f"harga diubah pemilik dari chat: {arah} "
                   f"Rp{abs(delta)} -> {targets}", flush=True)
@@ -6065,6 +6278,25 @@ class Scene:
         d.text((W // 2 - 10, 250), sub, font=fit_font(d, sub, 24, 500),
                fill=(255, 238, 214), anchor="mm")
 
+    def _refresh_leaderboard(self, t):
+        """Refresh leaderboard ter-throttle yang sudah ada
+        (perubahan event via _lb_dirty, berkala maks 5 dtk --
+        bukan query per frame). v1.0.107: query yang sama
+        diperlebar top(10) sekali; papan live tetap top3,
+        sisanya diterbitkan ke CHAT_STATUS["top_fans"] untuk
+        daftar Penggemar Teratas versi panel (poin SQLite,
+        bukan XP resmi YouTube)."""
+        if not (self._lb_dirty or t - self._lb_at >= 5):
+            return
+        top10 = self.viewers.top(10)
+        self._lb_top = [(nm, pts) for nm, pts, _u in top10[:3]]
+        self._lb_dirty = False; self._lb_at = t
+        with _chat_status_lock:
+            CHAT_STATUS["top_fans"] = [
+                {"name": nm, "username": uname, "points": pts}
+                for nm, pts, uname in top10]
+            CHAT_STATUS["top_fans_at"] = int(time.time())
+
     def sign(self, img, d, t):
         # bohlam keliling papan berkedip bergantian
         for i, (x, y) in enumerate(SIGN_BULBS):
@@ -6073,9 +6305,7 @@ class Scene:
                       fill=(255, 224, 140) if on else (170, 110, 70))
         # Pil skor + leaderboard di-cache jadi sprite: hanya dirender
         # ulang bila angkanya benar-benar berubah.
-        if self._lb_dirty or t - self._lb_at >= 5:  # v1.0.100: query berkala 5 dtk, perubahan event tetap via _lb_dirty
-            self._lb_top = self.viewers.top(3)
-            self._lb_dirty = False; self._lb_at = t
+        self._refresh_leaderboard(t)
         antre_total = self._waiting_count()
         key = ("sign", self.served, antre_total, self.level,
                fmt_uang(self.money), tuple(self._lb_top))
@@ -6109,16 +6339,17 @@ class Scene:
         img.paste(spr, (int(40 * S), int(292 * S)), spr)
 
     def leaderboard_draw(self, d, t=0):
-        # Top-3 dihitung ulang maks 1x/detik, bukan tiap frame.
-        if self._lb_dirty or t - self._lb_at >= 5:  # v1.0.100: query berkala 5 dtk, perubahan event tetap via _lb_dirty
-            self._lb_top = self.viewers.top(3)
-            self._lb_dirty = False; self._lb_at = t
+        # Papan live tetap top3 apa adanya (v1.0.107 hanya
+        # labelnya jadi Penggemar Teratas, bukan top5).
+        self._refresh_leaderboard(t)
         top = self._lb_top
         if not top: return
         # Zona kiri bawah pill, kompak: tidak menimpa pill/spanduk.
         d.rounded_rectangle([40, 350, 258, 350 + 30 + 24 * len(top)], 14,
                             fill=(14, 16, 34, 200), outline=(255, 210, 70), width=2)
-        d.text((54, 365), "Pelanggan Setia", font=F_MENU, fill=(255, 220, 130), anchor="lm")
+        d.text((54, 365), "Penggemar Teratas",
+               font=fit_font(d, "Penggemar Teratas", 18, 190),
+               fill=(255, 220, 130), anchor="lm")
         medals = [(255, 210, 70), (210, 215, 225), (220, 150, 90)]
         for i, (nm, pts) in enumerate(top):
             y = 392 + i * 24

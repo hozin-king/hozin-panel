@@ -2375,6 +2375,20 @@ fn bakso_tts_voice(v: &str) -> String {
                      _ => "ardi".into() }
 }
 fn bakso_clamp_price(v: i64) -> i64 { ((v + 250) / 500 * 500).clamp(500, 100000) }
+// v1.0.109 (minta Kas): naikkan SEMUA harga dari panel web, persen
+// dari harga sekarang atau tambah nominal rupiah. Harga menu selalu
+// kelipatan Rp500, jadi persen dibulatkan KE ATAS ke kelipatan 500
+// berikutnya -- pembulatan terdekat membuat naik 1% tidak mengubah
+// apa pun (Rp10.000 + 1% = Rp10.100 -> kembali Rp10.000). Akibatnya
+// menu murah naik efektif lebih dari persennya (Es Teh Rp5.000 +1%
+// jadi Rp5.500); UI menyebut ini terus terang sebelum konfirmasi.
+fn bakso_bulk_price(old: i64, percent: Option<f64>, add: Option<i64>) -> i64 {
+    if let Some(p) = percent {
+        let naik = (old as f64 * (1.0 + p / 100.0) / 500.0 - 1e-9).ceil() as i64 * 500; // epsilon: kelipatan pas (15000+10%=16500) tidak melompat karena sisa float
+        return naik.clamp(500, 100000);
+    }
+    bakso_clamp_price(old + add.unwrap_or(0))
+}
 fn bakso_tiktok_server_ok(v: &str) -> bool {
     // Server RTMP TikTok saja (rtmp://.../app), TANPA key/query:
     // key yang ikut di server akan tampil lagi di panel.
@@ -7290,6 +7304,29 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             // untuk tiap menu (atau price lama = Bakso Biasa saja).
             // Reset mengembalikan semua harga bawaan.
             let reset = f.get("reset").map(|v| v == "1").unwrap_or(false);
+            // v1.0.109: naikkan semua sekaligus -- bulk_percent (persen
+            // dari harga sekarang, mis. 1) ATAU bulk_add (tambah
+            // rupiah, mis. 1000), tidak boleh dua-duanya. Basisnya
+            // harga price_<slug> yang dikirim panel (yang tampil di
+            // kotak), menu tanpa kiriman memakai harga tersimpan.
+            let bulk_percent_raw = f.get("bulk_percent").cloned().unwrap_or_default();
+            let bulk_add_raw = f.get("bulk_add").cloned().unwrap_or_default();
+            let mut bulk_percent: Option<f64> = None;
+            let mut bulk_add: Option<i64> = None;
+            if !bulk_percent_raw.trim().is_empty() && !bulk_add_raw.trim().is_empty() {
+                err(stream, 400, "Pilih satu: naik persen atau naik rupiah, bukan dua-duanya"); return;
+            }
+            if !bulk_percent_raw.trim().is_empty() {
+                let p: f64 = bulk_percent_raw.trim().replace(',', ".").parse().unwrap_or(0.0);
+                if !(p > 0.0 && p <= 100.0) { err(stream, 400, "Persen kenaikan harus di atas 0 sampai 100, contoh 1"); return; }
+                bulk_percent = Some(p);
+            }
+            if !bulk_add_raw.trim().is_empty() {
+                let a: i64 = bulk_add_raw.trim().parse().unwrap_or(0);
+                if a < 500 || a > 50000 || a % 500 != 0 { err(stream, 400, "Tambahan rupiah harus kelipatan 500 antara 500 dan 50000, contoh 1000"); return; }
+                bulk_add = Some(a);
+            }
+            let bulk = bulk_percent.is_some() || bulk_add.is_some();
             {
                 let mut b = st.bakso.lock().unwrap();
                 let mut prices = bakso_menu_prices(&b);
@@ -7304,7 +7341,12 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                             prices.insert(slug.to_string(), bakso_clamp_price(raw)); any = true;
                         }
                     }
-                    if !any {
+                    if bulk {
+                        for (slug, _label, _def) in BAKSO_MENU {
+                            let naik = bakso_bulk_price(prices[*slug], bulk_percent, bulk_add);
+                            prices.insert(slug.to_string(), naik);
+                        }
+                    } else if !any {
                         let raw: i64 = f.get("price").cloned().unwrap_or_default().trim().parse().unwrap_or(0);
                         if raw <= 0 { err(stream, 400, "Harga harus angka rupiah, contoh 15000"); return; }
                         prices.insert("bakso-biasa".into(), bakso_clamp_price(raw));
@@ -7321,9 +7363,14 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 let obj: Vec<String> = prices.iter().map(|(k, v)| format!("\"{}\":{}", k, v)).collect();
                 let _ = bakso_send_event(&format!("{{\"kind\":\"prices\",\"prices\":{{{}}}}}", obj.join(",")));
             }
-            elog(st, "harga tiap menu diubah dari panel");
-            json(stream, 200, format!("{{\"ok\":true,\"price\":{},\"menu_prices\":{},\"msg\":\"Harga tiap menu tersimpan{}.\"}}",
-                prices["bakso-biasa"], bakso_menu_prices_json(&b),
+            let bulk_label = if let Some(p) = bulk_percent.filter(|_| !reset) {
+                format!("Semua harga naik {}% (dibulatkan ke atas kelipatan Rp500)", if p.fract() == 0.0 { format!("{}", p as i64) } else { format!("{}", p).replace('.', ",") })
+            } else if let Some(a) = bulk_add.filter(|_| !reset) {
+                format!("Semua harga naik Rp{}", a)
+            } else { "Harga tiap menu".to_string() };
+            elog(st, &format!("{} diubah dari panel", bulk_label));
+            json(stream, 200, format!("{{\"ok\":true,\"price\":{},\"menu_prices\":{},\"msg\":\"{} tersimpan{}.\"}}",
+                prices["bakso-biasa"], bakso_menu_prices_json(&b), bulk_label,
                 if live { " dan langsung berlaku di live" } else { ", berlaku saat live start" }));
         }
         ("POST", "/api/bakso/destinations") => {
@@ -8547,6 +8594,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_persen_naik_benar_bukan_noop() {
+        // 1% dari harga sekarang, dibulatkan ke atas kelipatan 500:
+        // benar-benar naik, tidak kembali ke harga lama.
+        assert_eq!(bakso_bulk_price(10000, Some(1.0), None), 10500);
+        assert_eq!(bakso_bulk_price(5000, Some(1.0), None), 5500);
+        assert_eq!(bakso_bulk_price(15000, Some(10.0), None), 16500);
+        assert_eq!(bakso_bulk_price(12000, Some(2.5), None), 12500);
+        assert_eq!(bakso_bulk_price(100000, Some(10.0), None), 100000);
+    }
+
+    #[test]
+    fn bulk_tambah_rupiah_dari_harga_sekarang() {
+        assert_eq!(bakso_bulk_price(10000, None, Some(1000)), 11000);
+        assert_eq!(bakso_bulk_price(5000, None, Some(1000)), 6000);
+        assert_eq!(bakso_bulk_price(99500, None, Some(1000)), 100000);
+    }
 
     #[test]
     fn range_valid_dan_suffix() {

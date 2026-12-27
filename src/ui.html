@@ -781,6 +781,34 @@ async function baksoPrices(reset,btn){
   catch(e){alert(e.message)}
   if(btn)btn.disabled=false;
 }
+async function baksoPricesBulk(jenis,btn){
+  // v1.0.109 (minta Kas): naikkan SEMUA menu sekaligus dari web --
+  // persen dari harga sekarang atau tambah nominal rupiah.
+  // Basisnya harga yang tampil di kotak menu di atas.
+  const persen=jenis==='persen';
+  const nilai=Number(($(persen?'bk-bulk-persen':'bk-bulk-rupiah')||{}).value);
+  if(persen&&!(nilai>0&&nilai<=100)){alert('Persen kenaikan harus di atas 0 sampai 100, contoh 1.');return}
+  if(!persen&&!(nilai>=500&&nilai<=50000&&nilai%500===0)){alert('Tambahan rupiah harus kelipatan 500 antara 500 dan 50000, contoh 1000.');return}
+  const inputs=[...document.querySelectorAll('[data-menu-price]')];
+  const contoh=inputs.find(i=>i.dataset.menuPrice==='bakso-biasa');
+  const lama=contoh?Number(contoh.value)||0:0;
+  const baru=persen?Math.min(100000,Math.ceil(lama*(1+nilai/100)/500-1e-9)*500):Math.min(100000,lama+nilai);
+  const rp=n=>'Rp'+n.toLocaleString('id-ID');
+  const label=persen?('naik '+String(nilai).replace('.',',')+'% dari harga sekarang (dibulatkan ke atas kelipatan Rp500 supaya benar-benar naik)')
+    :('naik '+rp(nilai)+' dari harga sekarang');
+  let hasil;
+  const jalan=async()=>{
+    const body={};
+    inputs.forEach(inp=>{body['price_'+inp.dataset.menuPrice]=inp.value});
+    body[persen?'bulk_percent':'bulk_add']=String(nilai);
+    const j=await apiJ('POST','/api/bakso/price',body);
+    if(Array.isArray(j.menu_prices))j.menu_prices.forEach(m=>{const inp=document.querySelector('[data-menu-price="'+m.slug+'"]');if(inp)inp.value=m.price});
+    hasil=j;return j};
+  if(!await konfirmasiHapus('Naikkan semua harga?',
+    'Semua menu '+label+'. Contoh Bakso Biasa '+rp(lama)+' jadi '+rp(baru)+'. Harga baru langsung berlaku di live yang sedang jalan.',
+    'Semua menu ('+inputs.length+' menu)','Ya, naikkan semua',jalan,'Menaikkan\u2026'))return;
+  toast((hasil&&hasil.msg)||'Semua harga naik.');
+}
 function saweriaCopyUrl(){
   const u=location.origin+'/webhook/saweria';
   if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(u).then(()=>toast('URL webhook Saweria disalin'));
@@ -810,6 +838,25 @@ function bkChatLabel(bk){const c=bk&&bk.chat;if(!c)return '<span class="muted">�
   const readers=Object.keys(c.readers||{}).filter(k=>now-c.readers[k]<30);
   if(poll<30)return '<span class="ok">● Chat live terbaca</span> <span class="muted">video '+(c.video_id||'?')+' · pembaca: '+(readers.join('+')||'-')+' · polling '+poll+' dtk lalu'+(msg!==null?' · pesan terakhir '+msg+' dtk lalu: '+esc(c.last_text||''):' · belum ada pesan')+' · total '+(c.count||0)+'</span>';
   return '<span class="bad">● Chat live TIDAK terbaca</span> <span class="muted">video '+(c.video_id||'?')+(c.error?' · error: '+esc(c.error):' · belum ada polling sukses')+'</span>'}
+function bkTopFansLabel(bk){const c=bk&&bk.chat;
+  const judul='🏆 <b>Penggemar Teratas (versi panel)</b>';
+  const catatan='<span class="muted">Poin panel ≠ XP resmi YouTube. Daftar top 50 + XP resmi YouTube tidak bisa dibaca panel tanpa login YouTube; mahkota resmi #1–#3 hanya terlihat saat pemegangnya chat dan bisa basi.</span>';
+  if(!c)return judul+'<br><span class="muted">Status belum terbaca (game belum jalan).</span><br>'+catatan;
+  const fans=(Array.isArray(c.top_fans)?c.top_fans:[]).slice(0,10);
+  const crowns=(Array.isArray(c.crowns)?c.crowns:[]).filter(x=>x&&[1,2,3].includes(Number(x.rank))).sort((a,b)=>Number(a.rank)-Number(b.rank));
+  const now=Math.floor(Date.now()/1000);
+  const umur=at=>{const d=at?Math.max(0,now-Number(at)):null;
+    if(d===null)return '';if(d<60)return ' · baru saja terlihat';
+    if(d<3600)return ' · terlihat '+Math.floor(d/60)+' mnt lalu';
+    return ' · terlihat '+Math.floor(d/3600)+' jam lalu'};
+  const nama=f=>{const nm=String((f&&f.name)||'Penonton'),un=String((f&&f.username)||'').replace(/^@/,'');
+    return esc(nm)+(un&&un!==nm.replace(/^@/,'')?' <span class="muted">(@'+esc(un)+')</span>':'')};
+  let html=judul;
+  if(crowns.length)html+='<br>'+crowns.map(x=>'👑 <b>Mahkota resmi YouTube #'+Number(x.rank)+'</b> (terlihat saat chat): <b>'+esc(x.name||'Penonton')+'</b><span class="muted">'+umur(x.seen_at)+'</span>').join('<br>');
+  else html+='<br><span class="muted">👑 Mahkota resmi YouTube #1–#3: belum terlihat (hanya terbaca saat pemegangnya chat).</span>';
+  if(fans.length)html+='<br>'+fans.map((f,i)=>(i+1)+'. <b>'+nama(f)+'</b> — '+Number(f.points||0).toLocaleString('id-ID')+' poin').join('<br>');
+  else html+='<br><span class="muted">Belum ada poin penonton tercatat di panel.</span>';
+  return html+'<br>'+catatan}
 function bkUjiLabel(bk){
   if(bk&&bk.uji_ramai){const m=Math.floor((bk.uji_sisa_detik||0)/60),d=(bk.uji_sisa_detik||0)%60;
     return '<span class="ok">● Uji Ramai HIDUP</span> <span class="muted">sisa '+m+':'+String(d).padStart(2,'0')+' — pelanggan contoh berlabel (uji), data asli aman</span>'}
@@ -1030,6 +1077,7 @@ async function pasang(){
       </div>
       <p id="bk-uji-st">${bkUjiLabel(bk)}</p>
       <p id="bk-chat-st">${bkViewersLabel(bk)}<br>${bkChatLabel(bk)}</p>
+      <div id="bk-top-fans" style="margin:8px 0;line-height:1.55">${bkTopFansLabel(bk)}</div>
       <p class="muted"><b>Uji Ramai</b> membuat live asli langsung sangat ramai sementara dengan pelanggan
       contoh berlabel <b>(uji)</b> (pil MODE UJI RAMAI tampil di layar). Uang, terlayani, level, stok,
       poin, dan database penonton asli <b>tidak berubah</b>; pesanan penonton asli didahulukan.
@@ -1054,8 +1102,19 @@ async function pasang(){
     </div>
     <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>2. Harga tiap menu</b>
       <p id="bk-price-st">${bkSaved(true,'Harga tersimpan terpisah untuk tiap menu','')}</p>
-      <p class="muted">Atur sendiri-sendiri: Mie Ayam, Es Teh, dan menu lain tidak ikut harga Bakso Biasa. Satuan rupiah, kelipatan Rp500.</p>
+      <p class="muted">Atur sendiri-sendiri: Mie Ayam, Es Teh, dan menu lain tidak ikut harga Bakso Biasa. Satuan rupiah, kelipatan Rp500.</p><p class="muted"><b>Dari komentar live chat</b> (akun pemilik saja): ketik <code>harga naik 1rb</code> untuk <b>menambah</b> Rp1.000 (mis. Rp10rb jadi Rp11rb, bukan jadi 1rb), <code>harga turun 1rb</code> untuk mengurangi, <code>harga mie ayam naik 2rb</code> untuk satu menu, <code>harga semua naik 500</code> untuk semua menu. Bentuk <code>harga +1rb</code> / <code>harga tambah 1rb</code> juga bisa. Penonton biasa tidak bisa mengubah harga.</p>
       <div class="grid">${(bk.menu_prices||[]).map(m=>`<label>${esc(m.label)}<input data-menu-price="${esc(m.slug)}" type="number" min="500" max="100000" step="500" value="${m.price}" aria-label="Harga ${esc(m.label)}"></label>`).join('')}</div>
+      <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>Naikkan semua harga sekaligus</b>
+        <p class="muted">Dari harga yang tampil di kotak atas: naik <b>persen dari harga sekarang</b> (contoh 1%) atau <b>tambah nominal</b> (contoh Rp1.000), untuk <b>semua menu</b>. Persen dibulatkan ke atas kelipatan Rp500 supaya benar-benar naik, jadi menu murah naiknya bisa lebih dari persennya (contoh 1%: Bakso Biasa Rp10.000 jadi Rp10.500, Es Teh Rp5.000 jadi Rp5.500).</p>
+        <div class="grid">
+          <label>Naik persen (%)<input id="bk-bulk-persen" type="number" min="0.1" max="100" step="0.1" value="1" aria-label="Persen kenaikan semua harga"></label>
+          <label>Tambah rupiah (Rp)<input id="bk-bulk-rupiah" type="number" min="500" max="50000" step="500" value="1000" aria-label="Tambahan rupiah semua harga"></label>
+        </div>
+        <div class="row">
+          <button class="alt" onclick="baksoPricesBulk('persen',this)">Naikkan semua sebesar persen</button>
+          <button class="alt" onclick="baksoPricesBulk('rupiah',this)">Naikkan semua sebesar rupiah</button>
+        </div>
+      </div>
       <div class="row">
         <button class="alt" onclick="baksoPrices(false,this)">Simpan semua harga</button>
         <button class="alt" onclick="baksoPrices(true,this)">Reset harga bawaan</button>
@@ -1265,6 +1324,7 @@ async function pollPasang(){
         setSt('bk-voice-st',bkSaved(true,'Narator tersimpan: '+bkVoiceLabel(bk.tts_voice),''));
         setSt('bk-bot-st',bkBotLabel(bk));
         setSt('bk-uji-st',bkUjiLabel(bk));setSt('bk-chat-st',bkViewersLabel(bk)+'<br>'+bkChatLabel(bk));
+        setSt('bk-top-fans',bkTopFansLabel(bk));
         const bu=$('btn-uji');if(bu){const on=bk.uji_ramai?'1':'0';if(bu.dataset.on!==on)bu.dataset.on=on;
           setText(bu,bk.uji_ramai?'Matikan Uji Ramai':'Uji Ramai (10 menit)');}}
     }
