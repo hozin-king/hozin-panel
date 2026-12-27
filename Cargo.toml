@@ -1,6 +1,6 @@
 [package]
 name = "hozin-panel"
-version = "1.0.113"
+version = "1.0.119"
 edition = "2021"
 
 [profile.release]
