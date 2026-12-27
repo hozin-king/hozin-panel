@@ -7,6 +7,27 @@ tapi jalan di Linux x86_64 mana pun.
 
 UI bahasa Indonesia.
 
+**v1.0.85:** NPC Warung Bakso adaptif (minta Kas 27 Des 2026:
+live ramai pelanggan uji padahal penonton asli ikut pesan). Penonton
+asli aktif >= 6 orang (tampil + daftar tunggu + aktif chat 2 menit
+terakhir) -> NPC dimatikan: pelanggan uji/contoh dan NPC biasa
+pulang jalan keluar, daftar tunggu contoh dibuang, mode Uji Ramai
+jeda tanpa menghanguskan durasinya, warung penuh orang asli. Sepi
+lagi (asli <= 2 selama 45 detik berturut) -> NPC hidup lagi dan Uji
+Ramai yang jeda lanjut mengisi. Ambang mati/hidup beda (6/2) supaya
+tidak kedip-kedip. SESSION_VERSION tetap 16 (hot-reload, live tidak
+restart). Panel/live tidak lagi dibunuh watchdog sendiri: watchdog
+panel tidak pernah membunuh panel yang masih hidup (HTTP lambat
+17 detik saat CPU jenuh hanya dicatat, restart hanya bila proses
+mati), pengaman keluaran brutal konfirmasi 120 detik, frame hitam
+sendiri dan koneksi RTMP berlebih bukan sebab restart, batas
+2x/10 menit, panel restart mempertahankan scene katalog sehat.
+CPU dihemat: pytchat backoff 2->60 detik dan mati untuk video
+invalid (chat tetap Innertube), pembaca Innertube backoff,
+deteksi video ID berkedip tidak me-restart pembaca, sampler
+statistik 1 detik, supervisor 2 detik, scan proses yatim 5 detik,
+PHP/MariaDB nice +10 supaya panel+live menang CPU.
+
 **v1.0.84:** perbaikan live YouTube Warung Bakso berhenti terus
 (log Kas 27 Des 2026: speed ffmpeg 0,82–0,98x, frame duplikat
 16%, cache/RAM aman). Sebab: di 24fps render unik sandbox hanya
