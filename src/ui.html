@@ -713,6 +713,25 @@ function logNearBottom(el){return !el||el.scrollTop+el.clientHeight>=el.scrollHe
 function logToBottom(el){if(el)el.scrollTop=el.scrollHeight}
 function val(id){const e=$(id);return e?e.value:''}
 function bkSaved(ok,yes,no){return ok?'<span class="ok">● '+yes+'</span>':'<span class="bad">○ '+no+'</span>'}
+function bkTgSumber(bk){const daftar=bk.telegram_sources||[];
+  const aktif=daftar.find(x=>x.active),pilih=daftar.find(x=>x.selected);
+  if(aktif)return ' \u00b7 sumber aktif: <b>'+esc(aktif.label)+'</b> (sedang dikirim ke Telegram)';
+  if(pilih)return ' \u00b7 sumber terpilih: <b>'+esc(pilih.label)+'</b> ('+(pilih.running?'jalan, Telegram belum siap':'belum jalan')+')';
+  return ''}
+function bkTgLabel(bk){const daftar=bk.telegram_sources||[];
+  const jalan=daftar.length?daftar.some(x=>x.active):!!(bk.running||bk.scene_running);
+  return bkSaved(bk.has_telegram_key,bk.telegram_enabled===false?'Telegram tersimpan tapi dimatikan di daftar tujuan':(jalan?'Telegram aktif \u2014 kiriman ke Telegram jalan (terakhir tekan Start Streaming di aplikasi Telegram)':'Telegram aktif (server+key tersimpan) \u2014 tekan Start Telegram untuk memulai kiriman'),'Telegram belum diisi')
+    +bkTgSumber(bk)
+    +(bk.telegram_server?' \u00b7 server tersimpan: <code>'+esc(bk.telegram_server)+'</code>':'')}
+function telegramSourcesHtml(bk){const daftar=bk.telegram_sources||[];
+  if(!daftar.length)return '<p class="muted">Sumber live Telegram belum terbaca.</p>';
+  return daftar.map(x=>'<div class="row" style="justify-content:space-between;border-top:1px solid #243354;padding:8px 0">'
+    +'<span><b>'+esc(x.label)+'</b> '
+    +(x.active?'<span class="ok">\u25cf aktif \u2014 sedang dikirim ke Telegram</span>'
+      :x.selected?'<span class="ok">\u25cf terpilih</span> <span class="muted">'+(x.running?'jalan, Telegram belum siap':'belum jalan')+'</span>'
+      :x.running?'<span class="muted">\u25cf jalan, tidak dipilih</span>'
+      :'<span class="muted">\u25cb berhenti, tidak dipilih</span>')
+    +'</span></div>').join('')}
 function bkVoiceLabel(v){return {'ardi':'Ardi (pria natural)','gadis':'Gadis (wanita natural)','ardi-pelan':'Ardi pelan & dalam','gadis-pelan':'Gadis pelan'}[v]||'Ardi (pria natural)'}
 async function installBakso(){
   // Kolom key ada di menu Stream Key; dari Pasang Aplikasi kolomnya tidak
@@ -746,7 +765,7 @@ async function tiktokSave(clear){
   catch(e){alert(e.message)}
 }
 async function telegramSave(clear){
-  const kirim=()=>apiJ('POST','/api/bakso/telegram',{telegram_server:$('tgserver').value.trim(),telegram_key:$('tgkey').value.trim(),telegram_clear:clear?'1':''});
+  const kirim=()=>apiJ('POST','/api/bakso/telegram',{telegram_server:$('tgserver').value.trim(),telegram_key:$('tgkey').value.trim(),telegram_source:val('tgsource'),telegram_clear:clear?'1':''});
   try{
     if(clear){let hasil=null;
       if(!await konfirmasiHapus('Matikan Telegram?','Server URL dan stream key Telegram tersimpan akan dihapus, tujuan Telegram dicabut, dan live yang sedang jalan direstart sekali (lanjut ke tujuan lain).','Telegram','Ya, matikan',async()=>{hasil=await kirim()},'Mematikan\u2026'))return;
@@ -754,6 +773,25 @@ async function telegramSave(clear){
     const j=await kirim();
     $('tgkey').value='';alert(j.msg||'Telegram tersimpan.');pollKeyTab();
   }catch(e){alert('Gagal: '+e.message)}
+}
+async function telegramStart(btn){
+  if(btn)btn.disabled=true;
+  try{
+    const j=await apiJ('POST','/api/bakso/telegram',{telegram_server:$('tgserver').value.trim(),telegram_key:$('tgkey').value.trim(),telegram_source:val('tgsource'),telegram_start:'1'});
+    $('tgkey').value='';
+    alert(j.msg||'Live mengirim ke Telegram. Terakhir tekan Start Streaming di jendela live Telegram.');
+    pollKeyTab();
+  }catch(e){alert('Gagal Start Telegram: '+e.message)}
+  if(btn)btn.disabled=false;
+}
+async function telegramSourceSave(btn){
+  if(btn)btn.disabled=true;
+  try{
+    const j=await apiJ('POST','/api/bakso/telegram',{telegram_server:val('tgserver').trim(),telegram_key:val('tgkey').trim(),telegram_source:val('tgsource')});
+    if($('tgkey'))$('tgkey').value='';
+    alert(j.msg||'Sumber live Telegram diganti.');pollKeyTab();
+  }catch(e){alert('Gagal ganti sumber Telegram: '+e.message)}
+  if(btn)btn.disabled=false;
 }
 async function saweriaSave(){
   try{const j=await apiJ('POST','/api/bakso/saweria',{saweria_token:$('saweriatoken').value.trim(),saweria_qr:$('saweriaqr').value.trim()});
@@ -1164,26 +1202,45 @@ async function streamkey(){
       </div>
     </div>
     <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>3. Telegram (channel/grup)</b>
-      <p id="bk-tg-st">${bkSaved(bk.has_telegram_key,bk.telegram_enabled===false?'Telegram tersimpan tapi dimatikan di daftar tujuan':'Telegram aktif (server+key tersimpan)','Telegram belum diisi')}
-      ${bk.telegram_server?' · server tersimpan: <code>'+esc(bk.telegram_server)+'</code>':''}</p>
+      <p id="bk-tg-st">${bkTgLabel(bk)}</p>
       <p class="muted">Bisa: live Warung Bakso yang sama dikirim juga ke <b>channel/grup Telegram</b>.
       Caranya: di Telegram buka channel/grupmu (harus admin) \u2192 <b>Live Stream</b> (grup: Video Chat)
       \u2192 <b>Stream with\u2026</b> \u2192 salin <b>Server URL</b> dan <b>Stream Key</b> yang ditampilkan
-      \u2192 tempel di bawah lalu <b>Simpan Telegram</b> \u2192 Start live di panel \u2192 kembali ke Telegram
-      dan tekan <b>Start Streaming</b> di jendela live itu. Key Telegram tetap sama untuk live berikutnya
+      \u2192 tempel di bawah lalu tekan <b>Start Telegram</b> di panel ini (otomatis menyimpan,
+      mengaktifkan tujuan Telegram, dan men-start live supaya kiriman ke Telegram jalan)
+      \u2192 kembali ke aplikasi Telegram dan tekan <b>Start Streaming</b> di jendela live itu.
+      Tombol Start Streaming itu ada di aplikasi Telegram, panel tidak bisa menekannya. Key Telegram tetap sama untuk live berikutnya
       sampai kamu cabut/ganti di Telegram; jangan bagikan key ini ke siapa pun.
       Satu render disalin ke Telegram tanpa encode ulang (CPU tidak bertambah), tetapi tiap tujuan
       menambah uplink \u00b11,7 Mbps \u2014 YouTube+Telegram bersamaan bisa membuat buffering di uplink sandbox;
       bila buffering, matikan salah satu tujuan di daftar Tujuan live lain di bawah.</p>
+      <div style="border-top:1px solid #243354;margin-top:10px;padding-top:10px"><b>Sumber live untuk Telegram</b>
+        <p class="muted">Pilih live mana yang dikirim ke Telegram. Yang <b>aktif</b> ditandai di daftar ini dan ikut berubah sendiri saat live start/stop.</p>
+        <div id="bk-tg-sources">${telegramSourcesHtml(bk)}</div>
+        <div class="grid" style="margin-top:10px">
+          <label>Sumber live Telegram
+            <select id="tgsource">
+              <option value="utama" ${bk.telegram_source==='hujan'?'':'selected'}>Live utama \u2014 Warung Bakso / scene katalog aktif</option>
+              <option value="hujan" ${bk.telegram_source==='hujan'?'selected':''}>Live kedua \u2014 Hujan ASMR</option>
+            </select></label>
+        </div>
+        <div class="row"><button class="alt" onclick="telegramSourceSave(this)">Pakai sumber ini</button></div>
+        <p class="muted">Ganti sumber berlaku langsung: live yang terdampak direstart sekali. Start Telegram men-start sumber terpilih. Sumber Hujan ASMR bisa jalan hanya untuk Telegram, tanpa stream key kedua.</p>
+      </div>
       <div class="grid">
         <input id="tgserver" placeholder="Server URL Telegram (rtmps://dcN-1.rtmp.t.me/s/)" value="${esc(bk.telegram_server||'')}">
         <input id="tgkey" type="password" autocomplete="new-password"
           placeholder="${bk.has_telegram_key?'stream key Telegram (kosongkan bila tidak diganti)':'stream key Telegram'}">
       </div>
       <div class="row">
+        <button id="btn-tg-start" onclick="telegramStart(this)">\u25b6 Start Telegram</button>
         <button class="alt" onclick="telegramSave(false)">Simpan Telegram</button>
         <button class="alt" onclick="telegramSave(true)">Matikan Telegram</button>
       </div>
+      <p class="muted"><b>Start Telegram</b> = simpan + aktifkan tujuan Telegram + start live dari panel.
+      Bila live sudah jalan dan Telegram sudah aktif, live tidak direstart.
+      Sesudah itu langkah terakhir tetap di aplikasi Telegram: tekan <b>Start Streaming</b>
+      di jendela live channel/grup.</p>
     </div>
     <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>4. Tujuan live lain (multi stream key)</b>
       <p class="muted">Satu render dikirim ke semua tujuan aktif sekaligus: YouTube, TikTok, Telegram, dan tujuan lain
@@ -1242,8 +1299,10 @@ async function pollStreamKey(){
     setSt('bk-tt-st',bkSaved(bk.has_tiktok_key,'TikTok aktif (server+key tersimpan)','TikTok belum diisi')
       +(bk.tiktok_server?' · server tersimpan: <code>'+esc(bk.tiktok_server)+'</code>':'')
       +(bk.tiktok_user?' · username tersimpan: <code>@'+esc(bk.tiktok_user)+'</code>':''));
-    setSt('bk-tg-st',bkSaved(bk.has_telegram_key,bk.telegram_enabled===false?'Telegram tersimpan tapi dimatikan di daftar tujuan':'Telegram aktif (server+key tersimpan)','Telegram belum diisi')
-      +(bk.telegram_server?' · server tersimpan: <code>'+esc(bk.telegram_server)+'</code>':''));
+    setSt('bk-tg-st',bkTgLabel(bk));
+    const tgs=$('bk-tg-sources');if(tgs)setHtml(tgs,telegramSourcesHtml(bk));
+    const tsel=$('tgsource');
+    if(tsel&&document.activeElement!==tsel&&bk.telegram_source)tsel.value=bk.telegram_source;
     const sk=$('bk-stream-keys');
     if(sk&&!(document.activeElement&&sk.contains(document.activeElement)))setHtml(sk,streamKeysHtml(bk));
     const rp=$('rain-key-pilih');
@@ -1356,8 +1415,7 @@ async function pasang(){
       <p id="bk-tt-st">${bkSaved(bk.has_tiktok_key,'TikTok aktif (server+key tersimpan)','TikTok belum diisi')}
       ${bk.tiktok_server?' · server tersimpan: <code>'+esc(bk.tiktok_server)+'</code>':''}
       ${bk.tiktok_user?' · username tersimpan: <code>@'+esc(bk.tiktok_user)+'</code>':''}</p>
-      <p id="bk-tg-st">${bkSaved(bk.has_telegram_key,bk.telegram_enabled===false?'Telegram tersimpan tapi dimatikan di daftar tujuan':'Telegram aktif (server+key tersimpan)','Telegram belum diisi')}
-      ${bk.telegram_server?' · server tersimpan: <code>'+esc(bk.telegram_server)+'</code>':''}</p>
+      <p id="bk-tg-st">${bkTgLabel(bk)}</p>
       <p class="muted">Ganti stream key YouTube, TikTok, Telegram, tujuan lain, dan key kedua Hujan ASMR
       sekarang di menu sendiri, tidak nyampur di sini lagi.</p>
       <div class="row"><button onclick="tab('streamkey')">Ganti stream key</button></div>
@@ -1541,8 +1599,7 @@ async function pollPasang(){
         setSt('bk-tt-st',bkSaved(bk.has_tiktok_key,'TikTok aktif (server+key tersimpan)','TikTok belum diisi')
           +(bk.tiktok_server?' · server tersimpan: <code>'+esc(bk.tiktok_server)+'</code>':'')
           +(bk.tiktok_user?' · username tersimpan: <code>@'+esc(bk.tiktok_user)+'</code>':''));
-    setSt('bk-tg-st',bkSaved(bk.has_telegram_key,bk.telegram_enabled===false?'Telegram tersimpan tapi dimatikan di daftar tujuan':'Telegram aktif (server+key tersimpan)','Telegram belum diisi')
-      +(bk.telegram_server?' · server tersimpan: <code>'+esc(bk.telegram_server)+'</code>':''));
+    setSt('bk-tg-st',bkTgLabel(bk));
         setSt('bk-sw-st',bkSaved(bk.has_saweria_token,'Token Saweria tersimpan — webhook aktif','Token Saweria belum diisi')
           +(bk.saweria_qr?' · QR tersimpan: <code>saweria.co/'+esc(bk.saweria_qr)+'</code>':' · QR donasi belum diisi'));
         setSt('bk-voice-st',bkSaved(true,'Narator tersimpan: '+bkVoiceLabel(bk.tts_voice),''));

@@ -156,7 +156,7 @@ impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enable
 #[derive(Clone, Default)]
 struct LiveDest { id: String, name: String, server: String, key: String, enabled: bool }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_enabled: bool, rain_server: String, rain_key: String, rain_started: u64, rain_name: String }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_enabled: bool, rain_server: String, rain_key: String, rain_started: u64, rain_name: String, telegram_source: String }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -2442,6 +2442,7 @@ fn bakso_load(st: &Arc<State>) {
                       "rain_key" => b.rain_key = v.into(),
                       "rain_started" => b.rain_started = v.parse().unwrap_or(0),
                       "rain_name" => b.rain_name = v.into(),
+                      "telegram_source" => b.telegram_source = v.into(),
                       "price" => b.price = v.parse().unwrap_or(10000),
                       "menu_prices" => { for part in v.split(',') { if let Some((slug, price)) = part.split_once(':') {
                           if BAKSO_MENU.iter().any(|(s, _, _)| *s == slug) {
@@ -2452,6 +2453,7 @@ fn bakso_load(st: &Arc<State>) {
     }
     if b.tts_voice.is_empty() { b.tts_voice = "ardi".into(); }
     if b.rain_server.is_empty() { b.rain_server = "rtmp://a.rtmp.youtube.com/live2".into(); }
+    if b.telegram_source != "hujan" { b.telegram_source = "utama".into(); }
     if b.price <= 0 { b.price = 10000; }
     b.price = bakso_clamp_price(b.price);
     b.menu_prices = bakso_menu_prices(&b);
@@ -2507,7 +2509,10 @@ fn bakso_active_destinations(b: &Bakso) -> Vec<LiveDest> {
     let mut seen: Vec<(String, String)> = Vec::new();
     let mut out = Vec::new();
     for d in b.destinations.iter().filter(|d| d.enabled && !d.key.is_empty()
-        && bakso_tiktok_server_ok(&d.server)) {
+        && bakso_tiktok_server_ok(&d.server)
+        // Sumber Telegram = Hujan ASMR: tujuan Telegram dikirim dari
+        // ffmpeg hujan, BUKAN tee live utama (satu key satu koneksi).
+        && !(d.id == "telegram" && bakso_telegram_source(b) == "hujan")) {
         // a.rtmp.youtube.com vs b.rtmp.youtube.com vs rtmps:443
         // dengan key sama adalah ingest yang sama.
         let srv = d.server.trim().trim_end_matches('/');
@@ -2611,10 +2616,16 @@ fn stream_keys_json_inner(b: &Bakso, main_running: bool, rain_running: bool) -> 
     // supaya tidak ada sumber live yang sembunyi dari daftar.
     let mut items: Vec<String> = Vec::new();
     for d in &b.destinations {
+        // Tujuan Telegram dipakai sumber terpilih (utama/hujan),
+        // bukan selalu live utama.
+        let tg_hujan = d.id == "telegram" && bakso_telegram_source(b) == "hujan";
+        let (sumber_jalan, sumber_label) = if tg_hujan {
+            (rain_running, "Live kedua — Hujan ASMR → Telegram".to_string())
+        } else { (main_running, main_live_label(b)) };
         let (status, used_by) = if d.key.is_empty() {
-            ("belum-ada-key", format!("{} — key belum diisi", main_live_label(b)))
+            ("belum-ada-key", format!("{} — key belum diisi", sumber_label))
         } else if d.enabled {
-            (if main_running { "dipakai" } else { "terpasang" }, main_live_label(b))
+            (if sumber_jalan { "dipakai" } else { "terpasang" }, sumber_label)
         } else { ("bebas", "Belum dipakai — cadangan".to_string()) };
         let bebas = status == "bebas";
         items.push(format!(
@@ -2656,6 +2667,7 @@ fn bakso_save(st: &Arc<State>) {
         if b.rain_enabled {1} else {0},
         bakso_dest_clean(&b.rain_server), bakso_dest_clean(&b.rain_key),
         b.rain_started, bakso_dest_clean(&b.rain_name)));
+    txt.push_str(&format!("telegram_source={}\n", bakso_telegram_source(&b)));
     for d in &b.destinations {
         txt.push_str(&format!("dest={}\t{}\t{}\t{}\t{}\n", bakso_dest_clean(&d.id),
             bakso_dest_clean(&d.name), bakso_dest_clean(&d.server),
@@ -2717,6 +2729,69 @@ fn bakso_telegram_server_ok(v: &str) -> bool {
 }
 fn bakso_telegram_dest(b: &Bakso) -> Option<LiveDest> {
     b.destinations.iter().find(|d| d.id == "telegram").cloned()
+}
+/// Sumber live yang dikirim ke Telegram, dipilih Kas di panel:
+/// "utama" (live utama Warung Bakso/scene katalog aktif, bawaan lama)
+/// atau "hujan" (live kedua Hujan ASMR). Nilai lain = utama.
+fn bakso_telegram_source(b: &Bakso) -> &'static str {
+    if b.telegram_source == "hujan" { "hujan" } else { "utama" }
+}
+fn bakso_telegram_source_label(b: &Bakso) -> String {
+    if bakso_telegram_source(b) == "hujan" { "Live kedua \u{2014} Hujan ASMR".into() }
+    else { main_live_label(b) }
+}
+/// Telegram benar-benar dikirim dari ffmpeg Hujan ASMR sekarang?
+fn bakso_telegram_ke_hujan(b: &Bakso) -> bool {
+    bakso_telegram_source(b) == "hujan"
+        && bakso_telegram_dest(b).map(|d| d.enabled && !d.key.is_empty()
+            && bakso_telegram_server_ok(&d.server)).unwrap_or(false)
+}
+/// Daftar sumber live untuk Telegram + mana yang aktif, untuk panel:
+/// tiap sumber disebut labelnya, jalan/berhenti, terpilih/tidak, dan
+/// aktif = terpilih + jalan + tujuan Telegram siap. Key tidak ikut.
+fn telegram_sources_json(st: &Arc<State>, b: &Bakso) -> String {
+    let main_running = proc_running(st, &format!("app:{}", BAKSO_APP))
+        || proc_running(st, &format!("app:{}", LIVE_SCENE_APP));
+    let rain_running = proc_running(st, &format!("app:{}", RAIN_APP));
+    telegram_sources_json_inner(b, main_running, rain_running)
+}
+/// Tujuan Telegram diubah dari daftar tujuan/stream key: bila sumber
+/// Telegram = Hujan ASMR dan hujan jalan, restart hujan sekali supaya
+/// keluaran Telegram baru langsung berlaku (atau berhenti bila tidak
+/// ada keluaran lain). Live utama tidak disentuh di sini.
+fn telegram_hujan_terapkan(st: &Arc<State>) {
+    let b = st.bakso.lock().unwrap().clone();
+    if bakso_telegram_source(&b) != "hujan" { return; }
+    if !proc_running(st, &format!("app:{}", RAIN_APP)) { return; }
+    rain_stop(st);
+    if rain_validate(&b).is_ok() {
+        let _ = rain_start(st);
+    } else {
+        st.bakso.lock().unwrap().rain_enabled = false;
+        bakso_save(st);
+    }
+}
+fn telegram_sources_json_inner(b: &Bakso, main_running: bool, rain_running: bool) -> String {
+    let siap = bakso_telegram_dest(b).map(|d| d.enabled && !d.key.is_empty()).unwrap_or(false);
+    let sumber = bakso_telegram_source(b);
+    let item = |id: &str, label: String, running: bool| {
+        let selected = sumber == id;
+        format!("{{\"id\":\"{}\",\"label\":\"{}\",\"running\":{},\"selected\":{},\"active\":{}}}",
+            id, jesc(&label), running, selected, selected && running && siap)
+    };
+    format!("[{},{}]", item("utama", main_live_label(b), main_running),
+        item("hujan", "Live kedua \u{2014} Hujan ASMR".into(), rain_running))
+}
+/// Tujuan Telegram berubah dari yang tersimpan? Start Telegram hanya
+/// me-restart live yang jalan bila berubah (baru/dimatikan/server/key
+/// beda); tidak berubah = kiriman sudah jalan, live tidak diganggu.
+fn bakso_telegram_berubah(old: &Option<LiveDest>, srv: &str, k: &str) -> bool {
+    match old {
+        None => true,
+        Some(d) => !d.enabled
+            || d.server.trim_end_matches('/') != srv.trim_end_matches('/')
+            || d.key != k,
+    }
 }
 fn bakso_log(st: &Arc<State>, msg: &str) {
     let logdir = st.home.join("logs");
@@ -3187,11 +3262,14 @@ fn rain_ffmpeg_pids() -> Vec<u32> {
         .filter(|pid| proc_cmdline(*pid).contains("hujan-loop.mp4")).collect()
 }
 fn rain_validate(b: &Bakso) -> Result<(), String> {
-    if !bakso_tiktok_server_ok(&b.rain_server) {
-        return Err("Server Hujan ASMR harus rtmp://... tanpa key/query (key di kolom sebelahnya)".into());
-    }
-    if b.rain_key.is_empty() {
+    // Keluaran Hujan ASMR: stream key kedua dan/atau Telegram bila
+    // sumber Telegram dipilih Hujan ASMR. Minimal satu keluaran.
+    let ke_telegram = bakso_telegram_ke_hujan(b);
+    if b.rain_key.is_empty() && !ke_telegram {
         return Err("Isi stream key kedua dulu: buat live baru kedua di YouTube Studio, salin stream key-nya (bukan key Warung Bakso)".into());
+    }
+    if !b.rain_key.is_empty() && !bakso_tiktok_server_ok(&b.rain_server) {
+        return Err("Server Hujan ASMR harus rtmp://... tanpa key/query (key di kolom sebelahnya)".into());
     }
     if b.rain_key.contains(char::is_whitespace) {
         return Err("Stream key kedua tidak boleh mengandung spasi".into());
@@ -3246,15 +3324,45 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
     rain_validate(&b)?;
     if !which("ffmpeg") { return Err("ffmpeg belum terpasang; pasang lewat menu Pasang Aplikasi".into()); }
     rain_write_asset(st)?;
-    let envs = vec![("RAIN_RTMP_SERVER".to_string(),
+    // Keluaran: stream key kedua dan/atau Telegram (bila sumber
+    // Telegram = Hujan ASMR). Dua keluaran = tee -c copy, tetap
+    // tanpa encode ulang; satu keluaran = flv langsung seperti lama.
+    let tg = if bakso_telegram_ke_hujan(&b) { bakso_telegram_dest(&b) } else { None };
+    let mut envs = vec![("RAIN_RTMP_SERVER".to_string(),
                      b.rain_server.trim().trim_end_matches('/').to_string()),
                     ("RAIN_STREAM_KEY".to_string(), b.rain_key.clone())];
+    if let Some(d) = &tg {
+        envs.push(("TG_RTMP_SERVER".to_string(),
+                   d.server.trim().trim_end_matches('/').to_string()));
+        envs.push(("TG_STREAM_KEY".to_string(), d.key.clone()));
+    }
+    let ada_hujan = !b.rain_key.is_empty();
+    if ada_hujan && tg.is_some() {
+        // Parser tee memakai | dan [ ] sebagai pemisah; key yang
+        // mengandungnya akan memecah URL keluaran. Tolak terus terang
+        // daripada mengirim ke alamat yang salah.
+        let khusus = |k: &str| k.chars().any(|c| "|[]'\"$`\\".contains(c));
+        if khusus(&b.rain_key) || khusus(&tg.as_ref().unwrap().key) {
+            return Err("Stream key mengandung karakter khusus (| [ ] dan sejenisnya) sehingga Hujan ASMR tidak bisa mengirim ke dua keluaran sekaligus; matikan salah satu (key kedua atau sumber Telegram Hujan)".into());
+        }
+    }
+    let keluaran = if ada_hujan && tg.is_some() {
+        // Tee butuh -map eksplisit dan -tag FLV: tanpa tag, slave flv
+        // menolak tag avc1 dari MP4 (teruji lokal ffmpeg: keluaran
+        // 0 byte); fifo supaya satu tujuan macet tidak menahan lain.
+        "-map 0:v -map 0:a -tag:v 7 -tag:a 10 -use_fifo 1 -fifo_options queue_size=90:drop_pkts_on_overflow=1:attempt_recovery=1:recovery_wait_time=2:restart_with_keyframe=1 -f tee \"[f=flv:onfail=ignore]$RAIN_RTMP_SERVER/$RAIN_STREAM_KEY|[f=flv:onfail=ignore]$TG_RTMP_SERVER/$TG_STREAM_KEY\"".to_string()
+    } else if tg.is_some() {
+        "-f flv \"$TG_RTMP_SERVER/$TG_STREAM_KEY\"".to_string()
+    } else {
+        "-f flv \"$RAIN_RTMP_SERVER/$RAIN_STREAM_KEY\"".to_string()
+    };
     // nice +5: live utama selalu menang CPU. -re + stream_loop +
     // -c copy: loop pra-render dikirim apa adanya, tanpa encode.
+    let cmd = format!("nice -n 5 ffmpeg -hide_banner -nostats -loglevel warning -threads 1 -stream_loop -1 -re -i hujan-loop.mp4 -c copy {} 2>&1 | python3 -u -c 'import os,sys; ks=[os.environ.get(n,\"\") for n in (\"RAIN_STREAM_KEY\",\"TG_STREAM_KEY\")]; [print(__import__(\"functools\").reduce(lambda a,k: a.replace(k,\"***\") if k else a, ks, l),end=\"\") for l in sys.stdin]'", keluaran);
     let r = start_proc_env(st, &format!("app:{}", RAIN_APP),
         // stderr ffmpeg disensor: pesan error RTMP mencetak URL
         // utuh termasuk stream key ke log aplikasi.
-        "nice -n 5 ffmpeg -hide_banner -nostats -loglevel warning -threads 1 -stream_loop -1 -re -i hujan-loop.mp4 -c copy -f flv \"$RAIN_RTMP_SERVER/$RAIN_STREAM_KEY\" 2>&1 | python3 -u -c 'import os,sys; k=os.environ.get(\"RAIN_STREAM_KEY\",\"\"); [print(l.replace(k,\"***\") if k else l,end=\"\") for l in sys.stdin]'",
+        &cmd,
         &rain_dir(st).to_string_lossy(), &envs);
     if r.is_ok() {
         st.bakso.lock().unwrap().rain_started = now();
@@ -7625,7 +7733,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             } else { (String::new(), String::new(), 0) };
             let ielapsed = bakso_install_elapsed();
             let uji_sisa = (*st.bakso_uji_until.lock().unwrap()).saturating_sub(now());
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"install_log\":\"{}\",\"install_last\":\"{}\",\"install_elapsed\":{},\"install_age\":{},\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"telegram_server\":\"{}\",\"has_telegram_key\":{},\"telegram_enabled\":{},\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{},\"rain\":{},\"stream_keys\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"install_log\":\"{}\",\"install_last\":\"{}\",\"install_elapsed\":{},\"install_age\":{},\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"telegram_server\":\"{}\",\"has_telegram_key\":{},\"telegram_enabled\":{},\"telegram_source\":\"{}\",\"telegram_sources\":{},\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{},\"rain\":{},\"stream_keys\":{}}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
                 jesc(&ilog), jesc(&ilast), ielapsed, iage,
@@ -7634,6 +7742,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 jesc(&bakso_telegram_dest(&b).map(|d| d.server).unwrap_or_default()),
                 bakso_telegram_dest(&b).map(|d| !d.key.is_empty()).unwrap_or(false),
                 bakso_telegram_dest(&b).map(|d| d.enabled).unwrap_or(false),
+                bakso_telegram_source(&b), telegram_sources_json(st, &b),
                 bakso_tts_voice(&b.tts_voice), uji_sisa > 0, uji_sisa, bakso_chat_status(),
                 bakso_destinations_json(&b), jesc(&b.active_live),
                 proc_running(st, &format!("app:{}", LIVE_SCENE_APP)),
@@ -7712,26 +7821,53 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             // sebagai destination id "telegram" (satu render disalin tee,
             // tanpa encode ulang). Key tidak pernah ditampilkan lagi/log.
             // telegram_clear=1 menghapus tujuan Telegram.
+            // telegram_start=1 (tombol Start Telegram): simpan + aktifkan
+            // tujuan, lalu pastikan live benar-benar jalan mengirim ke
+            // Telegram dari panel ini. Langkah terakhir tetap di aplikasi
+            // Telegram (tombol Start Streaming di jendela live channel);
+            // panel tidak bisa menekan tombol di aplikasi Telegram.
             let clear = f.get("telegram_clear").map(|v| v == "1").unwrap_or(false);
+            let start = !clear && f.get("telegram_start").map(|v| v == "1").unwrap_or(false);
             let server = f.get("telegram_server").cloned().unwrap_or_default()
                 .trim().trim_end_matches('/').to_string();
             let tg_key = f.get("telegram_key").cloned().unwrap_or_default().trim().to_string();
             if tg_key.contains(char::is_whitespace) { err(stream, 400, "Stream key Telegram tidak boleh mengandung spasi"); return; }
+            // Sumber live Telegram: "utama" | "hujan"; kosong = tetap.
+            let source_in = f.get("telegram_source").cloned().unwrap_or_default()
+                .trim().to_ascii_lowercase();
+            if !source_in.is_empty() && source_in != "utama" && source_in != "hujan" {
+                err(stream, 400, "Sumber live Telegram harus utama atau hujan"); return;
+            }
             if !clear && !server.is_empty() && !bakso_telegram_server_ok(&server) {
                 err(stream, 400, "Server URL Telegram harus persis dari Telegram, bentuknya rtmps://dcN-1.rtmp.t.me/s/ (tanpa stream key/query)"); return;
             }
             let mut ready = false;
+            // Tujuan berubah (baru/dimatikan/server/key beda) = live yang
+            // jalan harus direstart sekali supaya env tujuan baru dipakai.
+            // Tidak berubah + live jalan = kiriman ke Telegram sudah jalan,
+            // jangan restart (live tidak diganggu).
+            let mut berubah: bool;
+            let mut sumber_saja = false;
             {
                 let mut b = st.bakso.lock().unwrap();
                 if clear {
                     b.destinations.retain(|d| d.id != "telegram");
+                    berubah = bakso_telegram_source(&b) == "hujan";
+                    b.telegram_source = "utama".into();
                 } else {
                     let old = bakso_telegram_dest(&b);
                     let srv = if server.is_empty() { old.as_ref().map(|d| d.server.clone()).unwrap_or_default() } else { server.clone() };
                     let k = if tg_key.is_empty() { old.as_ref().map(|d| d.key.clone()).unwrap_or_default() } else { tg_key.clone() };
                     if srv.is_empty() || k.is_empty() {
-                        err(stream, 400, "Isi Server URL + Stream Key Telegram dari menu Live Stream channel (Stream with...)"); return;
-                    }
+                        // Ganti sumber saja boleh sebelum server/key diisi.
+                        if !source_in.is_empty() && server.is_empty() && tg_key.is_empty() && !start {
+                            berubah = bakso_telegram_source(&b) != source_in;
+                            b.telegram_source = source_in.clone();
+                            sumber_saja = true;
+                        } else {
+                            err(stream, 400, "Isi Server URL + Stream Key Telegram dari menu Live Stream channel (Stream with...)"); return;
+                        }
+                    } else {
                     if old.is_none() && b.destinations.len() >= 6 {
                         err(stream, 400, "Maksimal 6 tujuan live; hapus tujuan lain dulu"); return;
                     }
@@ -7739,28 +7875,116 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                         && d.server.trim_end_matches('/') == srv.trim_end_matches('/') && d.key == k) {
                         err(stream, 400, "Server + stream key yang sama sudah dipakai tujuan lain; dua koneksi key sama membuat live berebut"); return;
                     }
+                    berubah = bakso_telegram_berubah(&old, &srv, &k);
                     bakso_upsert_dest(&mut b, "telegram", "Telegram", &srv, &k);
                     ready = true;
+                    if !source_in.is_empty() && bakso_telegram_source(&b) != source_in {
+                        b.telegram_source = source_in.clone();
+                        berubah = true;
+                    }
+                    }
                 }
             }
             bakso_save(st);
-            elog(st, if clear { "tujuan Telegram dimatikan dari panel" }
-                     else { "server/key Telegram diperbarui (key tidak ditampilkan)" });
-            // Terapkan langsung: restart live yang sedang jalan sekali.
+            elog(st, &format!("{} (sumber live Telegram: {})",
+                     if clear { "tujuan Telegram dimatikan dari panel" }
+                     else if start { "Start Telegram dari panel: tujuan Telegram diaktifkan (key tidak ditampilkan)" }
+                     else { "server/key/sumber Telegram diperbarui (key tidak ditampilkan)" },
+                     bakso_telegram_source(&st.bakso.lock().unwrap().clone())));
+            // Terapkan langsung ke sumber terpilih. Simpan biasa:
+            // restart live terdampak yang sedang jalan sekali (utama
+            // dan/atau hujan). Start Telegram: sumber jalan + tujuan
+            // tidak berubah = kiriman sudah jalan, tidak direstart;
+            // sumber berhenti = distart sekarang dari panel. Start
+            // eksplisit menghapus Stop manual lewat start_proc_env.
             let b = st.bakso.lock().unwrap().clone();
+            let sumber = bakso_telegram_source(&b);
+            let sumber_label = bakso_telegram_source_label(&b);
+            let scene_jalan = LIVE_SCENE_IDS.contains(&b.active_live.as_str())
+                && proc_running(st, &format!("app:{}", LIVE_SCENE_APP));
+            let bakso_jalan = proc_running(st, &format!("app:{}", BAKSO_APP));
+            let hujan_jalan = proc_running(st, &format!("app:{}", RAIN_APP));
             let mut restarted = false;
-            if LIVE_SCENE_IDS.contains(&b.active_live.as_str())
-                && proc_running(st, &format!("app:{}", LIVE_SCENE_APP)) {
-                restarted = live_scene_start(st, &b.active_live.clone(), false).is_ok();
-            } else if proc_running(st, &format!("app:{}", BAKSO_APP)) {
-                let _ = bakso_stop(st);
-                restarted = bakso_start(st).is_ok();
+            let mut started = false;
+            let mut gagal_restart = false;
+            // Live utama terdampak bila sumber utama, atau sumber baru
+            // saja pindah ke hujan (Telegram harus dicabut dari tee
+            // utama) / tujuan dimatikan saat sumber hujan.
+            let utama_terdampak = sumber == "utama" || berubah;
+            if utama_terdampak && (scene_jalan || bakso_jalan) && (!start || berubah) {
+                restarted = if scene_jalan {
+                    live_scene_start(st, &b.active_live.clone(), false).is_ok()
+                } else {
+                    let _ = bakso_stop(st);
+                    bakso_start(st).is_ok()
+                };
+                gagal_restart = !restarted;
             }
-            json(stream, 200, format!("{{\"ok\":true,\"has_telegram_key\":{},\"msg\":\"{}\"}}",
-                ready,
-                if clear { "Telegram dimatikan. Live lanjut ke tujuan lain." }
-                else if restarted { "Telegram tersimpan dan live direstart sekali. Sekarang kembali ke Telegram lalu tekan Start Streaming di jendela live channel." }
-                else { "Telegram tersimpan. Tekan Start live di panel, lalu tekan Start Streaming di jendela live Telegram." }));
+            // Hujan terdampak bila sumber hujan (keluaran Telegram
+            // berubah) atau sumber baru pindah dari hujan ke utama.
+            if hujan_jalan && berubah {
+                rain_stop(st);
+                // Sumber pindah ke utama / Telegram dimatikan dan Hujan
+                // tidak punya keluaran lain: berhenti memang benar,
+                // bukan gagal restart.
+                let b2 = st.bakso.lock().unwrap().clone();
+                if rain_validate(&b2).is_ok() {
+                    restarted = rain_start(st).is_ok() || restarted;
+                    gagal_restart = gagal_restart
+                        || !proc_running(st, &format!("app:{}", RAIN_APP));
+                } else {
+                    st.bakso.lock().unwrap().rain_enabled = false;
+                    bakso_save(st);
+                    restarted = true;
+                }
+            }
+            if start && sumber == "hujan" && !hujan_jalan {
+                st.bakso.lock().unwrap().rain_enabled = true;
+                bakso_save(st);
+                match rain_start(st) {
+                    Ok(()) => started = true,
+                    Err(e) if e.contains("sudah jalan") => started = true,
+                    Err(e) => {
+                        st.bakso.lock().unwrap().rain_enabled = false;
+                        bakso_save(st);
+                        elog(st, &format!("PERINGATAN Start Telegram: Hujan ASMR gagal distart: {}", e));
+                        err(stream, 400, &format!("Telegram tersimpan dan aktif, tetapi sumber Hujan ASMR gagal distart dari panel: {}. Perbaiki itu dulu, lalu tekan Start Telegram lagi.", e));
+                        return;
+                    }
+                }
+                elog(st, "Start Telegram: sumber Hujan ASMR distart dari panel");
+            } else if start && sumber == "utama" && !scene_jalan && !bakso_jalan {
+                let r = if LIVE_SCENE_IDS.contains(&b.active_live.as_str()) {
+                    live_scene_start(st, &b.active_live.clone(), false)
+                } else {
+                    bakso_start(st)
+                };
+                match r {
+                    Ok(()) => started = true,
+                    Err(e) => {
+                        elog(st, &format!("PERINGATAN Start Telegram: live gagal distart: {}", e));
+                        err(stream, 400, &format!("Telegram tersimpan dan aktif, tetapi live gagal distart dari panel: {}. Perbaiki itu dulu, lalu tekan Start Telegram lagi.", e));
+                        return;
+                    }
+                }
+            }
+            if start && gagal_restart {
+                elog(st, "PERINGATAN Start Telegram: live gagal direstart untuk menerapkan tujuan Telegram");
+                err(stream, 400, "Telegram tersimpan dan aktif, tetapi live gagal direstart dari panel. Tekan Restart live, lalu Start Telegram lagi.");
+                return;
+            }
+            let hujan_jalan = proc_running(st, &format!("app:{}", RAIN_APP));
+            let sumber_jalan = if sumber == "hujan" { hujan_jalan }
+                else { scene_jalan || bakso_jalan || started || restarted };
+            let msg = if clear { "Telegram dimatikan. Live lanjut ke tujuan lain.".to_string() }
+                else if sumber_saja { format!("Sumber live Telegram diganti ke {}. Isi Server URL + Stream Key Telegram, lalu tekan Start Telegram.", sumber_label) }
+                else if started { format!("Sumber {} distart dari panel dan sekarang mengirim ke Telegram. Langkah terakhir: kembali ke aplikasi Telegram lalu tekan Start Streaming di jendela live channel/grup.", sumber_label) }
+                else if restarted { format!("Telegram aktif dari sumber {} dan live direstart sekali supaya kiriman ke Telegram jalan. Langkah terakhir: kembali ke aplikasi Telegram lalu tekan Start Streaming di jendela live channel/grup.", sumber_label) }
+                else if start && sumber_jalan { format!("Sumber {} sudah jalan dan kiriman ke Telegram sudah aktif, tidak direstart. Langkah terakhir: kembali ke aplikasi Telegram lalu tekan Start Streaming di jendela live channel/grup.", sumber_label) }
+                else { format!("Telegram tersimpan, sumbernya {}. Tekan Start Telegram untuk memulai kiriman dari panel, lalu tekan Start Streaming di jendela live Telegram.", sumber_label) };
+            json(stream, 200, format!("{{\"ok\":true,\"has_telegram_key\":{},\"telegram_enabled\":{},\"telegram_source\":\"{}\",\"telegram_source_label\":\"{}\",\"live_running\":{},\"rain_running\":{},\"started\":{},\"restarted\":{},\"msg\":\"{}\"}}",
+                ready, ready, sumber, jesc(&sumber_label), sumber_jalan, hujan_jalan,
+                started, restarted, jesc(&msg)));
         }
         ("POST", "/api/bakso/saweria") => {
             // Simpan token webhook Saweria (stream key Saweria). Kosong =
@@ -8191,6 +8415,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 restarted = bakso_start(st).is_ok();
             }
             if restarted { msg.push_str(" Live direstart sekali, sekarang kirim ke semua tujuan aktif."); }
+            if id == "telegram" { telegram_hujan_terapkan(st); }
             let b = st.bakso.lock().unwrap().clone();
             json(stream, 200, format!("{{\"ok\":true,\"destinations\":{},\"msg\":\"{}\"}}",
                 bakso_destinations_json(&b), jesc(&msg)));
@@ -9526,6 +9751,64 @@ mod tests {
                    "Memasang yang kurang saja: qrcode...");
         assert_eq!(bakso_progress_from_log("tanpa penanda"), None);
     }
+    #[test]
+    fn start_telegram_berubah_hanya_bila_tujuan_beda() {
+        // Regresi v1.0.120: Start Telegram tidak boleh me-restart live
+        // yang sudah mengirim ke Telegram (tujuan sama + aktif), dan
+        // wajib menerapkan ulang bila tujuan baru/dimatikan/berubah.
+        let srv = "rtmps://dc5-1.rtmp.t.me/s";
+        let aktif = Some(LiveDest { id: "telegram".into(), name: "Telegram".into(),
+            server: srv.into(), key: "kunci-contoh".into(), enabled: true });
+        assert!(!bakso_telegram_berubah(&aktif, srv, "kunci-contoh"));
+        assert!(!bakso_telegram_berubah(&aktif, "rtmps://dc5-1.rtmp.t.me/s/", "kunci-contoh"));
+        assert!(bakso_telegram_berubah(&None, srv, "kunci-contoh"));
+        let mati = Some(LiveDest { enabled: false, ..aktif.clone().unwrap() });
+        assert!(bakso_telegram_berubah(&mati, srv, "kunci-contoh"));
+        assert!(bakso_telegram_berubah(&aktif, "rtmps://dc4-1.rtmp.t.me/s", "kunci-contoh"));
+        assert!(bakso_telegram_berubah(&aktif, srv, "kunci-lain"));
+    }
+
+    #[test]
+    fn sumber_telegram_utama_bawaan_hujan_dipilih() {
+        // Regresi v1.0.121: sumber Telegram bisa dipilih dan yang
+        // aktif ditampilkan; bawaan lama tetap live utama.
+        let mut b = Bakso::default();
+        b.active_live = "bakso".into();
+        assert_eq!(bakso_telegram_source(&b), "utama");
+        b.destinations.push(LiveDest { id: "youtube".into(), name: "YouTube".into(),
+            server: "rtmp://a.rtmp.youtube.com/live2".into(),
+            key: "key-yt".into(), enabled: true });
+        b.destinations.push(LiveDest { id: "telegram".into(), name: "Telegram".into(),
+            server: "rtmps://dc5-1.rtmp.t.me/s".into(),
+            key: "key-tg".into(), enabled: true });
+        // Sumber utama: Telegram ikut tee live utama.
+        assert_eq!(bakso_active_destinations(&b).len(), 2);
+        let j = telegram_sources_json_inner(&b, true, false);
+        assert!(j.contains("\"id\":\"utama\"") && j.contains("\"active\":true"), "{}", j);
+        assert!(j.contains("Warung Bakso"), "{}", j);
+        // Sumber hujan: Telegram keluar dari tee utama (satu key satu
+        // koneksi), aktifnya mengikuti proses hujan.
+        b.telegram_source = "hujan".into();
+        let aktif = bakso_active_destinations(&b);
+        assert_eq!(aktif.len(), 1);
+        assert_eq!(aktif[0].id, "youtube");
+        assert!(bakso_telegram_ke_hujan(&b));
+        let j = telegram_sources_json_inner(&b, true, true);
+        assert!(j.contains("\"id\":\"hujan\"") && j.contains("Hujan ASMR"), "{}", j);
+        // Hujan berhenti = tidak ada sumber aktif walau utama jalan.
+        let j = telegram_sources_json_inner(&b, true, false);
+        assert!(!j.contains("\"active\":true"), "{}", j);
+        // Daftar stream key: Telegram dipakai hujan, bukan utama.
+        let j = stream_keys_json_inner(&b, true, true);
+        assert!(j.contains("Hujan ASMR \u{2192} Telegram"), "{}", j);
+        // Hujan boleh jalan hanya untuk Telegram tanpa key kedua.
+        b.rain_server = "rtmp://a.rtmp.youtube.com/live2".into();
+        assert!(rain_validate(&b).is_ok());
+        // Telegram dimatikan + tanpa key kedua = tidak ada keluaran.
+        b.destinations[1].enabled = false;
+        assert!(rain_validate(&b).is_err());
+    }
+
     #[test]
     fn telegram_server_hanya_rtmp_t_me() {
         assert!(bakso_telegram_server_ok("rtmps://dc4-1.rtmp.t.me/s"));
