@@ -155,7 +155,7 @@ impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enable
 #[derive(Clone, Default)]
 struct LiveDest { id: String, name: String, server: String, key: String, enabled: bool }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_enabled: bool, rain_server: String, rain_key: String, rain_started: u64 }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_enabled: bool, rain_server: String, rain_key: String, rain_started: u64, rain_name: String }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -1047,7 +1047,7 @@ while :; do\n\
     echo \"[autostart] $(date '+%F %T' 2>/dev/null) panel mati, dihidupkan\" >> \"$HP_HOME/autostart.log\" 2>/dev/null\n\
     ( exec 8>\"$HP_HOME/panel-start.lock\"; flock -n 8 || exit 0; hp_alive || PANEL_HOME=\"$HP_HOME\" nohup \"$HP_EXE\" >> \"$HP_LOG\" 2>&1 8>&- 9>&- & sleep 0.2 )\n\
   fi\n\
-  sleep 0.2\n\
+  sleep 1\n\
 done\n",
         exe = shell_quote(&exe.to_string_lossy()),
         home = shell_quote(&home.to_string_lossy()),
@@ -1255,6 +1255,11 @@ fn autostart_all(st: Arc<State>) {
     // WordPress/MariaDB tidak boleh menahannya. Yang sudah aktif
     // diadopsi apa adanya (tidak ditimpa, tidak dobel).
     ensure_bakso_active(&st);
+    // v1.0.110: beri live 3 detik menyambung RTMP dulu; MariaDB/PHP
+    // WordPress tidak berebut CPU sandbox 1,25 core di detik pemulihan.
+    if !bakso_active_destinations(&st.bakso.lock().unwrap().clone()).is_empty() {
+        std::thread::sleep(Duration::from_secs(3));
+    }
     let wp = st.wp.lock().unwrap().clone();
     if !wp.site.is_empty() {
         let site = st.sites.lock().unwrap().iter().find(|s| s.name == wp.site).cloned();
@@ -1321,9 +1326,22 @@ fn autostart_all(st: Arc<State>) {
 fn proc_pid_path(home: &Path, key: &str) -> PathBuf {
     home.join("procs").join(format!("{}.pid", key.replace(':', "-").replace('/', "_")))
 }
+fn proc_starttime_from_stat(stat: &str) -> String {
+    // Field 22 /proc/<pid>/stat (starttime): sesudah ") " field
+    // pertama adalah state (field 3), jadi starttime indeks 19.
+    stat.rsplit(") ").next().unwrap_or("")
+        .split_whitespace().nth(19).unwrap_or("").to_string()
+}
+fn proc_starttime(pid: u32) -> String {
+    // Identitas proses untuk menolak adopsi PID yang sudah dipakai
+    // ulang proses asing.
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).unwrap_or_default();
+    proc_starttime_from_stat(&stat)
+}
 fn proc_pid_write(home: &Path, key: &str, pid: u32) {
     let _ = fs::create_dir_all(home.join("procs"));
-    let _ = fs::write(proc_pid_path(home, key), format!("{}\n{}\n", key, pid));
+    let _ = fs::write(proc_pid_path(home, key),
+        format!("{}\n{}\n{}\n", key, pid, proc_starttime(pid)));
 }
 /// Pid proses terkelola yang sedang jalan (untuk info status
 /// restart di UI panel). 0 bila tidak jalan/tidak dikenal.
@@ -1348,10 +1366,27 @@ fn adopt_procs(st: &Arc<State>) {
             let txt = fs::read_to_string(e.path()).unwrap_or_default();
             let mut lines = txt.lines();
             let (Some(key), Some(pid)) = (lines.next(), lines.next().and_then(|v| v.trim().parse::<u32>().ok())) else { continue };
-            if pid_alive(pid) {
+            let starttime = lines.next().unwrap_or("").trim().to_string();
+            // v1.0.110: pid hidup saja tidak cukup. Starttime harus
+            // cocok (pidfile baru) dan cmdline harus sesuai key untuk
+            // proses live; PID reuse tidak diadopsi (dan tidak akan
+            // dibunuh stop_proc sebagai proses asing).
+            let cmd = proc_cmdline(pid);
+            let cmd_ok = if key == format!("app:{}", BAKSO_APP) {
+                cmd.contains("main.py")
+            } else if key == format!("app:{}", LIVE_SCENE_APP) {
+                cmd.contains("live_scenes.py")
+            } else if key == format!("app:{}", RAIN_APP) {
+                cmd.contains("hujan-loop.mp4") || cmd.contains("ffmpeg")
+            } else { true };
+            let id_ok = starttime.is_empty() || starttime == proc_starttime(pid);
+            if pid_alive(pid) && cmd_ok && id_ok {
                 st.adopted.lock().unwrap().insert(key.to_string(), pid);
                 elog(st, &format!("mengambil alih pemantauan proses '{}' pid {} yang tetap jalan (tidak dimatikan update/restart panel)", key, pid));
             } else {
+                if pid_alive(pid) {
+                    elog(st, &format!("pidfile '{}' pid {} ditolak (identitas proses tidak cocok/PID dipakai ulang); tidak diadopsi", key, pid));
+                }
                 let _ = fs::remove_file(e.path());
             }
         }
@@ -1383,7 +1418,24 @@ fn start_proc_env(st: &Arc<State>, key: &str, command: &str, cwd: &str, envs: &[
         .current_dir(if cwd.is_empty() { "/root" } else { cwd })
         .env("PATH", full_path());
     #[cfg(unix)]
-    { use std::os::unix::process::CommandExt; cmd.process_group(0); }
+    {
+        use std::os::unix::process::CommandExt;
+        // v1.0.110 penjaga live: proses terkelola (terutama Warung
+        // Bakso + ffmpeg anaknya) masuk SESI sendiri, bukan hanya
+        // process group. Panel yang restart/dibunuh (update, ambil
+        // alih port, SIGHUP terminal) tidak menyeret live ikut mati;
+        // panel baru mengadopsi pid yang sama. stop_proc tetap bisa
+        // membunuh grupnya karena pid anak = pgid sesi barunya.
+        unsafe {
+            cmd.pre_exec(|| {
+                extern "C" { fn setsid() -> i32; }
+                if setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     for (k, v) in envs { cmd.env(k, v); }
     let child = cmd
         .stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(log2))
@@ -1393,10 +1445,31 @@ fn start_proc_env(st: &Arc<State>, key: &str, command: &str, cwd: &str, envs: &[
     Ok(())
 }
 
+fn proc_pgrp(pid: u32) -> u32 {
+    // Field 5 /proc/<pid>/stat (pgrp): sesudah ") " indeks 2.
+    let stat = fs::read_to_string(format!("/proc/{}/stat", pid)).unwrap_or_default();
+    stat.rsplit(") ").next().unwrap_or("")
+        .split_whitespace().nth(2).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
 fn kill_group(pid: u32, sig: &str) {
-    // kill -SIG -<pgid> mengenai seluruh grup; pkill -P cadangan anak langsung.
+    // v1.0.110: sinyal grup hanya bila pid terbukti pemimpin grupnya
+    // sendiri (hasil setsid start_proc_env). Pid python/ffmpeg adopsi
+    // bukan pgid; menebak kill -SIG -<pid> bisa mengenai grup lain.
+    // Anak langsung tetap dibunuh (ffmpeg anak python game), lalu pid.
+    let grup = if proc_pgrp(pid) == pid {
+        format!("kill -{sig} -{pid} 2>/dev/null; ")
+    } else { String::new() };
     let _ = Command::new("sh").arg("-c").arg(format!(
-        "kill -{sig} -{pid} 2>/dev/null; pkill -{sig} -P {pid} 2>/dev/null; kill -{sig} {pid} 2>/dev/null"))
+        "{grup}pkill -{sig} -P {pid} 2>/dev/null; kill -{sig} {pid} 2>/dev/null"))
+        .stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+/// Bunuh SATU pid saja, tanpa grup dan tanpa anaknya. Khusus panel
+/// lama saat ambil alih port: kill_group di sana ikut membunuh anak
+/// langsung panel (shell Warung Bakso) lewat pkill -P, memutus live
+/// yang justru harus lanjut melewati restart panel (v1.0.110).
+fn kill_pid_only(pid: u32, sig: &str) {
+    let _ = Command::new("sh").arg("-c").arg(format!(
+        "kill -{sig} {pid} 2>/dev/null"))
         .stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 /// Pindai /proc: pid proses warung-bakso lama (python main.py di folder
@@ -1435,7 +1508,11 @@ fn bakso_old_pids(st: &Arc<State>) -> Vec<u32> {
                 else {
                     let pcmd = fs::read(format!("/proc/{}/cmdline", ppid)).unwrap_or_default();
                     let pcmd = String::from_utf8_lossy(&pcmd).replace('\0', " ");
-                    !(pcmd.contains("main.py") || pcmd.contains("live_scenes.py"))
+                    // v1.0.110: induk ada tapi cmdline gagal terbaca
+                    // (CPU jenuh/race) bukan bukti yatim; lewati
+                    // putaran ini, jangan bunuh ffmpeg live sehat.
+                    !pcmd.trim().is_empty()
+                        && !(pcmd.contains("main.py") || pcmd.contains("live_scenes.py"))
                 }
             };
             if is_bakso_py || is_orphan_ffmpeg { out.push(pid); }
@@ -2157,7 +2234,7 @@ const BAKSO_APP: &str = "warung-bakso";
 // Penanda prosesnya nama berkas hujan-loop.mp4 di cmdline ffmpeg;
 // semua pembersih ffmpeg ekstra wajib mengecualikannya.
 const RAIN_APP: &str = "hujan-asmr";
-const RAIN_LOOP: &[u8] = include_bytes!("rain-asmr.mp4");
+const RAIN_LOOP: &[u8] = include_bytes!("hujan-loop.mp4");
 const BAKSO_MENU: &[(&str, &str, i64)] = &[("bakso-biasa", "Bakso Biasa", 10000), ("bakso-urat", "Bakso Urat", 15000), ("bakso-halus", "Bakso Halus", 12000), ("bakso-telur", "Bakso Telur", 14000), ("bakso-beranak", "Bakso Beranak", 20000), ("bakso-mercon", "Bakso Mercon", 18000), ("bakso-jumbo", "Bakso Jumbo", 20000), ("bakso-keju", "Bakso Keju", 17000), ("bakso-campur", "Bakso Campur", 18000), ("bakso-tetelan", "Bakso Tetelan", 18000), ("bakso-iga", "Bakso Iga", 25000), ("bakso-bakar", "Bakso Bakar", 12000), ("bakso-tusuk", "Bakso Tusuk", 8000), ("bakso-goreng", "Bakso Goreng", 10000), ("tahu-bakso", "Tahu Bakso", 10000), ("siomay-bakso", "Siomay Bakso", 12000), ("bakso-aci", "Bakso Aci", 10000), ("mie-ayam", "Mie Ayam", 12000), ("mie-ayam-bakso", "Mie Ayam Bakso", 17000), ("mie-bakso", "Mie Bakso", 15000), ("mie", "Mie", 8000), ("pangsit-bakso", "Pangsit Bakso", 14000), ("pangsit-kuah", "Pangsit Kuah", 12000), ("es-teh", "Es Teh", 5000), ("es-teh-manis", "Es Teh Manis", 5000), ("kopi", "Kopi", 5000), ("kopi-susu", "Kopi Susu", 7000), ("es-kopi", "Es Kopi", 7000), ("es-kopi-susu", "Es Kopi Susu", 8000), ("susu-hangat", "Susu Hangat", 7000), ("es-susu", "Es Susu", 7000), ("es-kelapa-muda", "Es Kelapa Muda", 10000), ("es-buah", "Es Buah", 10000), ("soda-gembira", "Soda Gembira", 10000), ("es-jeruk", "Es Jeruk", 6000), ("es-campur", "Es Campur", 8000), ("teh-hangat", "Teh Hangat", 4000), ("jeruk-hangat", "Jeruk Hangat", 5000), ("air-mineral", "Air Mineral", 4000), ("kerupuk", "Kerupuk", 3000), ("bakso-natal", "Bakso Natal", 18000), ("bakso-tahun-baru", "Bakso Tahun Baru", 20000), ("kolak-takjil", "Kolak Takjil", 8000), ("bakso-ketupat", "Bakso Ketupat", 20000), ("bakso-merah-putih", "Bakso Merah Putih", 17000), ("bakso-labu", "Bakso Labu", 16000), ("bakso-hoki", "Bakso Hoki", 19000)];
 fn bakso_menu_prices(b: &Bakso) -> std::collections::BTreeMap<String, i64> {
     BAKSO_MENU.iter().map(|(slug, _label, def)| {
@@ -2243,6 +2320,7 @@ fn bakso_load(st: &Arc<State>) {
                       "rain_server" => b.rain_server = v.into(),
                       "rain_key" => b.rain_key = v.into(),
                       "rain_started" => b.rain_started = v.parse().unwrap_or(0),
+                      "rain_name" => b.rain_name = v.into(),
                       "price" => b.price = v.parse().unwrap_or(10000),
                       "menu_prices" => { for part in v.split(',') { if let Some((slug, price)) = part.split_once(':') {
                           if BAKSO_MENU.iter().any(|(s, _, _)| *s == slug) {
@@ -2332,6 +2410,113 @@ fn bakso_destinations_json(b: &Bakso) -> String {
         jesc(&d.id), jesc(&d.name), jesc(&d.server), d.enabled, !d.key.is_empty())).collect();
     format!("[{}]", items.join(","))
 }
+// ---- Daftar stream key terpadu (v1.0.111) ----
+// Satu daftar untuk semua key tersimpan: tujuan live utama
+// (destinations, satu render di-tee ke yang aktif) + key Hujan
+// ASMR. Status dihitung dari penugasan + proses yang benar-benar
+// jalan, supaya pemilik melihat key mana dipakai live mana dan
+// key yang sudah terpasang tidak bisa dipilih lagi untuk live
+// lain (dua koneksi key sama saling menendang di ingest).
+fn ingest_canon(server: &str) -> String {
+    let srv = server.trim().trim_end_matches('/');
+    let host = srv.split("://").nth(1).unwrap_or(srv)
+        .split('/').next().unwrap_or("").split(':').next().unwrap_or("")
+        .to_ascii_lowercase();
+    if host.ends_with(".rtmp.youtube.com") { "youtube".into() } else { srv.into() }
+}
+fn key_fingerprint(key: &str) -> String {
+    // Sidik jari pendek dari hash, BUKAN potongan key aslinya:
+    // cukup untuk membedakan key di daftar tanpa membocorkan key.
+    sha256(key.as_bytes()).iter().take(3).map(|x| format!("{:02x}", x)).collect()
+}
+fn main_live_label(b: &Bakso) -> String {
+    match b.active_live.as_str() {
+        "toko" => "Live utama — Toko Kelontong Live".into(),
+        "akuarium" => "Live utama — Akuarium Penonton".into(),
+        "klinik" => "Live utama — Klinik Curhat Live".into(),
+        "gerbang" => "Live utama — Gerbang Uji Nyali".into(),
+        "avatar" => "Live utama — Avatar AI Live".into(),
+        "kutipan" => "Live utama — Panggung Kutipan".into(),
+        _ => "Live utama — Warung Bakso".into(),
+    }
+}
+/// Key yang sama (ingest sama) sudah tersimpan di mana?
+/// exclude_dest: id tujuan yang sedang diubah sendiri.
+fn stream_key_conflict(b: &Bakso, server: &str, key: &str, exclude_dest: &str) -> Option<String> {
+    if key.is_empty() { return None; }
+    let canon = ingest_canon(server);
+    for d in &b.destinations {
+        if d.id != exclude_dest && d.key == key && ingest_canon(&d.server) == canon {
+            return Some(if d.enabled {
+                format!("{} (tujuan \"{}\")", main_live_label(b), d.name)
+            } else {
+                format!("daftar key cadangan \"{}\"", d.name)
+            });
+        }
+    }
+    if b.rain_key == key && ingest_canon(&b.rain_server) == canon {
+        return Some("Live kedua — Hujan ASMR".into());
+    }
+    None
+}
+fn key_platform(id: &str, name: &str, server: &str) -> String {
+    // Platform asal key untuk SEMUA key, bukan hanya YouTube:
+    // ditebak dari host server RTMP (bukti kuat), nama/id hanya
+    // cadangan untuk server generik.
+    let srv = server.trim().trim_end_matches('/');
+    let host = srv.split("://").nth(1).unwrap_or(srv)
+        .split('/').next().unwrap_or("").split(':').next().unwrap_or("")
+        .to_ascii_lowercase();
+    let nm = format!("{} {}", id, name).to_ascii_lowercase();
+    let cek = |kata: &str| host.contains(kata) || nm.contains(kata);
+    if host.ends_with(".rtmp.youtube.com") || cek("youtube") { "YouTube".into() }
+    else if host == "rtmp.t.me" || host.ends_with(".rtmp.t.me") || cek("telegram") { "Telegram".into() }
+    else if cek("tiktok") { "TikTok".into() }
+    else if cek("facebook") || host.contains("fbcdn") { "Facebook".into() }
+    else if cek("twitch") { "Twitch".into() }
+    else if cek("instagram") { "Instagram".into() }
+    else if host.is_empty() { "RTMP lain".into() }
+    else { format!("RTMP lain ({})", host) }
+}
+fn stream_keys_json(st: &Arc<State>, b: &Bakso) -> String {
+    let main_running = proc_running(st, &format!("app:{}", BAKSO_APP))
+        || proc_running(st, &format!("app:{}", LIVE_SCENE_APP));
+    let rain_running = proc_running(st, &format!("app:{}", RAIN_APP));
+    stream_keys_json_inner(b, main_running, rain_running)
+}
+fn stream_keys_json_inner(b: &Bakso, main_running: bool, rain_running: bool) -> String {
+    // SEMUA key tampil, termasuk tujuan yang key-nya belum diisi dan
+    // Hujan ASMR yang belum punya key: statusnya "belum-ada-key",
+    // supaya tidak ada sumber live yang sembunyi dari daftar.
+    let mut items: Vec<String> = Vec::new();
+    for d in &b.destinations {
+        let (status, used_by) = if d.key.is_empty() {
+            ("belum-ada-key", format!("{} — key belum diisi", main_live_label(b)))
+        } else if d.enabled {
+            (if main_running { "dipakai" } else { "terpasang" }, main_live_label(b))
+        } else { ("bebas", "Belum dipakai — cadangan".to_string()) };
+        let bebas = status == "bebas";
+        items.push(format!(
+            "{{\"id\":\"{}\",\"source\":\"tujuan\",\"name\":\"{}\",\"server\":\"{}\",\"platform\":\"{}\",\"fingerprint\":\"{}\",\"has_key\":{},\"status\":\"{}\",\"used_by\":\"{}\",\"bisa_utama\":{},\"bisa_hujan\":{}}}",
+            jesc(&d.id), jesc(&d.name), jesc(&d.server),
+            jesc(&key_platform(&d.id, &d.name, &d.server)),
+            if d.key.is_empty() { String::new() } else { key_fingerprint(&d.key) },
+            !d.key.is_empty(), status, jesc(&used_by),
+            bebas, bebas && b.rain_key.is_empty()));
+    }
+    {
+        let name = if b.rain_name.is_empty() { "YouTube kedua".to_string() } else { b.rain_name.clone() };
+        let status = if b.rain_key.is_empty() { "belum-ada-key" }
+            else if rain_running { "dipakai" } else { "terpasang" };
+        items.push(format!(
+            "{{\"id\":\"__rain__\",\"source\":\"hujan\",\"name\":\"{}\",\"server\":\"{}\",\"platform\":\"{}\",\"fingerprint\":\"{}\",\"has_key\":{},\"status\":\"{}\",\"used_by\":\"Live kedua — Hujan ASMR\",\"bisa_utama\":false,\"bisa_hujan\":false}}",
+            jesc(&name), jesc(&b.rain_server),
+            jesc(&key_platform("__rain__", &name, &b.rain_server)),
+            if b.rain_key.is_empty() { String::new() } else { key_fingerprint(&b.rain_key) },
+            !b.rain_key.is_empty(), status));
+    }
+    format!("[{}]", items.join(","))
+}
 fn bakso_destinations_env(b: &Bakso) -> String {
     // Hanya lewat env proses game/scene; tidak masuk log/respons API.
     let items: Vec<String> = bakso_active_destinations(b).iter().map(|d| format!(
@@ -2346,10 +2531,10 @@ fn bakso_save(st: &Arc<State>) {
         if b.bot_commands {1} else {0}, if b.bot_spam {1} else {0},
         b.bot_timer_mins.min(120), bakso_bot_text(&b.bot_welcome_text, ""),
         bakso_bot_text(&b.bot_timer_text, ""), bakso_bot_custom(&b.bot_custom));
-    txt.push_str(&format!("rain_enabled={}\nrain_server={}\nrain_key={}\nrain_started={}\n",
+    txt.push_str(&format!("rain_enabled={}\nrain_server={}\nrain_key={}\nrain_started={}\nrain_name={}\n",
         if b.rain_enabled {1} else {0},
         bakso_dest_clean(&b.rain_server), bakso_dest_clean(&b.rain_key),
-        b.rain_started));
+        b.rain_started, bakso_dest_clean(&b.rain_name)));
     for d in &b.destinations {
         txt.push_str(&format!("dest={}\t{}\t{}\t{}\t{}\n", bakso_dest_clean(&d.id),
             bakso_dest_clean(&d.name), bakso_dest_clean(&d.server),
@@ -2399,6 +2584,19 @@ fn bakso_tiktok_server_ok(v: &str) -> bool {
 fn bakso_tiktok_ready(b: &Bakso) -> bool {
     bakso_tiktok_server_ok(&b.tiktok_server) && !b.tiktok_key.is_empty()
 }
+fn bakso_telegram_server_ok(v: &str) -> bool {
+    // Server URL live Telegram dari menu "Stream with..." channel/grup,
+    // bentuknya rtmps://dcN-1.rtmp.t.me/s/ . Host dibatasi ke rtmp.t.me
+    // supaya stream key tidak terkirim ke server asing karena salah tempel.
+    if !bakso_tiktok_server_ok(v) { return false; }
+    let host = v.split("://").nth(1).unwrap_or("")
+        .split('/').next().unwrap_or("").split(':').next().unwrap_or("")
+        .to_ascii_lowercase();
+    host == "rtmp.t.me" || host.ends_with(".rtmp.t.me")
+}
+fn bakso_telegram_dest(b: &Bakso) -> Option<LiveDest> {
+    b.destinations.iter().find(|d| d.id == "telegram").cloned()
+}
 fn bakso_log(st: &Arc<State>, msg: &str) {
     let logdir = st.home.join("logs");
     let _ = fs::create_dir_all(&logdir);
@@ -2423,16 +2621,22 @@ fn bakso_write_main(st: &Arc<State>) -> Result<(), String> {
     // Tulis atomik lewat berkas sementara lalu rename: main.py lama tidak
     // pernah terbaca setengah tertulis. Hanya main.py yang diganti;
     // backsound.mp3, events.txt, dan berkas lain di folder tidak disentuh.
-    let tmp = dir.join(format!(".main.py.tmp-{}", std::process::id()));
-    let r = fs::write(&tmp, BAKSO_MAIN_PY)
-        .and_then(|_| fs::rename(&tmp, dir.join("main.py")));
-    if r.is_err() { let _ = fs::remove_file(&tmp); }
-    r.map_err(|e| format!("gagal menulis ulang main.py Warung Bakso: {}", e))?;
-    // Lagu Kas: tulis bila belum ada / beda isi (hash), atomik juga.
+    // v1.0.110: isi sudah sama = tidak menulis ulang. Start pemulihan
+    // sesudah restart tidak membayar tulis 470KB + hash lagu sebelum
+    // ffmpeg/RTMP menyambung lagi.
+    if fs::read_to_string(dir.join("main.py")).map(|old| old != BAKSO_MAIN_PY).unwrap_or(true) {
+        let tmp = dir.join(format!(".main.py.tmp-{}", std::process::id()));
+        let r = fs::write(&tmp, BAKSO_MAIN_PY)
+            .and_then(|_| fs::rename(&tmp, dir.join("main.py")));
+        if r.is_err() { let _ = fs::remove_file(&tmp); }
+        r.map_err(|e| format!("gagal menulis ulang main.py Warung Bakso: {}", e))?;
+    }
+    // Lagu Kas: tulis bila belum ada / beda isi, atomik juga.
     // backsound.mp3 pilihan Kas sendiri tidak disentuh dan tetap menang.
     for (name, bytes) in [("backsound-kas.ogg", BAKSO_SONG)] {
         let song = dir.join(name);
-        let same = fs::read(&song).map(|old| sha256(&old) == sha256(bytes)).unwrap_or(false);
+        let same = fs::metadata(&song).map(|m| m.len() == bytes.len() as u64).unwrap_or(false)
+            && fs::read(&song).map(|old| old == bytes).unwrap_or(false);
         if !same {
             let tmp = dir.join(format!(".{}.tmp-{}", name, std::process::id()));
             let r = fs::write(&tmp, bytes).and_then(|_| fs::rename(&tmp, &song));
@@ -2459,10 +2663,20 @@ fn bakso_parse_video_id(v: &str) -> String {
     if valid(v) { v.to_string() } else { String::new() }
 }
 fn bakso_deps_ok() -> bool {
-    which("python3") && which("ffmpeg") && Command::new("python3")
+    // v1.0.110: hasil OK di-cache 10 menit. Import PIL+pytchat di
+    // sandbox jenuh bisa detik-an dan dulu dibayar di jalur start
+    // pemulihan (ensure + supervisor) sebelum live menyambung lagi.
+    // Hasil gagal tidak di-cache: sesudah Pasang langsung terdeteksi.
+    static OK_AT: Mutex<Option<Instant>> = Mutex::new(None);
+    if let Some(t) = *OK_AT.lock().unwrap() {
+        if t.elapsed() < Duration::from_secs(600) { return true; }
+    }
+    let ok = which("python3") && which("ffmpeg") && Command::new("python3")
         .args(["-c", "import PIL, pytchat"])
         .stdout(Stdio::null()).stderr(Stdio::null())
-        .status().map(|s| s.success()).unwrap_or(false)
+        .status().map(|s| s.success()).unwrap_or(false);
+    if ok { *OK_AT.lock().unwrap() = Some(Instant::now()); }
+    ok
 }
 fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     // Satu instance saja: kunci start bersamaan, tolak bila sudah jalan,
@@ -2474,16 +2688,20 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     }
     // v1.0.91: instance aktif yatim diadopsi, tidak ditimpa/dibersihkan.
     // Restart manual tetap bisa: jalurnya stop dulu baru start.
-    for pid in bakso_old_pids(st) {
-        let cmd = proc_cmdline(pid);
-        if cmd.contains("main.py") && cmd.contains("python") && pid_alive(pid) {
+    let old_pids = bakso_old_pids(st);
+    for pid in &old_pids {
+        let cmd = proc_cmdline(*pid);
+        if cmd.contains("main.py") && cmd.contains("python") && pid_alive(*pid) {
             let key = format!("app:{}", BAKSO_APP);
-            st.adopted.lock().unwrap().insert(key.clone(), pid);
-            proc_pid_write(&st.home, &key, pid);
+            st.adopted.lock().unwrap().insert(key.clone(), *pid);
+            proc_pid_write(&st.home, &key, *pid);
             return Err("Warung Bakso sudah jalan (satu instance saja). Tekan Restart untuk memulai ulang.".into());
         }
     }
-    bakso_cleanup_old(st);
+    // v1.0.110: tidak ada proses lama/yatim = tidak ada yang
+    // dibersihkan. Cleanup lama memindai /proc berulang kali di
+    // jalur pemulihan dan menunda RTMP menyambung lagi.
+    if !old_pids.is_empty() { bakso_cleanup_old(st); }
     let b = st.bakso.lock().unwrap().clone();
     if bakso_active_destinations(&b).is_empty() { return Err("Belum ada tujuan live aktif; isi stream key YouTube/TikTok atau tambah tujuan live di panel".into()); }
     // Satu live pada satu waktu (sandbox 1,25 core). active_live
@@ -2491,7 +2709,7 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     // di tengah proses stop.
     { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
     bakso_save(st);
-    live_scene_cleanup_old(st);
+    if !live_scene_old_pids(st).is_empty() { live_scene_cleanup_old(st); }
     if !b.installed { return Err("Warung Bakso belum terpasang, tekan Pasang & Start".into()); }
     // Setiap Start (manual, restart, auto-start panel, selesai Pasang)
     // menulis ulang main.py dari salinan tertanam di binary panel ini,
@@ -2619,7 +2837,10 @@ fn live_scene_old_pids(st: &Arc<State>) -> Vec<u32> {
                 let induk_sah = if ppid > 1 {
                     let pcmd = fs::read(format!("/proc/{}/cmdline", ppid)).unwrap_or_default();
                     let pcmd = String::from_utf8_lossy(&pcmd).replace('\0', " ");
-                    pcmd.contains("main.py") || pcmd.contains("live_scenes.py")
+                    // Cmdline kosong padahal induk ada = bacaan gagal
+                    // sesaat; anggap sah putaran ini (v1.0.110).
+                    pcmd.trim().is_empty()
+                        || pcmd.contains("main.py") || pcmd.contains("live_scenes.py")
                 } else { false };
                 if !induk_sah {
                     out.push(pid);
@@ -2644,46 +2865,69 @@ fn live_scene_cleanup_old(st: &Arc<State>) {
         for _ in 0..8 { if live_scene_old_pids(st).is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
     }
 }
-/// PAKSA balik Warung Bakso setiap panel menyala (update/restart):
-/// active_live dipaksa bakso, semua proses scene katalog + ffmpeg
-/// scene dibunuh, Warung Bakso dijalankan supervisor. Scene katalog
-/// hanya jalan bila Kas menekan Start sesudah panel menyala. Ini
-/// jalur paling paksa dan sederhana sesudah v1.0.77/v1.0.78 terbukti
-/// tidak cukup di sandbox Kas: layar scene lama stuck melewati update.
+/// Rekonsiliasi live saat panel menyala (v1.0.110 penjaga live):
+/// panel restart/update TIDAK PERNAH membunuh proses live yang
+/// masih hidup. Siapa yang benar-benar hidup diadopsi dan
+/// active_live mengikuti kenyataan; tidak ada yang hidup -> bakso
+/// distart ensure/supervisor. Scene/bakso macet sungguhan tetap
+/// ditangani watchdog masing-masing dengan ambangnya sendiri,
+/// bukan dibunuh di startup. Kode baru yang butuh restart sesi
+/// ditunda supervisor selama live sehat (lihat bakso_brutal_supervisor).
 fn force_bakso_on_panel_start(st: &Arc<State>) {
     let lama = st.bakso.lock().unwrap().active_live.clone();
-    // v1.0.91: Warung Bakso yang sudah aktif tidak ditimpa panel baru.
-    if lama == "bakso" && (proc_running(st, &format!("app:{}", BAKSO_APP))
-        || bakso_old_pids(st).iter().any(|pid| proc_cmdline(*pid).contains("main.py"))) {
-        elog(st, &format!("panel v{} menyala: Warung Bakso sudah aktif, dipertahankan (tidak ditimpa, tidak dobel)", VERSION));
+    let bakso_pid = bakso_old_pids(st).into_iter()
+        .find(|pid| proc_cmdline(*pid).contains("main.py") && pid_alive(*pid));
+    let bakso_hidup = proc_running(st, &format!("app:{}", BAKSO_APP)) || bakso_pid.is_some();
+    let scene_pids: Vec<u32> = live_scene_old_pids(st).into_iter()
+        .filter(|pid| proc_cmdline(*pid).contains("live_scenes.py") && pid_alive(*pid))
+        .collect();
+    let scene_hidup = proc_running(st, &format!("app:{}", LIVE_SCENE_APP)) || !scene_pids.is_empty();
+    // Yang sedang aktif menurut catatan dan masih hidup: pertahankan
+    // apa adanya, termasuk denyut scene yang sesaat basi (watchdog
+    // scene yang menilai macet, bukan startup).
+    if lama == "bakso" && bakso_hidup {
+        if let Some(pid) = bakso_pid {
+            let key = format!("app:{}", BAKSO_APP);
+            st.adopted.lock().unwrap().insert(key.clone(), pid);
+            proc_pid_write(&st.home, &key, pid);
+        }
+        elog(st, &format!("panel v{} menyala: Warung Bakso sudah aktif, dipertahankan (tidak ditimpa, tidak dobel, live tidak diputus)", VERSION));
         return;
     }
-    // v1.0.85: panel restart TIDAK memutus scene katalog yang
-    // sehat. Scene jalan + denyut segar (<30 detik) dipertahankan;
-    // hanya scene macet/tidak ada denyut yang dipaksa balik bakso
-    // (kasus macet v1.0.79 tetap tertangani).
-    if LIVE_SCENE_IDS.contains(&lama.as_str()) {
+    if LIVE_SCENE_IDS.contains(&lama.as_str()) && scene_hidup {
+        elog(st, &format!("panel v{} menyala: scene katalog '{}' masih hidup pid {:?}, dipertahankan (live tidak diputus)", VERSION, lama, scene_pids));
+        return;
+    }
+    // Catatan dan kenyataan beda: ikuti proses yang hidup.
+    if scene_hidup && !bakso_hidup {
         let status = fs::read_to_string(
             live_scene_dir(st).join("scene-status.json")).unwrap_or_default();
-        let ts = status.split("\"ts\":").nth(1)
-            .and_then(|t| t.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.')).next())
-            .and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
-        let now_s = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs_f64()).unwrap_or(0.0);
-        let running = proc_running(st, &format!("app:{}", LIVE_SCENE_APP))
-            || !live_scene_old_pids(st).is_empty();
-        if running && ts > 0.0 && now_s - ts < 30.0 {
-            elog(st, &format!("panel v{} menyala: scene katalog '{}' sehat (denyut segar), dipertahankan, live tidak diputus", VERSION, lama));
+        let scene_id = status.split("\"scene\":\"").nth(1)
+            .and_then(|t| t.split('"').next()).unwrap_or("").to_string();
+        if LIVE_SCENE_IDS.contains(&scene_id.as_str()) {
+            { let mut bb = st.bakso.lock().unwrap(); bb.active_live = scene_id.clone(); }
+            bakso_save(st);
+            elog(st, &format!("panel v{} menyala: scene katalog '{}' yang hidup diadopsi (sebelumnya '{}', live tidak diputus)", VERSION, scene_id, lama));
             return;
         }
     }
+    if bakso_hidup {
+        if let Some(pid) = bakso_pid {
+            let key = format!("app:{}", BAKSO_APP);
+            st.adopted.lock().unwrap().insert(key.clone(), pid);
+            proc_pid_write(&st.home, &key, pid);
+        }
+        { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
+        bakso_save(st);
+        elog(st, &format!("panel v{} menyala: Warung Bakso yang hidup diadopsi (sebelumnya '{}', live tidak diputus)", VERSION, lama));
+        return;
+    }
+    // Tidak ada live yang hidup (sandbox/panel restart): penjaga
+    // menghidupkan Warung Bakso sekarang lewat ensure/supervisor,
+    // tanpa cleanup startup yang menunda pemulihan.
     { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
     bakso_save(st);
-    live_scene_cleanup_old(st);
-    let _ = fs::remove_file(proc_pid_path(&st.home, &format!("app:{}", LIVE_SCENE_APP)));
-    st.adopted.lock().unwrap().remove(&format!("app:{}", LIVE_SCENE_APP));
-    elog(st, &format!("panel v{} menyala: active_live dipaksa bakso (sebelumnya '{}'), scene katalog lama dibersihkan, Warung Bakso Live dijalankan", VERSION, lama));
+    elog(st, &format!("panel v{} menyala: penjaga live menghidupkan Warung Bakso sekarang (sebelumnya '{}', tidak ada proses live hidup)", VERSION, lama));
 }
 fn live_scene_start(st: &Arc<State>, scene: &str, demo: bool) -> Result<(), String> {
     live_scene_start_dur(st, scene, demo, None)
@@ -2764,7 +3008,7 @@ fn rain_validate(b: &Bakso) -> Result<(), String> {
     let rain_host = b.rain_server.split("://").nth(1).unwrap_or("")
         .split('/').next().unwrap_or("").split(':').next().unwrap_or("")
         .to_ascii_lowercase();
-    for d in bakso_active_destinations(b) {
+    for d in &b.destinations {
         if d.key == b.rain_key {
             let host = d.server.split("://").nth(1).unwrap_or("")
                 .split('/').next().unwrap_or("").split(':').next().unwrap_or("")
@@ -2849,8 +3093,13 @@ fn rain_json(st: &Arc<State>) -> String {
 fn rain_supervisor(st: Arc<State>) {
     let mut fails: u32 = 0;
     let mut next = Instant::now();
+    let mut pertama = true;
     loop {
-        std::thread::sleep(Duration::from_secs(2));
+        // Pemeriksaan pertama langsung (panel baru menyala sesudah
+        // sandbox restart), putaran berikutnya tiap 2 detik.
+        if pertama { pertama = false; } else {
+            std::thread::sleep(Duration::from_secs(2));
+        }
         let b = st.bakso.lock().unwrap().clone();
         let running = proc_running(&st, &format!("app:{}", RAIN_APP));
         if !b.rain_enabled {
@@ -2864,7 +3113,9 @@ fn rain_supervisor(st: Arc<State>) {
         if running {
             // Duplikat ffmpeg hujan (warisan/race) berebut key kedua:
             // sisakan satu yang tertua.
-            let pids = rain_ffmpeg_pids();
+            let mut pids = rain_ffmpeg_pids();
+            // Sisakan yang tertua sungguhan (starttime), bukan urutan /proc.
+            pids.sort_by_key(|pid| proc_starttime(*pid).parse::<u64>().unwrap_or(u64::MAX));
             if pids.len() > 1 {
                 for pid in &pids[1..] {
                     elog(&st, &format!("watchdog: ffmpeg Hujan ASMR duplikat pid {} dibunuh (satu instance)", pid));
@@ -3725,7 +3976,7 @@ fn ensure_panel_watchdog(st: &Arc<State>) {
             if ver != VERSION {
                 let cmdline = fs::read(format!("/proc/{}/cmdline", pid)).unwrap_or_default();
                 if String::from_utf8_lossy(&cmdline).contains("watchdog-fast.lock") {
-                    kill_group(pid, "TERM");
+                    kill_pid_only(pid, "TERM");
                     std::thread::sleep(Duration::from_millis(300));
                 }
             }
@@ -3900,7 +4151,7 @@ fn kill_extra_live_ffmpeg(st: &Arc<State>, active: &str) {
         if ekstra {
             elog(st, &format!("watchdog: ffmpeg live ekstra pid {} dibunuh (berebut stream key, active={})", pid, active));
             kill_group(pid, "TERM");
-            std::thread::sleep(Duration::from_millis(400));
+            for _ in 0..8 { if !pid_alive(pid) { break; } std::thread::sleep(Duration::from_millis(50)); }
             if pid_alive(pid) { kill_group(pid, "KILL"); }
         }
     }
@@ -4013,6 +4264,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
         // masih hidup (warisan update/ffmpeg memegang RTMP) -> bunuh.
         if flush_tick % 10 == 0
             && !LIVE_SCENE_IDS.contains(&b.active_live.as_str())
+            && proc_running(&st, &key)
             && !live_scene_old_pids(&st).is_empty() {
             elog(&st, "watchdog: proses scene katalog yatim saat active_live bakso, dibersihkan paksa");
             live_scene_cleanup_old(&st);
@@ -4041,56 +4293,19 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                 scene_name = b.active_live.clone();
                 scene_fails = 0; scene_since = Some(Instant::now());
             }
-            // Scene warisan update/restart panel: proses lama diadopsi
-            // tanpa ganti kode, jadi periksa pada putaran pertama.
-            // Adopsi, berkas scene beda versi, atau denyut tidak
-            // ada/basi = scene lama wajib diganti kode baru sekarang,
-            // bukan ditunggu masa tenggang watchdog. Gagal start
-            // scene baru -> kembali ke Warung Bakso (jalur fallback).
+            // v1.0.110 penjaga live: scene warisan update/restart
+            // yang masih hidup TIDAK direstart hanya karena diadopsi
+            // atau berkasnya beda versi. Kode scene baru berlaku
+            // pada start scene berikutnya; live yang jalan lanjut.
+            // Scene macet sungguhan tetap jatuh ke fallback watchdog
+            // di bawah (denyut/chat/RTMP), bukan dibunuh di sini.
             if !scene_old_checked {
                 scene_old_checked = true;
-                let key_scene = format!("app:{}", LIVE_SCENE_APP);
-                let adopted = st.adopted.lock().unwrap().contains_key(&key_scene);
                 let disk = fs::read_to_string(live_scene_dir(&st).join("live_scenes.py"))
                     .unwrap_or_default();
-                let status = fs::read_to_string(
-                    live_scene_dir(&st).join("scene-status.json"))
-                    .unwrap_or_default();
-                let ts = status.split("\"ts\":").nth(1)
-                    .and_then(|t| t.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.')).next())
-                    .and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
-                let now_s = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64()).unwrap_or(0.0);
-                let running_old = proc_running(&st, &key_scene)
-                    || !live_scene_old_pids(&st).is_empty();
-                let sebab = if adopted {
-                    "proses scene lama diadopsi update panel"
-                } else if running_old && disk != LIVE_SCENES_PY {
-                    "berkas scene beda versi dari panel ini"
-                } else if running_old && (ts == 0.0 || now_s - ts > 30.0) {
-                    "denyut scene warisan tidak ada/basi"
-                } else { "" };
-                if !sebab.is_empty() {
-                    elog(&st, &format!("watchdog: scene '{}' warisan update/restart ({}), diganti kode panel v{} sekarang",
-                                      b.active_live, sebab, VERSION));
-                    live_scene_cleanup_old(&st);
-                    match live_scene_start(&st, &b.active_live.clone(), false) {
-                        Ok(()) => {
-                            scene_since = Some(Instant::now()); scene_fails = 0;
-                            elog(&st, &format!("supervisor: scene katalog '{}' jalan dengan kode baru sesudah update", b.active_live));
-                        }
-                        Err(e) => {
-                            elog(&st, &format!("watchdog: scene '{}' gagal diganti kode baru ({}), otomatis kembali ke Warung Bakso Live",
-                                              b.active_live, e));
-                            live_scene_cleanup_old(&st);
-                            { let mut bb = st.bakso.lock().unwrap(); bb.active_live = "bakso".into(); bb.scene_until = 0; }
-                            bakso_save(&st);
-                            scene_fails = 0; scene_since = None; scene_name.clear();
-                            was_running = false; started = None; next = Instant::now();
-                            continue;
-                        }
-                    }
+                if proc_running(&st, &format!("app:{}", LIVE_SCENE_APP))
+                    && !disk.is_empty() && disk != LIVE_SCENES_PY {
+                    elog(&st, &format!("penjaga live: scene '{}' kode lama dipertahankan supaya live tidak putus; kode panel v{} berlaku pada start scene berikutnya", b.active_live, VERSION));
                 }
             }
             let running = proc_running(&st, &format!("app:{}", LIVE_SCENE_APP));
@@ -4314,6 +4529,13 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     }
                 }
             }
+            // v1.0.110: main.py 470KB tidak dibaca tiap 500ms;
+            // cek kode/sesi cukup tiap 10 detik (ack hot-reload
+            // tetap dicek tiap putaran selama pending).
+            if flush_tick % 20 != 0 && hot_pending.is_none() {
+                if !was_running { was_running = true; started = Some(Instant::now()); }
+                continue;
+            }
             let cur = fs::read_to_string(bakso_dir(&st).join("main.py")).unwrap_or_default();
             if cur != BAKSO_MAIN_PY {
                 // Kode sesi/pacing berubah: hot-reload scene saja tidak
@@ -4334,6 +4556,23 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     // dari database, penanda anti-loop maks 2x/10
                     // menit per versi sesi.
                     let want_sess = sess(BAKSO_MAIN_PY);
+                    // v1.0.110 penjaga live: sesi baru TIDAK diterapkan
+                    // dengan membunuh live yang sehat. Denyut segar
+                    // (<=15 detik) = live lanjut dengan sesi lama;
+                    // sesi baru berlaku pada restart alami/manual
+                    // berikutnya (bakso_start menulis main.py baru).
+                    // Live tidak sehat tetap jalur restart terkendali
+                    // di bawah.
+                    let denyut_segar = bakso_status(&st)
+                        .map(|(umur, _, _, _)| umur <= 15.0).unwrap_or(false);
+                    if denyut_segar {
+                        if session_apply_blocked_for != want_sess {
+                            session_apply_blocked_for = want_sess;
+                            elog(&st, &format!("penjaga live: kode sesi Warung Bakso v{} ditunda supaya live tidak putus (aktif v{}, denyut segar); berlaku pada restart alami/manual berikutnya", want_sess, sess(&cur)));
+                        }
+                        if !was_running { was_running = true; started = Some(Instant::now()); }
+                        continue;
+                    }
                     let seen_at = match session_apply_seen {
                         Some((v, t)) if v == want_sess => t,
                         _ => {
@@ -4404,7 +4643,8 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     elog(&st, "hot-reload Warung Bakso gagal muat; kode lama tetap live, tidak direstart");
                 } else if since.elapsed() > Duration::from_secs(30) {
                     hot_pending = None;
-                    if bakso_preview_frame().is_some() {
+                    if bakso_preview_frame().is_some()
+                        || bakso_status(&st).map(|(umur, _, _, _)| umur <= 15.0).unwrap_or(false) {
                         // Game terbukti hidup dan frame segar (<5 dtk di
                         // sisi game): jangan restart live hanya karena
                         // ack hilang/terlambat.
@@ -6004,14 +6244,21 @@ mv -f "$NEW" "$EXE"; chmod +x "$EXE"
 start_panel() {{ PANEL_HOME="$HOME_DIR" PANEL_PORT="$PORT" nohup "$EXE" >> "$LOG" 2>&1 & }}
 start_panel
 i=0; OK=0; BODY=""
-while [ $i -lt 100 ]; do
-  BODY=$(curl -s --max-time 0.1 "http://127.0.0.1:$PORT/api/version" 2>/dev/null)
+while [ $i -lt 20 ]; do
+  BODY=$(curl -s --max-time 1 "http://127.0.0.1:$PORT/api/version" 2>/dev/null)
   case "$BODY" in *"\"version\":\"$WANT\""*) OK=1; break;; esac
   if [ $((i % 20)) -eq 0 ]; then touch "$LOCK"; fi
   sleep 0.05; i=$((i+1))
 done
 T1=$(date +%s%N 2>/dev/null || echo 0)
 if [ "$T0" != 0 ] && [ "$T1" != 0 ]; then MS=$(( (T1-T0)/1000000 )); else MS="?"; fi
+if [ "$OK" != 1 ]; then
+  # Cek ulang sekali dengan timeout longgar sebelum rollback:
+  # panel baru lambat menjawab karena CPU live jenuh bukan panel
+  # gagal; rollback palsu = panel restart dua kali (v1.0.110).
+  BODY=$(curl -s --max-time 2 "http://127.0.0.1:$PORT/api/version" 2>/dev/null)
+  case "$BODY" in *"\"version\":\"$WANT\""*) OK=1;; esac
+fi
 if [ "$OK" = 1 ]; then
   log "update berhasil: panel v$WANT jalan dan terverifikasi lewat /api/version (restart ${{MS}}ms)"
   printf 'version=%s\nat=%s\n' "$WANT" "$(date +%s)" > "$HOME_DIR/last-update.conf"; chmod 600 "$HOME_DIR/last-update.conf" 2>/dev/null
@@ -6023,7 +6270,7 @@ else
   start_panel
   i=0
   while [ $i -lt 40 ]; do
-    curl -s --max-time 0.1 "http://127.0.0.1:$PORT/api/version" >/dev/null 2>&1 && break
+    curl -s --max-time 1 "http://127.0.0.1:$PORT/api/version" >/dev/null 2>&1 && break
     sleep 0.05; i=$((i+1))
   done
   printf 'version=%s\nat=%s\n' "$OLD" "$(date +%s)" > "$HOME_DIR/last-update.conf"; chmod 600 "$HOME_DIR/last-update.conf" 2>/dev/null
@@ -7017,6 +7264,12 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 if !handle.chars().all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_') {
                     err(stream, 400, "Handle channel hanya boleh huruf, angka, titik, - dan _"); return;
                 }
+                if !key.is_empty() {
+                    let b0 = st.bakso.lock().unwrap().clone();
+                    if let Some(dipakai) = stream_key_conflict(&b0, "rtmp://a.rtmp.youtube.com/live2", &key, "youtube") {
+                        err(stream, 400, &format!("Stream key itu sudah dipakai untuk {}; satu key hanya untuk satu live. Pakai key lain atau lepas dulu dari daftar stream key", dipakai)); return;
+                    }
+                }
                 {
                     let mut b = st.bakso.lock().unwrap();
                     if !key.is_empty() { b.key = key.clone();
@@ -7130,16 +7383,19 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
             let uji_sisa = (*st.bakso_uji_until.lock().unwrap()).saturating_sub(now());
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{},\"rain\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"telegram_server\":\"{}\",\"has_telegram_key\":{},\"telegram_enabled\":{},\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{},\"rain\":{},\"stream_keys\":{}}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
                 !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_json(&b),
                 jesc(&b.tiktok_server), !b.tiktok_key.is_empty(), jesc(&b.tiktok_user),
+                jesc(&bakso_telegram_dest(&b).map(|d| d.server).unwrap_or_default()),
+                bakso_telegram_dest(&b).map(|d| !d.key.is_empty()).unwrap_or(false),
+                bakso_telegram_dest(&b).map(|d| d.enabled).unwrap_or(false),
                 bakso_tts_voice(&b.tts_voice), uji_sisa > 0, uji_sisa, bakso_chat_status(),
                 bakso_destinations_json(&b), jesc(&b.active_live),
                 proc_running(st, &format!("app:{}", LIVE_SCENE_APP)),
                 b.scene_until, b.scene_until.saturating_sub(now()), bakso_bot_json(&b),
-                rain_json(st)));
+                rain_json(st), stream_keys_json(st, &b)));
         }
         ("GET", "/api/bakso/preview.mjpg") => {
             handle_bakso_preview(st, stream, 250); // panel ~4fps: MJPEG tidak merebut uplink RTMP
@@ -7205,6 +7461,63 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 else if ready && restarted { "TikTok tersimpan dan live direstart sekali: sekarang kirim ke YouTube+TikTok." }
                 else if ready { "TikTok tersimpan. Tekan Start untuk live YouTube+TikTok." }
                 else { "Isi server + stream key TikTok dulu (TikTok LIVE Studio / Cast to PC)." }));
+        }
+        ("POST", "/api/bakso/telegram") => {
+            // Live channel/grup Telegram lewat RTMPS: admin channel membuka
+            // Live Stream -> "Stream with..." -> Telegram memberi Server URL
+            // + Stream Key; keduanya ditempel di sini. Tujuan disimpan
+            // sebagai destination id "telegram" (satu render disalin tee,
+            // tanpa encode ulang). Key tidak pernah ditampilkan lagi/log.
+            // telegram_clear=1 menghapus tujuan Telegram.
+            let clear = f.get("telegram_clear").map(|v| v == "1").unwrap_or(false);
+            let server = f.get("telegram_server").cloned().unwrap_or_default()
+                .trim().trim_end_matches('/').to_string();
+            let tg_key = f.get("telegram_key").cloned().unwrap_or_default().trim().to_string();
+            if tg_key.contains(char::is_whitespace) { err(stream, 400, "Stream key Telegram tidak boleh mengandung spasi"); return; }
+            if !clear && !server.is_empty() && !bakso_telegram_server_ok(&server) {
+                err(stream, 400, "Server URL Telegram harus persis dari Telegram, bentuknya rtmps://dcN-1.rtmp.t.me/s/ (tanpa stream key/query)"); return;
+            }
+            let mut ready = false;
+            {
+                let mut b = st.bakso.lock().unwrap();
+                if clear {
+                    b.destinations.retain(|d| d.id != "telegram");
+                } else {
+                    let old = bakso_telegram_dest(&b);
+                    let srv = if server.is_empty() { old.as_ref().map(|d| d.server.clone()).unwrap_or_default() } else { server.clone() };
+                    let k = if tg_key.is_empty() { old.as_ref().map(|d| d.key.clone()).unwrap_or_default() } else { tg_key.clone() };
+                    if srv.is_empty() || k.is_empty() {
+                        err(stream, 400, "Isi Server URL + Stream Key Telegram dari menu Live Stream channel (Stream with...)"); return;
+                    }
+                    if old.is_none() && b.destinations.len() >= 6 {
+                        err(stream, 400, "Maksimal 6 tujuan live; hapus tujuan lain dulu"); return;
+                    }
+                    if b.destinations.iter().any(|d| d.id != "telegram"
+                        && d.server.trim_end_matches('/') == srv.trim_end_matches('/') && d.key == k) {
+                        err(stream, 400, "Server + stream key yang sama sudah dipakai tujuan lain; dua koneksi key sama membuat live berebut"); return;
+                    }
+                    bakso_upsert_dest(&mut b, "telegram", "Telegram", &srv, &k);
+                    ready = true;
+                }
+            }
+            bakso_save(st);
+            elog(st, if clear { "tujuan Telegram dimatikan dari panel" }
+                     else { "server/key Telegram diperbarui (key tidak ditampilkan)" });
+            // Terapkan langsung: restart live yang sedang jalan sekali.
+            let b = st.bakso.lock().unwrap().clone();
+            let mut restarted = false;
+            if LIVE_SCENE_IDS.contains(&b.active_live.as_str())
+                && proc_running(st, &format!("app:{}", LIVE_SCENE_APP)) {
+                restarted = live_scene_start(st, &b.active_live.clone(), false).is_ok();
+            } else if proc_running(st, &format!("app:{}", BAKSO_APP)) {
+                let _ = bakso_stop(st);
+                restarted = bakso_start(st).is_ok();
+            }
+            json(stream, 200, format!("{{\"ok\":true,\"has_telegram_key\":{},\"msg\":\"{}\"}}",
+                ready,
+                if clear { "Telegram dimatikan. Live lanjut ke tujuan lain." }
+                else if restarted { "Telegram tersimpan dan live direstart sekali. Sekarang kembali ke Telegram lalu tekan Start Streaming di jendela live channel." }
+                else { "Telegram tersimpan. Tekan Start live di panel, lalu tekan Start Streaming di jendela live Telegram." }));
         }
         ("POST", "/api/bakso/saweria") => {
             // Simpan token webhook Saweria (stream key Saweria). Kosong =
@@ -7373,6 +7686,193 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 prices["bakso-biasa"], bakso_menu_prices_json(&b), bulk_label,
                 if live { " dan langsung berlaku di live" } else { ", berlaku saat live start" }));
         }
+        ("POST", "/api/bakso/stream-keys") => {
+            // Daftar stream key terpadu: tambah key YouTube baru,
+            // tugaskan ke live utama / Hujan ASMR / cadangan bebas,
+            // lepas, atau hapus. Key yang sudah terpasang di satu
+            // live DITOLAK untuk live lain, dengan menyebut live
+            // pemakainya. Key tidak pernah ditampilkan/dicatat log.
+            let action = f.get("action").cloned().unwrap_or_default();
+            let id = bakso_dest_clean(&f.get("id").cloned().unwrap_or_default());
+            let name = bakso_dest_clean(&f.get("name").cloned().unwrap_or_default());
+            let mut server = f.get("server").cloned().unwrap_or_default()
+                .trim().trim_end_matches('/').to_string();
+            if server.is_empty() { server = "rtmp://a.rtmp.youtube.com/live2".into(); }
+            let nkey = f.get("key").cloned().unwrap_or_default().trim().to_string();
+            let assign = f.get("assign").cloned().unwrap_or_default();
+            if nkey.contains(char::is_whitespace) {
+                err(stream, 400, "Stream key tidak boleh mengandung spasi"); return;
+            }
+            if !bakso_tiktok_server_ok(&server) {
+                err(stream, 400, "Server harus rtmp://... tanpa key/query (key di kolom sebelahnya)"); return;
+            }
+            let main_running = proc_running(st, &format!("app:{}", BAKSO_APP))
+                || proc_running(st, &format!("app:{}", LIVE_SCENE_APP));
+            let rain_running = proc_running(st, &format!("app:{}", RAIN_APP));
+            let mut msg = String::new();
+            let mut main_changed = false;
+            {
+                let mut b = st.bakso.lock().unwrap();
+                match action.as_str() {
+                    "add" => {
+                        if nkey.is_empty() {
+                            err(stream, 400, "Tempel stream key YouTube yang baru dulu"); return;
+                        }
+                        if let Some(dipakai) = stream_key_conflict(&b, &server, &nkey, "") {
+                            err(stream, 400, &format!("Stream key itu sudah dipakai untuk {}; satu key hanya untuk satu live. Buat live baru di YouTube Studio dan pakai stream key-nya yang berbeda", dipakai)); return;
+                        }
+                        let nama = if name.is_empty() {
+                            format!("YouTube key {}", b.destinations.len() + 1)
+                        } else { name.clone() };
+                        match assign.as_str() {
+                            "hujan" => {
+                                if !b.rain_key.is_empty() {
+                                    err(stream, 400, "Live kedua Hujan ASMR sudah memakai stream key lain; lepas/hapus key Hujan dulu dari daftar, baru pilih key ini"); return;
+                                }
+                                b.rain_server = server.clone();
+                                b.rain_key = nkey.clone();
+                                b.rain_name = nama.clone();
+                                msg = format!("Key \"{}\" terpasang untuk Live kedua — Hujan ASMR. Tekan Start live kedua untuk jalan.", nama);
+                            }
+                            "utama" | "bebas" | "" => {
+                                if b.destinations.len() >= 6 {
+                                    err(stream, 400, "Maksimal 6 tujuan/key tersimpan; hapus yang tidak dipakai dulu"); return;
+                                }
+                                let aktif = assign == "utama";
+                                b.destinations.push(LiveDest {
+                                    id: format!("tujuan-{}", now()), name: nama.clone(),
+                                    server: server.clone(), key: nkey.clone(), enabled: aktif });
+                                main_changed = aktif;
+                                msg = if aktif {
+                                    format!("Key \"{}\" terpasang untuk {}.", nama, main_live_label(&b))
+                                } else {
+                                    format!("Key \"{}\" tersimpan sebagai cadangan bebas, belum dipakai live mana pun.", nama)
+                                };
+                            }
+                            _ => { err(stream, 400, "Pilihan pemakaian key tidak dikenal"); return; }
+                        }
+                    }
+                    "assign" => {
+                        if id == "__rain__" {
+                            // Key Hujan dipindah: hanya bila tidak sedang jalan.
+                            if b.rain_key.is_empty() {
+                                err(stream, 400, "Key Hujan tidak ditemukan"); return;
+                            }
+                            if assign == "hujan" {
+                                msg = "Key itu memang sudah terpasang untuk Live kedua — Hujan ASMR.".into();
+                            } else if rain_running {
+                                err(stream, 400, "Stream key itu sedang dipakai untuk Live kedua — Hujan ASMR yang sedang jalan; Stop Hujan dulu, baru pindahkan key-nya"); return;
+                            } else if assign == "utama" || assign == "bebas" {
+                                if b.destinations.len() >= 6 {
+                                    err(stream, 400, "Maksimal 6 tujuan/key tersimpan; hapus yang tidak dipakai dulu"); return;
+                                }
+                                let nama = if b.rain_name.is_empty() { "YouTube kedua".into() } else { b.rain_name.clone() };
+                                let (rain_server, rain_key) = (b.rain_server.clone(), b.rain_key.clone());
+                                b.destinations.push(LiveDest {
+                                    id: format!("tujuan-{}", now()), name: nama.clone(),
+                                    server: rain_server, key: rain_key,
+                                    enabled: assign == "utama" });
+                                b.rain_enabled = false;
+                                b.rain_key.clear();
+                                b.rain_name.clear();
+                                main_changed = assign == "utama";
+                                msg = if assign == "utama" {
+                                    format!("Key \"{}\" sekarang terpasang untuk {}.", nama, main_live_label(&b))
+                                } else {
+                                    format!("Key \"{}\" dilepas dari Hujan ASMR, sekarang cadangan bebas.", nama)
+                                };
+                            } else { err(stream, 400, "Pilihan pemakaian key tidak dikenal"); return; }
+                        } else {
+                            let pos = match b.destinations.iter().position(|d| d.id == id) {
+                                Some(p) => p,
+                                None => { err(stream, 400, "Stream key tidak ditemukan di daftar"); return; }
+                            };
+                            let d = b.destinations[pos].clone();
+                            let sekarang = if d.enabled { "utama" } else { "bebas" };
+                            if assign == sekarang {
+                                msg = format!("Key \"{}\" memang sudah {}.", d.name,
+                                    if d.enabled { "terpasang untuk live utama" } else { "cadangan bebas" });
+                            } else if d.enabled && main_running {
+                                err(stream, 400, &format!("Stream key \"{}\" sedang dipakai untuk {} yang sedang jalan; tidak bisa dipindah/dilepas sebelum live utama berhenti", d.name, main_live_label(&b))); return;
+                            } else {
+                                match assign.as_str() {
+                                    "utama" => {
+                                        if !b.rain_key.is_empty() && d.key == b.rain_key
+                                            && ingest_canon(&d.server) == ingest_canon(&b.rain_server) {
+                                            err(stream, 400, "Stream key itu sudah dipakai untuk Live kedua — Hujan ASMR; tidak bisa dipakai live utama juga"); return;
+                                        }
+                                        b.destinations[pos].enabled = true;
+                                        main_changed = true;
+                                        msg = format!("Key \"{}\" sekarang terpasang untuk {}.", d.name, main_live_label(&b));
+                                    }
+                                    "bebas" => {
+                                        b.destinations[pos].enabled = false;
+                                        main_changed = true;
+                                        msg = format!("Key \"{}\" dilepas, sekarang cadangan bebas.", d.name);
+                                    }
+                                    "hujan" => {
+                                        if !b.rain_key.is_empty() {
+                                            err(stream, 400, "Live kedua Hujan ASMR sudah memakai stream key lain; lepas/hapus key Hujan dulu dari daftar, baru pilih key ini"); return;
+                                        }
+                                        b.destinations.remove(pos);
+                                        b.rain_server = d.server.clone();
+                                        b.rain_key = d.key.clone();
+                                        b.rain_name = d.name.clone();
+                                        msg = format!("Key \"{}\" sekarang terpasang untuk Live kedua — Hujan ASMR. Tekan Start live kedua untuk jalan.", d.name);
+                                    }
+                                    _ => { err(stream, 400, "Pilihan pemakaian key tidak dikenal"); return; }
+                                }
+                            }
+                        }
+                    }
+                    "delete" => {
+                        if id == "__rain__" {
+                            if rain_running {
+                                err(stream, 400, "Stream key itu sedang dipakai untuk Live kedua — Hujan ASMR yang sedang jalan; Stop Hujan dulu, baru hapus key-nya"); return;
+                            }
+                            b.rain_enabled = false;
+                            b.rain_key.clear();
+                            b.rain_name.clear();
+                            msg = "Stream key Hujan ASMR dihapus dari daftar.".into();
+                        } else {
+                            let pos = match b.destinations.iter().position(|d| d.id == id) {
+                                Some(p) => p,
+                                None => { err(stream, 400, "Stream key tidak ditemukan di daftar"); return; }
+                            };
+                            if b.destinations[pos].enabled && main_running {
+                                err(stream, 400, &format!("Stream key \"{}\" sedang dipakai untuk {} yang sedang jalan; lepas/stop dulu, baru hapus", b.destinations[pos].name, main_live_label(&b))); return;
+                            }
+                            let d = b.destinations.remove(pos);
+                            if d.id == "youtube" { b.key.clear(); }
+                            if d.id == "tiktok" { b.tiktok_server.clear(); b.tiktok_key.clear(); }
+                            main_changed = d.enabled;
+                            msg = format!("Stream key \"{}\" dihapus dari daftar.", d.name);
+                        }
+                    }
+                    _ => { err(stream, 400, "Aksi stream key tidak dikenal"); return; }
+                }
+                bakso_sync_legacy(&mut b);
+            }
+            bakso_save(st);
+            elog(st, "daftar stream key diperbarui dari panel");
+            // Tujuan utama berubah saat live jalan: restart sekali
+            // supaya tee tujuan baru langsung berlaku (pola lama).
+            if main_changed && main_running {
+                let b = st.bakso.lock().unwrap().clone();
+                let restarted = if LIVE_SCENE_IDS.contains(&b.active_live.as_str())
+                    && proc_running(st, &format!("app:{}", LIVE_SCENE_APP)) {
+                    live_scene_start(st, &b.active_live.clone(), false).is_ok()
+                } else if proc_running(st, &format!("app:{}", BAKSO_APP)) {
+                    let _ = bakso_stop(st);
+                    bakso_start(st).is_ok()
+                } else { false };
+                if restarted { msg.push_str(" Live utama direstart sekali, sekarang kirim ke semua key aktif."); }
+            }
+            let b = st.bakso.lock().unwrap().clone();
+            json(stream, 200, format!("{{\"ok\":true,\"stream_keys\":{},\"destinations\":{},\"rain\":{},\"msg\":\"{}\"}}",
+                stream_keys_json(st, &b), bakso_destinations_json(&b),
+                rain_json(st), jesc(&msg)));
+        }
         ("POST", "/api/bakso/destinations") => {
             // Multi stream key: tambah/ubah/hapus/aktifkan tujuan live.
             // Key tidak pernah ditampilkan lagi / masuk log. Satu render
@@ -7398,10 +7898,8 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                         if b.destinations.len() >= 6 {
                             err(stream, 400, "Maksimal 6 tujuan live"); return;
                         }
-                        if b.destinations.iter().any(|d|
-                            d.server.trim_end_matches('/') == server.trim_end_matches('/')
-                            && d.key == dkey) {
-                            err(stream, 400, "Tujuan dengan server dan stream key yang sama sudah ada; dua koneksi key sama membuat live hitam/berebut"); return;
+                        if let Some(dipakai) = stream_key_conflict(&b, &server, &dkey, "") {
+                            err(stream, 400, &format!("Stream key itu sudah dipakai untuk {}; dua koneksi key sama membuat live hitam/berebut", dipakai)); return;
                         }
                         let new_id = format!("tujuan-{}", now());
                         b.destinations.push(LiveDest { id: new_id, name: name.clone(),
@@ -7409,6 +7907,13 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                         msg = format!("Tujuan {} ditambahkan dan aktif.", name);
                     }
                     "toggle" => {
+                        // Mengaktifkan key yang sama dengan Hujan = berebut.
+                        if let Some(d) = b.destinations.iter().find(|d| d.id == id) {
+                            if !d.enabled && !b.rain_key.is_empty() && d.key == b.rain_key
+                                && ingest_canon(&d.server) == ingest_canon(&b.rain_server) {
+                                err(stream, 400, "Stream key itu sudah dipakai untuk Live kedua — Hujan ASMR; tidak bisa diaktifkan juga untuk live utama"); return;
+                            }
+                        }
                         match b.destinations.iter_mut().find(|d| d.id == id) {
                             Some(d) => { d.enabled = !d.enabled;
                                 msg = format!("Tujuan {} {}.", d.name,
@@ -7539,6 +8044,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                         let mut b = st.bakso.lock().unwrap();
                         b.rain_enabled = false;
                         b.rain_key.clear();
+                        b.rain_name.clear();
                     }
                     bakso_save(st);
                     rain_stop(st);
@@ -8355,7 +8861,19 @@ fn bind_panel(st: &Arc<State>, port: u16) -> TcpListener {
                 // itu jalur panel restart sendiri berulang. Duplikat
                 // keluar diam; pengambilalihan hanya untuk versi beda
                 // (update) atau panel lama benar-benar tidak menjawab.
-                match panel_version_at(port) {
+                // v1.0.110: versi panel lama tidak terbaca bukan izin
+                // membunuh. Coba baca ulang sampai ~10 detik; versi
+                // sama ATAU tetap tidak terbaca selagi pid lama hidup
+                // = instance ini keluar, live menang atas UI panel.
+                // Ambil alih hanya bila versi terbukti BEDA (update).
+                let mut versi_lama = panel_version_at(port);
+                for _ in 0..10 {
+                    if versi_lama.is_some() { break; }
+                    if other_panel_pids().is_empty() { break; }
+                    std::thread::sleep(Duration::from_millis(500));
+                    versi_lama = panel_version_at(port);
+                }
+                match versi_lama {
                     Some(v) if v == VERSION => {
                         elog(st, &format!("instance panel duplikat v{} keluar: panel sehat pid {:?} tetap jalan, live tidak diputus", VERSION, pids));
                         std::process::exit(0);
@@ -8364,22 +8882,19 @@ fn bind_panel(st: &Arc<State>, port: u16) -> TcpListener {
                         elog(st, &format!("panel v{} mengambil alih port {} dari panel v{} pid {:?} (update)", VERSION, port, v, pids));
                     }
                     None => {
-                        // Panel lama tidak menjawab dalam 10 detik:
-                        // beri kesempatan CPU jenuh mereda, cek sekali
-                        // lagi sebelum mengambil alih paksa.
-                        std::thread::sleep(Duration::from_millis(200));
-                        if let Some(v) = panel_version_at(port) {
-                            if v == VERSION {
-                                elog(st, &format!("instance panel duplikat v{} keluar sesudah panel sehat menjawab lambat; live tidak diputus", VERSION));
-                                std::process::exit(0);
-                            }
+                        if other_panel_pids().is_empty() {
+                            continue;
                         }
-                        elog(st, &format!("panel v{} mengambil alih port {} dari proses panel lama pid {:?} yang tidak menjawab HTTP", VERSION, port, pids));
+                        elog(st, &format!("instance panel v{} keluar: panel lama pid {:?} hidup tetapi HTTP lambat/tidak terbaca; tidak dibunuh supaya live tidak putus", VERSION, pids));
+                        std::process::exit(0);
                     }
                 }
-                for pid in &pids { kill_group(*pid, "TERM"); }
+                // Hanya pid panel lama yang dibunuh; anaknya (live
+                // Warung Bakso/Hujan ASMR) TIDAK ikut mati dan
+                // diadopsi panel baru (v1.0.110).
+                for pid in &pids { kill_pid_only(*pid, "TERM"); }
                 for _ in 0..20 { if other_panel_pids().is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
-                for pid in other_panel_pids() { kill_group(pid, "KILL"); }
+                for pid in other_panel_pids() { kill_pid_only(pid, "KILL"); }
                 for _ in 0..10 { if other_panel_pids().is_empty() { break; } std::thread::sleep(Duration::from_millis(50)); }
             }
         }
@@ -8739,6 +9254,17 @@ mod tests {
     }
 
     #[test]
+    fn telegram_server_hanya_rtmp_t_me() {
+        assert!(bakso_telegram_server_ok("rtmps://dc4-1.rtmp.t.me/s"));
+        assert!(bakso_telegram_server_ok("rtmps://dc1-1.rtmp.t.me/s/"));
+        assert!(!bakso_telegram_server_ok("rtmps://evil.example.com/s"));
+        assert!(!bakso_telegram_server_ok("rtmps://dc4-1.rtmp.t.me.evil.com/s"));
+        assert!(!bakso_telegram_server_ok("https://dc4-1.rtmp.t.me/s"));
+        assert!(!bakso_telegram_server_ok("rtmps://dc4-1.rtmp.t.me/s?key=abc"));
+        assert!(!bakso_telegram_server_ok(""));
+    }
+
+    #[test]
     fn rain_validate_key_kedua() {
         let mut b = Bakso::default();
         b.rain_server = "rtmp://a.rtmp.youtube.com/live2".into();
@@ -8760,6 +9286,31 @@ mod tests {
     }
 
     #[test]
+    fn stream_key_conflict_deteksi_pemakai() {
+        let mut b = Bakso::default();
+        b.active_live = "bakso".into();
+        b.destinations.push(LiveDest { id: "youtube".into(), name: "YouTube".into(),
+            server: "rtmp://a.rtmp.youtube.com/live2".into(),
+            key: "key-utama".into(), enabled: true });
+        b.destinations.push(LiveDest { id: "cadangan".into(), name: "Cadangan".into(),
+            server: "rtmp://a.rtmp.youtube.com/live2".into(),
+            key: "key-cadangan".into(), enabled: false });
+        b.rain_server = "rtmp://b.rtmp.youtube.com/live2".into();
+        b.rain_key = "key-hujan".into();
+        // Host b.rtmp pun ingest YouTube yang sama.
+        assert!(stream_key_conflict(&b, "rtmp://b.rtmp.youtube.com/live2", "key-utama", "")
+            .unwrap().contains("Warung Bakso"));
+        assert!(stream_key_conflict(&b, "rtmp://a.rtmp.youtube.com/live2", "key-hujan", "")
+            .unwrap().contains("Hujan ASMR"));
+        assert!(stream_key_conflict(&b, "rtmp://a.rtmp.youtube.com/live2", "key-cadangan", "")
+            .unwrap().contains("cadangan"));
+        assert!(stream_key_conflict(&b, "rtmp://a.rtmp.youtube.com/live2", "key-baru", "").is_none());
+        // Mengubah tujuan sendiri bukan konflik dengan dirinya.
+        assert!(stream_key_conflict(&b, "rtmp://a.rtmp.youtube.com/live2", "key-utama", "youtube").is_none());
+        assert_eq!(key_fingerprint("key-utama").len(), 6);
+        assert!(!key_fingerprint("key-utama").contains("utama"));
+    }
+    #[test]
     fn last_update_parse_catatan() {
         assert_eq!(last_update_parse("version=1.0.106\nat=1798370000\n"),
             ("1.0.106".to_string(), 1798370000));
@@ -8770,5 +9321,45 @@ mod tests {
         assert_eq!(last_update_parse(""), (String::new(), 0));
         assert_eq!(last_update_parse("version=\nat=bukan-angka\n"),
             (String::new(), 0));
+    }
+    #[test]
+    fn status_semua_key_semua_platform() {
+        // Platform semua key dikenali, bukan hanya YouTube.
+        assert_eq!(key_platform("youtube", "YouTube", "rtmp://a.rtmp.youtube.com/live2"), "YouTube");
+        assert_eq!(key_platform("tiktok", "TikTok", "rtmp://contoh.tiktokcdn.com/live"), "TikTok");
+        assert_eq!(key_platform("telegram", "Telegram", "rtmps://dc4-1.rtmp.t.me/s/"), "Telegram");
+        assert_eq!(key_platform("fb", "Facebook", "rtmps://live-api-s.facebook.com/rtmp/"), "Facebook");
+        assert!(key_platform("x", "Lain", "rtmp://server.contoh/live").starts_with("RTMP lain"));
+        let mut b = Bakso::default();
+        b.active_live = "bakso".into();
+        b.destinations.push(LiveDest { id: "youtube".into(), name: "YouTube".into(),
+            server: "rtmp://a.rtmp.youtube.com/live2".into(),
+            key: "kunci-yt-rahasia".into(), enabled: true });
+        b.destinations.push(LiveDest { id: "telegram".into(), name: "Telegram".into(),
+            server: "rtmps://dc4-1.rtmp.t.me/s/".into(),
+            key: "kunci-tg-rahasia".into(), enabled: true });
+        b.destinations.push(LiveDest { id: "tiktok".into(), name: "TikTok".into(),
+            server: "rtmp://contoh.tiktokcdn.com/live".into(),
+            key: String::new(), enabled: true });
+        // Hujan belum ada key: tetap tampil.
+        let j = stream_keys_json_inner(&b, true, false);
+        assert!(j.contains("\"platform\":\"Telegram\""), "{}", j);
+        assert!(j.contains("\"platform\":\"TikTok\""), "{}", j);
+        assert!(j.contains("\"status\":\"dipakai\""), "{}", j);
+        assert!(j.contains("\"status\":\"belum-ada-key\""), "{}", j);
+        assert!(j.contains("__rain__"), "{}", j);
+        assert!(!j.contains("kunci-yt-rahasia") && !j.contains("kunci-tg-rahasia"), "{}", j);
+        // Live berhenti: terpasang, bukan dipakai.
+        let j2 = stream_keys_json_inner(&b, false, false);
+        assert!(j2.contains("\"status\":\"terpasang\""), "{}", j2);
+        assert!(!j2.contains("\"status\":\"dipakai\""), "{}", j2);
+    }
+
+    #[test]
+    fn starttime_pidfile_identitas_proses() {
+        // stat: pid (comm) state ppid ... starttime field 22.
+        let stat = "123 (python3) S 1 123 123 0 -1 4194304 100 0 0 0 10 5 0 0 20 0 3 0 987654 1000000";
+        assert_eq!(proc_starttime_from_stat(stat), "987654");
+        assert_eq!(proc_starttime_from_stat("rusak"), "");
     }
 }
