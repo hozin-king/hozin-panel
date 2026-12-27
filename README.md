@@ -7,6 +7,15 @@ tapi jalan di Linux x86_64 mana pun.
 
 UI bahasa Indonesia.
 
+**v1.0.86:** backsound Warung Bakso hanya lagu Kas (minta Kas
+27 Des 2026 sesudah live Tahun Baru bunyi melodi sintesis, bukan
+backsound-nya). Event Natal/Tahun Baru/event lain tidak lagi
+mengganti musik; melodi sintesis event dan musik sintesis cadangan
+dihapus. Berkas backsound Kas gagal dibaca = musik diam, bukan
+diganti melodi lain. SESSION_VERSION 16 -> 17: sesi audio lama
+restart sekali sesudah update supaya melodi sintesis yang sedang
+bunyi berhenti, lalu hanya backsound Kas yang jalan.
+
 **v1.0.85:** NPC Warung Bakso adaptif (minta Kas 27 Des 2026:
 live ramai pelanggan uji padahal penonton asli ikut pesan). Penonton
 asli aktif >= 6 orang (tampil + daftar tunggu + aktif chat 2 menit
@@ -193,11 +202,10 @@ core, RAM ±124 MB.
   sampai 2035) — dekorasi, banner, menu spesial lewat chat (Bakso
   Natal/Tahun Baru/Ketupat, Kolak Takjil, Bakso Merah Putih/Labu/Hoki),
   kostum pelanggan/penjual (Natal: jaket puffer tebal + syal + sarung tangan + topi Santa, salju lebat menumpuk, napas dingin), efek salju/kembang api/
-  lentera/bunting/kelelawar/koin emas, backsound lagu Natal buatan Kas tertanam di panel (Tahun Baru
-  melodi sintesis sendiri), backsound biasa lagu Bakso Tycoon buatan
-  Kas tertanam juga; keduanya loop mulus dan otomatis mengecil
-  (ducking ke 15%) saat TTS/pemberitahuan/Saweria bicara, lalu naik
-  mulus; berganti tengah malam WIB tanpa restart.
+  lentera/bunting/kelelawar/koin emas. Backsound selalu hanya lagu
+  Bakso Tycoon buatan Kas tertanam di panel, termasuk saat event;
+  loop mulus dan otomatis mengecil (ducking ke 15%) saat
+  TTS/pemberitahuan/Saweria bicara, lalu naik mulus.
   **Tidak boleh mati >5 detik:** supervisor cek 500ms menghidupkan lagi
   panel (watchdog eksternal), Warung Bakso, ffmpeg (jeda restart maks
   2 detik), pembaca live chat (reconnect 2–5 detik), WordPress
@@ -206,8 +214,8 @@ core, RAM ±124 MB.
   SQLite dan dilanjutkan saat start lagi.
   Aset tiap event dibuat prosedural di kode (tanpa berkas gambar
   tambahan), jadwalnya diatur di kode dalam WIB, dan perpindahan
-  event real-time tanpa restart live: dekorasi crossfade 10 detik,
-  backsound crossfade 8 detik tepat pergantian tanggal.
+  event real-time tanpa restart live: dekorasi crossfade 10 detik
+  tepat pergantian tanggal, backsound tetap lagu Kas.
 - **WordPress sekali klik** — dari menu Pasang Aplikasi: PHP + ekstensi,
   WordPress resmi terbaru (checksum SHA-1 diverifikasi), `wp-config.php`
   dengan salt acak (mode 600, tidak bisa diunduh/diedit dari file manager
