@@ -202,7 +202,7 @@ perintah custom panel, filter spam (pesan sama beruntun/link/
 huruf kapital berlebihan diabaikan sementara + peringatan sekali),
 pengingat berkala. Jawaban tampil banner live + log; posting ke
 chat YouTube BELUM tersambung (butuh OAuth akun bot terpisah).
-SESSION_VERSION tetap 17 (hot-reload, live tidak restart).
+SESSION_VERSION 18 di v1.0.90 (15fps + web 8fps, restart sesi sekali).
 Event musiman otomatis WIB: Natal, Tahun Baru, Ramadan, Idulfitri,
 HUT RI, Halloween, Imlek (dekorasi, menu, kostum, efek).
 Stream key hanya dari env, tidak pernah ditulis ke log.
@@ -213,8 +213,8 @@ import urllib.request
 from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-W, H, FPS = 720, 1280, 20  # v1.0.84: log Kas 27 Des speed 0,82-0,98x + duplikat 16% di 24fps = render unik hanya ~20fps dan timestamp tertinggal waktu nyata sampai live berhenti; 20fps memotong render+encode+pipe 17% tanpa mengubah gerakan yang benar-benar terlihat
-SESSION_VERSION = 17  # v1.0.86: backsound hanya lagu Kas, sesi audio lama wajib restart sekali; v1.0.84: fps 20 + web 12fps wajib sesi ffmpeg baru; v1.0.82: denyut berbasis waktu dinding, eskalasi kegagalan slave tee, tutup fd audio; berubah = game wajib restart sekali
+W, H, FPS = 720, 1280, 15  # v1.0.90: log Kas 27 Des 12:29 speed 0,93-0,94x menetap + duplikat 15,7% di 20fps (render unik sandbox hanya ~17fps, encode superfast+web ikut antre) dan live putus ~1 jam. Benchmark 1 core render+encode: 20fps superfast+web12 = 1,72x, 15fps superfast+web8 = 2,20x (+28% headroom, skala sandbox ~1,19x) tanpa menurunkan preset/bitrate; bitrate per frame naik jadi gambar lebih tajam, gerakan scene bakso lambat tetap mulus di 15fps. v1.0.84: log Kas 27 Des speed 0,82-0,98x + duplikat 16% di 24fps = render unik hanya ~20fps dan timestamp tertinggal waktu nyata sampai live berhenti; 20fps memotong render+encode+pipe 17% tanpa mengubah gerakan yang benar-benar terlihat
+SESSION_VERSION = 18  # v1.0.90: fps 15 + web 8fps wajib sesi ffmpeg baru (restart sekali sesudah update, lalu awet); v1.0.86: backsound hanya lagu Kas, sesi audio lama wajib restart sekali; v1.0.84: fps 20 + web 12fps wajib sesi ffmpeg baru; v1.0.82: denyut berbasis waktu dinding, eskalasi kegagalan slave tee, tutup fd audio; berubah = game wajib restart sekali
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -3425,7 +3425,7 @@ class Scene:
 
     def _memory_guard(self, t):
         """Anti-OOM + anti-penumpukan berjam-jam (v1.0.74):
-        - tiap 30 menit cache sprite/teks dipangkas ke 50% (LRU tertua
+        - tiap 30 menit cache sprite/teks dipangkas ke 75% (LRU tertua
           dibuang) lalu RAM bebas dikembalikan ke OS, supaya RSS tidak
           merayap naik sampai proses dibunuh setelah berjam-jam;
         - pemakaian container melewati 70% kuota -> buang cache
@@ -3433,7 +3433,7 @@ class Scene:
         if t >= getattr(self, "_cache_trim_at", 1800):
             self._cache_trim_at = t + 1800
             before = (_SPRITE_CACHE.bytes + _TEXT_SPRITE.bytes) // 1048576
-            _SPRITE_CACHE.trim(0.5); _TEXT_SPRITE.trim(0.5)
+            _SPRITE_CACHE.trim(0.75); _TEXT_SPRITE.trim(0.75)  # v1.0.90: pangkas 50% membuat sprite dibangun ulang beruntun (spike CPU/duplikat tiap 30 menit); 75% cukup menahan RSS
             _release_ram()
             after = (_SPRITE_CACHE.bytes + _TEXT_SPRITE.bytes) // 1048576
             print(f"cache RAM: pangkas berkala 30 menit sprite/teks "
@@ -7381,7 +7381,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
                 "[0:v]scale=in_range=pc:out_range=tv:"
                 "out_color_matrix=bt709,format=yuv420p,"
                 "split=2[mainv][webv];"
-                "[webv]fps=12,scale=360:640:flags=bilinear[web30]"]
+                "[webv]fps=8,scale=360:640:flags=bilinear[web30]"]
         main_video = "[mainv]"
     else:
         main_video = "0:v"
@@ -7445,7 +7445,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
                 "-f", "tee", slaves]
     if web:
         wk = web_live_kbps(bitrate_kbps)
-        print(f"live web publik: HLS 360x640 12fps {wk}k + AAC 48k "
+        print(f"live web publik: HLS 360x640 8fps {wk}k + AAC 48k "
               "di /live (suara aktif setelah penonton mengetuk tombol).",
               flush=True)
         # HLS fMP4 segmen 2 detik, playlist 10 segmen, segmen lama
@@ -7462,11 +7462,11 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600):
                 # bitrate sesaat yang membuat unduhan segmen >2 detik.
                 "-b:v", f"{wk}k", "-maxrate", f"{wk}k",
                 "-bufsize", f"{wk}k", "-threads", "1",
-                "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+                "-g", "16", "-keyint_min", "16", "-sc_threshold", "0",
                 "-x264-params",
-                "force-cfr=1:keyint=24:min-keyint=24"
+                "force-cfr=1:keyint=16:min-keyint=16"
                 ":bframes=0:rc-lookahead=0:aq-mode=1",
-                _fps_mode_opt(), "cfr", "-r", "12",
+                _fps_mode_opt(), "cfr", "-r", "8",
                 "-c:a", "aac", "-b:a", "48k", "-ar", "44100", "-ac", "2",
                 "-af", "aresample=async=1:first_pts=0",
                 "-f", "hls", "-hls_time", "2", "-hls_list_size", "10",
@@ -7630,6 +7630,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
             seed = seed_img.tobytes()
         pacer.update(seed)
     _last_stats_print = [0.0]
+    _render_ms = [0.0]  # EMA waktu render unik, untuk log anti-buffering
     _inst = {"frame": None, "at": 0.0}
     _slave_fails = []
     def _on_stats(stats):
@@ -7656,7 +7657,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                   f"pacer_sent={pacer.sent if pacer else '-'} "
                   f"duplikat={pacer.duplicated if pacer else '-'} restart={restart_count} "
                   f"cache_ram={scene.cache_mb()}MB/{CACHE_BUDGET // 1048576}MB "
-                  f"rss={_rss_mb()}MB kontainer={_container_pct()}%",
+                  f"rss={_rss_mb()}MB kontainer={_container_pct()}% render={_render_ms[0]:.0f}ms",
                   flush=True)
     def _ffmpeg_progress():
         # -progress pipe:1 -> blok key=value diakhiri progress=continue/end,
@@ -7780,7 +7781,10 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                               flush=True)
             if live and frame % FPS == 0:
                 scene = _try_hot_reload(scene, t)
+            _rd_t0 = time.perf_counter()
             _frame_img = _safe_draw(scene, t)
+            _rd_ms = (time.perf_counter() - _rd_t0) * 1000
+            _render_ms[0] = _rd_ms if not _render_ms[0] else _render_ms[0] * 0.9 + _rd_ms * 0.1
             _set_preview_frame(_frame_img)
             if live and time.monotonic() - _last_status_at[0] >= 2:
                 _last_status_at[0] = time.monotonic()
@@ -7837,7 +7841,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.84 anti-buffering: total uplink ~1,96Mbps)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 15fps bitrate 1600k (v1.0.90 anti-buffering: total uplink ~1,96Mbps)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():

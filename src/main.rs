@@ -1028,7 +1028,7 @@ echo \"[autostart] $(date '+%F %T' 2>/dev/null) watchdog jalan (pid $$)\" >> \"$
 hp_alive() {{\n\
   pgrep -x hozin-panel >/dev/null 2>&1 && return 0\n\
   _port=$(sed -n 's/^port=//p' \"$HP_HOME/panel.conf\" 2>/dev/null | head -1)\n\
-  [ -n \"$_port\" ] && command -v curl >/dev/null 2>&1 && curl -fsS -m 2 \"http://127.0.0.1:$_port/api/version\" >/dev/null 2>&1\n\
+  [ -n \"$_port\" ] && command -v curl >/dev/null 2>&1 && curl -fsS -m 10 \"http://127.0.0.1:$_port/api/version\" >/dev/null 2>&1\n\
 }}\n\
 while :; do\n\
   if [ -f \"$HP_HOME/update-in-progress\" ]; then\n\
@@ -3453,7 +3453,7 @@ fn ensure_panel_watchdog(st: &Arc<State>) {
          while :; do \
            if [ -f {home}/update-in-progress ]; then _now=$(date +%s); _mt=$(stat -c %Y {home}/update-in-progress 2>/dev/null || echo 0); \
              if [ $((_now-_mt)) -lt 180 ]; then sleep 0.5; continue; fi; fi; \
-           if ! pgrep -x hozin-panel >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & sleep 1 ); _fail=0; _grace=120; \
+           if ! pgrep -x hozin-panel >/dev/null 2>&1 && ! curl -fsS -m 10 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || curl -fsS -m 10 http://127.0.0.1:{port}/api/version >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & sleep 1 ); _fail=0; _grace=120; \
            elif command -v curl >/dev/null 2>&1; then _tick=$((_tick+1)); \
              if [ $_grace -gt 0 ]; then _grace=$((_grace-1)); _fail=0; \
              elif [ $((_tick % 10)) -eq 0 ]; then \
@@ -3588,6 +3588,12 @@ fn kill_extra_live_ffmpeg(st: &Arc<State>, active: &str) {
     for pid in live_ffmpeg_pids() {
         let ppid = proc_ppid(pid);
         let pcmd = if ppid > 1 { proc_cmdline(ppid) } else { String::new() };
+        // v1.0.90: cmdline induk kosong padahal proses induk masih ada
+        // = bacaan /proc gagal sesaat (CPU jenuh/race), bukan bukti
+        // ffmpeg yatim. Melewatkan satu putaran aman; membunuh ffmpeg
+        // sah memutus live.
+        if ppid > 1 && pcmd.trim().is_empty()
+            && Path::new(&format!("/proc/{}", ppid)).exists() { continue; }
         let milik_bakso = pcmd.contains("main.py");
         let milik_scene = pcmd.contains("live_scenes.py");
         let ekstra = if active == "bakso" { !milik_bakso } else { !milik_scene };
@@ -3674,6 +3680,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut last_ffmpeg_frame: i64 = -1;
     let mut last_ffmpeg_frame_at = Instant::now();
     let mut scene_conn_bad_since: Option<Instant> = None;
+    let mut rtmp_zero_since: Option<Instant> = None; // RTMP 0 menetap sejak (v1.0.90)
     let mut health_good_since: Option<Instant> = None;
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
@@ -3793,10 +3800,11 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     kill_extra_live_ffmpeg(&st, &b.active_live);
                     let want = bakso_active_destinations(&b).len();
                     let got = rtmp_conn_count(&dest_ports(&b));
+                    if got > 0 { rtmp_zero_since = None; }
                     if want > 0 && got == 0 {
                         let since = *scene_conn_bad_since.get_or_insert(Instant::now());
-                        if since.elapsed() > Duration::from_secs(30) {
-                            fallback = format!("koneksi RTMP scene {}/{} tujuan aktif", got, want);
+                        if since.elapsed() > Duration::from_secs(180) {
+                            fallback = format!("koneksi RTMP scene {}/{} tujuan aktif menetap 3 menit", got, want);
                         }
                     } else {
                         scene_conn_bad_since = None;
@@ -3893,12 +3901,23 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                 if sebab.is_empty() {
                     let want = bakso_active_destinations(&b).len();
                     let got = rtmp_conn_count(&dest_ports(&b));
+                    if got > 0 { rtmp_zero_since = None; }
                     if want > 0 && got == 0 {
-                        // got > want BUKAN sebab (v1.0.85): koneksi
-                        // tumpang tindih saat reconnect normal, dan
-                        // ffmpeg ekstra sudah dibunuh terpisah.
-                        // Menghitungnya membunuh live sehat berulang.
-                        sebab = format!("koneksi RTMP {}/{} tujuan aktif (kaki ingest mati)", got, want);
+                        // v1.0.90: RTMP 0 SENDIRI bukan sebab restart
+                        // cepat. Di titik ini denyut segar dan frame
+                        // ffmpeg maju (sebab lain kosong), jadi live
+                        // terbukti jalan; penghitung TCP bisa salah
+                        // baca (port tujuan, IPv6, race fd) dan
+                        // me-restart bakso karenanya memutus live
+                        // sehat ~1 jam (log Kas 27 Des). Kaki ingest
+                        // benar-benar mati menetap 10 menit penuh
+                        // baru direstart sekali.
+                        let since = *rtmp_zero_since.get_or_insert(Instant::now());
+                        if since.elapsed() > Duration::from_secs(600) {
+                            sebab = format!("koneksi RTMP {}/{} tujuan aktif menetap 10 menit (kaki ingest mati)", got, want);
+                        } else if flush_tick % 120 == 0 {
+                            elog(&st, &format!("peringatan keluaran: koneksi RTMP {}/{} terbaca 0 tetapi frame ffmpeg maju; live tidak direstart (penghitung TCP bisa salah baca)", got, want));
+                        }
                     } else if want > 1 && got < want && flush_tick % 120 == 0 {
                         // Satu tujuan sekunder mati tidak boleh
                         // mematikan live utama yang sehat.
@@ -7547,6 +7566,18 @@ fn other_panel_pids() -> Vec<u32> {
     }
     out
 }
+/// Versi panel yang sedang menjawab di port ini, bila ada.
+/// Timeout longgar: panel lambat karena CPU jenuh bukan panel mati.
+fn panel_version_at(port: u16) -> Option<String> {
+    let addr = format!("127.0.0.1:{}", port).parse().ok()?;
+    let mut c = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
+    let _ = c.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = c.write_all(b"GET /api/version HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n");
+    let mut buf = String::new();
+    let _ = c.read_to_string(&mut buf);
+    buf.split("\"version\":\"").nth(1)
+        .and_then(|t| t.split('"').next()).map(|v| v.to_string())
+}
 fn bind_panel(st: &Arc<State>, port: u16) -> TcpListener {
     for attempt in 0..12 {
         match TcpListener::bind(("0.0.0.0", port)) {
@@ -7564,7 +7595,34 @@ fn bind_panel(st: &Arc<State>, port: u16) -> TcpListener {
                     std::thread::sleep(Duration::from_millis(500));
                     continue;
                 }
-                elog(st, &format!("panel v{} mengambil alih port {} dari proses panel lama pid {:?} (watchdog menghidupkan versi lama saat update)", VERSION, port, pids));
+                // v1.0.90: instance duplikat versi SAMA (watchdog ganda /
+                // pgrep gagal cocok / curl timeout saat CPU jenuh) tidak
+                // boleh membunuh panel sehat yang sedang melayani live:
+                // itu jalur panel restart sendiri berulang. Duplikat
+                // keluar diam; pengambilalihan hanya untuk versi beda
+                // (update) atau panel lama benar-benar tidak menjawab.
+                match panel_version_at(port) {
+                    Some(v) if v == VERSION => {
+                        elog(st, &format!("instance panel duplikat v{} keluar: panel sehat pid {:?} tetap jalan, live tidak diputus", VERSION, pids));
+                        std::process::exit(0);
+                    }
+                    Some(v) => {
+                        elog(st, &format!("panel v{} mengambil alih port {} dari panel v{} pid {:?} (update)", VERSION, port, v, pids));
+                    }
+                    None => {
+                        // Panel lama tidak menjawab dalam 10 detik:
+                        // beri kesempatan CPU jenuh mereda, cek sekali
+                        // lagi sebelum mengambil alih paksa.
+                        std::thread::sleep(Duration::from_secs(5));
+                        if let Some(v) = panel_version_at(port) {
+                            if v == VERSION {
+                                elog(st, &format!("instance panel duplikat v{} keluar sesudah panel sehat menjawab lambat; live tidak diputus", VERSION));
+                                std::process::exit(0);
+                            }
+                        }
+                        elog(st, &format!("panel v{} mengambil alih port {} dari proses panel lama pid {:?} yang tidak menjawab HTTP", VERSION, port, pids));
+                    }
+                }
                 for pid in &pids { kill_group(*pid, "TERM"); }
                 std::thread::sleep(Duration::from_millis(800));
                 for pid in other_panel_pids() { kill_group(pid, "KILL"); }
