@@ -269,7 +269,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 28  # v1.0.101: T18 bot_config diteruskan ke Scene/BOT + kind tak dikenal 400, T16 is_owner ketat, cap menu dinamis 50. Handler HTTP lama tidak hot-reload: restart game SEKALI sesudah update, sesudah itu sakelar bot panel berlaku tanpa restart live. (Basis v1.0.100 SESSION 27)
+SESSION_VERSION = 30  # v1.0.104: hook penonton >=2, respons chat cepat (polling API maks 0,5 dtk, banner chat prioritas, klunting langsung + prefetch TTS), pendatang TikTok JoinEvent + sapaan komentar pertama YouTube/TikTok; thread chat lama tidak hot-reload: restart game SEKALI sesudah update. (Basis v1.0.103 SESSION 29; v1.0.103: deteksi jumlah penonton live (YouTube updated_metadata + TikTok RoomUserSeq) ditampilkan panel; thread chat lama tidak hot-reload: restart game SEKALI sesudah update. (Basis v1.0.102 SESSION 28; v1.0.101: T18 bot_config diteruskan ke Scene/BOT + kind tak dikenal 400, T16 is_owner ketat, cap menu dinamis 50. Handler HTTP lama tidak hot-reload: restart game SEKALI sesudah update, sesudah itu sakelar bot panel berlaku tanpa restart live. (Basis v1.0.100 SESSION 27)
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -1129,15 +1129,10 @@ def _edge_tts_samples(text):
                 data += chunk["data"]
         return data
     mp3 = b""
-    for percobaan in (1, 2):  # endpoint kadang gagal sekali
-        try:
-            mp3 = asyncio.run(asyncio.wait_for(ambil(), timeout=12))
-            if len(mp3) >= 1000:
-                break
-        except Exception:
-            if percobaan == 2:
-                raise
-            time.sleep(0.6)
+    # v1.0.104: SATU percobaan maks 6 dtk di jalur sapaan live;
+    # retry 2x12 dtk lama membuat nama terbaca belasan detik telat.
+    # Gagal = klunting+banner saja, circuit breaker 5 menit jalan.
+    mp3 = asyncio.run(asyncio.wait_for(ambil(), timeout=6))
     if len(mp3) < 1000:
         return None
     raw = subprocess.run(
@@ -1238,23 +1233,26 @@ def _espeak_samples(text):
         "f", [max(-1, min(1, v * 0.95)) for v in mono]), rate)
 def _tts_samples(name, greeting="new"):
     return _tts_text_samples(welcome_text(name))
-# Antrean suara sapaan/donasi: SATU worker, maks 3 menunggu. Banjir
-# penonton tidak menumpuk: yang berlebih digabung jadi satu sapaan
-# "Selamat datang semuanya" di akhir antrean, bukan antrean tak berujung.
+# Antrean suara sapaan/donasi (v1.0.104 dua tahap): thread sintesis
+# menyiapkan PCM berikutnya SELAMA suara sekarang diputar (prefetch),
+# thread playback memutar berurutan. Klunting dibunyikan SEGERA saat
+# speak_text diterima, tidak menunggu sintesis edge-tts selesai --
+# penonton dengar respons audible <1 dtk, nama menyusul. Maks 3
+# menunggu; banjir digabung jadi "Selamat datang semuanya".
 _TTS_QUEUE = queue.Queue(maxsize=3)
+_TTS_READY = queue.Queue(maxsize=2)
 _TTS_PENDING = set()
 _TTS_LOCK = threading.Lock()
 _TTS_WORKER_STARTED = False
 _TTS_OVERFLOW = [0]
+_TTS_BELL_AT = [0.0]
 def _voice_pcm(text):
-    """Klunting dulu, jeda singkat, lalu TTS — satu PCM utuh supaya
-    urutannya tidak pernah tertukar/bertumpuk suara lain."""
-    bell = _sfx("klunting")
+    """PCM TTS saja (klunting sudah bunyi di speak_text)."""
     samples = _tts_text_samples(text) if tts_available() else None
     if samples is None:
-        return _to_pcm(bell)
+        return None
     gap = array.array("f", bytes(4 * int(SR * .12)))
-    return _to_pcm(bell + gap + samples)
+    return _to_pcm(gap + samples)
 def _play_ducked(pcm):
     """TTS/Saweria bicara: backsound turun ke 15%, naik mulus sesudahnya.
     Mixer lama (sebelum hot-reload) tidak kenal duck -> tetap bunyi."""
@@ -1262,21 +1260,28 @@ def _play_ducked(pcm):
         audio.play_pcm(pcm, duck=0.15)
     except TypeError:
         audio.play_pcm(pcm)
-def _tts_worker():
+def _tts_synth_worker():
     while True:
         text = _TTS_QUEUE.get()
         try:
             pcm = _voice_pcm(text)
-            if audio:
+        except Exception as e:
+            print(f"sintesis TTS error ({e}); lanjut.", flush=True)
+            pcm = None
+        _TTS_READY.put((text, pcm))
+        _TTS_QUEUE.task_done()
+def _tts_play_worker():
+    while True:
+        text, pcm = _TTS_READY.get()
+        try:
+            if pcm and audio:
                 _play_ducked(pcm)
-                # Tunggu suara ini selesai sebelum sapaan berikutnya:
-                # tidak ada TTS bertumpuk, antrean tetap pendek.
                 time.sleep(len(pcm) / 2 / SR)
             with _TTS_LOCK:
                 overflow = _TTS_OVERFLOW[0]; _TTS_OVERFLOW[0] = 0
             if overflow:
                 pcm = _voice_pcm("Selamat datang semuanya")
-                if audio:
+                if pcm and audio:
                     _play_ducked(pcm)
                     time.sleep(len(pcm) / 2 / SR)
         except Exception as e:
@@ -1284,24 +1289,37 @@ def _tts_worker():
         finally:
             with _TTS_LOCK:
                 _TTS_PENDING.discard(text)
-            _TTS_QUEUE.task_done()
+            _TTS_READY.task_done()
 def speak_text(text):
-    """Masukkan kalimat ke antrean klunting+TTS. True bila masuk;
-    duplikat yang masih menunggu dan kelebihan banjir digabung."""
+    """Masukkan kalimat ke antrean TTS; klunting bunyi SEKARANG
+    (throttle 0,4 dtk) sebagai respons audible seketika. True bila
+    masuk; duplikat menunggu dan kelebihan banjir digabung."""
     global _TTS_WORKER_STARTED
     with _TTS_LOCK:
         if not _TTS_WORKER_STARTED:
             _TTS_WORKER_STARTED = True
-            threading.Thread(target=_tts_worker, daemon=True).start()
+            threading.Thread(target=_tts_synth_worker, daemon=True).start()
+            threading.Thread(target=_tts_play_worker, daemon=True).start()
         if text in _TTS_PENDING:
             return False
         try:
             _TTS_QUEUE.put_nowait(text)
             _TTS_PENDING.add(text)
-            return True
         except queue.Full:
             _TTS_OVERFLOW[0] += 1
             return False
+    now = time.monotonic()
+    if audio and now - _TTS_BELL_AT[0] >= 0.4:
+        _TTS_BELL_AT[0] = now
+        try:
+            audio.trigger("klunting")
+        except Exception:
+            pass
+    return True
+def tts_idle():
+    """True bila tidak ada TTS menunggu/diproses (ack chat boleh masuk)."""
+    with _TTS_LOCK:
+        return not _TTS_PENDING
 def speak_welcome(name, greeting="new"):
     return speak_text(welcome_text(name))
 def terbilang(n):
@@ -2088,7 +2106,13 @@ except OSError:
 _chat_seen_dirty = [False]
 CHAT_STATUS = {"video_id": "", "source": "", "readers": {},
                "last_poll": 0, "last_msg": 0, "last_text": "",
-               "count": 0, "error": ""}
+               "count": 0, "error": "",
+               # v1.0.103: jumlah penonton bersamaan (concurrent),
+               # bukan total views. None = belum terbaca/tidak live.
+               "viewers_youtube": None, "viewers_youtube_at": 0,
+               "viewers_youtube_peak": 0,
+               "viewers_tiktok": None, "viewers_tiktok_at": 0,
+               "viewers_tiktok_peak": 0}
 _chat_status_lock = threading.Lock()
 def _chat_status(**kw):
     with _chat_status_lock:
@@ -2131,8 +2155,8 @@ def _emit_chat(name, msg, identity=None, kind="", mid=""):
         CHAT_STATUS["last_msg"] = int(time.time())
         CHAT_STATUS["last_text"] = f"{name}: {msg[:80]}"
     print(f"chat masuk: {name}: {msg[:80]}", flush=True)
-    if kind == "superchat":
-        push("superchat", name, msg, identity)
+    if kind in ("superchat", "member"):
+        push(kind, name, msg, identity)
     else:
         classify(name, msg, identity)
     return True
@@ -2160,11 +2184,17 @@ def parse_chat_actions(data):
         if isinstance(o, dict):
             for k in ("liveChatTextMessageRenderer",
                       "liveChatPaidMessageRenderer",
-                      "liveChatPaidStickerRenderer"):
+                      "liveChatPaidStickerRenderer",
+                      "liveChatMembershipItemRenderer"):
                 r = o.get(k)
                 if isinstance(r, dict):
                     name = _runs_text(r.get("authorName", {}))
                     msg = _runs_text(r.get("message", {}))
+                    if k == "liveChatMembershipItemRenderer" and not msg:
+                        # Member baru YouTube (PERCOBAAN: payload
+                        # belum terbukti dari jalur Innertube ini).
+                        msg = (_runs_text(r.get("headerPrimaryText", {}))
+                               or "member baru")
                     if name and msg:
                         # Badge pemilik channel: iconType OWNER atau
                         # tooltip Owner/Pemilik di authorBadges.
@@ -2180,7 +2210,8 @@ def parse_chat_actions(data):
                                 owner = True
                         out.append((str(r.get("id", "")), name, msg,
                                     str(r.get("authorExternalChannelId", "")),
-                                    "superchat" if "Paid" in k else "",
+                                    ("superchat" if "Paid" in k else
+                                     "member" if "Membership" in k else ""),
                                     owner))
             for v in o.values(): walk(v)
         elif isinstance(o, list):
@@ -2328,6 +2359,78 @@ def innertube_chat(vid, stop, health=None):
                       f"coba lagi {wait} detik.", flush=True)
                 stop.wait(wait)
 
+def _parse_viewership(data):
+    """(jumlah penonton bersamaan, is_live) dari updated_metadata.
+
+    originalViewCount = angka persis yang YouTube tampilkan
+    ("3 sedang menonton"); bukan total views video. Hanya
+    diterima bila isLive, supaya VOD tidak terbaca penonton."""
+    for act in (data or {}).get("actions") or []:
+        if not isinstance(act, dict):
+            continue
+        r = ((act.get("updateViewershipAction") or {})
+             .get("viewCount") or {}).get("videoViewCountRenderer") or {}
+        if not r:
+            continue
+        if not r.get("isLive"):
+            return None, False
+        raw = str(r.get("originalViewCount", "")).strip()
+        if raw.isdigit():
+            return int(raw), True
+        txt = _runs_text(r.get("viewCount", {}))
+        # Fallback hanya digit utuh berkelompok ("1.234 sedang
+        # menonton"); singkatan "1,5 rb" ditolak (None) daripada
+        # terbaca 15 -- salah 100x lebih buruk dari belum terbaca.
+        m = re.match(r"([0-9]{1,3}(?:[.,][0-9]{3})+|[0-9]+)\s", txt)
+        if m:
+            return int(m.group(1).replace(".", "").replace(",", "")), True
+        return None, True
+    # Renderer tidak ada sama sekali = respons kosong sesaat,
+    # BUKAN bukti live berakhir: (None, None) -> angka lama
+    # dipertahankan, timestamp menua.
+    return None, None
+
+_viewers_fetch_lock = threading.Lock()
+_viewers_log_at = 0.0
+def _fetch_viewers_youtube_sync(vid):
+    """Polling ringan penonton YouTube: updated_metadata ~5 KB,
+    tanpa API key/login, tiap 15 detik dari supervisor chat.
+    Gagal = angka lama dipertahankan + timestamp menua (panel
+    menandai basi), tidak pernah mengganggu chat/live."""
+    try:
+        data = _yt_api("updated_metadata", {"videoId": vid}, timeout=8)
+        count, is_live = _parse_viewership(data)
+    except Exception as e:
+        global _viewers_log_at
+        if time.time() - _viewers_log_at > 300:
+            _viewers_log_at = time.time()
+            print(f"Deteksi penonton YouTube gagal ({e}); angka "
+                  "terakhir dipertahankan.", flush=True)
+        return
+    with _chat_status_lock:
+        if CHAT_STATUS.get("video_id") != vid:
+            return  # live sudah pindah; jangan timpa video baru
+        if is_live and count is not None:
+            CHAT_STATUS["viewers_youtube"] = count
+            CHAT_STATUS["viewers_youtube_at"] = int(time.time())
+            CHAT_STATUS["viewers_youtube_peak"] = max(
+                CHAT_STATUS.get("viewers_youtube_peak") or 0, count)
+        elif not is_live:
+            CHAT_STATUS["viewers_youtube"] = None
+            CHAT_STATUS["viewers_youtube_at"] = int(time.time())
+
+def _fetch_viewers_youtube(vid):
+    # Async + anti-tumpuk: supervisor chat tidak pernah tertahan
+    # jaringan YouTube (timeout 8 dtk) dan polling tidak dobel.
+    if not _viewers_fetch_lock.acquire(blocking=False):
+        return
+    def jalan():
+        try:
+            _fetch_viewers_youtube_sync(vid)
+        finally:
+            _viewers_fetch_lock.release()
+    threading.Thread(target=jalan, daemon=True).start()
+
 def _livechat_continuation(data):
     found = []
     def walk(o):
@@ -2377,7 +2480,10 @@ def innertube_api_chat(vid, stop, health=None):
                     for d in c.values():
                         if isinstance(d, dict) and d.get("continuation"):
                             nxt = str(d["continuation"])
-                            wait = max(0.3, min(2.0, int(
+                            # v1.0.104: jalur API utama maks tunggu
+                            # 0,5 dtk (respons chat <=3 dtk); jalur
+                            # halaman/pytchat cadangan tetap lama.
+                            wait = max(0.3, min(0.5, int(
                                 d.get("timeoutMs", 1000)) / 1000))
                 if not nxt:
                     raise RuntimeError("continuation API habis")
@@ -2502,7 +2608,10 @@ def yt_chat():
               flush=True)
         stop = threading.Event()
         health = {"inner_ok": 0.0, "pyt_ok": 0.0, "api_ok": 0.0}
-        _chat_status(video_id=vid, source=sumber, readers={})
+        _chat_status(video_id=vid, source=sumber, readers={},
+                     viewers_youtube=None, viewers_youtube_at=0,
+                     viewers_youtube_peak=0)
+        _fetch_viewers_youtube(vid)
         threading.Thread(target=innertube_api_chat,
                          args=(vid, stop, health), daemon=True).start()
         threading.Thread(target=innertube_chat, args=(vid, stop, health),
@@ -2518,6 +2627,7 @@ def yt_chat():
             now = time.monotonic()
             if now - last_detect >= 15:
                 last_detect = now
+                _fetch_viewers_youtube(vid)
                 try:
                     now_vid = detect_live_id(HANDLE)
                 except Exception:
@@ -2613,6 +2723,14 @@ def tiktok_chat():
             from TikTokLive.events import (CommentEvent, ConnectEvent,
                                            FollowEvent, GiftEvent,
                                            LikeEvent, ShareEvent)
+            try:
+                from TikTokLive.events import RoomUserSeqEvent
+            except Exception:
+                RoomUserSeqEvent = None
+            try:
+                from TikTokLive.events import JoinEvent
+            except Exception:
+                JoinEvent = None
         except Exception as e:
             print(f"TikTokLive gagal dimuat ({e}); coba lagi 30 detik.",
                   flush=True)
@@ -2620,6 +2738,30 @@ def tiktok_chat():
             continue
         try:
             client = TikTokLiveClient(unique_id=f"@{TIKTOK_USER}")
+            if RoomUserSeqEvent is not None:
+                @client.on(RoomUserSeqEvent)
+                async def _tt_viewers(event):
+                    # total = jumlah penonton yang TikTok tampilkan
+                    # di room (berkala, bukan tiap join/leave).
+                    try:
+                        total = int(getattr(event, "total", 0) or 0)
+                    except (TypeError, ValueError):
+                        return
+                    with _chat_status_lock:
+                        CHAT_STATUS["viewers_tiktok"] = total
+                        CHAT_STATUS["viewers_tiktok_at"] = int(time.time())
+                        CHAT_STATUS["viewers_tiktok_peak"] = max(
+                            CHAT_STATUS.get("viewers_tiktok_peak") or 0,
+                            total)
+            if JoinEvent is not None:
+                @client.on(JoinEvent)
+                async def _tt_join(event):
+                    # Pendatang TikTok: nama disebut (banner+TTS
+                    # ter-throttle di Scene). PERCOBAAN sampai
+                    # terbukti di live Kas (library tidak resmi).
+                    name, identity = _tt_user(event)
+                    if name:
+                        push("join", name, "join", identity)
             @client.on(ConnectEvent)
             async def _tt_connect(event):
                 print(f"Pembaca chat/gift TikTok tersambung ke "
@@ -3197,6 +3339,7 @@ class ViewerStore:
         except OSError:
             pass
         self._session = set()
+        self._greeted = set()  # v1.0.104: sudah disapa sesi ini (terpisah dari kunjungan: like/follow/gift pertama tidak menghanguskan sapaan komentar pertama)
         self._last_touch = {}
 
     def _merge_name_record(self, key, name, identity):
@@ -3252,7 +3395,7 @@ class ViewerStore:
                             (name_key,))
             self.db.execute("DELETE FROM viewers WHERE key=?", (name_key,))
 
-    def touch(self, name, identity=None):
+    def touch(self, name, identity=None, greet=True):
         """Catat kehadiran; kunjungan dihitung sekali per sesi live.
         Kembali (key, rekaman, sapaan) sapaan None bila sudah disapa
         sesi ini, selain itu 'new'/'returning'/'regular'."""
@@ -3271,23 +3414,31 @@ class ViewerStore:
                     "first_seen,last_seen) VALUES(?,?,?,?,1,?,?)",
                     (key, identity.get("channel_id") or None,
                      identity.get("username") or name, name, now, now))
-                greeting = "new"
+                if greet and key not in self._greeted:
+                    greeting = "new"; self._greeted.add(key)
                 self._session.add(key)
             else:
                 if key not in self._session:
                     self._session.add(key)
+                    sesi_baru = True
+                else:
+                    sesi_baru = False
+                if sesi_baru or (greet and key not in self._greeted):
                     prior_visits, prior_orders, prior_points = (
                         row["visits"], row["orders"], row["points"])
-                    self.db.execute(
-                        "UPDATE viewers SET visits=visits+1, last_seen=?, "
-                        "name=?, username=COALESCE(NULLIF(?,''),username), "
-                        "channel_id=COALESCE(NULLIF(?,''),channel_id) "
-                        "WHERE key=?",
-                        (now, name, identity.get("username") or "",
-                         identity.get("channel_id") or "", key))
-                    greeting = ("regular" if prior_visits >= 4
-                                or prior_orders >= 5 or prior_points >= 50
-                                else "returning")
+                    if sesi_baru:
+                        self.db.execute(
+                            "UPDATE viewers SET visits=visits+1, last_seen=?, "
+                            "name=?, username=COALESCE(NULLIF(?,''),username), "
+                            "channel_id=COALESCE(NULLIF(?,''),channel_id) "
+                            "WHERE key=?",
+                            (now, name, identity.get("username") or "",
+                             identity.get("channel_id") or "", key))
+                    if greet and key not in self._greeted:
+                        self._greeted.add(key)
+                        greeting = ("regular" if prior_visits >= 4
+                                    or prior_orders >= 5 or prior_points >= 50
+                                    else "returning")
                 elif now - self._last_touch.get(key, 0) >= 60:
                     self.db.execute("UPDATE viewers SET last_seen=?, name=? "
                                     "WHERE key=?", (now, name, key))
@@ -3619,6 +3770,12 @@ class Scene:
         self.offer_until = 0; self.offer_text = ""; self.offer_menu = None
         self.votes = {}          # vote menu penonton: viewer -> label
         self.quiz_until = 0; self.quiz_next_at = 75; self.quiz_done = False
+        # v1.0.104 hook penonton >=2 (lihat _hook_tick)
+        self._hook_check_at = 0; self._hook_since = None
+        self._hook_last_at = -999; self._hook_tts_at = -999
+        self._hook_baseline = 0; self._hook_no_resp = 0
+        self._hook_bag = []; self._hook_chat_mark = -999
+        self._hook_cat_i = 0
         self.open_tables = 3
         self._last_update_t = 0
         self.steam_until = self.lamp_until = self.rain_until = self.hearts_until = self.share_until = 0
@@ -4959,6 +5116,7 @@ class Scene:
 
 
     def _update_customers(self, t):
+        self._hook_tick(t)
         self._bot_timer_tick(t)
         self._npc_adapt_tick(t)
         self._uji_tick(t)
@@ -5171,6 +5329,121 @@ class Scene:
             self._bot_say(ans, t, key=key or name)
             return True
         return False
+
+
+    _HOOK_TEKS = {
+        "komen": ("Tim Bakso Urat atau Bakso Mercon? Ketik pilihanmu!",
+                  "Yang baru gabung, halo! Ketik menu favoritmu ya",
+                  "Bakso Jumbo atau Mie Ayam Bakso? Vote di komen!",
+                  "Ketik BAKSO, pelangganmu langsung antre di warung"),
+        "share": ("Bantu share live ini ke temanmu, warung makin ramai!",
+                  "Share ke grupmu ya, biar antreannya makin panjang"),
+        "retensi": ("Jangan ke mana-mana, warung lagi jalan terus",
+                    "Tetap di sini ya, kuis poin sebentar lagi dimulai"),
+    }
+    def _hook_viewers(self):
+        """(total segar, youtube_segar, tiktok_segar). Data basi
+        (>45 dtk YouTube / >90 dtk TikTok) dianggap 0: angka lama
+        yang dipertahankan saat polling gagal tidak boleh memicu
+        hook untuk penonton yang sudah pergi."""
+        now = time.time()
+        with _chat_status_lock:
+            st = dict(CHAT_STATUS)
+        yt = st.get("viewers_youtube")
+        yt = yt if (isinstance(yt, int)
+                    and now - (st.get("viewers_youtube_at") or 0) <= 45) else 0
+        tt = st.get("viewers_tiktok")
+        tt = tt if (isinstance(tt, int)
+                    and now - (st.get("viewers_tiktok_at") or 0) <= 90) else 0
+        return yt + tt, yt, tt
+
+    def _hook_tick(self, t):
+        """Hook penonton (v1.0.104, minta Kas): minimal 2 orang
+        menonton -> pancing komen/subscribe/share/nonton terus.
+        Banner kind hook 4 dtk maks 1x/5 menit (backoff 10-12 menit
+        bila 2x tanpa respons chat), TTS maks 1x/15 menit. Selalu
+        mengalah pada popup 3 dtk, kuis, banner antre, chat aktif,
+        dan timer Bot Chat; Bot Chat default mati tidak disentuh
+        (hook pengumuman warung, bukan bot, tidak posting chat)."""
+        if t < getattr(self, "_hook_check_at", 0):
+            return
+        self._hook_check_at = t + 1
+        if getattr(self, "uji_ramai", False) or t < 60:
+            return
+        total, yt, tt = self._hook_viewers()
+        if total < 2:
+            self._hook_since = None
+            return
+        if self._hook_since is None:
+            self._hook_since = t
+            return
+        if t - self._hook_since < 20:
+            return  # anti kedip satu polling
+        base = getattr(self, "_hook_baseline", 0)
+        naik = total >= base + 2 and total >= base * 1.5
+        milestone = any(base < m <= total for m in (5, 10, 20, 50))
+        sepi = t - self.last_real_at >= 90
+        if not (naik or milestone or sepi):
+            return
+        # Respons hook sebelumnya?
+        if self.last_real_at > getattr(self, "_hook_chat_mark", -999):
+            self._hook_no_resp = 0
+        jeda = 300 if self._hook_no_resp < 2 else min(
+            720, 300 * (self._hook_no_resp - 1))
+        if milestone:
+            jeda = min(jeda, 180)
+        if t - getattr(self, "_hook_last_at", -999) < jeda:
+            return
+        if t - self.last_real_at < 45 and not milestone:
+            return  # chat aktif: penonton sudah terlibat
+        if t < self.banner_until or self.banner_queue:
+            return  # layar sibuk/popup: tunda, jangan antre basi
+        if getattr(self, "quiz_next_at", 9999) - t < 30:
+            return  # kuis menang
+        if BOT["enabled"] and self._bot_timer_at and \
+                self._bot_timer_at - t < 60:
+            return
+        # Rotasi kategori komen->komen->subs->share->retensi.
+        cats = ("komen", "komen", "subs", "share", "retensi")
+        cat = cats[self._hook_cat_i % len(cats)]
+        self._hook_cat_i += 1
+        if cat == "subs":
+            kata = ("subscribe" if yt and not tt else
+                    "follow" if tt and not yt else "subscribe/follow")
+            text = (f"Sudah {total} yang nonton! Yang belum {kata}, "
+                    "yuk gabung" if total >= 10 else
+                    f"Suka warungnya? {kata.capitalize()} biar tidak "
+                    "ketinggalan live berikutnya")
+        else:
+            bag = [x for x in self._hook_bag if x[0] == cat]
+            if not bag:
+                bag = [(cat, x) for x in self._HOOK_TEKS[cat]]
+                random.shuffle(bag)
+                self._hook_bag.extend(bag)
+            text = bag[0][1]
+            self._hook_bag.remove(bag[0])
+            if "kuis poin" in text and \
+                    getattr(self, "quiz_next_at", 9999) - t > 90:
+                text = "Jangan ke mana-mana, warung lagi jalan terus"
+        if not self.set_banner("hook", text, t):
+            return
+        self.quiz_next_at = max(getattr(self, "quiz_next_at", 0), t + 60)
+        if self.last_real_at <= getattr(self, "_hook_chat_mark", -999) \
+                and self._hook_last_at > -900:
+            self._hook_no_resp += 1
+        self._hook_chat_mark = self.last_real_at
+        self._hook_last_at = t
+        self._hook_baseline = total
+        print(f"hook penonton ({total} menonton, {cat}): {text}",
+              flush=True)
+        # TTS pelengkap langka: maks 1x/15 menit, hanya milestone/
+        # sepi lama, antrean TTS kosong (tidak memicu overflow).
+        if (milestone or t - self.last_real_at >= 180) and \
+                t - getattr(self, "_hook_tts_at", -999) >= 900 and \
+                tts_idle():
+            self._hook_tts_at = t
+            speak_text("Yang baru gabung, halo! Ketik menu "
+                       "favoritmu di komentar ya.")
 
     def _bot_timer_tick(self, t):
         """Pengingat berkala bot (hanya saat bot aktif)."""
@@ -5422,9 +5695,12 @@ class Scene:
                 self.set_banner("order", f"Harga menu diperbarui • Bakso {fmt_rb(BAKSO_PRICE)}", t)
                 print("harga menu diubah dari panel", flush=True)
             return
-        key, rec, greeting = self.viewers.touch(name, ev.get("identity"))
+        key, rec, greeting = self.viewers.touch(
+            name, ev.get("identity"),
+            greet=kind not in ("saweria", "gift"))
         if kind in ("comment", "order", "like", "subscribe", "share",
-                    "follow", "superchat", "gift", "saweria"):
+                    "follow", "superchat", "gift", "saweria", "join",
+                    "member"):
             # Penonton asli aktif (v1.0.85 NPC adaptif): dihitung
             # per orang selama 2 menit sejak aktivitas terakhir.
             if not hasattr(self, "_real_active"):
@@ -5434,7 +5710,13 @@ class Scene:
         if greeting and kind not in ("saweria", "gift"):
             # Tiap penonton masuk/komentar pertama: klunting + TTS
             # "Selamat datang {maks 2 kata}" lewat antrean terbatas.
-            speak_welcome(name, greeting)
+            # Join TikTok banjir: suara sapaan maks 1x/8 dtk, banner
+            # nama tetap tampil untuk tiap pendatang baru sesi ini.
+            if kind != "join" or \
+                    t - getattr(self, "_join_speak_at", -999) >= 8:
+                if kind == "join":
+                    self._join_speak_at = t
+                speak_welcome(name, greeting)
         elif kind not in ("saweria", "gift") and audio and t - self._last_audio >= 0.4:
             self._last_audio = t
             audio.trigger(kind if kind != "comment" else "comment")
@@ -5450,6 +5732,30 @@ class Scene:
             if BOT["welcome"] and greeting:
                 self._bot_say(BOT["welcome_text"].replace(
                     "{nama}", short_name(name)), t, key=key or name)
+        if kind == "join":
+            # Pendatang TikTok disebut namanya sekali per sesi.
+            # YouTube tidak mengirim nama penonton pasif; di sana
+            # sapaan terjadi saat komentar pertama (greeting di atas).
+            if not greeting:
+                return
+            self._points(key, "comment", 1)
+            if len(self.queue) < 3 and len(self.customers) < 8 and \
+                    not any(c.get("viewer_key") == key
+                            for c in self.customers):
+                self._spawn(name, t, None, viewer_key=key,
+                            regular=regular)
+            self.set_banner("welcome",
+                            f"Selamat datang {short_name(name)}! "
+                            "Ketik menu favoritmu ya", t)
+            print(f"pendatang TikTok disapa: {short_name(name)}",
+                  flush=True)
+            return
+        if kind == "member":
+            self._points(key, "subscribe", 5)
+            self.set_banner("welcome",
+                            f"MEMBER BARU: {short_name(name)}! "
+                            "Terima kasih!", t)
+            return
         if kind in ("comment", "order"):
             self.last_real_at = t
             orders = parse_orders(ev["text"])
@@ -5508,6 +5814,21 @@ class Scene:
                 self.set_banner("welcome" if greeting else "comment",
                                 greet_text[greeting] if greeting
                                 else f"{name}: {ev['text']}", t)
+            # v1.0.104: chat dibacakan/direspons suara maks ~3 dtk
+            # HANYA saat antrean TTS kosong + cooldown 8 dtk, supaya
+            # tidak ada antrean suara basi saat ramai. Banner di atas
+            # selalu respons visual seketika; sapaan pertama sudah
+            # dibacakan lewat greeting, tidak dobel.
+            if not greeting and tts_idle() and \
+                    t - getattr(self, "_ack_tts_at", -999) >= 8:
+                teks = " ".join(str(ev["text"]).split())[:60]
+                if teks and "http" not in teks.lower():
+                    self._ack_tts_at = t
+                    if orders:
+                        speak_text(f"Pesanan {short_name(name)}: "
+                                   f"{label} siap dibuat.")
+                    else:
+                        speak_text(f"{short_name(name)}: {teks}")
         elif kind == "like":
             self._points(key, kind, 1); self.likes += 1
             self.steam_until = t + 5; self.hearts_until = t + 4
@@ -5639,15 +5960,23 @@ class Scene:
             self._last_audio = t; audio.trigger(kind)
         self.set_banner(kind, text, t)
 
+    # Banner penting yang boleh antre ulang sesudah terpotong popup/
+    # prioritas. Banner ringan (comment/welcome/event/hook) yang
+    # terpotong DIBUANG: CTA/komentar basi yang muncul lagi belasan
+    # detik kemudian terasa spam dan menunda respons chat baru.
+    _BANNER_PENTING = ("level", "superchat", "saweria", "gift", "order")
+    _BANNER_RINGAN = ("comment", "welcome", "event", "hook")
+
     @staticmethod
     def _banner_dur(kind, text=""):
         # Popup subscriber/follower: total tepat 3,0 detik termasuk
-        # animasi muncul+menghilang. Banner prioritas lain 3,2,
-        # banner biasa 2,2 (perilaku lama).
+        # animasi muncul+menghilang. Hook 4,0 (pertanyaan perlu
+        # dibaca), prioritas 3,2, biasa 2,2.
         if kind in POPUP_KINDS:
             return SUB_POPUP_TOTAL
-        base = 3.2 if kind in ("level", "superchat", "saweria",
-                               "gift", "order") else 2.2
+        if kind == "hook":
+            return 4.0
+        base = 3.2 if kind in Scene._BANNER_PENTING else 2.2
         # v1.0.98: teks pesanan yang lebih lebar dari jendela
         # banner (500px) digulir marquee, bukan dipotong; beri
         # waktu cukup untuk membaca sampai ujung (maks 9 detik
@@ -5666,33 +5995,52 @@ class Scene:
             self.banner_queue = [b for b in self.banner_queue
                                  if b[0] not in POPUP_KINDS]
             if t < self.banner_until and self.banner and \
-                    self.banner_kind not in POPUP_KINDS:
-                # Memotong banner lain: banner itu antre sesudahnya.
+                    self.banner_kind in self._BANNER_PENTING:
                 self.banner_queue.insert(0, (self.banner_kind, self.banner))
                 del self.banner_queue[8:]
             self.banner_kind, self.banner = kind, text
             self.banner_at = t
             self.banner_until = t + SUB_POPUP_TOTAL
-            return
-        # Banner bergilir: yang sedang tampil tidak ditimpa banjir event.
+            return True
         if t < self.banner_until and self.banner:
-            if any(b[1] == text for b in self.banner_queue):
-                return
-            if kind in ("level", "superchat", "saweria", "gift", "order"):
-                # Donasi/level langsung tampil, banner lama antre sesudahnya.
-                self.banner_queue.insert(0, (self.banner_kind, self.banner))
+            if kind == "hook":
+                return False  # hook tidak pernah antre basi
+            if kind in self._BANNER_PENTING:
+                # Donasi/pesanan langsung tampil; banner penting lama
+                # antre sesudahnya, banner ringan lama dibuang.
+                if self.banner_kind in self._BANNER_PENTING:
+                    self.banner_queue.insert(
+                        0, (self.banner_kind, self.banner))
+                    del self.banner_queue[8:]
                 self.banner_kind, self.banner = kind, text
                 self.banner_at = t
                 self.banner_until = t + self._banner_dur(kind, text)
-                del self.banner_queue[8:]
-                return
-            elif len(self.banner_queue) < 8:
+                return True
+            # v1.0.104 respons chat <=3 dtk: komentar/sapaan terbaru
+            # menimpa banner ringan yang sudah tampil >=0,8 dtk,
+            # tidak antre di belakangnya. Popup/prioritas tidak
+            # ditimpa; komentar antre maks 2 (terlama dibuang).
+            if kind in ("comment", "welcome") and \
+                    self.banner_kind in self._BANNER_RINGAN and \
+                    t - self.banner_at >= 0.8:
+                self.banner_kind, self.banner = kind, text
+                self.banner_at = t
+                self.banner_until = t + self._banner_dur(kind, text)
+                return True
+            if any(b[1] == text for b in self.banner_queue):
+                return False
+            ringan = [b for b in self.banner_queue
+                      if b[0] in self._BANNER_RINGAN]
+            while len(ringan) >= 2:
+                self.banner_queue.remove(ringan.pop(0))
+            if len(self.banner_queue) < 8:
                 self.banner_queue.append((kind, text))
-            del self.banner_queue[8:]
-            return
+                return True
+            return False
         self.banner_kind, self.banner = kind, text
         self.banner_at = t
         self.banner_until = t + self._banner_dur(kind, text)
+        return True
 
     def _rotate_banner(self, t):
         if t >= self.banner_until and self.banner_queue:
@@ -7042,13 +7390,54 @@ class Scene:
                       fill=(246, 250, 255, 210))
         self._snow_copy(d, t, SNOW_COPIES[2])
 
-    _qr_sprite = None
+    _qr_sprites = {}
     _qr_url_done = ""
     _qr_installing = False
+    # Posisi QR (kanvas 720x1280): kartu kecil permanen kanan bawah
+    # (x536..708, y884..1078) di atas area chat YouTube yang menumpuk
+    # di kiri bawah; kartu besar berkala kanan tengah (x499..708,
+    # y716..967) 15 detik tiap 3 menit supaya gampang dipindai HP
+    # lain tanpa menutupi game terus-menerus.
+    _QR_BESAR_MULAI = 30.0
+    _QR_BESAR_PERIODE = 180.0
+    _QR_BESAR_LAMA = 15.0
+    @staticmethod
+    def _qr_card(m, module_px, label_bawah):
+        """Kartu QR putih opak; modul piksel BULAT (4px kecil/5px
+        besar) + quiet zone border=4 dari qrcode, digambar 2x lalu
+        downscale BOX persis: tepi modul tetap tajam sesudah kompresi
+        live, tidak blur seperti cell pecahan sebelumnya."""
+        n = len(m)
+        qr_px = n * module_px
+        pad = 12
+        label_h = 54 if label_bawah else 34
+        w, h = qr_px + pad * 2, qr_px + pad + label_h
+        with _ssaa():
+            spr = Image.new("RGBA", (int(w * S), int(h * S)), (0, 0, 0, 0))
+            sd = make_draw(spr)
+            sd.rounded_rectangle([0, 0, w, h], 14,
+                                 fill=(255, 255, 255, 255),
+                                 outline=(22, 163, 74), width=3)
+            for yy, row in enumerate(m):
+                for xx, v in enumerate(row):
+                    if v:
+                        sd.rectangle([pad + xx * module_px,
+                                      pad + yy * module_px,
+                                      pad + (xx + 1) * module_px,
+                                      pad + (yy + 1) * module_px],
+                                     fill=(10, 14, 20))
+            sd.text((w / 2, pad + qr_px + 17), "SAWERIA", font=F_TINY,
+                    fill=(22, 140, 74), anchor="mm")
+            if label_bawah:
+                sd.text((w / 2, pad + qr_px + 40), "scan untuk donasi",
+                        font=F_MENU, fill=(70, 80, 90), anchor="mm")
+        return _down(spr)
     def saweria_qr_draw(self, img, d, t):
-        """QR donasi Saweria kecil di pojok kiri bawah, tidak menutupi
-        game. Sprite dibuat sekali dari link publik; bila modul qrcode
-        belum ada dipasang di latar (pengguna lama auto-update)."""
+        """QR donasi Saweria: kecil permanen kanan bawah + besar
+        berkala kanan tengah. Sprite dibuat sekali dari link publik;
+        bila modul qrcode belum ada dipasang di latar (pengguna lama
+        auto-update). Digambar paling akhir di draw() supaya tidak
+        tertutup pelanggan/efek/papan."""
         url = SAWERIA_QR_URL
         if not url:
             return
@@ -7073,37 +7462,26 @@ class Scene:
                         Scene._qr_installing = False
                     threading.Thread(target=pasang, daemon=True).start()
                 return
-            qr = qrcode.QRCode(border=2,
+            qr = qrcode.QRCode(border=4,
                                error_correction=qrcode.ERROR_CORRECT_M)
             qr.add_data(url)
             qr.make(fit=True)
             m = qr.get_matrix()
-            n = len(m)
-            size = 104
-            cell = size / n
-            with _ssaa():
-                spr = Image.new("RGBA", (int(124 * S), int(156 * S)), (0, 0, 0, 0))
-                sd = make_draw(spr)
-                sd.rounded_rectangle([0, 0, 124, 156], 14,
-                                     fill=(250, 250, 252, 242),
-                                     outline=(46, 204, 113), width=3)
-                for yy, row in enumerate(m):
-                    for xx, v in enumerate(row):
-                        if v:
-                            sd.rectangle([10 + xx * cell, 8 + yy * cell,
-                                          10 + (xx + 1) * cell,
-                                          8 + (yy + 1) * cell],
-                                         fill=(16, 20, 28))
-                sd.text((62, 126), "SAWERIA", font=F_TINY,
-                        fill=(22, 140, 74), anchor="mm")
-                sd.text((62, 145), "scan donasi", font=F_MENU,
-                        fill=(70, 80, 90), anchor="mm")
-            Scene._qr_sprite = _down(spr)
+            Scene._qr_sprites = {
+                "kecil": self._qr_card(m, 4, False),
+                "besar": self._qr_card(m, 5, True),
+            }
             Scene._qr_url_done = url
-            print("QR Saweria tampil di live.", flush=True)
-        if Scene._qr_sprite is not None:
-            img.paste(Scene._qr_sprite, (int((W - 136) * S), int(964 * S)),
-                      Scene._qr_sprite)
+            print("QR Saweria tampil di live (kecil permanen kanan "
+                  "bawah + besar 15 detik tiap 3 menit).", flush=True)
+        besar = (t >= self._QR_BESAR_MULAI and
+                 (t - self._QR_BESAR_MULAI) % self._QR_BESAR_PERIODE
+                 < self._QR_BESAR_LAMA)
+        spr = Scene._qr_sprites.get("besar" if besar else "kecil")
+        if spr is not None:
+            x = W - 12 - spr.width / S
+            y = 716 if besar else 884
+            img.paste(spr, (int(x * S), int(y * S)), spr)
 
     def effects(self, img, d, t):
         glow, pink, _ = sprites()
@@ -7311,7 +7689,7 @@ class Scene:
         key = ("bannerbox", self.banner_kind)
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
-            colors = {"comment": (66, 135, 245), "like": (245, 84, 128),
+            colors = {"hook": (245, 166, 35), "comment": (66, 135, 245), "like": (245, 84, 128),
                       "subscribe": (245, 176, 65), "superchat": (168, 102, 230),
                       "share": (64, 201, 201), "welcome": (72, 199, 116), "order": (255, 150, 60), "level": (255, 210, 70), "event": (255, 190, 60), "saweria": (46, 204, 113), "gift": (254, 44, 85), "follow": (37, 244, 238)}
             col = colors.get(self.banner_kind, (66, 135, 245))
@@ -7390,7 +7768,6 @@ class Scene:
         if getattr(self, "helper_task", None):
             self.helper_draw(d, t)  # pembantu mengantar: di depan meja
         self.snow_foreground(d, t)
-        self.saweria_qr_draw(img, d, t)
         if t < self.levelup_until:  # bintang level up
             for i in range(14):
                 x = 80 + (i * 43) % 560; y = 320 + (i * 67 + int(t * 36)) % 260
@@ -7420,6 +7797,9 @@ class Scene:
                 spr = _down(spr)
                 _SPRITE_CACHE.put(hint_key, spr, _img_bytes(spr))
             img.paste(spr, (int(90 * S), int(1188 * S)), spr)
+        # QR Saweria paling akhir: selalu terlihat, tidak tertutup
+        # pelanggan/efek/papan/banner.
+        self.saweria_qr_draw(img, d, t)
         if S > 1.0:  # downscale supersampling -> anti-aliasing final
             return img.convert("RGB").resize((OUT_W, OUT_H), Image.BOX)
         return img if img.mode == "RGB" else img.convert("RGB")
@@ -7656,6 +8036,12 @@ def _try_hot_reload(scene, t):
         mod._PREVIEW = _PREVIEW  # handler pratinjau lama tetap dapat frame baru
         mod._agg = _agg; mod._agg_lock = _agg_lock
         mod._TTS_QUEUE = _TTS_QUEUE; mod._TTS_PENDING = _TTS_PENDING
+        mod._TTS_READY = _TTS_READY; mod._TTS_BELL_AT = _TTS_BELL_AT
+        # v1.0.104: status chat/penonton diteruskan ke modul baru;
+        # tanpa ini hook penonton membaca dict kosong sesudah
+        # hot-reload sementara thread lama mengupdate dict lama.
+        mod.CHAT_STATUS = CHAT_STATUS
+        mod._chat_status_lock = _chat_status_lock
         mod._TTS_LOCK = _TTS_LOCK; mod._TTS_OVERFLOW = _TTS_OVERFLOW
         mod._TTS_WORKER_STARTED = _TTS_WORKER_STARTED
         mod._TTS_CACHE = _TTS_CACHE
@@ -7757,7 +8143,9 @@ def cleanup_orphans():
             continue
         if not cmd:
             continue
-        is_ffmpeg = "ffmpeg" in cmd and (
+        # ffmpeg Hujan ASMR (live kedua, penanda hujan-loop.mp4)
+        # sah bersamaan; jangan dibersihkan sebagai yatim bakso.
+        is_ffmpeg = "hujan-loop.mp4" not in cmd and "ffmpeg" in cmd and (
             "a.rtmp.youtube.com" in cmd or "tiktokcdn" in cmd
             or ("tee" in cmd and "flv" in cmd))
         is_bakso_py = "main.py" in cmd and "python" in cmd

@@ -795,6 +795,16 @@ async function baksoUji(btn){
   catch(e){alert(e.message)}
   if(btn)btn.disabled=false;
 }
+function bkViewersLabel(bk){const c=bk&&bk.chat;if(!c)return '<span class="muted">👀 Penonton live: belum terbaca (game belum jalan)</span>';
+  const now=Math.floor(Date.now()/1000),bagian=[];
+  const fmt=(nama,n,at,peak)=>{if(n===null||n===undefined)return;
+    const umur=at?Math.max(0,now-at):9999;
+    bagian.push(nama+' <b>'+Number(n).toLocaleString('id-ID')+' penonton</b>'+(peak&&peak>n?' (puncak '+Number(peak).toLocaleString('id-ID')+')':'')+(umur>60?' <span class="muted">(data '+Math.floor(umur/60)+' mnt lalu)</span>':' <span class="muted">('+umur+' dtk lalu)</span>'))};
+  fmt('YouTube',c.viewers_youtube,c.viewers_youtube_at,c.viewers_youtube_peak);
+  fmt('TikTok',c.viewers_tiktok,c.viewers_tiktok_at,c.viewers_tiktok_peak);
+  if(!bagian.length)return '<span class="muted">👀 Penonton live: belum terbaca (live belum terdeteksi / YouTube belum menjawab)</span>';
+  const segar=[c.viewers_youtube_at,c.viewers_tiktok_at].some(at=>at&&now-at<180);
+  return (segar?'<span class="ok">👀 Penonton sekarang:</span> ':'<span class="muted">👀 Penonton terakhir terbaca:</span> ')+bagian.join(' · ')}
 function bkChatLabel(bk){const c=bk&&bk.chat;if(!c)return '<span class="muted">● Chat live: status belum terbaca (game belum jalan?)</span>';
   const now=Math.floor(Date.now()/1000),poll=c.last_poll?now-c.last_poll:9999,msg=c.last_msg?now-c.last_msg:null;
   const readers=Object.keys(c.readers||{}).filter(k=>now-c.readers[k]<30);
@@ -833,12 +843,13 @@ async function katalog(){
   const aktif=bk.active_live||'bakso';
   const jalan=id=>id==='bakso'?!!bk.running:(bk.scene_running&&aktif===id);
   const sisa=bk.scene_sisa_detik||0;
+  const rain=bk.rain||{enabled:false,server:'rtmp://a.rtmp.youtube.com/live2',has_key:false,running:false};
   const durPilih=window._sceneDur||'0';
   const html=`<div class="card"><b>Katalog Live Interaktif</b>
     <p class="muted">Pindah langsung antar aplikasi: tekan <b>Pindah ke sini</b>, live lama berhenti
     bersih dan aplikasi baru jalan, tanpa Stop dulu. <b>Warung Bakso adalah default</b>:
     sesudah update/restart, scene stuck/gagal, atau durasi habis, live otomatis balik ke Warung Bakso.
-    Satu live berjalan pada satu waktu (server 1,25 core) dan dikirim ke semua tujuan aktif sekaligus
+    Satu live interaktif berjalan pada satu waktu (server 1,25 core) dan dikirim ke semua tujuan aktif sekaligus. Pengecualian: <b>Live Kedua Hujan ASMR</b> di menu Pasang Aplikasi jalan bersamaan karena hanya loop video
     (${dests.length?esc(dests.map(d=>d.name).join(', ')):'belum ada tujuan aktif — isi di menu Pasang Aplikasi'}).</p>
     <div class="row"><label class="muted">Durasi aplikasi katalog
       <select id="scenedur" onchange="window._sceneDur=this.value">
@@ -862,22 +873,6 @@ async function katalog(){
             :`<button onclick="sceneAct('${id}','start')">${aktif==='bakso'?'Start':'Pindah ke sini'}</button>
               <button class="alt" onclick="sceneAct('${id}','demo')">Uji demo</button>`}`}
       </div></div>`).join('')}</div>
-    <div class="card"><b>Hujan ASMR Live <span class="muted">(live kedua)</span></b>
-    <p class="muted">Live hujan vertikal berjalan <b>bersamaan</b> dengan live utama, memakai
-    <b>stream key kedua yang berbeda</b> (buat live baru di YouTube, salin key-nya).
-    Videonya loop dan dikirim tanpa encode ulang, jadi CPU nyaris nol dan live utama tidak dibuat lag.
-    Berhenti/Start di sini tidak menyentuh Warung Bakso.</p>
-    <p>${(bk.rain&&bk.rain.running)?'<span class="ok">● Sedang live</span>':'<span class="muted">○ Berhenti</span>'}
-    <span class="muted">${(bk.rain&&bk.rain.has_key)?'· key kedua tersimpan':'· key kedua belum diisi'}</span></p>
-    <div class="grid" style="margin-top:10px">
-      <input id="rainserver" placeholder="server RTMP (kosong = YouTube)" value="${esc((bk.rain&&bk.rain.server)||'')}">
-      <input id="rainkey" type="password" placeholder="stream key kedua ${(bk.rain&&bk.rain.has_key)?'(kosong = pakai tersimpan)':''}" autocomplete="off">
-    </div>
-    <div class="row" style="margin-top:10px">
-      <button onclick="rainAct('start')">${(bk.rain&&bk.rain.running)?'Restart Hujan ASMR':'Start Hujan ASMR'}</button>
-      ${(bk.rain&&bk.rain.running)?`<button class="alt" onclick="rainAct('stop')">Stop Hujan ASMR</button>`:''}
-      ${(bk.rain&&bk.rain.has_key)?`<button class="alt" onclick="rainHapus()">Hapus key kedua</button>`:''}
-    </div></div>
     <div class="card"><p class="muted"><b>Uji demo</b> menjalankan aplikasi dengan penonton simulasi,
     tetap dikirim ke tujuan live aktif. Durasi berlaku untuk Start dan Uji demo;
     habis durasi live otomatis kembali ke Warung Bakso.</p></div>`;
@@ -901,16 +896,6 @@ async function sceneAct(scene,action){
   }catch(e){showRestartStatus('Aplikasi live '+scene,'gagal: '+e.message,'err')}
   if(cur==='katalog')katalog();
 }
-async function rainAct(action){
-  const body={action,server:($('rainserver')||{}).value||'',key:($('rainkey')||{}).value||''};
-  showRestartStatus('Hujan ASMR Live',action==='stop'?'menghentikan live kedua\u2026':'memulai live kedua\u2026','wait');
-  try{const j=await apiJ('POST','/api/bakso/rain',body);toast(j.msg||'Berhasil');
-    showRestartStatus('Hujan ASMR Live',j.msg||'berhasil','ok');
-    setTimeout(()=>{const b=$('restart-status');if(b)b.style.display='none'},8000);
-  }catch(e){showRestartStatus('Hujan ASMR Live','gagal: '+e.message,'err');alert(e.message)}
-  if(cur==='katalog')katalog();
-}
-async function rainHapus(){if(await konfirmasiHapus('Hapus stream key Hujan ASMR?','Live kedua berhenti dan stream key keduanya dihapus dari panel. Live utama tidak disentuh.','Hujan ASMR Live',null,()=>apiJ('POST','/api/bakso/rain',{action:'delete'}))){toast('Key Hujan ASMR terhapus');if(cur==='katalog')katalog()}}
 async function destHapus(id,name){if(await konfirmasiHapus('Hapus tujuan live?','Tujuan live ini beserta stream key tersimpannya akan dihapus. Bila live sedang jalan, live direstart sekali supaya perubahan berlaku.',name,null,()=>apiJ('POST','/api/bakso/destinations',{action:'delete',id}))){toast('Tujuan live terhapus');pasang()}}
 async function destAct(action,id){
   const body={action,id:id||''};
@@ -918,6 +903,45 @@ async function destAct(action,id){
   try{const j=await apiJ('POST','/api/bakso/destinations',body);toast(j.msg||'Tersimpan')}
   catch(e){alert(e.message);return}
   pasang();
+}
+function rainStatus(r){
+  r=r||{};
+  const key=r.has_key?'stream key kedua tersimpan':'stream key kedua belum diisi';
+  if(r.running){
+    const sejak=r.started_at?' sejak '+new Date(r.started_at*1000).toLocaleString('id-ID'):'';
+    const lama=r.uptime_detik>60?' \u00b7 sudah '+fmtUp(r.uptime_detik):'';
+    return '<span class="ok">\u25cf Live kedua jalan</span><span class="muted">'+esc(sejak+lama)+' \u00b7 '+key+'</span>';
+  }
+  return '<span class="bad">\u25cb Live kedua berhenti</span><span class="muted"> \u00b7 '+key+'</span>';
+}
+async function rainSave(btn){
+  if(btn)btn.disabled=true;
+  try{const j=await apiJ('POST','/api/rain-live',{action:'save',server:$('rainserver').value.trim(),key:$('rainkey').value.trim()});
+    $('rainkey').value='';alert(j.msg||'Pengaturan Hujan ASMR tersimpan.');pollPasang();}
+  catch(e){alert(e.message)}
+  finally{if(btn)btn.disabled=false}
+}
+async function rainAct(action){
+  const title='Live Kedua \u2014 Hujan ASMR';
+  showRestartStatus(title,action==='start'?'memulai live kedua\u2026':'menghentikan live kedua\u2026','wait');
+  try{
+    const body={action};
+    if(action==='start'){body.server=$('rainserver').value.trim();body.key=$('rainkey').value.trim()}
+    const j=await apiJ('POST','/api/rain-live',body);
+    if(action==='start')$('rainkey').value='';
+    toast(j.msg||'Berhasil');
+  }catch(e){showRestartStatus(title,'gagal: '+e.message,'err');pollPasang();return}
+  await watchRestartStatus(title,async()=>{
+    const bk=await apiJ('GET','/api/bakso');
+    const r=bk.rain||{};
+    return {running:!!r.running,extra:r.running?'live kedua aktif':'live kedua berhenti'};
+  },action!=='stop',45000);
+  pollPasang();
+}
+async function rainHapus(){
+  let hasil;
+  if(!await konfirmasiHapus('Hapus stream key kedua?','Stream key kedua Hujan ASMR akan dihapus dan live kedua berhenti. Live utama tidak disentuh.','Hujan ASMR',null,async()=>{hasil=await apiJ('POST','/api/rain-live',{action:'clear'})},'Menghapus\u2026'))return;
+  $('rainkey').value='';toast((hasil&&hasil.msg)||'Stream key kedua terhapus');pollPasang();
 }
 async function pasang(){
   skeleton(6);
@@ -1005,7 +1029,7 @@ async function pasang(){
         <button class="alt" onclick="installLog('bakso')">Log pasang</button>
       </div>
       <p id="bk-uji-st">${bkUjiLabel(bk)}</p>
-      <p id="bk-chat-st">${bkChatLabel(bk)}</p>
+      <p id="bk-chat-st">${bkViewersLabel(bk)}<br>${bkChatLabel(bk)}</p>
       <p class="muted"><b>Uji Ramai</b> membuat live asli langsung sangat ramai sementara dengan pelanggan
       contoh berlabel <b>(uji)</b> (pil MODE UJI RAMAI tampil di layar). Uang, terlayani, level, stok,
       poin, dan database penonton asli <b>tidak berubah</b>; pesanan penonton asli didahulukan.
@@ -1148,7 +1172,26 @@ async function pasang(){
       </div>
     </div>
   </div>`
-  $('main').innerHTML=bkCard+wpCard+`<div class="grid">${j.items.filter(r=>r.id!=='wordpress'&&r.id!=='bakso').map(r=>`<div class="card"><b>${esc(r.name)}</b>
+  const rain=bk.rain||{enabled:false,server:'rtmp://a.rtmp.youtube.com/live2',has_key:false,running:false};
+  const rainCard=`<div class="card"><b>Live Kedua \u2014 Hujan ASMR</b>
+    <p class="muted">Live hujan ASMR vertikal 720x1280 (format Shorts) dari loop video 32 detik,
+    jalan <b>bersamaan</b> dengan Warung Bakso / aplikasi katalog dan memakai <b>stream key kedua</b>.
+    Loop dikirim apa adanya tanpa render ulang (CPU nyaris nol, di bawah ~900 kbps),
+    jadi live utama tidak terganggu. Buat live baru kedua di YouTube Studio, salin stream key-nya
+    ke sini \u2014 <b>jangan pakai key Warung Bakso</b>, dua live dengan key sama saling menendang.
+    Simpan/Start/Stop di sini tidak me-restart live utama.</p>
+    <p id="rain-st">${rainStatus(rain)}</p>
+    <div class="grid">
+      <label>Server RTMP<input id="rainserver" value="${esc(rain.server||'rtmp://a.rtmp.youtube.com/live2')}"></label>
+      <label>Stream key kedua<input id="rainkey" type="password" autocomplete="new-password" placeholder="${rain.has_key?'tersimpan (kosongkan bila tidak ganti)':'tempel stream key live kedua'}"></label>
+    </div>
+    <div class="row">
+      <button class="alt" onclick="rainSave(this)">Simpan</button>
+      <button id="btn-rain-start" ${rain.running?'disabled':''} onclick="rainAct('start')">Start live kedua</button>
+      <button class="alt" id="btn-rain-stop" ${rain.running?'':'disabled'} onclick="rainAct('stop')">Stop</button>
+      ${rain.has_key?`<button class="alt" onclick="rainHapus()">Hapus stream key kedua</button>`:''}
+    </div></div>`;
+  $('main').innerHTML=bkCard+rainCard+wpCard+`<div class="grid">${j.items.filter(r=>r.id!=='wordpress'&&r.id!=='bakso').map(r=>`<div class="card"><b>${esc(r.name)}</b>
     <p class="muted">${esc(r.note)}</p>
     <p id="st-${r.id}">${recipeStatus(r)}</p>
     <div class="row"><button id="btn-${r.id}" ${r.state==='running'?'disabled':''} onclick="install('${r.id}')">${r.installed?'Pasang ulang':'Pasang'}</button>
@@ -1221,9 +1264,16 @@ async function pollPasang(){
           +(bk.saweria_qr?' · QR tersimpan: <code>saweria.co/'+esc(bk.saweria_qr)+'</code>':' · QR donasi belum diisi'));
         setSt('bk-voice-st',bkSaved(true,'Narator tersimpan: '+bkVoiceLabel(bk.tts_voice),''));
         setSt('bk-bot-st',bkBotLabel(bk));
-        setSt('bk-uji-st',bkUjiLabel(bk));setSt('bk-chat-st',bkChatLabel(bk));
+        setSt('bk-uji-st',bkUjiLabel(bk));setSt('bk-chat-st',bkViewersLabel(bk)+'<br>'+bkChatLabel(bk));
         const bu=$('btn-uji');if(bu){const on=bk.uji_ramai?'1':'0';if(bu.dataset.on!==on)bu.dataset.on=on;
           setText(bu,bk.uji_ramai?'Matikan Uji Ramai':'Uji Ramai (10 menit)');}}
+    }
+    if($('rain-st')){
+      const bk2=await apiJ('GET','/api/bakso').catch(()=>null);
+      if(bk2&&bk2.rain){setHtml($('rain-st'),rainStatus(bk2.rain));
+        const bs=$('btn-rain-start'),bt=$('btn-rain-stop');
+        if(bs)bs.disabled=!!bk2.rain.running;
+        if(bt)bt.disabled=!bk2.rain.running;}
     }
     if(wpRunning||$('wp-db-st')){
       const wp=await apiJ('GET','/api/wordpress').catch(()=>null);
@@ -1452,6 +1502,7 @@ async function sistem(){
   ${u.latest?`<p>Versi terbaru di GitHub: <b>v${esc(u.latest)}</b> ${u.available?'<span class="ok">— update tersedia</span>':'<span class="muted">— sudah terbaru</span>'}</p>`
     :'<p class="muted">Belum pernah cek update.</p>'}
   ${u.checked?`<p class="muted">Terakhir dicek: ${new Date(u.checked*1000).toLocaleString('id-ID')}</p>`:''}
+  ${u.last_updated?`<p class="muted">Terakhir diupdate: ${new Date(u.last_updated*1000).toLocaleString('id-ID')}${u.last_updated_version&&u.last_updated_version!==u.version?' (ke v'+esc(u.last_updated_version)+')':''}</p>`:''}
   ${u.error?`<p class="bad">Update terakhir gagal: ${esc(u.error)}</p>`:''}
   ${u.notes?`<p class="muted">Catatan rilis:</p><pre>${esc(u.notes)}</pre>`:''}
   <div class="row" style="gap:10px;flex-wrap:wrap;margin:12px 0">
