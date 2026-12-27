@@ -1515,7 +1515,7 @@ fn bakso_old_pids(st: &Arc<State>) -> Vec<u32> {
             // ffmpeg Hujan ASMR (live kedua) bukan yatim bakso:
             // penanda berkas loop-nya; jangan dibunuh cleanup bakso.
             let is_orphan_ffmpeg = !cmd.contains("hujan-loop.mp4") && !cmd.contains("sumber-live.mp4")
-                && cmd.contains("ffmpeg") && (cmd.contains("-f flv") || cmd.contains("-f tee")) && {
+                && cmdline_is_ffmpeg(&cmd) && (cmd.contains("-f flv") || cmd.contains("-f tee")) && {
                 let stat = fs::read_to_string(e.path().join("stat")).unwrap_or_default();
                 let ppid: u32 = stat.rsplit(") ").next().unwrap_or("")
                     .split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -3113,7 +3113,7 @@ fn live_scene_old_pids(st: &Arc<State>) -> Vec<u32> {
             // tanpa induk scene hidup. Cmdline mengandung stream key:
             // hanya dicocokkan, tidak pernah dicatat.
             if !cmd.contains("hujan-loop.mp4") && !cmd.contains("sumber-live.mp4")
-                && cmd.contains("ffmpeg") && cmd.contains("tee") && cmd.contains("flv") {
+                && cmdline_is_ffmpeg(&cmd) && cmd.contains("tee") && cmd.contains("flv") {
                 let stat = fs::read_to_string(e.path().join("stat")).unwrap_or_default();
                 let ppid: u32 = stat.rsplit(") ").next().unwrap_or("")
                     .split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -4608,6 +4608,21 @@ fn proc_ppid(pid: u32) -> u32 {
     stat.rsplit(") ").next().unwrap_or("")
         .split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0)
 }
+/// Apakah cmdline ini proses ffmpeg ASLI (argv0 = ffmpeg), bukan
+/// shell pembungkus `sh -c "nice ffmpeg ... hujan-loop.mp4 ..."`
+/// yang cmdline-nya ikut mengandung kata ffmpeg + nama berkas +
+/// -f tee. v1.0.128: Hujan ASMR mati terus tiap 3-5 detik (log Kas
+/// 27 Des 2026 19.59 WIB) karena shell pembungkus dan ffmpeg asli
+/// sama-sama terhitung rain_ffmpeg_pids (2 pid), lalu watchdog
+/// duplikat di rain_supervisor membunuh yang termuda = ffmpeg asli
+/// tiap putaran; supervisor menyalakan lagi, begitu terus. Tee
+/// recovery v1.0.124 tidak menolong karena yang membunuh panel
+/// sendiri, bukan ingest. Bukti lokal: simulasi perintah Hujan
+/// persis menghasilkan 2 pid cocok filter lama (sh + ffmpeg).
+fn cmdline_is_ffmpeg(cmd: &str) -> bool {
+    let argv0 = cmd.split_whitespace().next().unwrap_or("");
+    argv0.rsplit('/').next().unwrap_or("") == "ffmpeg"
+}
 /// Pid ffmpeg live (RTMP/tee flv). Cmdline mengandung stream key:
 /// hanya dicocokkan, tidak pernah dicatat ke log.
 fn live_ffmpeg_pids() -> Vec<u32> {
@@ -4620,7 +4635,7 @@ fn live_ffmpeg_pids() -> Vec<u32> {
             let cmd = proc_cmdline(pid);
             // Hanya ffmpeg KELUARAN live (-f flv / -f tee), bukan
             // ffmpeg penerima/input RTMP.
-            if cmd.contains("ffmpeg")
+            if cmdline_is_ffmpeg(&cmd)
                 && (cmd.contains("-f flv") || cmd.contains("-f tee")) {
                 out.push(pid);
             }
@@ -4645,7 +4660,9 @@ fn kill_extra_live_ffmpeg(st: &Arc<State>, active: &str) {
         let milik_scene = pcmd.contains("live_scenes.py");
         // Live kedua Hujan ASMR sah bersamaan dengan live utama
         // selama rain_enabled; mati = ffmpeg-nya ekstra.
-        let milik_hujan = proc_cmdline(pid).contains("hujan-loop.mp4")
+        let cmd_pid = proc_cmdline(pid);
+        let milik_hujan = (cmd_pid.contains("hujan-loop.mp4")
+            || cmd_pid.contains("sumber-live.mp4"))
             && st.bakso.lock().unwrap().rain_enabled;
         let ekstra = !milik_hujan
             && if active == "bakso" { !milik_bakso } else { !milik_scene };
@@ -4687,7 +4704,8 @@ fn rtmp_conn_count(ports: &[u16]) -> usize {
     // Koneksi Hujan ASMR tidak dihitung sebagai kaki live utama:
     // bisa menutupi kaki bakso/scene yang mati.
     for pid in live_ffmpeg_pids().into_iter()
-        .filter(|pid| !proc_cmdline(*pid).contains("hujan-loop.mp4")) {
+        .filter(|pid| { let c = proc_cmdline(*pid);
+            !c.contains("hujan-loop.mp4") && !c.contains("sumber-live.mp4") }) {
         if let Ok(rd) = fs::read_dir(format!("/proc/{}/fd", pid)) {
             for e in rd.flatten() {
                 if let Ok(target) = fs::read_link(e.path()) {
@@ -10143,6 +10161,25 @@ mod tests {
         // Telegram dimatikan + tanpa key kedua = tidak ada keluaran.
         b.destinations[1].enabled = false;
         assert!(rain_validate(&b).is_err());
+    }
+
+    #[test]
+    fn shell_pembungkus_bukan_ffmpeg_hujan() {
+        // Regresi v1.0.128 Hujan mati terus: shell pembungkus
+        // start_proc_env (sh -c "nice ffmpeg ... hujan-loop.mp4
+        // ... -f tee ... | python3 sensor") cmdline-nya mengandung
+        // ffmpeg + hujan-loop.mp4 + -f tee, jadi filter lama
+        // menghitungnya sebagai ffmpeg Hujan kedua dan watchdog
+        // duplikat membunuh ffmpeg asli tiap putaran supervisor.
+        assert!(cmdline_is_ffmpeg(
+            "ffmpeg -hide_banner -stream_loop -1 -re -i hujan-loop.mp4 -c copy -f tee [f=flv]rtmp://a.rtmp.youtube.com/live2/KEY"));
+        assert!(cmdline_is_ffmpeg("/usr/bin/ffmpeg -i sumber-live.mp4 -f tee x"));
+        assert!(!cmdline_is_ffmpeg(
+            "sh -c nice -n 5 ffmpeg -stream_loop -1 -re -i hujan-loop.mp4 -c copy -f tee [f=flv]rtmp://a.rtmp.youtube.com/live2/$RAIN_STREAM_KEY | python3 -u -c sensor"));
+        assert!(!cmdline_is_ffmpeg(
+            "python3 -u -c import os,sys; sensor RAIN_STREAM_KEY"));
+        assert!(!cmdline_is_ffmpeg("python3 main.py"));
+        assert!(!cmdline_is_ffmpeg(""));
     }
 
     #[test]
