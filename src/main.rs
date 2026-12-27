@@ -154,7 +154,7 @@ impl Default for Otp { fn default() -> Self { Otp { email: String::new(), enable
 #[derive(Clone, Default)]
 struct LiveDest { id: String, name: String, server: String, key: String, enabled: bool }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_server: String, rain_key: String, rain_enabled: bool }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -1420,7 +1420,7 @@ fn bakso_old_pids(st: &Arc<State>) -> Vec<u32> {
                 .map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
             let is_bakso_py = cmd.contains("main.py") && cmd.contains("python")
                 && (cwd == dir || cmd.contains(&dir));
-            let is_orphan_ffmpeg = cmd.contains("ffmpeg") && (cmd.contains("-f flv") || cmd.contains("-f tee")) && {
+            let is_orphan_ffmpeg = cmd.contains("ffmpeg") && !cmd.contains("rain-asmr") && (cmd.contains("-f flv") || cmd.contains("-f tee")) && {
                 let stat = fs::read_to_string(e.path().join("stat")).unwrap_or_default();
                 let ppid: u32 = stat.rsplit(") ").next().unwrap_or("")
                     .split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -2147,6 +2147,12 @@ const LIVE_SCENE_APP: &str = "live-scenes";
 // ada melodi sintesis event atau lagu event lain.
 const BAKSO_SONG: &[u8] = include_bytes!("backsound-kas.ogg");
 const BAKSO_APP: &str = "warung-bakso";
+// Live kedua Hujan ASMR (v1.0.102): video loop vertikal tertanam,
+// dikirim ffmpeg -c copy (tanpa encode ulang) ke stream key KEDUA
+// yang berbeda dari live utama. CPU nyaris nol, tidak merebut
+// render Warung Bakso; hanya memakai uplink sebesar bitrate aset.
+const RAIN_APP: &str = "rain-asmr";
+const RAIN_MP4: &[u8] = include_bytes!("rain-asmr.mp4");
 const BAKSO_MENU: &[(&str, &str, i64)] = &[("bakso-biasa", "Bakso Biasa", 10000), ("bakso-urat", "Bakso Urat", 15000), ("bakso-halus", "Bakso Halus", 12000), ("bakso-telur", "Bakso Telur", 14000), ("bakso-beranak", "Bakso Beranak", 20000), ("bakso-mercon", "Bakso Mercon", 18000), ("bakso-jumbo", "Bakso Jumbo", 20000), ("bakso-keju", "Bakso Keju", 17000), ("bakso-campur", "Bakso Campur", 18000), ("bakso-tetelan", "Bakso Tetelan", 18000), ("bakso-iga", "Bakso Iga", 25000), ("bakso-bakar", "Bakso Bakar", 12000), ("bakso-tusuk", "Bakso Tusuk", 8000), ("bakso-goreng", "Bakso Goreng", 10000), ("tahu-bakso", "Tahu Bakso", 10000), ("siomay-bakso", "Siomay Bakso", 12000), ("bakso-aci", "Bakso Aci", 10000), ("mie-ayam", "Mie Ayam", 12000), ("mie-ayam-bakso", "Mie Ayam Bakso", 17000), ("mie-bakso", "Mie Bakso", 15000), ("mie", "Mie", 8000), ("pangsit-bakso", "Pangsit Bakso", 14000), ("pangsit-kuah", "Pangsit Kuah", 12000), ("es-teh", "Es Teh", 5000), ("es-teh-manis", "Es Teh Manis", 5000), ("kopi", "Kopi", 5000), ("kopi-susu", "Kopi Susu", 7000), ("es-kopi", "Es Kopi", 7000), ("es-kopi-susu", "Es Kopi Susu", 8000), ("susu-hangat", "Susu Hangat", 7000), ("es-susu", "Es Susu", 7000), ("es-kelapa-muda", "Es Kelapa Muda", 10000), ("es-buah", "Es Buah", 10000), ("soda-gembira", "Soda Gembira", 10000), ("es-jeruk", "Es Jeruk", 6000), ("es-campur", "Es Campur", 8000), ("teh-hangat", "Teh Hangat", 4000), ("jeruk-hangat", "Jeruk Hangat", 5000), ("air-mineral", "Air Mineral", 4000), ("kerupuk", "Kerupuk", 3000), ("bakso-natal", "Bakso Natal", 18000), ("bakso-tahun-baru", "Bakso Tahun Baru", 20000), ("kolak-takjil", "Kolak Takjil", 8000), ("bakso-ketupat", "Bakso Ketupat", 20000), ("bakso-merah-putih", "Bakso Merah Putih", 17000), ("bakso-labu", "Bakso Labu", 16000), ("bakso-hoki", "Bakso Hoki", 19000)];
 fn bakso_menu_prices(b: &Bakso) -> std::collections::BTreeMap<String, i64> {
     BAKSO_MENU.iter().map(|(slug, _label, def)| {
@@ -2228,6 +2234,9 @@ fn bakso_load(st: &Arc<State>) {
                       "bot_welcome_text" => b.bot_welcome_text = bakso_bot_text(v, &b.bot_welcome_text.clone()),
                       "bot_timer_text" => b.bot_timer_text = bakso_bot_text(v, &b.bot_timer_text.clone()),
                       "bot_custom" => b.bot_custom = bakso_bot_custom(v),
+                      "rain_server" => b.rain_server = v.trim().trim_end_matches('/').into(),
+                      "rain_key" => b.rain_key = v.trim().into(),
+                      "rain_enabled" => b.rain_enabled = v == "1",
                       "price" => b.price = v.parse().unwrap_or(10000),
                       "menu_prices" => { for part in v.split(',') { if let Some((slug, price)) = part.split_once(':') {
                           if BAKSO_MENU.iter().any(|(s, _, _)| *s == slug) {
@@ -2335,6 +2344,9 @@ fn bakso_save(st: &Arc<State>) {
             bakso_dest_clean(&d.name), bakso_dest_clean(&d.server),
             bakso_dest_clean(&d.key), if d.enabled { 1 } else { 0 }));
     }
+    txt.push_str(&format!("rain_server={}\nrain_key={}\nrain_enabled={}\n",
+        bakso_dest_clean(&b.rain_server), bakso_dest_clean(&b.rain_key),
+        if b.rain_enabled { 1 } else { 0 }));
     let _ = fs::write(bakso_conf_path(st), txt);
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(bakso_conf_path(st), fs::Permissions::from_mode(0o600)); }
@@ -2577,7 +2589,7 @@ fn live_scene_old_pids(st: &Arc<State>) -> Vec<u32> {
             // ffmpeg scene yatim yang tetap memegang RTMP: tee flv
             // tanpa induk scene hidup. Cmdline mengandung stream key:
             // hanya dicocokkan, tidak pernah dicatat.
-            if cmd.contains("ffmpeg") && cmd.contains("tee") && cmd.contains("flv") {
+            if cmd.contains("ffmpeg") && !cmd.contains("rain-asmr") && cmd.contains("tee") && cmd.contains("flv") {
                 let stat = fs::read_to_string(e.path().join("stat")).unwrap_or_default();
                 let ppid: u32 = stat.rsplit(") ").next().unwrap_or("")
                     .split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -2701,6 +2713,62 @@ fn live_scene_stop(st: &Arc<State>) -> Result<(), String> {
     bakso_save(st);
     live_scene_cleanup_old(st);
     Ok(())
+}
+
+// ---------- Live kedua: Hujan ASMR (loop copy, key terpisah) ----------
+// Berjalan BERSAMAAN dengan live utama (Warung Bakso/scene katalog),
+// bukan menggantikannya: active_live tidak disentuh. ffmpeg hanya
+// menyalin stream aset loop (-c copy) dengan nice +10, jadi render
+// live utama tidak kehilangan CPU. Stream key kedua wajib beda dari
+// semua tujuan live utama; key sama = dua koneksi berebut satu live.
+fn rain_dir(st: &Arc<State>) -> PathBuf { st.home.join("apps").join(RAIN_APP) }
+fn rain_server_efektif(b: &Bakso) -> String {
+    if b.rain_server.trim().is_empty() { "rtmp://a.rtmp.youtube.com/live2".into() }
+    else { b.rain_server.trim().trim_end_matches('/').to_string() }
+}
+fn rain_validasi(b: &Bakso) -> Result<(), String> {
+    if b.rain_key.trim().is_empty() {
+        return Err("Isi stream key kedua untuk Hujan ASMR dulu (buat live baru di YouTube, salin key-nya; jangan pakai key Warung Bakso)".into());
+    }
+    if b.rain_key.contains(char::is_whitespace) {
+        return Err("Stream key Hujan ASMR tidak boleh mengandung spasi".into());
+    }
+    if !bakso_tiktok_server_ok(&rain_server_efektif(b)) {
+        return Err("Server Hujan ASMR harus rtmp://... tanpa key/query (key di kolom sebelahnya)".into());
+    }
+    let srv = rain_server_efektif(b);
+    if b.destinations.iter().any(|d| d.key == b.rain_key
+        && d.server.trim().trim_end_matches('/') == srv) {
+        return Err("Stream key Hujan ASMR sama dengan tujuan live utama; pakai key live kedua yang berbeda supaya tidak berebut".into());
+    }
+    Ok(())
+}
+fn rain_start(st: &Arc<State>) -> Result<(), String> {
+    let b = st.bakso.lock().unwrap().clone();
+    rain_validasi(&b)?;
+    if proc_running(st, &format!("app:{}", RAIN_APP)) { return Ok(()); }
+    let dir = rain_dir(st);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let aset = dir.join("rain-asmr.mp4");
+    let perlu = fs::metadata(&aset).map(|m| m.len() != RAIN_MP4.len() as u64).unwrap_or(true);
+    if perlu { fs::write(&aset, RAIN_MP4).map_err(|e| e.to_string())?; }
+    // Key hanya lewat env; log ffmpeg disensor sed supaya URL RTMP
+    // (mengandung key) tidak pernah masuk log panel.
+    let url = format!("{}/{}", rain_server_efektif(&b), b.rain_key.trim());
+    let cmd = "exec nice -n 10 ffmpeg -hide_banner -loglevel warning -re -stream_loop -1 -i rain-asmr.mp4 -c copy -f flv \"$RAIN_RTMP_URL\" 2>&1 | sed -u 's|rtmps\\?://[^ ]*|rtmp://[disensor]|g'";
+    start_proc_env(st, &format!("app:{}", RAIN_APP), cmd,
+                   &dir.to_string_lossy(),
+                   &[("RAIN_RTMP_URL".to_string(), url)])
+}
+fn rain_stop(st: &Arc<State>) {
+    { let mut bb = st.bakso.lock().unwrap(); bb.rain_enabled = false; }
+    bakso_save(st);
+    let _ = stop_proc(st, &format!("app:{}", RAIN_APP));
+}
+fn rain_json(st: &Arc<State>, b: &Bakso) -> String {
+    format!("{{\"server\":\"{}\",\"has_key\":{},\"enabled\":{},\"running\":{}}}",
+        jesc(&rain_server_efektif(b)), !b.rain_key.is_empty(), b.rain_enabled,
+        proc_running(st, &format!("app:{}", RAIN_APP)))
 }
 
 // ---------- Webhook donasi Saweria ----------
@@ -3678,7 +3746,10 @@ fn live_ffmpeg_pids() -> Vec<u32> {
             let cmd = proc_cmdline(pid);
             // Hanya ffmpeg KELUARAN live (-f flv / -f tee), bukan
             // ffmpeg penerima/input RTMP.
-            if cmd.contains("ffmpeg")
+            // ffmpeg Hujan ASMR (live kedua, key terpisah) bukan
+            // ffmpeg ekstra dan koneksinya tidak boleh menutupi
+            // kaki RTMP live utama yang mati.
+            if cmd.contains("ffmpeg") && !cmd.contains("rain-asmr")
                 && (cmd.contains("-f flv") || cmd.contains("-f tee")) {
                 out.push(pid);
             }
@@ -3804,6 +3875,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut rtmp_zero_since: Option<Instant> = None; // RTMP 0 menetap sejak (v1.0.90)
     let mut session_apply_seen: Option<(i64, Instant)> = None; // sesi baru terlihat sejak (v1.0.93)
     let mut session_apply_blocked_for: i64 = 0; // anti-loop penerapan sesi
+    let mut rain_next = Instant::now(); // jeda restart Hujan ASMR (key salah tidak boleh restart-storm)
     let mut health_good_since: Option<Instant> = None;
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
@@ -3811,6 +3883,18 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
         flush_tick += 1;
         if flush_tick % 10 == 0 { saweria_flush_pending(&st); }
         let b = st.bakso.lock().unwrap().clone();
+        // Live kedua Hujan ASMR: dijaga terpisah dari live utama,
+        // tetap jalan walau scene katalog aktif / tujuan bakso kosong.
+        // Cek tiap ~5 detik; gagal start (mis. key ditolak YouTube)
+        // dicoba lagi paling cepat 15 detik, tidak mengganggu live lain.
+        if flush_tick % 10 == 0 && b.rain_enabled && Instant::now() >= rain_next
+            && !proc_running(&st, &format!("app:{}", RAIN_APP)) {
+            match rain_start(&st) {
+                Ok(()) => elog(&st, "supervisor: Hujan ASMR Live (live kedua) jalan, loop copy ke stream key kedua"),
+                Err(e) => elog(&st, &format!("PERINGATAN supervisor Hujan ASMR gagal start: {}", e)),
+            }
+            rain_next = Instant::now() + Duration::from_secs(15);
+        }
         // Penjaga yatim: active bakso tetapi proses scene katalog
         // masih hidup (warisan update/ffmpeg memegang RTMP) -> bunuh.
         if flush_tick % 10 == 0
@@ -6886,7 +6970,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let state = st.install_state.lock().unwrap().get("bakso").cloned().unwrap_or_default();
             let (prog, stage) = install_progress(st, "bakso", &state);
             let uji_sisa = (*st.bakso_uji_until.lock().unwrap()).saturating_sub(now());
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{},\"rain\":{}}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
                 !b.saweria_token.is_empty(), jesc(&b.saweria_qr), bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_json(&b),
@@ -6894,7 +6978,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 bakso_tts_voice(&b.tts_voice), uji_sisa > 0, uji_sisa, bakso_chat_status(),
                 bakso_destinations_json(&b), jesc(&b.active_live),
                 proc_running(st, &format!("app:{}", LIVE_SCENE_APP)),
-                b.scene_until, b.scene_until.saturating_sub(now()), bakso_bot_json(&b)));
+                b.scene_until, b.scene_until.saturating_sub(now()), bakso_bot_json(&b), rain_json(st, &b)));
         }
         ("GET", "/api/bakso/preview.mjpg") => {
             handle_bakso_preview(st, stream, 250); // panel ~4fps: MJPEG tidak merebut uplink RTMP
@@ -7168,6 +7252,60 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let b = st.bakso.lock().unwrap().clone();
             json(stream, 200, format!("{{\"ok\":true,\"destinations\":{},\"msg\":\"{}\"}}",
                 bakso_destinations_json(&b), jesc(&msg)));
+        }
+        ("POST", "/api/bakso/rain") => {
+            // Live kedua Hujan ASMR: server+key terpisah, jalan
+            // bersamaan dengan live utama. Key kosong = pakai tersimpan;
+            // key tidak pernah ditampilkan lagi / masuk log.
+            let action = f.get("action").cloned().unwrap_or_default();
+            let server = f.get("server").cloned().unwrap_or_default().trim().trim_end_matches('/').to_string();
+            let rkey = f.get("key").cloned().unwrap_or_default().trim().to_string();
+            if rkey.contains(char::is_whitespace) { err(stream, 400, "Stream key tidak boleh mengandung spasi"); return; }
+            if !server.is_empty() && !bakso_tiktok_server_ok(&server) {
+                err(stream, 400, "Server harus rtmp://... tanpa key/query (key di kolom sebelahnya)"); return;
+            }
+            match action.as_str() {
+                "start" => {
+                    {
+                        let mut b = st.bakso.lock().unwrap();
+                        if !server.is_empty() { b.rain_server = server; }
+                        if !rkey.is_empty() { b.rain_key = rkey; }
+                        b.rain_enabled = true;
+                    }
+                    bakso_save(st);
+                    // Key/server berubah saat jalan: restart hujan saja.
+                    if proc_running(st, &format!("app:{}", RAIN_APP)) {
+                        let _ = stop_proc(st, &format!("app:{}", RAIN_APP));
+                        std::thread::sleep(Duration::from_millis(300));
+                    }
+                    match rain_start(st) {
+                        Ok(()) => {
+                            elog(st, "Hujan ASMR Live (live kedua) distart dari panel");
+                            let b = st.bakso.lock().unwrap().clone();
+                            json(stream, 200, format!("{{\"ok\":true,\"rain\":{},\"msg\":\"Hujan ASMR jalan sebagai live kedua (loop video, tanpa encode ulang). Live utama tidak diganggu.\"}}", rain_json(st, &b)));
+                        }
+                        Err(e) => {
+                            { let mut bb = st.bakso.lock().unwrap(); bb.rain_enabled = false; }
+                            bakso_save(st);
+                            err(stream, 400, &e);
+                        }
+                    }
+                }
+                "stop" => {
+                    rain_stop(st);
+                    elog(st, "Hujan ASMR Live (live kedua) dihentikan dari panel");
+                    let b = st.bakso.lock().unwrap().clone();
+                    json(stream, 200, format!("{{\"ok\":true,\"rain\":{},\"msg\":\"Hujan ASMR berhenti. Live utama tetap jalan.\"}}", rain_json(st, &b)));
+                }
+                "delete" => {
+                    rain_stop(st);
+                    { let mut bb = st.bakso.lock().unwrap(); bb.rain_key.clear(); }
+                    bakso_save(st);
+                    let b = st.bakso.lock().unwrap().clone();
+                    json(stream, 200, format!("{{\"ok\":true,\"rain\":{},\"msg\":\"Stream key Hujan ASMR dihapus.\"}}", rain_json(st, &b)));
+                }
+                _ => err(stream, 400, "Aksi Hujan ASMR tidak dikenal"),
+            }
         }
         ("POST", "/api/live-scene") => {
             // Katalog Live: satu aplikasi berjalan pada satu waktu.

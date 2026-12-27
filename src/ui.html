@@ -862,6 +862,22 @@ async function katalog(){
             :`<button onclick="sceneAct('${id}','start')">${aktif==='bakso'?'Start':'Pindah ke sini'}</button>
               <button class="alt" onclick="sceneAct('${id}','demo')">Uji demo</button>`}`}
       </div></div>`).join('')}</div>
+    <div class="card"><b>Hujan ASMR Live <span class="muted">(live kedua)</span></b>
+    <p class="muted">Live hujan vertikal berjalan <b>bersamaan</b> dengan live utama, memakai
+    <b>stream key kedua yang berbeda</b> (buat live baru di YouTube, salin key-nya).
+    Videonya loop dan dikirim tanpa encode ulang, jadi CPU nyaris nol dan live utama tidak dibuat lag.
+    Berhenti/Start di sini tidak menyentuh Warung Bakso.</p>
+    <p>${(bk.rain&&bk.rain.running)?'<span class="ok">● Sedang live</span>':'<span class="muted">○ Berhenti</span>'}
+    <span class="muted">${(bk.rain&&bk.rain.has_key)?'· key kedua tersimpan':'· key kedua belum diisi'}</span></p>
+    <div class="grid" style="margin-top:10px">
+      <input id="rainserver" placeholder="server RTMP (kosong = YouTube)" value="${esc((bk.rain&&bk.rain.server)||'')}">
+      <input id="rainkey" type="password" placeholder="stream key kedua ${(bk.rain&&bk.rain.has_key)?'(kosong = pakai tersimpan)':''}" autocomplete="off">
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button onclick="rainAct('start')">${(bk.rain&&bk.rain.running)?'Restart Hujan ASMR':'Start Hujan ASMR'}</button>
+      ${(bk.rain&&bk.rain.running)?`<button class="alt" onclick="rainAct('stop')">Stop Hujan ASMR</button>`:''}
+      ${(bk.rain&&bk.rain.has_key)?`<button class="alt" onclick="rainHapus()">Hapus key kedua</button>`:''}
+    </div></div>
     <div class="card"><p class="muted"><b>Uji demo</b> menjalankan aplikasi dengan penonton simulasi,
     tetap dikirim ke tujuan live aktif. Durasi berlaku untuk Start dan Uji demo;
     habis durasi live otomatis kembali ke Warung Bakso.</p></div>`;
@@ -885,6 +901,16 @@ async function sceneAct(scene,action){
   }catch(e){showRestartStatus('Aplikasi live '+scene,'gagal: '+e.message,'err')}
   if(cur==='katalog')katalog();
 }
+async function rainAct(action){
+  const body={action,server:($('rainserver')||{}).value||'',key:($('rainkey')||{}).value||''};
+  showRestartStatus('Hujan ASMR Live',action==='stop'?'menghentikan live kedua\u2026':'memulai live kedua\u2026','wait');
+  try{const j=await apiJ('POST','/api/bakso/rain',body);toast(j.msg||'Berhasil');
+    showRestartStatus('Hujan ASMR Live',j.msg||'berhasil','ok');
+    setTimeout(()=>{const b=$('restart-status');if(b)b.style.display='none'},8000);
+  }catch(e){showRestartStatus('Hujan ASMR Live','gagal: '+e.message,'err');alert(e.message)}
+  if(cur==='katalog')katalog();
+}
+async function rainHapus(){if(await konfirmasiHapus('Hapus stream key Hujan ASMR?','Live kedua berhenti dan stream key keduanya dihapus dari panel. Live utama tidak disentuh.','Hujan ASMR Live',null,()=>apiJ('POST','/api/bakso/rain',{action:'delete'}))){toast('Key Hujan ASMR terhapus');if(cur==='katalog')katalog()}}
 async function destHapus(id,name){if(await konfirmasiHapus('Hapus tujuan live?','Tujuan live ini beserta stream key tersimpannya akan dihapus. Bila live sedang jalan, live direstart sekali supaya perubahan berlaku.',name,null,()=>apiJ('POST','/api/bakso/destinations',{action:'delete',id}))){toast('Tujuan live terhapus');pasang()}}
 async function destAct(action,id){
   const body={action,id:id||''};
