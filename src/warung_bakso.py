@@ -254,7 +254,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 21  # v1.0.93: panel menerapkan sesi baru sekali terkendali; pacing grid slot + audio PTS sampel + headroom encode
+SESSION_VERSION = 22  # v1.0.94: PTS video PREV_OUTPTS anti float-truncasi/jitter; audio PTS sampel tetap
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -875,7 +875,7 @@ class AudioMixer:
         # Tulis PCM tepat realtime wallclock. Tanpa pacing, audio lari mendahului
         # video (timestamp sampel >> waktu nyata), muxer menumpuk lalu membuang/
         # menggeser audio -> di YouTube terdengar hilang dan A/V tidak sinkron.
-        chunk = 512; nbytes = chunk * 2  # v1.0.93: 23ms/chunk, penyerahan audio ke muxer lebih halus
+        chunk = 1024; nbytes = chunk * 2  # v1.0.94: 46ms/chunk, wakeup/GIL mixer separuh; PTS sampel + pipe menyerap jitter
         deadline = time.monotonic()
         try:
             while not self.stop:
@@ -883,13 +883,13 @@ class AudioMixer:
                 delay = deadline - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
-                elif delay < -1.0:
-                    # v1.0.92: tertinggal <1 dtk dikejar burst lewat
-                    # buffer pipe supaya jumlah sampel = waktu nyata
-                    # (reset deadline lama membuat lompatan musik +
-                    # drift A/V). Lewat 1 dtk ffmpeg memang macet:
-                    # reset, jangan burst tanpa batas.
-                    deadline = time.monotonic()
+                # v1.0.94: deadline TIDAK pernah direset. Reset lama
+                # saat tertinggal >1 dtk membuang sampel permanen:
+                # suara melompat + desync A/V ~sebesar stall dan
+                # ffmpeg berhenti mengonsumsi video (freeze).
+                # Tertinggal dikejar burst lewat buffer pipe supaya
+                # jumlah sampel kembali = waktu nyata; pipe sendiri
+                # membatasi burst bila ffmpeg benar-benar macet.
                 with self.lock:
                     voices = self.voices
                 if self.music and not voices and not self.fade_left and self.duck_gain >= 0.999:
@@ -7505,15 +7505,28 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
     # membuat celah/tumpuk sampel = suara patah-patah.
     if sync_start is None:
         sync_start = time.time()
-    vpts = (f"setpts='floor((RTCTIME/1000000-{sync_start:.6f}+0.02)*{FPS})"
-            f"/{FPS}/TB',") if live else ""
+    # v1.0.94: ekspresi lama floor(...)/20/TB turun 1 slot pada
+    # ~1/3 frame (float k/20/0.05 = k-epsilon lalu tertruncasi),
+    # fps filter membuang frame unik + menduplikat frame lain.
+    # PTS mengikuti hitungan CFR mulus PREV_OUTPTS+1, hanya
+    # melompat ke slot jam dinding bila tertinggal >=2 slot
+    # (stall nyata), +0,5 tick anti-truncasi. TB input = 1/FPS.
+    _wall = f"floor((RTCTIME/1000000-{sync_start:.6f}+0.02)*{FPS})"
+    vpts = (f"setpts='(if(isnan(PREV_OUTPTS),{_wall},"
+            f"if(gte({_wall}-(PREV_OUTPTS+1),2),{_wall},"
+            f"PREV_OUTPTS+1))+0.5)/{FPS}/TB',") if live else ""
     apts = ""
+    # v1.0.94: input raw parameternya sudah diketahui; probing
+    # lama menunda frame pertama dan menggeser offset A/V tiap
+    # start sesi. probesize kecil + analyzeduration 0.
     cmd = [os.environ.get("FFMPEG_BIN", "ffmpeg"), "-y", "-nostdin",
+           "-probesize", "32768", "-analyzeduration", "0",
            "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{OUT_W}x{OUT_H}", "-r", str(FPS), "-i", "-"]
     # Musik + efek + TTS sudah dicampur mixer Python dengan ducking;
     # ffmpeg cukup satu input PCM, dipakai RTMP dan live web.
-    cmd += ["-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
+    cmd += ["-probesize", "32768", "-analyzeduration", "0",
+            "-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
     web = live and _prepare_web_live()
     if web:
         # Satu render dipecah: RTMP 720x1280 30fps, web publik
@@ -7921,7 +7934,7 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     frame = 0
     _last_status_at = [0.0]
     reason = ""
-    render_deadline = epoch - 0.5 / FPS  # render selesai sebelum tick pacer yang sama
+    render_deadline = epoch - 0.9 / FPS  # v1.0.94: render mulai ~epoch+5ms, anggaran ~45ms sebelum slot pacer
     last_agg_flush = time.monotonic() if live else 0
     try:
         while True:
@@ -8045,7 +8058,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.93 pacing grid slot + audio PTS sampel + encode ultrafast: total uplink ~1,96Mbps)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 20fps bitrate 1600k (v1.0.94 PTS PREV_OUTPTS anti-truncasi/jitter + audio PTS sampel: total uplink ~1,96Mbps)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():

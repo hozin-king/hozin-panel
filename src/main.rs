@@ -4105,8 +4105,8 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                             Instant::now()
                         }
                     };
-                    if seen_at.elapsed() < Duration::from_secs(10)
-                        || session_apply_blocked_for == want_sess {
+                    if seen_at.elapsed() < Duration::from_secs(10) {
+                        if !was_running { was_running = true; started = Some(Instant::now()); }
                         continue;
                     }
                     // Penanda persisten anti-loop.
@@ -4121,9 +4121,18 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                         }
                     }
                     if attempts >= 2 && now().saturating_sub(last_at) < 600 {
+                        if session_apply_blocked_for != want_sess {
+                            elog(&st, &format!("PERINGATAN penerapan kode sesi v{} sudah dicoba {}x dalam 10 menit tetapi sesi aktif belum berganti; tidak diulang supaya live tidak restart beruntun", want_sess, attempts));
+                        }
                         session_apply_blocked_for = want_sess;
-                        elog(&st, &format!("PERINGATAN penerapan kode sesi v{} sudah dicoba {}x dalam 10 menit tetapi sesi aktif belum berganti; tidak diulang supaya live tidak restart beruntun", want_sess, attempts));
+                        if !was_running { was_running = true; started = Some(Instant::now()); }
                         continue;
+                    }
+                    // v1.0.94: sesudah 10 menit anti-loop lepas lagi
+                    // (sebelumnya blocked permanen dalam umur panel).
+                    if session_apply_blocked_for == want_sess {
+                        session_apply_blocked_for = 0;
+                        attempts = 0;
                     }
                     let _ = fs::write(&marker, format!("{} {} {}\n", want_sess, attempts + 1, now()));
                     let t0 = Instant::now();
