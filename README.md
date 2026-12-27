@@ -1,5 +1,18 @@
 # Hozin Panel
 
+**v1.0.89:** auto-update tidak lagi terlambat terpasang (audit
+27 Des 2026: v1.0.88 rilis + aset siap 09:22 WIB, panel v1.0.87
+baru naik ~09:27 walau auto-update aktif). Tiga sumber jeda
+dihapus: polling update selalu 60 detik (webhook hidup tidak lagi
+memperlambatnya ke 15 menit; cek redirect halaman rilis murah dan
+tanpa kuota API), gagal cek dicoba lagi 60 detik berikutnya
+(bukan backoff 5 menit), dan jeda percobaan 10 menit hanya dicatat
+sesudah binary terunduh + checksum + versi terverifikasi —
+kegagalan unduh sementara (mis. webhook datang sebelum workflow
+selesai mengunggah aset) langsung dicoba lagi menit berikutnya.
+Banner update di Beranda kini menampilkan tahap/progres saat
+memasang dan alasan kegagalan terakhir. SESSION_VERSION tetap 17.
+
 **v1.0.88:** Bot Chat Warung Bakso (gaya Nightbot) dibuat di panel
 tetapi **default MATI dan tidak langsung aktif** sesudah update.
 Sakelar, sambutan penonton, perintah bawaan/custom, filter spam,
