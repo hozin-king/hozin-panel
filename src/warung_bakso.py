@@ -327,8 +327,8 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 46  # v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
-# SESSION_APPLY_SEGERA = 1  # v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
+SESSION_VERSION = 47  # v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
+# SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
 # sudah dihitung sama pop up muncul dan pop up menghilangnya").
@@ -346,6 +346,16 @@ KEYFRAME_DETIK = 1
 VBV_DETIK = 1.0
 FIFO_QUEUE_PACKETS = 30
 RTMP_BUFFER_MS = 100
+# v1.0.150 kualitas gambar pada bitrate/egress yang sama.
+# Benchmark frame game 720x1280/20fps 8 detik, 1000k, GOP/VBV
+# 1 detik: ultrafast/AQ0 PSNR 28,62 SSIM 0,8938; veryfast/
+# animation/AQ2 PSNR 31,62 SSIM 0,9486 dan QR tetap terdekode
+# sesudah frame diperkecil separuh (ultrafast gagal). CPU encode
+# lokal 0,20 -> 0,27 core; fallback adaptif di bawah menurunkan
+# preset bila speed/write/frame membuktikan CPU sandbox tidak kuat.
+ENCODER_PRESETS = ("veryfast", "superfast", "ultrafast")
+ENCODER_X264_PARAMS = ("aq-mode=2:aq-strength=0.8:psy-rd=0.6:"
+                       "deblock=-1,-1")
 CHAT_API_POLL_MAX_DETIK = 0.3
 CHAT_PAGE_POLL_MAX_DETIK = 0.5
 STALL_TIMEOUT = float(os.environ.get("BAKSO_STALL_TIMEOUT", "20"))
@@ -7751,9 +7761,9 @@ class Scene:
         d.line([(196, 734), (262, 634)], fill=(255, 255, 255, 45), width=5)
         # papan menu kanan
         # Papan menu di kanan jauh: pembantu (x=462) tidak menutupinya.
-        d.rounded_rectangle([520, 600, 668, 742], 10, fill=(38, 44, 52),
+        d.rounded_rectangle([512, 600, 688, 750], 10, fill=(38, 44, 52),
                             outline=(150, 110, 70), width=5)
-        d.text((598, 618), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
+        d.text((600, 620), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
         # v1.0.146: papan menu tiga halaman bergantian tiap 8 detik
         # (kunci layer statis memuat halaman), supaya menu baru
         # tampil tanpa mengecilkan huruf sampai tidak terbaca dan
@@ -7772,9 +7782,9 @@ class Scene:
         page = int(getattr(self, "_menu_board_page", 0)) % len(halaman)
         for i, (nm, label) in enumerate(halaman[page]):
             pr = fmt_k(menu_price(label))
-            mf = fit_font(d, nm + " " + pr, 15, 124)
-            d.text((532, 636 + i * 18), nm, font=mf, fill=(235, 240, 245), anchor="lm")
-            d.text((660, 636 + i * 18), pr, font=mf, fill=(255, 214, 120), anchor="rm")
+            mf = fit_font(d, nm + " " + pr, 17, 152)
+            d.text((524, 642 + i * 19), nm, font=mf, fill=(235, 240, 245), anchor="lm")
+            d.text((676, 642 + i * 19), pr, font=mf, fill=(255, 214, 120), anchor="rm")
     def stall(self, img, d, t, neutral=False):
         glow, _, puff = sprites()
         # neutral=True untuk frame layer yang di-cache: lampu mati + uap
@@ -9866,6 +9876,12 @@ class AdaptiveBitrate:
         self.healthy_since = None
         self.last_change = -1e18
         self.pending_reason = ""
+        self.preset_idx = 0
+        self.cpu_bad_streak = 0
+        self.last_preset_change = -1e18
+    @property
+    def preset(self):
+        return ENCODER_PRESETS[self.preset_idx]
     @property
     def kbps(self):
         return self.LEVELS[self.idx]
@@ -9889,6 +9905,32 @@ class AdaptiveBitrate:
         self.bad_streak = self.bad_streak + 1 if buruk else 0
         self.low_streak = self.low_streak + 1 if speed < 0.85 else 0
         self.severe_streak = self.severe_streak + 1 if speed < 0.6 else 0
+        # v1.0.150 pengaman CPU encoder kualitas: hanya sinyal
+        # CPU (speed rendah + write/frame unik buruk, tanpa kaki
+        # RTMP gagal) yang menurunkan preset. Gangguan jaringan
+        # tetap ditangani penurunan bitrate di bawah, bukan
+        # mengorbankan ketajaman encoder. Preset tidak naik lagi
+        # dalam proses yang sama supaya tidak osilasi/restart.
+        cpu_buruk = (speed < 0.9 and slave_fails_60 == 0
+                     and (write_max_ms > 250
+                          or (unik_per_detik is not None
+                              and unik_per_detik < 12)))
+        self.cpu_bad_streak = self.cpu_bad_streak + 1 if cpu_buruk else 0
+        if (self.preset_idx < len(ENCODER_PRESETS) - 1
+                and self.cpu_bad_streak >= 3
+                and now - self.last_preset_change >= 60):
+            self.preset_idx += 1
+            self.last_preset_change = now
+            self.last_change = now
+            self.cpu_bad_streak = 0; self.bad_streak = 0
+            self.low_streak = 0; self.severe_streak = 0
+            self.pending_reason = (
+                f"kualitas gambar: preset encoder turun ke {self.preset} "
+                f"karena CPU tidak kuat (speed {speed:.2f}x "
+                f"write_max {write_max_ms:.0f}ms unik "
+                f"{unik_per_detik if unik_per_detik is not None else '-'}/dtk), "
+                f"bitrate tetap {self.kbps}k")
+            return self.kbps
         # Turun cepat: 3 statistik buruk berturut (~6 detik)
         # atau speed parah berkelanjutan. Jeda 60 detik antar
         # penurunan supaya restart encode tidak beruntun.
@@ -9958,7 +10000,8 @@ def _prepare_web_live():
               "RTMP utama tetap jalan.", flush=True)
         return False
 
-def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
+def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None,
+               encoder_preset="veryfast"):
     # v1.0.92 pacing mulus 20fps: pacer mengirim TIAP slot absolut
     # 1/20 detik (frame unik, atau duplikat frame terakhir bila render
     # belum menghasilkan unik) sehingga gerakan terkuantisasi merata
@@ -10055,8 +10098,9 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
     # newline, jadi iterasi baris Python tidak pernah membacanya
     # sampai ffmpeg mati -> watchdog mengira stall.
     cmd += ["-nostats", "-progress", "pipe:1", "-stats_period", "1"]
-    # Keluaran utama RTMP v1.0.139 profil delay maks 3 detik:
-    # ultrafast + tune animation + profile High, bframes=0,
+    # Keluaran utama RTMP v1.0.139 profil delay maks 3 detik,
+    # v1.0.150 preset veryfast (fallback superfast/ultrafast)
+    # + tune animation + AQ2 + profile High, bframes=0,
     # rc-lookahead=0, sync-lookahead=0 (tidak ada reorder/
     # lookahead encoder), keyframe/GOP 1 detik, VBV 1,0 detik.
     # GOP 1 detik memberi YouTube titik potong segmen lebih
@@ -10067,7 +10111,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
         cmd += ["-vf", f"{vpts}scale=in_range=pc:out_range=tv:"
                        "out_color_matrix=bt709,format=yuv420p,setsar=1"]
     cmd += ["-map", main_video, "-map", "1:a",
-            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "animation",  # v1.0.93: headroom encode +21% di 1 core, render/fps/bitrate tetap
+            "-c:v", "libx264", "-preset", encoder_preset, "-tune", "animation",  # v1.0.150: veryfast/AQ2 jauh lebih tajam pada bitrate sama; fallback CPU adaptif
             "-pix_fmt", "yuv420p", "-profile:v", "high",
             "-color_primaries", "bt709", "-color_trc", "bt709",
             "-colorspace", "bt709", "-color_range", "tv",
@@ -10083,7 +10127,8 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None):
             "-x264-params",
             f"force-cfr=1:keyint={KEYFRAME_DETIK * FPS}"
             f":min-keyint={KEYFRAME_DETIK * FPS}"
-            ":bframes=0:rc-lookahead=0:sync-lookahead=0:aq-mode=0",
+            ":bframes=0:rc-lookahead=0:sync-lookahead=0:"
+            + ENCODER_X264_PARAMS,
             _fps_mode_opt(), "cfr", "-r", str(FPS),
             "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",  # v1.0.99: 64k -> 128k sesuai rekomendasi YouTube
             "-af", f"{apts}aresample=async=1:first_pts=0"]
@@ -10360,7 +10405,9 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     threading.Thread(target=audio.run, daemon=True).start()
     kbps = adaptive.kbps if adaptive else 1600
     if live:
-        print(f"anti-buffering: sesi ffmpeg bitrate {kbps}k restart={restart_count}", flush=True)
+        print(f"anti-buffering: sesi ffmpeg bitrate {kbps}k preset "
+              f"{adaptive.preset if adaptive else 'veryfast'} "
+              f"restart={restart_count}", flush=True)
         print(f"delay maks {DELAY_TARGET_DETIK:.0f} detik: render "
               f"720x1280/{FPS}fps, keyframe {KEYFRAME_DETIK} detik, "
               f"VBV {VBV_DETIK:.1f} detik, fifo {FIFO_QUEUE_PACKETS} paket, "
@@ -10368,7 +10415,8 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
               f"{CHAT_API_POLL_MAX_DETIK:.1f} detik; total <=3 detik "
               "butuh YouTube Studio Ultra-low latency + RTMP.", flush=True)
     if adaptive: adaptive.pending_reason = ""
-    proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps, sync_start), stdin=subprocess.PIPE,
+    proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps, sync_start,
+                                       adaptive.preset if adaptive else "veryfast"), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                             pass_fds=(audio.rfd,))
     try:
@@ -10715,7 +10763,7 @@ def main():
             _start_kbps = _env_kbps
     except ValueError:
         pass
-    print(f"egress adaptif v1.0.149: {_ndest} tujuan Bakso, bitrate awal "
+    print(f"egress adaptif v1.0.150 kualitas gambar veryfast/AQ2:  {_ndest} tujuan Bakso, bitrate awal "
           f"{_start_kbps}k, 720x1280/20fps, audio 128k", flush=True)
     adaptive = AdaptiveBitrate(_start_kbps)
     while True:

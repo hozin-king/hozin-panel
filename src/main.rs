@@ -10970,12 +10970,42 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 46"),
-            "v1.0.148 QR Saweria rapi harus sesi 46 di atas QR v1.0.148 sesi 45");
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 47"),
+            "v1.0.150 kualitas gambar harus sesi 47 di atas egress v1.0.149 sesi 46");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
         assert!(src.contains("BAKSO_BITRATE_KBPS"),
             "bitrate total egress harus diteruskan ke game");
+    }
+
+    #[test]
+    fn kualitas_gambar_encoder_veryfast_aq2_fallback_cpu() {
+        // Regresi v1.0.150 / Kas 27 Des 22:58 WIB: gambar burik
+        // pecah-pecah. Benchmark 720x1280/20fps 1000k GOP/VBV
+        // 1 detik: ultrafast/AQ0 SSIM 0,8938, veryfast/animation/
+        // AQ2 SSIM 0,9486 pada bitrate sama. Delay tetap GOP/VBV
+        // 1 detik, render tidak turun, fallback preset hanya dari
+        // sinyal CPU dan papan menu diperbesar.
+        for wajib in [
+            "SESSION_VERSION = 47",
+            "ENCODER_PRESETS = (\"veryfast\", \"superfast\", \"ultrafast\")",
+            "aq-mode=2:aq-strength=0.8:psy-rd=0.6",
+            "deblock=-1,-1",
+            "encoder_preset=\"veryfast\"",
+            "cpu_buruk = (speed < 0.9 and slave_fails_60 == 0",
+            "preset encoder turun ke {self.preset}",
+            "d.rounded_rectangle([512, 600, 688, 750]",
+            "fit_font(d, nm + \" \" + pr, 17, 152)",
+            "KEYFRAME_DETIK = 1",
+            "VBV_DETIK = 1.0",
+            "W, H, FPS = 720, 1280, 20",
+        ] {
+            assert!(BAKSO_MAIN_PY.contains(wajib),
+                "kualitas gambar v1.0.150 kehilangan {}", wajib);
+        }
+        assert!(!BAKSO_MAIN_PY.contains(
+            "sync-lookahead=0:aq-mode=0"),
+            "encoder utama tidak boleh kembali AQ0");
     }
 
     #[test]
@@ -11025,9 +11055,9 @@ mod tests {
         // prestise harus ada, asset per level digambar prosedural,
         // dan renovasi hanya mulai bila >=5 penonton platform
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
-        // Di pohon v1.0.148 sesi game adalah 46.
+        // Di pohon v1.0.150 sesi game adalah 47.
         for wajib in [
-            "SESSION_VERSION = 46",
+            "SESSION_VERSION = 47",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -11055,7 +11085,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 46",
+            "SESSION_VERSION = 47",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -11079,7 +11109,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 46",
+            "SESSION_VERSION = 47",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -11750,7 +11780,7 @@ mod tests {
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3200);
         assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
         assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 46"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 47"));
         assert!(BAKSO_MAIN_PY.contains("egress adaptif"));
     }
     fn qr_saweria_username_dari_respons() {
@@ -11770,7 +11800,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 46",
+            "SESSION_VERSION = 47",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",
