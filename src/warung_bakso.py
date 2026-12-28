@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 68  # v1.0.177 delay/buffer sandbox: dagu dikomposit strip RAM di PIL (tanpa pipe/overlay ffmpeg), scale fast_bilinear, adaptif tidak restart karena write pipe CPU. Portrait full 720x1280 tetap dikunci. Riwayat sesi sebelumnya ada di gate staging lama.
+SESSION_VERSION = 69  # v1.0.178 banner di atas dagu bawah (kotak banner y1102-1170, dagu bawah mulai y1184; dulu y1146-1214 tertimpa strip dagu). Basis v1.0.177 delay/buffer sandbox: dagu dikomposit strip RAM di PIL (tanpa pipe/overlay ffmpeg), scale fast_bilinear, adaptif tidak restart karena write pipe CPU. Portrait full 720x1280 tetap dikunci. Riwayat sesi sebelumnya ada di gate staging lama.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -9796,14 +9796,21 @@ class Scene:
             col = colors.get(self.banner_kind, (66, 135, 245))
             with _ssaa():
                 spr = Image.new("RGBA", (int(610 * S), int(84 * S)), (0, 0, 0, 0))
-                bd = make_draw(spr, ox=40, oy=1138)
-                bd.rounded_rectangle([48, 1146, 640, 1214], 22, fill=(14, 16, 34, 228),
+                # v1.0.178 banner di atas dagu bawah: kotak
+                # y1102-1170, dagu bawah mulai y1184 (margin
+                # 14px). Dulu y1146-1214, strip dagu yang
+                # ditempel terakhir menimpa 30px bawah banner
+                # (screenshot Kas: "Bereskan piring kotor"
+                # terpotong). Semua jenis banner/event/popup
+                # lewat sini, jadi semua ikut naik.
+                bd = make_draw(spr, ox=40, oy=1094)
+                bd.rounded_rectangle([48, 1102, 640, 1170], 22, fill=(14, 16, 34, 228),
                                      outline=col, width=4)
-                bd.ellipse([64, 1161, 102, 1199], fill=col)
-                bd.text((83, 1180), "!", font=F_MED, fill=(255, 255, 255), anchor="mm")
+                bd.ellipse([64, 1117, 102, 1155], fill=col)
+                bd.text((83, 1136), "!", font=F_MED, fill=(255, 255, 255), anchor="mm")
             spr = _down(spr)
             _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
-        img.paste(spr, (int(40 * S), int((1138 + dy) * S)), spr)
+        img.paste(spr, (int(40 * S), int((1094 + dy) * S)), spr)
         # Teks utuh (tidak dipotong lagi): muat jendela 500px =
         # diam seperti dulu; lebih lebar = scrolling marquee
         # 110px/detik sesudah jeda 0,6 detik, dua salinan berjarak
@@ -9822,7 +9829,7 @@ class Scene:
             tspr = _down(tspr)
             _SPRITE_CACHE.put(tkey, tspr, _img_bytes(tspr))
         if tw <= 500:
-            img.paste(tspr, (int(114 * S), int((1160 + dy) * S)), tspr)
+            img.paste(tspr, (int(114 * S), int((1116 + dy) * S)), tspr)
         else:
             period = tw + 74
             off = (max(0.0, t - self.banner_at - 0.6) * 110) % period
@@ -9835,7 +9842,7 @@ class Scene:
                                  int((ix1 - cx) * S), tspr.height))
                 if seg.width > 0:
                     img.paste(seg, (int(ix0 * S),
-                                    int((1160 + dy) * S)), seg)
+                                    int((1116 + dy) * S)), seg)
 
     def draw(self, t):
         # v1.0.96: anggaran bangun sprite pelanggan per frame.
@@ -11579,7 +11586,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} portrait full terkunci 720x1280 game full lebar + dagu overlay (menu/QR/cara/fans/info) 20fps audio AAC 96k (v1.0.177 dagu komposit RAM; bitrate mengikuti jumlah tujuan)" if live
+    print(f"Mode LIVE {tujuan} portrait full terkunci 720x1280 game full lebar + dagu overlay (menu/QR/cara/fans/info) 20fps audio AAC 96k (v1.0.178 banner di atas dagu; dagu komposit RAM; bitrate mengikuti jumlah tujuan)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
