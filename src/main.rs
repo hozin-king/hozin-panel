@@ -12663,6 +12663,18 @@ fn ui_auth_split() -> (usize, usize) {
         (a, a + UI_AUTH_MARKER.len())
     })
 }
+/// Request langsung dari mesin yang sama (loopback, tanpa header
+/// proxy). Publik lewat domain/proxy selalu membawa X-Forwarded-*
+/// atau CF-Connecting-IP dan peer bukan loopback murni, jadi jalur
+/// ini tidak bisa dipakai dorking dari luar.
+fn req_lokal_langsung(req: &Req) -> bool {
+    (req.ip == "127.0.0.1" || req.ip == "::1")
+        && !req.headers.contains_key("x-forwarded-host")
+        && !req.headers.contains_key("x-forwarded-for")
+        && !req.headers.contains_key("forwarded")
+        && !req.headers.contains_key("cf-connecting-ip")
+        && !req.headers.contains_key("x-real-ip")
+}
 fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     // Panel di /admin. Root / untuk situs utama. API tetap /api/... (login/token).
     if req.path == "/admin" || req.path == "/admin/" {
@@ -12693,8 +12705,13 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         return;
     }
     if req.path == "/api/version" {
-        // Tanpa login tidak membocorkan versi (fingerprint dorking).
-        if authed(st, req).is_some() {
+        // Tanpa login tidak membocorkan versi ke publik (fingerprint
+        // dorking v1.0.165). Pengecualian: request loopback langsung
+        // tanpa header proxy = script verifikasi update di mesin yang
+        // sama (curl 127.0.0.1 apply-update.sh). Tanpa pengecualian
+        // ini verifikasi selalu menerima {"ok":true} tanpa version
+        // dan auto-update rollback palsu (log Kas v169/v170/v171).
+        if authed(st, req).is_some() || req_lokal_langsung(req) {
             json(stream, 200, format!("{{\"ok\":true,\"version\":\"{}\"}}", VERSION));
         } else {
             json(stream, 200, "{\"ok\":true}".into());
@@ -14494,5 +14511,30 @@ mod tests {
         // Rate-limit per IP: pertama boleh, kedua tertahan
         assert!(login_alert_boleh("203.0.113.99").is_some());
         assert!(login_alert_boleh("203.0.113.99").is_none());
+    }
+
+    #[test]
+    fn v174_verifikasi_update_lokal() {
+        // Regresi log Kas 28 Des: auto-update v169/v170/v171 rollback
+        // karena /api/version anti-dorking hanya {"ok":true} untuk
+        // curl localhost script verifikasi. Loopback langsung harus
+        // dikenali lokal; publik/proxy tidak boleh.
+        let mk = |ip: &str, hdrs: &[(&str, &str)]| Req {
+            method: "GET".into(), path: "/api/version".into(), qs: String::new(),
+            headers: hdrs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: Vec::new(), ip: ip.into(),
+        };
+        assert!(req_lokal_langsung(&mk("127.0.0.1", &[])));
+        assert!(req_lokal_langsung(&mk("::1", &[])));
+        // Lewat proxy walau peer loopback: header forwarded = publik.
+        assert!(!req_lokal_langsung(&mk("127.0.0.1", &[("x-forwarded-host", "laswate.go.altare.global")])));
+        assert!(!req_lokal_langsung(&mk("127.0.0.1", &[("x-forwarded-for", "1.2.3.4")])));
+        assert!(!req_lokal_langsung(&mk("127.0.0.1", &[("cf-connecting-ip", "1.2.3.4")])));
+        assert!(!req_lokal_langsung(&mk("127.0.0.1", &[("x-real-ip", "1.2.3.4")])));
+        assert!(!req_lokal_langsung(&mk("127.0.0.1", &[("forwarded", "for=1.2.3.4")])));
+        // Peer bukan loopback tidak pernah lokal.
+        assert!(!req_lokal_langsung(&mk("203.0.113.7", &[])));
+        assert!(!req_lokal_langsung(&mk("192.168.1.2", &[])));
+        assert!(!req_lokal_langsung(&mk("", &[])));
     }
 }
