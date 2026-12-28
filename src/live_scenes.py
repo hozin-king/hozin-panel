@@ -16,6 +16,12 @@ Stream key hanya dari env panel, tidak pernah masuk log.
 import json, math, os, queue, random, re, subprocess, sys, threading, time, urllib.request
 
 W, H, FPS = 540, 960, 20
+# v1.0.164 kanvas persegi isi: broadcast existing persegi, scene
+# vertikal 540x960 utuh di tengah kanvas 960x960, sisi kiri/kanan
+# diisi judul/cara/stats (bukan dagu hitam/crop). Piksel keluaran
+# 960x960 = sama dengan upscale lama 720x1280, encode tidak naik.
+# Sakelar panel sama dengan Bakso (satu broadcast/key yang sama).
+KANVAS_PERSEGI = os.environ.get("BAKSO_KANVAS_PERSEGI", "1").strip() not in ("0", "false", "off", "")
 SCENE = os.environ.get("LIVE_SCENE", "toko").strip() or "toko"
 DEMO = os.environ.get("LIVE_DEMO", "") == "1"
 DEMO_SECONDS = float(os.environ.get("LIVE_DEMO_SECONDS", "0") or 0)
@@ -609,14 +615,96 @@ def draw_scene(st, t):
         img.paste(li, (W - li.width - 28, SAFE_TOP + 15), li)
     if now < st.flash_until:
         d.rectangle([0, 0, W, 10], fill=acc)
+    if KANVAS_PERSEGI:
+        update_square_side(st)
     return img
 
-def ffmpeg_cmd(dests):
+_sq_base_cache = [None]
+_SQ_SIDE_BYTES = [None]
+def update_square_side(st):
+    """Panel samping 960x960 RGBA transparan tengah (kiri judul/cara,
+    kanan stats) untuk overlay ffmpeg; cache RAM, bangun ulang
+    maks 1x/2 dtk bila stats berubah. Komposisi persegi +
+    transisi zoom-out/fade dikerjakan filter ffmpeg."""
+    import time as _time
+    acc = ACCENT[SCENE]
+    judul, sub = TITLES[SCENE]
+    key = (SCENE, st.likes, st.gifts, st.follows)
+    now = _time.monotonic()
+    cache = _sq_base_cache[0]
+    if cache and (cache[0] == key or now - cache[1] < 2.0):
+        return
+    base = Image.new("RGBA", (960, 960), (0, 0, 0, 0))
+    d = ImageDraw.Draw(base)
+    for x0 in (0, 750):
+        d.rectangle([x0, 0, x0 + 210, 960], fill=BG[SCENE] + (255,), outline=acc, width=3)
+    def teks(cx, y, txt, size, color, bold=False):
+        li = fit_text(txt, size, bold, 190, color)
+        base.paste(li, (cx - li.width // 2, y), li)
+    y = 40
+    for k in judul.split():
+        teks(105, y, k, 26, (255, 255, 255), True); y += 36
+    y += 16
+    for baris in wrap(sub, F_SMALL, 186):
+        teks(105, y, baris, 17, acc); y += 26
+    teks(855, 60, "LIVE", 30, acc, True)
+    teks(855, 110, "INTERAKTIF", 20, (255, 255, 255), True)
+    for i, baris in enumerate((f"LIKE {st.likes}", f"GIFT {st.gifts}",
+                               f"FOLLOW {st.follows}")):
+        teks(855, 190 + i * 40, baris, 19, (255, 255, 255))
+    teks(855, 420, "Chat kamu", 18, acc)
+    teks(855, 450, "menggerakkan", 18, acc)
+    teks(855, 480, "live ini!", 18, acc)
+    teks(105, 880, "Hozin Panel", 16, (200, 205, 220))
+    teks(855, 880, "Buka 24 jam", 16, (200, 205, 220))
+    _sq_base_cache[0] = (key, now, base)
+    _SQ_SIDE_BYTES[0] = base.tobytes()
+
+class SquareSideWriter:
+    """Kirim strip samping 1x/detik; overlay ffmpeg menunggu
+    frame input kedua, menulis kontinu menjaga framesync."""
+    def __init__(self, wfd):
+        self.wfd = wfd; self.stop = False
+    def run(self):
+        blank = None
+        while not self.stop:
+            data = _SQ_SIDE_BYTES[0]
+            if data is None:
+                if blank is None:
+                    blank = Image.new("RGBA", (960, 960),
+                                      (0, 0, 0, 0)).tobytes()
+                data = blank
+            try:
+                view = memoryview(data)
+                while view and not self.stop:
+                    n = os.write(self.wfd, view)
+                    view = view[n:]
+            except OSError:
+                return
+            time.sleep(1.0)
+
+def ffmpeg_cmd(dests, side_fd=None):
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error",
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
-           "-i", "-", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-           "-map", "0:v", "-map", "1:a",
-           "-vf", "scale=720:1280:flags=bilinear", "-c:v", "libx264", "-preset", "superfast",
+           "-i", "-", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+    persegi = bool(KANVAS_PERSEGI and side_fd is not None)
+    if persegi:
+        cmd += ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", "960x960",
+                "-framerate", "1", "-i", f"/dev/fd/{side_fd}"]
+        # Kanvas persegi isi + transisi zoom-out/fade 24 frame:
+        # scene 540x960 utuh tengah, sisi judul/stats, latar
+        # selalu terisi (tanpa frame hitam).
+        fc = ("[0:v]scale=w='540+180*pow(1-min(n/24,1),3)':"
+              "h='960+320*pow(1-min(n/24,1),3)':eval=frame:flags=bilinear,"
+              "pad=960:1280:x='(960-iw)/2':y='(1280-ih)/2':eval=frame:"
+              "color=0x101228,crop=960:960[b];"
+              "[2:v]format=yuva420p,fade=t=in:st=0:d=1.2:alpha=1[s];"
+              "[b][s]overlay=0:0:repeatlast=1,format=yuv420p,setsar=1[vout]")
+        cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "1:a"]
+    else:
+        cmd += ["-map", "0:v", "-map", "1:a",
+                "-vf", "scale=720:1280:flags=bilinear"]
+    cmd += ["-c:v", "libx264", "-preset", "superfast",
            "-tune", "animation", "-pix_fmt", "yuv420p", "-profile:v", "high",
            "-b:v", "1200k", "-maxrate", "1200k", "-bufsize", "1200k",
            "-threads", "2", "-g", str(2 * FPS), "-keyint_min", str(2 * FPS),
@@ -657,8 +745,18 @@ def main():
         threading.Thread(target=demo_thread, daemon=True).start()
     threading.Thread(target=youtube_thread, daemon=True).start()
     threading.Thread(target=tiktok_thread, daemon=True).start()
-    proc = subprocess.Popen(ffmpeg_cmd(dests), stdin=subprocess.PIPE,
-                            stderr=subprocess.PIPE)
+    side_rfd = side_wfd = None
+    if KANVAS_PERSEGI:
+        side_rfd, side_wfd = os.pipe()
+    proc = subprocess.Popen(ffmpeg_cmd(dests, side_rfd),
+                            stdin=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            pass_fds=(side_rfd,) if side_rfd is not None else ())
+    side_writer = None
+    if side_wfd is not None:
+        os.close(side_rfd)
+        side_writer = SquareSideWriter(side_wfd)
+        threading.Thread(target=side_writer.run, daemon=True).start()
     secrets = [u for _n, u in dests]
     try:
         secrets += [d.get("key") or "" for d in
@@ -710,6 +808,10 @@ def main():
     except (BrokenPipeError, KeyboardInterrupt):
         pass
     finally:
+        if side_writer:
+            side_writer.stop = True
+            try: os.close(side_wfd)
+            except OSError: pass
         try:
             proc.stdin.close()
         except Exception:

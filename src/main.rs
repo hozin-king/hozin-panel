@@ -168,7 +168,7 @@ struct RainSource { id: u64, name: String, info: String, enabled: bool }
 #[derive(Clone, Default)]
 struct LiveDest { id: String, name: String, server: String, key: String, enabled: bool }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_enabled: bool, rain_server: String, rain_key: String, rain_started: u64, rain_name: String, rain_source_name: String, rain_source_info: String, rain_sources: Vec<RainSource>, rain_audio_chain_applied: u64, telegram_source: String, egress_budget_kbps: u32, egress_cadangan_kbps: u32 }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_enabled: bool, rain_server: String, rain_key: String, rain_started: u64, rain_name: String, rain_source_name: String, rain_source_info: String, rain_sources: Vec<RainSource>, rain_audio_chain_applied: u64, telegram_source: String, egress_budget_kbps: u32, egress_cadangan_kbps: u32, kanvas_persegi: bool }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -2821,6 +2821,10 @@ fn bakso_load(st: &Arc<State>) {
     // tetapi bot_enabled hanya true bila bakso.conf eksplisit 1
     // sesudah Kas mencentang sakelar panel. Update tidak menghidupkan.
     b.bot_enabled = false;
+    // v1.0.164 kanvas persegi isi: DEFAULT NYALA karena broadcast
+    // existing Kas terkunci persegi 1:1 (dagu hitam/crop). Matikan
+    // di panel bila broadcast vertikal penuh. Hujan tidak ikut.
+    b.kanvas_persegi = true;
     b.bot_welcome = true; b.bot_commands = true; b.bot_spam = true;
     b.bot_welcome_text = "Selamat datang {nama}! Ketik nama menu untuk pesan, !help untuk perintah.".into();
     b.bot_timer_text = "Ketik nama menu untuk pesan \u{2022} !menu daftar menu \u{2022} LIKE & subscribe ya!".into();
@@ -2862,6 +2866,7 @@ fn bakso_load(st: &Arc<State>) {
                       "telegram_source" => b.telegram_source = v.into(),
                       "egress_budget_kbps" => b.egress_budget_kbps = v.parse().unwrap_or(0),
                       "egress_cadangan_kbps" => b.egress_cadangan_kbps = v.parse().unwrap_or(0),
+                      "kanvas_persegi" => b.kanvas_persegi = v == "1",
                       "price" => b.price = v.parse().unwrap_or(10000),
                       "menu_prices" => { for part in v.split(',') { if let Some((slug, price)) = part.split_once(':') {
                           if BAKSO_MENU.iter().any(|(s, _, _)| *s == slug) {
@@ -3238,7 +3243,7 @@ fn bakso_save(st: &Arc<State>) {
             if r.enabled { 1 } else { 0 },
             bakso_dest_clean(&r.name), bakso_dest_clean(&r.info)));
     }
-    txt.push_str(&format!("telegram_source={}\negress_budget_kbps={}\negress_cadangan_kbps={}\n", bakso_telegram_source(&b), egress_budget_clamp(b.egress_budget_kbps), egress_cadangan_clamp(b.egress_cadangan_kbps)));
+    txt.push_str(&format!("telegram_source={}\negress_budget_kbps={}\negress_cadangan_kbps={}\nkanvas_persegi={}\n", bakso_telegram_source(&b), egress_budget_clamp(b.egress_budget_kbps), egress_cadangan_clamp(b.egress_cadangan_kbps), if b.kanvas_persegi {1} else {0}));
     for d in &b.destinations {
         txt.push_str(&format!("dest={}\t{}\t{}\t{}\t{}\n", bakso_dest_clean(&d.id),
             bakso_dest_clean(&d.name), bakso_dest_clean(&d.server),
@@ -3687,13 +3692,14 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
                     ("BAKSO_BOT_WELCOME_TEXT".to_string(), bakso_bot_text(&b.bot_welcome_text, "")),
                     ("BAKSO_BOT_TIMER_TEXT".to_string(), bakso_bot_text(&b.bot_timer_text, "")),
                     ("BAKSO_BOT_CUSTOM".to_string(), bakso_bot_custom(&b.bot_custom)),
+                    ("BAKSO_KANVAS_PERSEGI".to_string(), if b.kanvas_persegi {"1".into()} else {"0".into()}),
                     ("BAKSO_BITRATE_KBPS".to_string(), bakso_bitrate_awal(&b).to_string()),
                     ("BAKSO_LIVE_DESTINATIONS".to_string(), bakso_destinations_env(&b)),
                     // v1.0.161 prototipe pre-render: aktif hanya bila
                     // segmen hasil Actions/manual ada di folder Bakso;
                     // tanpa segmen env 0 = mode lama persis.
                     ("BAKSO_PRERENDER".to_string(),
-                     if bakso_dir(st).join("segmen-bakso/manifest.json").is_file() { "1".into() } else { "0".into() }),
+                     if !b.kanvas_persegi && bakso_dir(st).join("segmen-bakso/manifest.json").is_file() { "1".into() } else { "0".into() }),
                     ("BAKSO_SEGMENT_DIR".to_string(),
                      bakso_dir(st).join("segmen-bakso").to_string_lossy().into_owned())];
     let _ = fs::remove_file(bakso_dir(st).join(".bakso-exit"));
@@ -3935,7 +3941,8 @@ fn live_scene_start_dur(st: &Arc<State>, scene: &str, demo: bool, duration: Opti
                     ("BAKSO_LIVE_DESTINATIONS".to_string(), bakso_destinations_env(&b)),
                     ("YT_VIDEO_ID".to_string(), bakso_parse_video_id(&b.video_id)),
                     ("YT_HANDLE".to_string(), handle),
-                    ("TIKTOK_USERNAME".to_string(), b.tiktok_user.clone())];
+                    ("TIKTOK_USERNAME".to_string(), b.tiktok_user.clone()),
+                    ("BAKSO_KANVAS_PERSEGI".to_string(), if b.kanvas_persegi {"1".into()} else {"0".into()})];
     keepalive_stop(st); // satu stream key: keepalive mati dulu
     let r = start_proc_env(st, &format!("app:{}", LIVE_SCENE_APP), "python3 live_scenes.py",
                    &dir.to_string_lossy(), &envs);
@@ -10357,7 +10364,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             } else { (String::new(), String::new(), 0) };
             let ielapsed = bakso_install_elapsed();
             let uji_sisa = (*st.bakso_uji_until.lock().unwrap()).saturating_sub(now());
-            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"install_log\":\"{}\",\"install_last\":\"{}\",\"install_elapsed\":{},\"install_age\":{},\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"telegram_server\":\"{}\",\"has_telegram_key\":{},\"telegram_enabled\":{},\"telegram_source\":\"{}\",\"telegram_sources\":{},\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{},\"rain\":{},\"stream_keys\":{},\"egress\":{}}}",
+            json(stream, 200, format!("{{\"ok\":true,\"installed\":{},\"has_key\":{},\"video_id\":\"{}\",\"handle\":\"{}\",\"running\":{},\"state\":\"{}\",\"progress\":{},\"stage\":\"{}\",\"install_log\":\"{}\",\"install_last\":\"{}\",\"install_elapsed\":{},\"install_age\":{},\"has_saweria_token\":{},\"saweria_qr\":\"{}\",\"price\":{},\"menu_prices\":{},\"tiktok_server\":\"{}\",\"has_tiktok_key\":{},\"tiktok_user\":\"{}\",\"telegram_server\":\"{}\",\"has_telegram_key\":{},\"telegram_enabled\":{},\"telegram_source\":\"{}\",\"telegram_sources\":{},\"tts_voice\":\"{}\",\"uji_ramai\":{},\"uji_sisa_detik\":{},\"chat\":{},\"destinations\":{},\"active_live\":\"{}\",\"scene_running\":{},\"scene_until\":{},\"scene_sisa_detik\":{},\"bot\":{},\"kanvas_persegi\":{},\"rain\":{},\"stream_keys\":{},\"egress\":{}}}",
                 b.installed, !b.key.is_empty(), jesc(&b.video_id), jesc(&b.handle),
                 proc_running(st, &format!("app:{}", BAKSO_APP)), state, prog, jesc(&stage),
                 jesc(&ilog), jesc(&ilast), ielapsed, iage,
@@ -10370,7 +10377,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 bakso_tts_voice(&b.tts_voice), uji_sisa > 0, uji_sisa, bakso_chat_status(),
                 bakso_destinations_json(&b), jesc(&b.active_live),
                 proc_running(st, &format!("app:{}", LIVE_SCENE_APP)),
-                b.scene_until, b.scene_until.saturating_sub(now()), bakso_bot_json(&b),
+                b.scene_until, b.scene_until.saturating_sub(now()), bakso_bot_json(&b), b.kanvas_persegi,
                 rain_json(st), stream_keys_json(st, &b), egress_json(st, &b)));
         }
         ("GET", "/api/bakso/preview.mjpg") => {
@@ -10641,6 +10648,21 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 Ok(()) => json(stream, 200, "{\"ok\":true,\"msg\":\"Donasi contoh Rp25.000 terkirim: hujan bakso + uang, banner, klunting/TTS. Lihat live-nya.\"}".into()),
                 Err(e) => err(stream, 400, &e),
             }
+        }
+        ("POST", "/api/bakso/kanvas") => {
+            // v1.0.164 kanvas persegi isi untuk broadcast existing
+            // persegi. Dimensi encoder tidak bisa ganti di tengah
+            // sesi: berlaku start/restart berikutnya, keepalive
+            // menutup jeda (tanpa black screen).
+            let nyala = f.get("kanvas_persegi").map(|v| v == "1").unwrap_or(false);
+            st.bakso.lock().unwrap().kanvas_persegi = nyala;
+            bakso_save(st);
+            elog(st, if nyala { "kanvas persegi isi 960x960 dinyalakan dari panel (berlaku start/restart live berikutnya)" }
+                     else { "kanvas persegi isi dimatikan dari panel: live vertikal 720x1280 (berlaku start/restart berikutnya)" });
+            json(stream, 200, format!("{{\"ok\":true,\"kanvas_persegi\":{},\"msg\":\"{}\"}}",
+                nyala,
+                if nyala { "Kanvas persegi isi NYALA: game utuh di tengah, sisi menu/QR/penggemar teratas, tanpa dagu hitam. Berlaku saat live start/restart berikutnya." }
+                else { "Kanvas persegi isi MATI: live vertikal 720x1280 penuh. Berlaku saat live start/restart berikutnya." }));
         }
         ("POST", "/api/bakso/bot") => {
             // Bot Chat gaya Nightbot. DEFAULT MATI: enabled hanya
@@ -12432,7 +12454,7 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 58"),
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 59"),
             "v1.0.150 kualitas gambar harus sesi 48 di atas egress v1.0.149 sesi 46");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
@@ -12449,7 +12471,7 @@ mod tests {
         // 1 detik, render tidak turun, fallback preset hanya dari
         // sinyal CPU dan papan menu diperbesar.
         for wajib in [
-            "SESSION_VERSION = 58",
+            "SESSION_VERSION = 59",
             "ENCODER_PRESETS = (\"superfast\", \"ultrafast\")",
             "aq-mode=2:aq-strength=0.8:psy-rd=0.6",
             "deblock=-1,-1",
@@ -12519,7 +12541,7 @@ mod tests {
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
         // Di pohon v1.0.150 sesi game adalah 47.
         for wajib in [
-            "SESSION_VERSION = 58",
+            "SESSION_VERSION = 59",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -12547,7 +12569,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 58",
+            "SESSION_VERSION = 59",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -12571,7 +12593,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 58",
+            "SESSION_VERSION = 59",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -13313,7 +13335,7 @@ mod tests {
         // Game: kaki sekunder gagal tidak restart sesi, retry 30dtk.
         assert!(!BAKSO_MAIN_PY.contains("kaki RTMP tujuan gagal berulang (slave tee), restart sesi"));
         assert!(BAKSO_MAIN_PY.contains("recovery_wait_time=30"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 58"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 59"));
     }
     #[test]
     fn metric_cpu_sandbox_vs_efektif_throttling_per_proses() {
@@ -13366,7 +13388,7 @@ mod tests {
         assert!(src.contains("from_millis(1500)"));
         assert!(BAKSO_MAIN_PY.contains("CACHE_BUDGET = _cache_budget()"));
         assert!(BAKSO_MAIN_PY.contains("trim(0.90)"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 58"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 59"));
     }
     #[test]
     fn bitrate_menghitung_total_egress_termasuk_hujan() {
@@ -13410,7 +13432,7 @@ mod tests {
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3200);
         assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
         assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 58"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 59"));
         // Egress unik/detik: delta/dt nyata, sehat tidak turun,
         // lantai 700k, masa tenang 120 dtk, watchdog veto sehat.
         assert!(BAKSO_MAIN_PY.contains("/ (_now - _decision_unique_at[0])"));
@@ -13428,7 +13450,7 @@ mod tests {
         // Kas 14:11 lag+burik sesudah v1.0.153: asumsi lama
         // polling/cache/preset cukup dibantah; kerja tersembunyi
         // encode HLS kedua + animasi latar tiap frame dipangkas.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 58"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 59"));
         assert!(BAKSO_MAIN_PY.contains("def _base_layer"));
         assert!(BAKSO_MAIN_PY.contains("BAKSO_BASE_CACHE"));
         assert!(BAKSO_MAIN_PY.contains("tee-copy, tanpa encode kedua"));
@@ -13488,7 +13510,7 @@ mod tests {
                       "egress_cadangan_kbps", "720x1280@20fps"] {
             assert!(src.contains(wajib), "kehilangan {}", wajib);
         }
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 58"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 59"));
         assert!(BAKSO_MAIN_PY.contains("\"-b:a\", \"96k\""));
         assert!(BAKSO_MAIN_PY.contains("viewers_youtube"));
         // Es Teh Jumbo menu resmi Rp10.000: frasa persis Kas
@@ -13544,6 +13566,32 @@ mod tests {
         assert!(!src.contains(concat!("Tanpa segmen pre-render ", "tidak ada keepalive")));
     }
     #[test]
+    fn v164_kanvas_persegi_isi() {
+        // Broadcast existing persegi: keluaran 960x960 penuh,
+        // piksel sama 720x1280 (encode tidak naik), game utuh
+        // tengah, sisi menu/QR/top fans, transisi zoom-out/fade
+        // tanpa black frame, sakelar panel default nyala.
+        assert_eq!(960 * 960, 720 * 1280);
+        let src = include_str!("main.rs");
+        for wajib in ["kanvas_persegi", "BAKSO_KANVAS_PERSEGI",
+                      "/api/bakso/kanvas", "kanvas persegi isi"] {
+            assert!(src.contains(wajib), "kehilangan {}", wajib);
+        }
+        for wajib in ["KANVAS_PERSEGI", "kanvas_persegi_filter",
+                      "_square_side_update", "SquareSideWriter",
+                      "PENGGEMAR", "MENU & HARGA",
+                      "zoom-out halus 24 frame"] {
+            assert!(BAKSO_MAIN_PY.contains(wajib),
+                "kanvas persegi Bakso kehilangan {}", wajib);
+        }
+        for wajib in ["KANVAS_PERSEGI", "update_square_side",
+                      "SquareSideWriter", "960x960",
+                      "transisi zoom-out/fade"] {
+            assert!(LIVE_SCENES_PY.contains(wajib),
+                "kanvas persegi scene kehilangan {}", wajib);
+        }
+    }
+    #[test]
     fn qr_saweria_username_dari_respons() {
         // v1.0.129: username kreator dari respons Saweria; kata
         // cadangan dan nama donatur tidak boleh salah diambil.
@@ -13561,7 +13609,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 58",
+            "SESSION_VERSION = 59",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",

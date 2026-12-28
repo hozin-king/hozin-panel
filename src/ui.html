@@ -843,6 +843,13 @@ async function baksoTts(test,btn){
   catch(e){alert(e.message)}
   if(btn)btn.disabled=false;
 }
+async function baksoKanvasSave(btn){
+  if(btn)btn.disabled=true;
+  try{const j=await apiJ('POST','/api/bakso/kanvas',{kanvas_persegi:$('kanvaspersegi').checked?'1':'0'});
+    alert(j.msg||'Pengaturan kanvas tersimpan.');pollPasang();}
+  catch(e){alert(e.message)}
+  if(btn)btn.disabled=false;
+}
 async function baksoBotSave(btn){
   if(btn)btn.disabled=true;
   try{const j=await apiJ('POST','/api/bakso/bot',{
@@ -1650,7 +1657,17 @@ async function pasang(){
         <button class="alt" onclick="baksoTts(true,this)">Tes suara</button>
       </div>
     </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>4. Bot Chat (gaya Nightbot)</b>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>4. Kanvas persegi isi (broadcast yang ada)</b>
+      <p class="muted">Untuk broadcast YouTube yang kanvasnya persegi: live dikirim <b>960x960 penuh</b>,
+      game utuh di tengah tanpa dagu hitam/crop, sisi kiri menu+harga, sisi kanan QR Saweria +
+      penggemar teratas + info. Masuknya transisi zoom-out halus. Matikan hanya bila broadcast
+      vertikal penuh. Berlaku saat live start/restart berikutnya. Hujan ASMR tidak ikut.</p>
+      <div class="grid">
+        <label><input id="kanvaspersegi" type="checkbox" ${bk.kanvas_persegi===false?'':'checked'}> Kanvas persegi isi 960x960</label>
+      </div>
+      <div class="row"><button class="alt" onclick="baksoKanvasSave(this)">Simpan kanvas</button></div>
+    </div>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>5. Bot Chat (gaya Nightbot)</b>
       <p id="bk-bot-st">${bkBotLabel(bk)}</p>
       <p class="muted"><b>Default MATI dan tidak langsung aktif</b> sesudah update/restart.
       Bot hanya hidup bila kamu sendiri mencentang <b>Aktifkan bot chat</b> lalu menekan Simpan.
@@ -1673,9 +1690,9 @@ async function pasang(){
         <textarea id="botcustom" rows="4" style="width:100%" placeholder="!jadwal=Live tiap hari, mampir ya {nama}!">${esc((bk.bot&&bk.bot.custom)||'')}</textarea></label>
       <div class="row"><button class="alt" onclick="baksoBotSave(this)">Simpan Bot Chat</button></div>
     </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>5. Pratinjau &amp; halaman publik</b>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>6. Pratinjau &amp; halaman publik</b>
       <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:flex-start;margin:10px 0">
-        <div style="width:min(72vw,270px);aspect-ratio:9/16;background:#141a30;border:2px solid #2c3a66;border-radius:16px;overflow:hidden">
+        <div style="width:min(72vw,270px);aspect-ratio:1/1;background:#141a30;border:2px solid #2c3a66;border-radius:16px;overflow:hidden">
           <img id="bakso-preview" alt="Pratinjau langsung Warung Bakso" style="width:100%;height:100%;object-fit:cover;display:block;opacity:.35">
         </div>
         <div style="flex:1;min-width:220px">
