@@ -2636,10 +2636,11 @@ const SAWERIA_QR_DEFAULT: &str = "hozinking";
 // semua pembersih ffmpeg ekstra wajib mengecualikannya.
 const RAIN_APP: &str = "hujan-asmr";
 const RAIN_LOOP: &[u8] = include_bytes!("hujan-loop.mp4");
-const BAKSO_MENU: &[(&str, &str, i64)] = &[("bakso-biasa", "Bakso Biasa", 10000), ("bakso-urat", "Bakso Urat", 15000), ("bakso-halus", "Bakso Halus", 12000), ("bakso-telur", "Bakso Telur", 14000), ("bakso-beranak", "Bakso Beranak", 50000), ("bakso-pedas", "Bakso Pedas", 15000), ("bakso-mercon", "Bakso Mercon", 18000), ("bakso-jumbo", "Bakso Jumbo", 45000), ("bakso-keju", "Bakso Keju", 17000), ("bakso-campur", "Bakso Campur", 18000), ("bakso-tetelan", "Bakso Tetelan", 18000), ("bakso-iga", "Bakso Iga", 25000), ("bakso-bakar", "Bakso Bakar", 10000), ("bakso-tusuk", "Bakso Tusuk", 8000), ("bakso-goreng", "Bakso Goreng", 10000), ("tahu-bakso", "Tahu Bakso", 10000), ("siomay-bakso", "Siomay Bakso", 12000), ("bakso-aci", "Bakso Aci", 10000), ("mie-ayam", "Mie Ayam", 12000), ("mie-ayam-bakso", "Mie Ayam Bakso", 17000), ("mie-bakso", "Mie Bakso", 15000), ("mie", "Mie", 8000), ("pangsit-bakso", "Pangsit Bakso", 14000), ("pangsit-kuah", "Pangsit Kuah", 12000), ("es-teh", "Es Teh", 5000), ("es-teh-jumbo", "Es Teh Jumbo", 10000), ("es-teh-manis", "Es Teh Manis", 5000), ("kopi", "Kopi", 5000), ("kopi-susu", "Kopi Susu", 7000), ("es-kopi", "Es Kopi", 7000), ("es-kopi-susu", "Es Kopi Susu", 8000), ("susu-hangat", "Susu Hangat", 7000), ("es-susu", "Es Susu", 7000), ("es-kelapa-muda", "Es Kelapa Muda", 10000), ("es-buah", "Es Buah", 10000), ("soda-gembira", "Soda Gembira", 10000), ("es-jeruk", "Es Jeruk", 10000), ("es-campur", "Es Campur", 8000), ("teh-hangat", "Teh Hangat", 4000), ("jeruk-hangat", "Jeruk Hangat", 5000), ("air-mineral", "Air Mineral", 4000), ("air-putih", "Air Putih", 3000), ("kerupuk", "Kerupuk", 3000), ("bakso-natal", "Bakso Natal", 18000), ("bakso-tahun-baru", "Bakso Tahun Baru", 20000), ("kolak-takjil", "Kolak Takjil", 8000), ("bakso-ketupat", "Bakso Ketupat", 20000), ("bakso-merah-putih", "Bakso Merah Putih", 17000), ("bakso-labu", "Bakso Labu", 16000), ("bakso-hoki", "Bakso Hoki", 19000), ("bakso-bola", "Bakso Bola", 500000), ("bakso-sapi", "Bakso Sapi", 25000), ("mie-ayam-bakso-pangsit", "Mie Ayam Bakso Pangsit", 25000), ("mie-ayam-bakso-urat", "Mie Ayam Bakso Urat", 26000), ("es-boba", "Es Boba", 10000), ("jus-buah-naga", "Jus Buah Naga", 10000), ("jus-mangga", "Jus Mangga", 10000)];
+const BAKSO_MENU: &[(&str, &str, i64)] = &[("bakso-biasa", "Bakso Biasa", 10000), ("bakso-urat", "Bakso Urat", 15000), ("bakso-halus", "Bakso Halus", 12000), ("bakso-telur", "Bakso Telur", 14000), ("bakso-beranak", "Bakso Beranak", 50000), ("bakso-pedas", "Bakso Pedas", 15000), ("bakso-mercon", "Bakso Mercon", 18000), ("bakso-jumbo", "Bakso Jumbo", 45000), ("bakso-keju", "Bakso Keju", 17000), ("bakso-campur", "Bakso Campur", 18000), ("bakso-tetelan", "Bakso Tetelan", 18000), ("bakso-iga", "Bakso Iga", 25000), ("bakso-bakar", "Bakso Bakar", 10000), ("bakso-tusuk", "Bakso Tusuk", 8000), ("bakso-goreng", "Bakso Goreng", 10000), ("tahu-bakso", "Tahu Bakso", 10000), ("siomay-bakso", "Siomay Bakso", 12000), ("bakso-aci", "Bakso Aci", 10000), ("mie-ayam", "Mie Ayam", 12000), ("mie-ayam-bakso", "Mie Ayam Bakso", 17000), ("mie-bakso", "Mie Bakso", 15000), ("mie", "Mie", 8000), ("pangsit-bakso", "Pangsit Bakso", 14000), ("pangsit-kuah", "Pangsit Kuah", 12000), ("es-teh", "Es Teh", 5000), ("es-teh-jumbo", "Es Teh Jumbo", 15000), ("es-teh-manis", "Es Teh Manis", 5000), ("kopi", "Kopi", 5000), ("kopi-susu", "Kopi Susu", 7000), ("es-kopi", "Es Kopi", 7000), ("es-kopi-susu", "Es Kopi Susu", 8000), ("susu-hangat", "Susu Hangat", 7000), ("es-susu", "Es Susu", 7000), ("es-kelapa-muda", "Es Kelapa Muda", 10000), ("es-buah", "Es Buah", 10000), ("soda-gembira", "Soda Gembira", 10000), ("es-jeruk", "Es Jeruk", 10000), ("es-campur", "Es Campur", 8000), ("teh-hangat", "Teh Hangat", 4000), ("jeruk-hangat", "Jeruk Hangat", 5000), ("air-mineral", "Air Mineral", 4000), ("air-putih", "Air Putih", 3000), ("kerupuk", "Kerupuk", 3000), ("bakso-natal", "Bakso Natal", 18000), ("bakso-tahun-baru", "Bakso Tahun Baru", 20000), ("kolak-takjil", "Kolak Takjil", 8000), ("bakso-ketupat", "Bakso Ketupat", 20000), ("bakso-merah-putih", "Bakso Merah Putih", 17000), ("bakso-labu", "Bakso Labu", 16000), ("bakso-hoki", "Bakso Hoki", 19000), ("bakso-bola", "Bakso Bola", 500000), ("bakso-sapi", "Bakso Sapi", 25000), ("mie-ayam-bakso-pangsit", "Mie Ayam Bakso Pangsit", 25000), ("mie-ayam-bakso-urat", "Mie Ayam Bakso Urat", 26000), ("es-boba", "Es Boba", 10000), ("jus-buah-naga", "Jus Buah Naga", 10000), ("jus-mangga", "Jus Mangga", 10000)];
 fn bakso_menu_min_price(slug: &str) -> i64 {
     // v1.0.146 batas minimum resmi Kas.
     match slug {
+        "es-teh-jumbo" => 15000,
         "bakso-jumbo" => 45000,
         "bakso-bola" => 500000,
         "mie-ayam-bakso-pangsit" => 25000,
@@ -7027,11 +7028,13 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     // 30 menit sejak terdeteksi; sesudah itu tetap
                     // diterapkan. Data penonton tidak ada = jalan.
                     if seen_at.elapsed() < Duration::from_secs(1800) {
-                        if let Some(penonton) = bakso_viewers(&st) {
-                            if penonton >= 5 {
+                        let penonton_opt = bakso_viewers(&st);
+                        let speed_buruk = bakso_egress_health(&st).map(|(sp,wr,_,_)| sp < 0.9 || wr > 160.0).unwrap_or(false);
+                        if let Some(penonton) = penonton_opt {
+                            if penonton >= 5 || speed_buruk {
                                 if session_delay_logged_for != want_sess {
                                     session_delay_logged_for = want_sess;
-                                    elog(&st, &format!("penerapan kode sesi v{} ditunda: live sedang ramai ({} penonton); diterapkan saat penonton <5 atau maks 30 menit sejak terdeteksi", want_sess, penonton));
+                                    elog(&st, &format!("penerapan kode sesi v{} ditunda: live ramai/speed buruk ({} penonton); diterapkan saat penonton <5 dan speed sehat atau maks 30 menit sejak terdeteksi", want_sess, penonton));
                                 }
                                 if !was_running { was_running = true; started = Some(Instant::now()); }
                                 continue;
@@ -8689,6 +8692,10 @@ fn http_head_status(url: &str) -> Result<u32, String> {
         .map_err(|_| format!("status HTTP aset tidak terbaca: {}",
             String::from_utf8_lossy(&out.stderr).trim()))
 }
+fn update_download_limit_kbps(live_aktif: bool) -> u32 { if live_aktif { 128 } else { 512 } }
+fn session_apply_tunda(penonton: Option<u64>, speed: f64, write_ms: f64, elapsed_secs: u64) -> bool {
+    elapsed_secs < 1800 && (penonton.map(|p| p >= 5).unwrap_or(false) || speed < 0.9 || write_ms > 160.0)
+}
 fn update_assets_ready(info: &UpdateInfo) -> Result<bool, String> {
     Ok(http_head_status(&info.url)? == 200
         && http_head_status(&info.checksum_url)? == 200)
@@ -8748,10 +8755,10 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
     // karena berebut dengan live. Turunkan prioritas + batasi laju
     // supaya RTMP/render selalu menang; binary kecil tetap cepat.
     let dl_t0 = Instant::now();
-    let dl = Command::new("nice").args(["-n", "15", "curl", "-fsSL",
+    let dl = Command::new("nice").args(["-n", "19", "curl", "-fsSL",
         "--connect-timeout", "10", "--max-time", "180",
         "--speed-limit", "10240", "--speed-time", "20",
-        "--limit-rate", "1500k", "--retry", "2", "--retry-delay", "2",
+        "--limit-rate", "128k", "--retry", "2", "--retry-delay", "2",
         "-w", "%{http_code}", "-o"]).arg(&newbin).arg(&info.url).output()
         .map_err(|e| fail(st, e.to_string()))?;
     let http_code = String::from_utf8_lossy(&dl.stdout).trim().to_string();
@@ -8765,8 +8772,11 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
     let sumtxt = curl_get(&info.checksum_url).map_err(|e| fail(st, format!("unduh checksum gagal: {}", e)))?;
     let expected = sumtxt.split_whitespace().next().unwrap_or("").to_lowercase();
     set_progress(st, 75, "Memverifikasi checksum SHA-256");
-    let data = fs::read(&newbin).map_err(|e| fail(st, e.to_string()))?;
-    let actual = hex(&sha256(&data));
+    // v1.0.159: checksum streaming chunk oleh sha256sum nice19,
+    // binary 3,7MB tidak dibaca utuh ke RAM panel saat live.
+    let sum_out = Command::new("nice").args(["-n","19","sha256sum"]).arg(&newbin).output()
+        .map_err(|e| fail(st, e.to_string()))?;
+    let actual = String::from_utf8_lossy(&sum_out.stdout).split_whitespace().next().unwrap_or("").to_lowercase();
     if expected.len() != 64 || actual != expected {
         let _ = fs::remove_file(&newbin);
         return Err(fail(st, "checksum SHA-256 tidak cocok, binary baru dibuang".into()));
@@ -12065,7 +12075,7 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 53"),
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 55"),
             "v1.0.150 kualitas gambar harus sesi 48 di atas egress v1.0.149 sesi 46");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
@@ -12082,7 +12092,7 @@ mod tests {
         // 1 detik, render tidak turun, fallback preset hanya dari
         // sinyal CPU dan papan menu diperbesar.
         for wajib in [
-            "SESSION_VERSION = 53",
+            "SESSION_VERSION = 55",
             "ENCODER_PRESETS = (\"superfast\", \"ultrafast\")",
             "aq-mode=2:aq-strength=0.8:psy-rd=0.6",
             "deblock=-1,-1",
@@ -12152,7 +12162,7 @@ mod tests {
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
         // Di pohon v1.0.150 sesi game adalah 47.
         for wajib in [
-            "SESSION_VERSION = 53",
+            "SESSION_VERSION = 55",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -12180,7 +12190,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 53",
+            "SESSION_VERSION = 55",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -12204,7 +12214,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 53",
+            "SESSION_VERSION = 55",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -12268,6 +12278,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn update_saat_live_tidak_ganggu() {
+        assert_eq!(update_download_limit_kbps(true), 128);
+        assert!(session_apply_tunda(Some(9), 1.0, 50.0, 60));
+        assert!(session_apply_tunda(Some(1), 0.7, 50.0, 60));
+        assert!(!session_apply_tunda(Some(1), 1.0, 50.0, 60));
+        assert!(!session_apply_tunda(Some(9), 0.7, 500.0, 1800));
+    }
     #[test]
     fn retry_update_404_60_detik_checksum_10_menit() {
         // Regresi v1.0.138 / log Kas 27 Des 21:29 WIB: tag
@@ -12938,7 +12956,7 @@ mod tests {
         // Game: kaki sekunder gagal tidak restart sesi, retry 30dtk.
         assert!(!BAKSO_MAIN_PY.contains("kaki RTMP tujuan gagal berulang (slave tee), restart sesi"));
         assert!(BAKSO_MAIN_PY.contains("recovery_wait_time=30"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 53"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 55"));
     }
     #[test]
     fn metric_cpu_sandbox_vs_efektif_throttling_per_proses() {
@@ -12991,7 +13009,7 @@ mod tests {
         assert!(src.contains("from_millis(1500)"));
         assert!(BAKSO_MAIN_PY.contains("CACHE_BUDGET = _cache_budget()"));
         assert!(BAKSO_MAIN_PY.contains("trim(0.90)"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 53"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 55"));
     }
     #[test]
     fn bitrate_menghitung_total_egress_termasuk_hujan() {
@@ -13035,7 +13053,7 @@ mod tests {
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3200);
         assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
         assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 53"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 55"));
         // Egress unik/detik: delta/dt nyata, sehat tidak turun,
         // lantai 700k, masa tenang 120 dtk, watchdog veto sehat.
         assert!(BAKSO_MAIN_PY.contains("/ (_now - _decision_unique_at[0])"));
@@ -13053,7 +13071,7 @@ mod tests {
         // Kas 14:11 lag+burik sesudah v1.0.153: asumsi lama
         // polling/cache/preset cukup dibantah; kerja tersembunyi
         // encode HLS kedua + animasi latar tiap frame dipangkas.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 53"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 55"));
         assert!(BAKSO_MAIN_PY.contains("def _base_layer"));
         assert!(BAKSO_MAIN_PY.contains("BAKSO_BASE_CACHE"));
         assert!(BAKSO_MAIN_PY.contains("tee-copy, tanpa encode kedua"));
@@ -13113,7 +13131,7 @@ mod tests {
                       "egress_cadangan_kbps", "720x1280@20fps"] {
             assert!(src.contains(wajib), "kehilangan {}", wajib);
         }
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 53"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 55"));
         assert!(BAKSO_MAIN_PY.contains("\"-b:a\", \"96k\""));
         assert!(BAKSO_MAIN_PY.contains("viewers_youtube"));
         // Es Teh Jumbo menu resmi Rp10.000: frasa persis Kas
@@ -13121,8 +13139,8 @@ mod tests {
         // (bukan Bakso Jumbo); 'bakso jumbo' tetap Bakso Jumbo.
         assert!(BAKSO_MAIN_PY.contains("def _jumbo_order_tokens"));
         assert!(BAKSO_MAIN_PY.contains(
-            "(\"es teh jumbo\", \"Es Teh Jumbo\", 10000, \"estehjumbo\")"));
-        assert!(BAKSO_MENU.contains(&("es-teh-jumbo", "Es Teh Jumbo", 10000)));
+            "(\"es teh jumbo\", \"Es Teh Jumbo\", 15000, \"estehjumbo\")"));
+        assert!(BAKSO_MENU.contains(&("es-teh-jumbo", "Es Teh Jumbo", 15000)));
     }
     fn qr_saweria_username_dari_respons() {
         // v1.0.129: username kreator dari respons Saweria; kata
@@ -13141,7 +13159,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 53",
+            "SESSION_VERSION = 55",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",

@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 53  # v1.0.156 audio Bakso 128k->96k + menu Es Teh Jumbo + alias konteks 'jumbo' (perilaku game berubah, alasan naik sesi) + status penonton untuk tunda restart sesi saat ramai; render tetap 720x1280@20fps. (52: v1.0.155 mode darurat CPU/throttling anti-lag/buffering: Uji Ramai/NPC/label/antre mengalah, YouTube+QR/menu prioritas; sesi 52 di atas v1.0.154. (51: v1.0.154 satu encode utama (HLS tee-copy, bukan encode kedua) + cache siklus latar RAM 100 fase + Hujan mengalah; sesi 51 di atas v1.0.153. (50: v1.0.153 CPU->RAM cache maks 768MB formula 70%, pangkas lembut, preview cache 0,5dtk; sesi 50 di atas v1.0.152. (49: v1.0.152 buffering: cadangan egress HLS/overhead + kaki mati tidak restart/backpressure; sesi 49 di atas v1.0.151. (48: v1.0.151 restart Hujan cepat + crash-loop/backoff/status ffmpeg asli + egress unik/detik benar (delta/dt nyata, sehat tidak diturunkan); sesi 48 di atas v1.0.150. (47: v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
+SESSION_VERSION = 55  # v1.0.158 harga bahan bertanda tangan Ed25519 dari GitHub Actions (poll ETag 30mnt, cache RAM, gagal=algoritma lokal); perilaku game berubah. (54: v1.0.157 mesin harga pasar bahan basis Jakarta internal di RAM (hitung maks 1x/10mnt, frame baca dict) + Es Teh Jumbo min Rp15rb; perilaku game berubah. (53: v1.0.156 audio Bakso 128k->96k + menu Es Teh Jumbo + alias konteks 'jumbo' (perilaku game berubah, alasan naik sesi) + status penonton untuk tunda restart sesi saat ramai; render tetap 720x1280@20fps. (52: v1.0.155 mode darurat CPU/throttling anti-lag/buffering: Uji Ramai/NPC/label/antre mengalah, YouTube+QR/menu prioritas; sesi 52 di atas v1.0.154. (51: v1.0.154 satu encode utama (HLS tee-copy, bukan encode kedua) + cache siklus latar RAM 100 fase + Hujan mengalah; sesi 51 di atas v1.0.153. (50: v1.0.153 CPU->RAM cache maks 768MB formula 70%, pangkas lembut, preview cache 0,5dtk; sesi 50 di atas v1.0.152. (49: v1.0.152 buffering: cadangan egress HLS/overhead + kaki mati tidak restart/backpressure; sesi 49 di atas v1.0.151. (48: v1.0.151 restart Hujan cepat + crash-loop/backoff/status ffmpeg asli + egress unik/detik benar (delta/dt nyata, sehat tidak diturunkan); sesi 48 di atas v1.0.150. (47: v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -1583,8 +1583,8 @@ MENU = [("bakso natal", "Bakso Natal", 18000, "natal"),
         ("jus mangga", "Jus Mangga", 10000, "jusmangga"),
         ("es boba", "Es Boba", 10000, "esboba"),
         ("boba", "Es Boba", 10000, "esboba"),
-        ("es teh jumbo", "Es Teh Jumbo", 10000, "estehjumbo"),
-        ("teh jumbo", "Es Teh Jumbo", 10000, "estehjumbo"),
+        ("es teh jumbo", "Es Teh Jumbo", 15000, "estehjumbo"),
+        ("teh jumbo", "Es Teh Jumbo", 15000, "estehjumbo"),
         ("es teh manis", "Es Teh Manis", 5000, "esteh"), ("esteh manis", "Es Teh Manis", 5000, "esteh"),
         ("es kopi susu", "Es Kopi Susu", 8000, "esteh"), ("kopi susu", "Kopi Susu", 7000, "esteh"),
         ("es kopi", "Es Kopi", 7000, "esteh"), ("kopi", "Kopi", 5000, "esteh"),
@@ -1602,7 +1602,7 @@ MENU = [("bakso natal", "Bakso Natal", 18000, "natal"),
 # Harga TIAP menu terpisah dan bisa diatur sendiri-sendiri di panel
 # (Mie Ayam, Es Teh, dst. tidak ikut harga Bakso Biasa). Tersimpan di
 # bakso.conf, diteruskan env BAKSO_MENU_PRICES + event live "prices".
-MENU_MIN_PRICES = {"bakso-jumbo": 45000, "bakso-bola": 500000,
+MENU_MIN_PRICES = {"es-teh-jumbo": 15000, "bakso-jumbo": 45000, "bakso-bola": 500000,
                    "mie-ayam-bakso-pangsit": 25000,
                    "mie-ayam-bakso-urat": 26000}
 MENU_MAX_PRICES = {"bakso-bola": 2000000}
@@ -1612,7 +1612,7 @@ def _clamp_price(v, default=10000, slug=None):
     return max(MENU_MIN_PRICES.get(slug, 500),
                min(MENU_MAX_PRICES.get(slug, 100000),
                    round(v / 500) * 500))
-MENU_ITEMS = [('bakso-biasa', 'Bakso Biasa', 10000), ('bakso-urat', 'Bakso Urat', 15000), ('bakso-halus', 'Bakso Halus', 12000), ('bakso-telur', 'Bakso Telur', 14000), ('bakso-beranak', 'Bakso Beranak', 50000), ('bakso-pedas', 'Bakso Pedas', 15000), ('bakso-mercon', 'Bakso Mercon', 18000), ('bakso-jumbo', 'Bakso Jumbo', 45000), ('bakso-keju', 'Bakso Keju', 17000), ('bakso-campur', 'Bakso Campur', 18000), ('bakso-tetelan', 'Bakso Tetelan', 18000), ('bakso-iga', 'Bakso Iga', 25000), ('bakso-bakar', 'Bakso Bakar', 10000), ('bakso-tusuk', 'Bakso Tusuk', 8000), ('bakso-goreng', 'Bakso Goreng', 10000), ('tahu-bakso', 'Tahu Bakso', 10000), ('siomay-bakso', 'Siomay Bakso', 12000), ('bakso-aci', 'Bakso Aci', 10000), ('mie-ayam', 'Mie Ayam', 12000), ('mie-ayam-bakso', 'Mie Ayam Bakso', 17000), ('mie-bakso', 'Mie Bakso', 15000), ('mie', 'Mie', 8000), ('pangsit-bakso', 'Pangsit Bakso', 14000), ('pangsit-kuah', 'Pangsit Kuah', 12000), ('es-teh', 'Es Teh', 5000), ('es-teh-jumbo', 'Es Teh Jumbo', 10000), ('es-teh-manis', 'Es Teh Manis', 5000), ('kopi', 'Kopi', 5000), ('kopi-susu', 'Kopi Susu', 7000), ('es-kopi', 'Es Kopi', 7000), ('es-kopi-susu', 'Es Kopi Susu', 8000), ('susu-hangat', 'Susu Hangat', 7000), ('es-susu', 'Es Susu', 7000), ('es-kelapa-muda', 'Es Kelapa Muda', 10000), ('es-buah', 'Es Buah', 10000), ('soda-gembira', 'Soda Gembira', 10000), ('es-jeruk', 'Es Jeruk', 10000), ('es-campur', 'Es Campur', 8000), ('teh-hangat', 'Teh Hangat', 4000), ('jeruk-hangat', 'Jeruk Hangat', 5000), ('air-mineral', 'Air Mineral', 4000), ('air-putih', 'Air Putih', 3000), ('kerupuk', 'Kerupuk', 3000), ('bakso-natal', 'Bakso Natal', 18000), ('bakso-tahun-baru', 'Bakso Tahun Baru', 20000), ('kolak-takjil', 'Kolak Takjil', 8000), ('bakso-ketupat', 'Bakso Ketupat', 20000), ('bakso-merah-putih', 'Bakso Merah Putih', 17000), ('bakso-labu', 'Bakso Labu', 16000), ('bakso-hoki', 'Bakso Hoki', 19000), ('bakso-bola', 'Bakso Bola', 500000), ('bakso-sapi', 'Bakso Sapi', 25000), ('mie-ayam-bakso-pangsit', 'Mie Ayam Bakso Pangsit', 25000), ('mie-ayam-bakso-urat', 'Mie Ayam Bakso Urat', 26000), ('es-boba', 'Es Boba', 10000), ('jus-buah-naga', 'Jus Buah Naga', 10000), ('jus-mangga', 'Jus Mangga', 10000)]
+MENU_ITEMS = [('bakso-biasa', 'Bakso Biasa', 10000), ('bakso-urat', 'Bakso Urat', 15000), ('bakso-halus', 'Bakso Halus', 12000), ('bakso-telur', 'Bakso Telur', 14000), ('bakso-beranak', 'Bakso Beranak', 50000), ('bakso-pedas', 'Bakso Pedas', 15000), ('bakso-mercon', 'Bakso Mercon', 18000), ('bakso-jumbo', 'Bakso Jumbo', 45000), ('bakso-keju', 'Bakso Keju', 17000), ('bakso-campur', 'Bakso Campur', 18000), ('bakso-tetelan', 'Bakso Tetelan', 18000), ('bakso-iga', 'Bakso Iga', 25000), ('bakso-bakar', 'Bakso Bakar', 10000), ('bakso-tusuk', 'Bakso Tusuk', 8000), ('bakso-goreng', 'Bakso Goreng', 10000), ('tahu-bakso', 'Tahu Bakso', 10000), ('siomay-bakso', 'Siomay Bakso', 12000), ('bakso-aci', 'Bakso Aci', 10000), ('mie-ayam', 'Mie Ayam', 12000), ('mie-ayam-bakso', 'Mie Ayam Bakso', 17000), ('mie-bakso', 'Mie Bakso', 15000), ('mie', 'Mie', 8000), ('pangsit-bakso', 'Pangsit Bakso', 14000), ('pangsit-kuah', 'Pangsit Kuah', 12000), ('es-teh', 'Es Teh', 5000), ('es-teh-jumbo', 'Es Teh Jumbo', 15000), ('es-teh-manis', 'Es Teh Manis', 5000), ('kopi', 'Kopi', 5000), ('kopi-susu', 'Kopi Susu', 7000), ('es-kopi', 'Es Kopi', 7000), ('es-kopi-susu', 'Es Kopi Susu', 8000), ('susu-hangat', 'Susu Hangat', 7000), ('es-susu', 'Es Susu', 7000), ('es-kelapa-muda', 'Es Kelapa Muda', 10000), ('es-buah', 'Es Buah', 10000), ('soda-gembira', 'Soda Gembira', 10000), ('es-jeruk', 'Es Jeruk', 10000), ('es-campur', 'Es Campur', 8000), ('teh-hangat', 'Teh Hangat', 4000), ('jeruk-hangat', 'Jeruk Hangat', 5000), ('air-mineral', 'Air Mineral', 4000), ('air-putih', 'Air Putih', 3000), ('kerupuk', 'Kerupuk', 3000), ('bakso-natal', 'Bakso Natal', 18000), ('bakso-tahun-baru', 'Bakso Tahun Baru', 20000), ('kolak-takjil', 'Kolak Takjil', 8000), ('bakso-ketupat', 'Bakso Ketupat', 20000), ('bakso-merah-putih', 'Bakso Merah Putih', 17000), ('bakso-labu', 'Bakso Labu', 16000), ('bakso-hoki', 'Bakso Hoki', 19000), ('bakso-bola', 'Bakso Bola', 500000), ('bakso-sapi', 'Bakso Sapi', 25000), ('mie-ayam-bakso-pangsit', 'Mie Ayam Bakso Pangsit', 25000), ('mie-ayam-bakso-urat', 'Mie Ayam Bakso Urat', 26000), ('es-boba', 'Es Boba', 10000), ('jus-buah-naga', 'Jus Buah Naga', 10000), ('jus-mangga', 'Jus Mangga', 10000)]
 MENU_DEFAULT_PRICES = {slug: price for slug, _label, price in MENU_ITEMS}
 MENU_LABEL_SLUG = {label: slug for slug, label, _price in MENU_ITEMS}
 MENU_PRICES = dict(MENU_DEFAULT_PRICES)
@@ -1651,6 +1651,249 @@ def menu_price(label, base=None):
     slug = MENU_LABEL_SLUG.get(label)
     return (_clamp_price(MENU_PRICES[slug], MENU_DEFAULT_PRICES[slug], slug)
             if slug else _clamp_price(base or BAKSO_PRICE))
+
+# --- v1.0.157 Mesin harga pasar bahan (RAM cache) ---
+# JUJUR: basis harga bahan pokok daerah Jakarta internal (perkiraan
+# wajar pasar Jakarta, BUKAN data live eksternal terverifikasi dan
+# bukan klaim real-time). Fluktuasi simulasi deterministik seed
+# tanggal: restart tidak loncat liar. Semua hitungan berat maks
+# 1x/10 menit ke tabel RAM; frame/order/chat hanya baca dict O(1).
+# Mode default "pasar" (algoritma). Harga manual pemilik (panel/chat
+# owner) mengunci menu itu (MENU_PRICE_LOCKS) dan tidak ditimpa
+# algoritma; harga lama dari env/save TIDAK dianggap kunci.
+HARGA_MODE = os.environ.get("BAKSO_HARGA_MODE", "pasar").strip().lower()
+MENU_PRICE_LOCKS = set()
+# bahan: (label, harga dasar Jakarta Rp/kg atau Rp/unit, amplitudo)
+BAHAN_JAKARTA = {
+ "daging_sapi": ("Daging sapi", 135000, .045), "tepung": ("Tepung terigu", 12000, .02),
+ "mie": ("Mie basah", 18000, .025), "telur": ("Telur ayam", 28000, .05),
+ "cabai": ("Cabai rawit", 45000, .09), "teh": ("Teh", 60000, .02),
+ "gula": ("Gula pasir", 17500, .025), "es": ("Es batu", 3000, .03),
+ "susu": ("Susu", 22000, .03), "buah": ("Buah segar", 30000, .06),
+ "minyak": ("Minyak goreng", 19000, .03), "gas_listrik": ("Gas/listrik", 15000, .015),
+ "kemasan": ("Kemasan", 8000, .02), "ayam": ("Ayam", 38000, .05),
+ "kopi": ("Kopi", 90000, .03), "keju": ("Keju", 110000, .03),
+ "air": ("Air mineral", 4000, .01), "soda": ("Soda", 12000, .02),
+ "tapioka": ("Tapioka", 14000, .025), "pangsit": ("Kulit pangsit", 25000, .03),
+}
+# resep gram per menu (kategori); biaya = gram/1000*harga bahan
+def _resep(slug):
+    if slug.startswith("bakso") or slug in ("tahu-bakso","siomay-bakso"):
+        r={"daging_sapi":90,"tepung":35,"gas_listrik":20,"kemasan":15}
+        if "jumbo" in slug or "beranak" in slug: r["daging_sapi"]=260
+        if slug=="bakso-bola": r["daging_sapi"]=4500
+        if "pedas" in slug or "mercon" in slug: r["cabai"]=25
+        if "telur" in slug: r["telur"]=60
+        if "keju" in slug: r["keju"]=40
+        if "sapi" in slug or "iga" in slug or "tetelan" in slug: r["daging_sapi"]=160
+        if "aci" in slug: r={"tapioka":120,"gas_listrik":20,"kemasan":15}
+        return r
+    if slug.startswith("mie"):
+        r={"mie":140,"ayam":50,"gas_listrik":20,"kemasan":15}
+        if "bakso" in slug: r["daging_sapi"]=70; r["tepung"]=25
+        if "pangsit" in slug: r["pangsit"]=50
+        if "urat" in slug: r["daging_sapi"]=110
+        return r
+    if slug.startswith("pangsit"): return {"pangsit":90,"ayam":50,"minyak":20,"gas_listrik":15,"kemasan":15}
+    if "teh" in slug:
+        jumbo = "jumbo" in slug
+        return {"teh":12 if jumbo else 6,"gula":45 if jumbo else 25,"es":250 if jumbo else 140,"kemasan":30 if jumbo else 15,"air":500 if jumbo else 250}
+    if "kopi" in slug:
+        r={"kopi":18,"gula":20,"kemasan":15}
+        if "susu" in slug: r["susu"]=120
+        if slug.startswith("es"): r["es"]=150
+        return r
+    if "susu" in slug: return {"susu":200,"gula":15,"es":120,"kemasan":15}
+    if "jus" in slug or "buah" in slug or "kelapa" in slug or "campur" in slug:
+        return {"buah":180,"gula":25,"es":180,"susu":60,"kemasan":20}
+    if "boba" in slug: return {"tapioka":60,"gula":40,"susu":150,"es":180,"kemasan":20}
+    if "jeruk" in slug: return {"buah":150,"gula":25,"es":180,"kemasan":15}
+    if "soda" in slug: return {"soda":250,"susu":60,"es":180,"kemasan":15}
+    if "air" in slug: return {"air":600,"kemasan":20}
+    if "kerupuk" in slug: return {"tepung":60,"minyak":30,"kemasan":10}
+    return {"tepung":80,"gas_listrik":20,"kemasan":15}
+RESEP_MENU = {slug:_resep(slug) for slug,_l,_p in MENU_ITEMS}
+MARGIN_PERSEN = 0.45      # untung target 45% dari biaya
+MARGIN_MIN_RP = 2500      # atau minimal Rp2.500/menu (yang lebih besar)
+PASAR_CACHE = {"at":0.0,"bahan":{},"biaya":{},"margin":{},"alasan":"basis Jakarta internal"}
+def _faktor_bahan(key, now):
+    # deterministik: gelombang halus + offset harian seed tanggal,
+    # total dibatasi amplitudo bahan (batas naik/turun harian).
+    import hashlib, math as _m
+    amp = BAHAN_JAKARTA[key][2]
+    hari = int(now//86400)
+    h = int(hashlib.sha256(f"{key}:{hari}".encode()).hexdigest()[:8],16)/0xffffffff
+    fase = (int(hashlib.sha256(key.encode()).hexdigest()[:6],16)%628)/100.0
+    gelombang = _m.sin(now/21600.0 + fase)  # siklus 6 jam, halus
+    return 1.0 + amp*(0.6*gelombang + 0.8*(h-0.5))
+def hitung_harga_pasar(now=None, bahan_override=None, sumber=None):
+    """Precompute tabel harga semua menu sekali; hasil cache RAM."""
+    global BAKSO_PRICE
+    now = time.time() if now is None else now
+    bahan = ({k:int(bahan_override[k]) for k in BAHAN_JAKARTA} if bahan_override else {k: round(v[1]*_faktor_bahan(k,now)) for k,v in BAHAN_JAKARTA.items()})
+    biaya={}; margin={}; baru={}
+    for slug,_label,default in MENU_ITEMS:
+        c = sum(g/1000.0*bahan[b] for b,g in RESEP_MENU[slug].items())
+        c += 1200  # operasional tetap per porsi (tenaga/sewa alokasi)
+        biaya[slug]=round(c)
+        target = c + max(c*MARGIN_PERSEN, MARGIN_MIN_RP)
+        # kalibrasi ke harga resmi: indeks biaya vs biaya dasar resep
+        c0 = sum(g/1000.0*BAHAN_JAKARTA[b][1] for b,g in RESEP_MENU[slug].items())+1200
+        indeks = c/c0 if c0 else 1.0
+        harga = default*indeks
+        # plafon anti-loncat: maks +25% / min -15% dari harga resmi
+        harga = max(default*0.85, min(default*1.25, harga))
+        harga = _clamp_price(harga, default, slug)
+        margin[slug]=round(harga-c)
+        baru[slug]=harga
+    berubah=[]
+    if HARGA_MODE=="pasar":
+        for slug,harga in baru.items():
+            if slug in MENU_PRICE_LOCKS: continue
+            if MENU_PRICES.get(slug)!=harga:
+                berubah.append((slug,MENU_PRICES.get(slug),harga))
+                MENU_PRICES[slug]=harga
+        BAKSO_PRICE=MENU_PRICES["bakso-biasa"]
+    PASAR_CACHE.update({"at":now,"bahan":bahan,"biaya":biaya,"margin":margin,
+        "alasan":sumber or "basis Jakarta internal, fluktuasi deterministik, margin 45%/min Rp2.500"})
+    if berubah:
+        print("harga pasar bahan (basis Jakarta internal) diperbarui: "+
+              ", ".join(f"{s} {a}->{b}" for s,a,b in berubah[:8])+
+              (f" (+{len(berubah)-8} menu)" if len(berubah)>8 else ""), flush=True)
+    return dict(MENU_PRICES)
+def maybe_refresh_market(now=None):
+    now = time.time() if now is None else now
+    maybe_poll_harga(now)
+    if HARGA_STATE["sumber"]=="github-actions" and now<=HARGA_STATE["expires_at"]: return False
+    if HARGA_STATE["sumber"]=="github-actions": HARGA_STATE["sumber"]="lokal"  # kedaluwarsa: algoritma lokal lagi
+    if now-PASAR_CACHE["at"]>=600:  # maks 1x/10 menit
+        hitung_harga_pasar(now); return True
+    return False
+
+# --- v1.0.158 Harga bahan dari GitHub Actions (bertanda tangan) ---
+# Private key HANYA di GitHub Secrets; panel hanya public key.
+# Poll ETag 30 menit di thread latar; frame hanya baca RAM.
+# Gagal/verifikasi buruk/kedaluwarsa/rollback -> cache lama atau
+# algoritma lokal v1.0.157. Tidak ada secret di panel/repo/log.
+HARGA_URL = os.environ.get("BAKSO_HARGA_URL",
+    "https://raw.githubusercontent.com/hozin-king/hozin-panel/data-harga/harga.json")
+HARGA_PUBKEY_HEX = os.environ.get("BAKSO_HARGA_PUBKEY_HEX", "").strip().lower()
+HARGA_CACHE_FILE = os.environ.get("BAKSO_HARGA_CACHE", ".harga-bahan-cache.json")
+HARGA_STATE = {"etag": "", "version": 0, "next_poll": 0.0, "sumber": "lokal", "expires_at": 0}
+
+def _ed25519_verify(pub, msg, sig):
+    """Verifikasi Ed25519 murni Python (RFC 8032), tanpa dependensi."""
+    import hashlib
+    if len(pub) != 32 or len(sig) != 64: return False
+    q = 2**255 - 19; l = 2**252 + 27742317777372353535851937790883648493
+    d = -121665 * pow(121666, q-2, q) % q
+    I = pow(2, (q-1)//4, q)
+    def xrecover(y):
+        xx = (y*y-1) * pow(d*y*y+1, q-2, q) % q
+        x = pow(xx, (q+3)//8, q)
+        if (x*x-xx) % q: x = x*I % q
+        if x % 2: x = q-x
+        return x
+    def decodeint(b): return int.from_bytes(b, "little")
+    def decodepoint(b):
+        y = decodeint(b) & (2**255-1); sign = b[31] >> 7
+        x = xrecover(y)
+        if x & 1 != sign: x = q-x
+        return (x, y)
+    def edwards(P, Q):
+        x1,y1 = P; x2,y2 = Q
+        den = pow(1+d*x1*x2*y1*y2, q-2, q); den2 = pow(1-d*x1*x2*y1*y2, q-2, q)
+        return ((x1*y2+x2*y1)*den % q, (y1*y2+x1*x2)*den2 % q)
+    def scalarmult(P, e):
+        if e == 0: return (0,1)
+        Q = scalarmult(P, e//2); Q = edwards(Q,Q)
+        return edwards(Q,P) if e & 1 else Q
+    try:
+        By = 4*pow(5, q-2, q) % q; B = (xrecover(By), By)
+        A = decodepoint(pub); R = decodepoint(sig[:32]); S = decodeint(sig[32:])
+        if S >= l: return False
+        h = decodeint(hashlib.sha512(sig[:32]+pub+msg).digest())
+        return scalarmult(B, S) == edwards(R, scalarmult(A, h))
+    except Exception:
+        return False
+
+def _harga_canonical(payload):
+    return json.dumps(payload, sort_keys=True, separators=(",",":"),
+                      ensure_ascii=False).encode()
+
+def validasi_envelope_harga(env, now=None, versi_min=0):
+    """Return payload sah atau None. Tolak sig rusak/kedaluwarsa/rollback."""
+    now = time.time() if now is None else now
+    try:
+        if not HARGA_PUBKEY_HEX: return None
+        payload, sig = env["payload"], bytes.fromhex(env["sig"])
+        if not _ed25519_verify(bytes.fromhex(HARGA_PUBKEY_HEX),
+                               _harga_canonical(payload), sig): return None
+        if payload["skema"] != 1 or payload["basis"] != "Jakarta internal": return None
+        if int(payload["version"]) <= int(versi_min): return None  # anti-rollback
+        if not (int(payload["issued_at"]) - 300 <= now <= int(payload["expires_at"])): return None
+        if int(payload["expires_at"]) - int(payload["issued_at"]) > 86400: return None
+        if not (8 <= len(str(payload["nonce"])) <= 64): return None
+        bahan = payload["bahan"]
+        if set(bahan) != set(BAHAN_JAKARTA): return None
+        for k, v in bahan.items():
+            dasar = BAHAN_JAKARTA[k][1]
+            if not isinstance(v, int) or not (dasar*0.5 <= v <= dasar*2): return None
+        return payload
+    except Exception:
+        return None
+
+def _terapkan_payload_harga(payload):
+    hitung_harga_pasar(bahan_override=payload["bahan"],
+        sumber=f"GitHub Actions bertanda tangan v{payload['version']} basis Jakarta internal")
+    HARGA_STATE.update(version=int(payload["version"]), sumber="github-actions", expires_at=int(payload["expires_at"]))
+
+def _muat_cache_harga():
+    try:
+        with open(HARGA_CACHE_FILE, "rb") as f: env = json.loads(f.read(65536))
+        payload = validasi_envelope_harga(env, versi_min=0)
+        if payload: _terapkan_payload_harga(payload); return True
+    except Exception: pass
+    return False
+
+def poll_harga_github():
+    """Satu poll ETag; hemat CPU/egress. Return status string."""
+    import urllib.request, urllib.error
+    if not HARGA_PUBKEY_HEX: return "nonaktif: public key belum dipasang"
+    if not HARGA_URL.startswith("https://raw.githubusercontent.com/hozin-king/hozin-panel/"):
+        return "ditolak: URL di luar allowlist"
+    req = urllib.request.Request(HARGA_URL, headers={
+        "User-Agent": "hozin-panel-harga/1",
+        **({"If-None-Match": HARGA_STATE["etag"]} if HARGA_STATE["etag"] else {})})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            raw = r.read(65537)
+            if len(raw) > 65536: return "ditolak: payload terlalu besar"
+            env = json.loads(raw)
+            payload = validasi_envelope_harga(env, versi_min=HARGA_STATE["version"])
+            if not payload: return "ditolak: verifikasi gagal, cache lama dipertahankan"
+            HARGA_STATE["etag"] = r.headers.get("ETag", "")
+            _terapkan_payload_harga(payload)
+            tmp = HARGA_CACHE_FILE + ".tmp"
+            with open(tmp, "wb") as f: f.write(raw)
+            os.replace(tmp, HARGA_CACHE_FILE)
+            print(f"harga bahan GitHub Actions v{payload['version']} diterapkan (bertanda tangan)", flush=True)
+            return "diterapkan"
+    except urllib.error.HTTPError as e:
+        return "304 tidak berubah" if e.code == 304 else f"gagal HTTP {e.code}, cache lama dipertahankan"
+    except Exception as e:
+        return f"gagal {type(e).__name__}, cache lama dipertahankan"
+
+def maybe_poll_harga(now=None):
+    now = time.time() if now is None else now
+    if now < HARGA_STATE["next_poll"]: return False
+    HARGA_STATE["next_poll"] = now + 1800  # 30 menit
+    import threading
+    threading.Thread(target=poll_harga_github, daemon=True,
+                     name="harga-github").start()
+    return True
+
+_muat_cache_harga() or hitung_harga_pasar()
 def fmt_uang(v):
     """Format uang ringkas dan logis: Rp500, Rp14rb, Rp4,1jt, Rp1,2M.
 
@@ -4957,6 +5200,7 @@ class Scene:
         if not st:
             return
         restore_dynamic_menus(st.get("dynamic_menus") or {})
+        MENU_PRICE_LOCKS.update(k for k in (st.get("menu_price_locks") or []) if k in MENU_PRICES)
         if not os.environ.get("BAKSO_MENU_PRICES") and st.get("menu_prices"):
             apply_menu_prices(st["menu_prices"])
         elif not os.environ.get("BAKSO_PRICE") and st.get("price"):
@@ -5065,7 +5309,7 @@ class Scene:
                    else self.viewers.save_game_state_async)
         _simpan({
             "served": self.served, "money": self.money, "level": self.level,
-            "price": BAKSO_PRICE, "menu_prices": dict(MENU_PRICES),
+            "price": BAKSO_PRICE, "menu_prices": dict(MENU_PRICES), "menu_price_locks": sorted(MENU_PRICE_LOCKS),
             "dynamic_menus": dict(DYNAMIC_MENUS),
             "likes": self.likes, "subs": self.subs, "shares": self.shares,
             "stock": dict(getattr(self, "stock", STOCK_CAP)),
@@ -6911,6 +7155,7 @@ class Scene:
                     ditahan.append((lab, MENU_MIN_PRICES[slug]))
                 MENU_PRICES[slug] = _clamp_price(MENU_PRICES[slug] + delta,
                                                  MENU_PRICES[slug], slug)
+            MENU_PRICE_LOCKS.update(MENU_LABEL_SLUG[lab] for lab in labels)  # manual pemilik mengunci, algoritma tidak menimpa
             apply_menu_prices({})  # segarkan BAKSO_PRICE dari menu utama
             if MENU_PRICES == sebelum:
                 banner(" • ".join(
@@ -7113,6 +7358,7 @@ class Scene:
         if kind in ("price", "prices"):
             sebelum = dict(MENU_PRICES)
             if kind == "prices":
+                MENU_PRICE_LOCKS.update(k for k in (ev.get("prices") or {}) if k in MENU_PRICES)
                 apply_menu_prices(ev.get("prices") or {})
             else:
                 apply_menu_prices({"bakso-biasa": ev.get("price", BAKSO_PRICE)})
@@ -9497,6 +9743,7 @@ class Scene:
         # sisanya memakai pose terdekat yang sudah ter-cache
         # untuk frame ini saja (pose benar dibangun frame berikut).
         self._cust_sprite_builds = 0
+        maybe_refresh_market()  # 1 banding waktu/frame; hitung maks 1x/10mnt
         self._memory_guard(t)
         self._update_customers(t)
         # Layer animasi dari cache siklus RAM (latar/bintang/lampu tali/
@@ -9637,6 +9884,7 @@ def _write_bakso_status(img, ffmpeg_frame):
                        "egress_unik_per_detik": _EGRESS_HEALTH["unik_per_detik"],
                        "egress_slave_fails_60": _EGRESS_HEALTH["slave_fails_60"],
                        "egress_bitrate_kbps": _EGRESS_HEALTH["bitrate_kbps"],
+                       "pasar_bahan": {"basis":"Jakarta internal","sumber":HARGA_STATE["sumber"],"versi":HARGA_STATE["version"],"at":PASAR_CACHE["at"],"bahan":PASAR_CACHE["bahan"],"margin":PASAR_CACHE["margin"],"kunci_manual":sorted(MENU_PRICE_LOCKS)},
                        "viewers_youtube": (CHAT_STATUS.get("viewers_youtube")
                                            if time.time() - (CHAT_STATUS.get("viewers_youtube_at") or 0) <= 45 else -1),
                        "viewers_tiktok": (CHAT_STATUS.get("viewers_tiktok")
