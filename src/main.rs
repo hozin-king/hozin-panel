@@ -14391,7 +14391,8 @@ mod tests {
         }
         for wajib in ["KANVAS_PERSEGI", "kanvas_persegi_filter",
                       "_square_side_update", "SquareSideWriter",
-                      "PENGGEMAR", "MENU & HARGA",
+                      "PENGGEMAR", "MENU & HARGA", "bezel kiri-kanan",
+                      "INFO WARUNG", "side_page",
                       "zoom-out halus 24 frame"] {
             assert!(BAKSO_MAIN_PY.contains(wajib),
                 "kanvas persegi Bakso kehilangan {}", wajib);
