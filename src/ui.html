@@ -1578,6 +1578,9 @@ async function pasang(){
       </div>
       <p id="bk-uji-st">${bkUjiLabel(bk)}</p>
       <p id="bk-chat-st">${bkViewersLabel(bk)}<br>${bkChatLabel(bk)}</p>
+      <p class="muted">Saran judul live: <b id="bk-judul-saran">Ketik 1 di Chat, Baksomu Langsung Dimasakin! Live Interaktif Warung Bakso</b>
+      <button class="alt" onclick="navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('bk-judul-saran').textContent);toast('Judul live disalin.')">Salin judul</button><br>
+      Jam live tetap tiap hari membantu penonton balik; sesudah live cek durasi tonton rata-rata, penonton bersamaan, dan jumlah chat.</p>
       <div id="bk-top-fans" style="margin:8px 0;line-height:1.55">${bkTopFansLabel(bk)}</div>
       <p class="muted"><b>Uji Ramai</b> membuat live asli langsung sangat ramai sementara dengan pelanggan
       contoh (pil MODE UJI RAMAI tampil di layar). Uang, terlayani, level, stok,

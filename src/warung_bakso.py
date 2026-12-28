@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 69  # v1.0.178 banner di atas dagu bawah (kotak banner y1102-1170, dagu bawah mulai y1184; dulu y1146-1214 tertimpa strip dagu). Basis v1.0.177 delay/buffer sandbox: dagu dikomposit strip RAM di PIL (tanpa pipe/overlay ffmpeg), scale fast_bilinear, adaptif tidak restart karena write pipe CPU. Portrait full 720x1280 tetap dikunci. Riwayat sesi sebelumnya ada di gate staging lama.
+SESSION_VERSION = 70  # v1.0.179 saran Claude live interaktif: CTA permanen Ketik 1/nama menu di atas dagu, parser '1'=Bakso Biasa, target bareng pesanan di HUD, saran judul di panel. Basis v1.0.178 banner di atas dagu bawah. Portrait full 720x1280 tetap dikunci. Riwayat sesi sebelumnya ada di gate staging lama.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -2170,6 +2170,12 @@ def parse_orders(msg):
     # 'mie ayam bakso + 3 esteh' jelas jumlahnya milik esteh,
     # sedangkan tanpa tanda pun menu berikutnya tetap terbaca.
     m = _norm_order(re.sub(r"\+", " plus ", msg or "").replace("&", " dan "))
+    # v1.0.179 CTA permanen "Ketik 1 = Bakso Biasa": komentar
+    # persis "1"/"satu"/"pesan 1" adalah pesanan Bakso Biasa x1.
+    # Hanya bentuk persis itu; angka lain (jawaban kuis harga,
+    # "10 ribu", jumlah tanpa menu) tidak berubah jadi pesanan.
+    if m.split() in (["1"], ["satu"], ["pesan", "1"], ["ketik", "1"]):
+        return [(menu_by_label("Bakso Biasa"), 1)]
     tokens = _jumbo_order_tokens(_sapi_order_tokens(m.split()))
     m = " ".join(tokens)
     scanned = _scan_menus(tokens)
@@ -5964,9 +5970,9 @@ class Scene:
                         f"{fmt_uang(self.money)}/{fmt_uang(nxt['money_need'])}")
         else:
             if not nxt["credit"] and self.upgrade_progress_real < nxt["progress_need"]:
-                return (f"Berikutnya Lv{nxt['target_level']} {nxt['name']}: "
-                        f"pesanan asli {self.upgrade_progress_real}/"
-                        f"{nxt['progress_need']}")
+                return (f"Target bareng: {self.upgrade_progress_real}/"
+                        f"{nxt['progress_need']} pesanan asli "
+                        f"\u2192 Lv{nxt['target_level']} {nxt['name']}")
             if self.money < nxt["money_need"]:
                 return (f"Berikutnya Lv{nxt['target_level']} {nxt['name']}: "
                         f"uang {fmt_uang(self.money)}/"
@@ -5994,7 +6000,17 @@ class Scene:
         utuh (termasuk angka penonton) untuk diagnosis Kas."""
         status = self._upgrade_status(t)
         if ("penonton aktif" in status or "penonton stabil" in status):
+            # v1.0.179 target bareng tetap tampil (angka pesanan
+            # menuju bangunan berikut) tanpa menyebut syarat
+            # penonton; progres penuh = target tercapai.
             nxt = self._next_upgrade()
+            if nxt and nxt["progress_need"]:
+                prog = min(self.upgrade_progress_real,
+                           nxt["progress_need"])
+                if prog >= nxt["progress_need"]:
+                    return f"Target tercapai \u2192 {nxt['name']} segera!"
+                return (f"Target bareng: {prog}/{nxt['progress_need']} "
+                        f"pesanan asli \u2192 {nxt['name']}")
             if nxt:
                 return f"Berikutnya: {nxt['name']}"
             return f"Lv{self.level}"
@@ -7557,6 +7573,11 @@ class Scene:
                         if wants_takeaway(ev["text"]):
                             c["takeaway"] = True
                             c["takeaway_reason"] = "diminta"
+            # v1.0.179 reaksi cepat tiap komentar valid: kuah
+            # ngebul 3 detik + banner nama + suara (audio trigger
+            # di atas) + pelanggan datang; pesanan menimpa banner
+            # seketika lewat set_banner order.
+            self.steam_until = max(self.steam_until, t + 3)
             self._points(key, kind, 3 if menu else 1)
             # Pelanggan antre dulu; uang + catatan pesanan di database
             # muncul saat gilirannya pesan. Antrean tampil penuh ->
@@ -9898,23 +9919,27 @@ class Scene:
         self._rotate_banner(t)
         self.banner_draw(img, d, t)
         self._uji_draw(d, t)
-        # petunjuk bawah bila banner tidak tampil: sprite statis di-cache
+        # v1.0.179 CTA permanen bila banner tidak tampil: pil
+        # "Ketik 1 = Bakso Biasa" di zona banner y1114-1170 di
+        # atas dagu bawah (dulu pil petunjuk y1188-1244 tertimpa
+        # strip dagu, tidak pernah terlihat). Sprite statis
+        # di-cache; banner aktif menimpa zona yang sama.
         if t >= self.banner_until:
-            hint_key = ("hint", self.event["key"] if self.event else "")
+            hint_key = ("cta179",)
             spr = _SPRITE_CACHE.get(hint_key)
             if spr is None:
                 with _ssaa():
-                    spr = Image.new("RGBA", (int(540 * S), int(56 * S)), (0, 0, 0, 0))
-                    hd = make_draw(spr, ox=90, oy=1188)
-                    hd.rounded_rectangle([90, 1188, 630, 1244], 24, fill=(14, 16, 34, 190))
-                    hint = self.event["subtitle"] if self.event else "Ketik BAKSO \u2022 LIKE \u2022 SHARE"
-                    # v1.0.98: subtitle Tahun Baru 592px kepotong
-                    # sprite pil 540px di kedua ujung; fit 500px.
-                    hd.text((360, 1216), hint, font=fit_font(hd, hint, 25, 500),
+                    spr = Image.new("RGBA", (int(560 * S), int(56 * S)), (0, 0, 0, 0))
+                    hd = make_draw(spr, ox=80, oy=1114)
+                    hd.rounded_rectangle([80, 1114, 640, 1170], 24,
+                                         fill=(14, 16, 34, 205),
+                                         outline=(255, 205, 90), width=3)
+                    hint = "Ketik 1 = Bakso Biasa \u2022 atau nama menu!"
+                    hd.text((360, 1142), hint, font=fit_font(hd, hint, 26, 520),
                             fill=(255, 238, 200), anchor="mm")
                 spr = _down(spr)
                 _SPRITE_CACHE.put(hint_key, spr, _img_bytes(spr))
-            img.paste(spr, (int(90 * S), int(1188 * S)), spr)
+            img.paste(spr, (int(80 * S), int(1114 * S)), spr)
         # QR Saweria paling akhir: selalu terlihat, tidak tertutup
         # pelanggan/efek/papan/banner.
         self.saweria_qr_draw(img, d, t)
@@ -10042,8 +10067,8 @@ class Scene:
             teks(676, 56, "hozinking", 11, (235, 232, 220), "ma", max_w=84)
         # Dagu bawah: cara pesan | fans | info
         teks(16, 1190, "CARA PESAN", 19, (255, 176, 65), max_w=220)
-        teks(16, 1218, 'Ketik: "bakso mercon 2"', 16, (235, 232, 220), max_w=250)
-        teks(16, 1244, '"es teh jumbo 1" dimasak langsung!', 16, (235, 232, 220), max_w=250)
+        teks(16, 1218, 'Ketik 1 = Bakso Biasa', 16, (255, 238, 200), max_w=250)
+        teks(16, 1244, 'atau "bakso mercon 2" langsung!', 16, (235, 232, 220), max_w=250)
         teks(388, 1190, "PENGGEMAR TERATAS", 17, (255, 176, 65), "ma", max_w=180)
         if fans:
             for i, (nama, poin) in enumerate(fans):
@@ -11586,7 +11611,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} portrait full terkunci 720x1280 game full lebar + dagu overlay (menu/QR/cara/fans/info) 20fps audio AAC 96k (v1.0.178 banner di atas dagu; dagu komposit RAM; bitrate mengikuti jumlah tujuan)" if live
+    print(f"Mode LIVE {tujuan} portrait full terkunci 720x1280 game full lebar + dagu overlay (menu/QR/cara/fans/info) 20fps audio AAC 96k (v1.0.179 CTA Ketik 1 + target bareng; dagu komposit RAM; bitrate mengikuti jumlah tujuan)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
