@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 67  # v1.0.176 portrait full 720x1280 dikunci total: game full lebar + dagu overlay selalu; mode lama/sakelar/env dihapus, pre-render stream-copy tidak bisa melewati dagu. Riwayat sesi sebelumnya ada di gate staging lama.
+SESSION_VERSION = 68  # v1.0.177 delay/buffer sandbox: dagu dikomposit strip RAM di PIL (tanpa pipe/overlay ffmpeg), scale fast_bilinear, adaptif tidak restart karena write pipe CPU. Portrait full 720x1280 tetap dikunci. Riwayat sesi sebelumnya ada di gate staging lama.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -1972,7 +1972,8 @@ def _norm_order(msg):
              "donk": "dong", "plis": "tolong", "please": "tolong",
              "pengen": "mau", "pingin": "mau", "ingin": "mau",
              "order": "pesan", "mesan": "pesan", "pesen": "pesan",
-             "gua": "aku", "gue": "aku", "gw": "aku"}
+             "gua": "aku", "gue": "aku", "gw": "aku",
+             "bg": "bang", "jum": "jumbo", "jumb": "jumbo"}
     m = " ".join(alias.get(w, w) for w in m.split())
     # v1.0.162 'bakso nya satu pake kecap' = Bakso Biasa, bukan
     # menu dinamis 'Bakso Nya'; 'nya' sesudah menu dibuang.
@@ -2416,7 +2417,12 @@ def register_dynamic_menu(label, price=None, kind=None):
     # 'Bakso Nya', 'Minum Buat Keluarga') dibersihkan: tidak
     # didaftarkan lagi, jadi 'gua beli 50' tidak jadi Beli x20.
     _norm_label = _norm_order(label)
-    if _norm_label in ("beli", "bakso nya", "minum buat keluarga") or \
+    # v1.0.177 cek label mentah juga: _norm_order membuang
+    # 'nya' sesudah bakso sehingga 'Bakso Nya' lolos jadi
+    # menu dinamis warisan state lama di log Kas.
+    if _norm_chat(label) in ("beli", "bakso nya", "bg", "bang",
+                             "minum buat keluarga") or \
+            _norm_label in ("beli", "bakso nya", "minum buat keluarga") or \
             all(w in _GENERIC_ORDER_WORDS for w in _norm_label.split()):
         return menu_by_label("Bakso Biasa") if _norm_label.startswith("bakso") else None
     existing = menu_by_label(label)
@@ -2444,7 +2450,7 @@ def restore_dynamic_menus(raw):
 _GENERIC_ORDER_WORDS = {
     "beli", "mau", "pesan", "minta", "tolong", "boleh", "ada", "jual",
     "minum", "makanan", "makan", "toko", "warung", "keluarga", "dong",
-    "ya", "kak", "bang", "mas", "mbak", "aku", "saya", "lagi", "buat",
+    "ya", "kak", "bang", "bg", "mas", "mbak", "aku", "saya", "lagi", "buat",
     "untuk", "nya", "ini", "itu", "aja", "saja", "menu", "harga",
     "level", "antre", "stok", "ruko", "joget", "lompat", "halo", "hai",
     "like", "subscribe", "share", "pulang", "pergi", "lihat", "nonton",
@@ -2515,7 +2521,8 @@ _BAKSO_VARIANTS = {"natal", "tahun", "ketupat", "merah", "labu", "hoki",
                    "asli", "satu", "dua", "tiga", "pedas", "enak",
                    "es", "esteh", "esjeruk", "esboba", "jus", "boba", "kopi", "teh", "susu",
                    "air", "soda", "kerupuk", "pangsit", "mie", "ayam",
-                   "sama", "dan", "plus", "tambah", "dong", "ya", "nya", "kecap", "lengkap", "pake", "pakai"}
+                   "sama", "dan", "plus", "tambah", "dong", "ya", "nya", "kecap", "lengkap", "pake", "pakai",
+                   "bg", "bang", "kak", "mas", "mbak"}
 def detect_unavailable_menu(msg):
     """Makanan dikenal yang belum ada / varian bakso asing.
 
@@ -9908,10 +9915,19 @@ class Scene:
             img = img.convert("RGB").resize((W, H), Image.BOX)
         elif img.mode != "RGB":
             img = img.convert("RGB")
-        # Dagu overlay diperbarui ter-cache (maks 1x/2 dtk);
-        # komposisi dikerjakan filter ffmpeg, render game
-        # tetap native 720x1280 full lebar utuh.
+        # v1.0.177 dagu dikomposit strip RAM di PIL: paste
+        # strip atas 80px + bawah 96px ter-cache (~1ms) ke
+        # frame game native 720x1280 full lebar. Jalur lama
+        # pipe RGBA 720x1280 1x/dtk + overlay+fade+format
+        # yuva420p di ffmpeg memakan ~31% throughput unik
+        # terukur lokal (32,7 -> 51,5 fps 1 core); log Kas
+        # unik 7-9/dtk + write 300-1000ms adalah pipe
+        # terblokir konsumsi filter/encode itu.
         self._chin_overlay_update(t)
+        strips = getattr(Scene, "_chin_strips", None)
+        if strips is not None:
+            img.paste(strips[0], (0, 0), strips[0])
+            img.paste(strips[1], (0, 1184), strips[1])
         return img
 
     # ---------- dagu overlay portrait full ----------
@@ -10038,6 +10054,10 @@ class Scene:
         # membakar CPU); halaman/harga/fans/level memicu.
         animate = False  # v1.0.173 dagu statis, tanpa fade seluruh dagu
         self._chin_cache = (key, now, img)
+        # Strip RAM ter-cache: komposit per frame tinggal paste
+        # 720x80 + 720x96, bukan crop/copy 720x1280 tiap frame.
+        Scene._chin_strips = (img.crop((0, 0, 720, 80)),
+                              img.crop((0, 1184, 720, 1280)))
         _CHIN_STATE[0] = (img, _CHIN_STATE[0][1] + 1, animate)
         return img
 
@@ -10495,7 +10515,10 @@ class AdaptiveBitrate:
         self.severe_streak = 0
         self.bad_streak = 0
         self.healthy_since = None
-        self.last_change = -1e18
+        # v1.0.177 masa tenang dihitung sejak sesi dibuat:
+        # dulu -1e18 membuat penurunan pertama langsung
+        # restart ffmpeg ~20 dtk sesudah start (log Kas).
+        self.last_change = time.monotonic()
         self.pending_reason = ""
         self.preset_idx = 0
         self.cpu_bad_streak = 0
@@ -10536,16 +10559,22 @@ class AdaptiveBitrate:
                 "pulihkan sesi bersih hanya tujuan sehat, kaki sekunder "
                 "dikarantina 30 menit")
             return self.kbps
-        unik_buruk = (unik_per_detik is not None and unik_per_detik < 12
-                      and write_max_ms > 250)  # v1.0.154 bukti egress, bukan CPU
-        # Kaki sekunder gagal sendiri bukan buruk bila utama sehat.
-        # v1.0.154 log Kas: speed 0,70x unik 3,5-5,6 target
-        # 600k burik tetapi speed tetap rendah = CPU/throttling,
-        # bukan egress. Menurunkan bitrate tidak menyelesaikan
-        # speed, hanya membuat gambar pecah. Bitrate hanya turun
-        # dari bukti egress (write besar); CPU ditangani preset
-        # + pangkas kerja (satu encode/cache latar/Hujan).
-        buruk = (write_max_ms > 250 or unik_buruk)
+        # v1.0.177 koreksi diagnosis: write_max adalah write
+        # pacer ke pipe stdin ffmpeg (2,76MB/frame), terblokir
+        # konsumsi filter/encode CPU -- BUKAN bukti uplink
+        # RTMP jenuh. Kaki RTMP macet ditangani fifo drop +
+        # recovery dan terbaca sebagai slave_fails, encoder
+        # tetap mengonsumsi stdin. Log Kas 28 Des: write
+        # 300-1000ms + unik 7-9 + kaki_gagal 0 tetap memicu
+        # turun 800k->700k + restart ffmpeg, lalu preset
+        # turun + restart lagi; tiap restart = celah ingest
+        # = buffering/latency penonton, padahal bitrate
+        # 700 vs 800 tidak mengubah biaya encode berarti.
+        # Bitrate hanya turun dari bukti egress nyata:
+        # kaki gagal berulang, atau speed parah berkelanjutan
+        # (severe_streak di bawah). CPU ditangani preset +
+        # pangkas kerja filter (komposit dagu RAM v1.0.177).
+        buruk = slave_fails_60 >= 3
         sehat = (speed >= 0.98 and write_max_ms <= 160
                  and (unik_per_detik is None or unik_per_detik >= 17)
                  and slave_fails_60 == 0)
@@ -10574,11 +10603,13 @@ class AdaptiveBitrate:
         cpu_buruk = (speed < 0.9 and slave_fails_60 == 0
                      and write_max_ms > 250
                      and unik_per_detik is not None
-                     and unik_per_detik < 12
+                     and unik_per_detik < 10
                      and (self.idx <= self.MIN_IDX or speed < 0.75))
         self.cpu_bad_streak = self.cpu_bad_streak + 1 if cpu_buruk else 0
+        # v1.0.177 streak 5 (~10 dtk) bukan 3: restart preset
+        # adalah celah ingest, hanya untuk CPU terbukti menetap.
         if (self.preset_idx < len(ENCODER_PRESETS) - 1
-                and self.cpu_bad_streak >= 3
+                and self.cpu_bad_streak >= 5
                 and now - self.last_preset_change >= 60):
             self.preset_idx += 1
             self.last_preset_change = now
@@ -10693,88 +10724,24 @@ def prerender_manifest():
               flush=True)
         return None
 
-# v1.0.170: state panel RAM (img, seq, animate). Writer thread
-# yang membangun frame transisi, bukan thread render, supaya
-# render game tidak kena spike saat halaman berganti.
+# v1.0.177: state dagu RAM (img, seq, animate) tetap untuk
+# cache; komposit strip dikerjakan PIL di draw(), tidak ada
+# writer thread/pipe/transisi ffmpeg lagi (dagu statis
+# v1.0.173, harga bergerak tetap lewat tween cache).
 _CHIN_STATE = [(None, 0, False)]
-_CHIN_TRANSISI_LANGKAH = (0.2, 0.4, 0.6, 0.8)  # + frame final = 0,8 dtk
-_CHIN_TRANSISI_JEDA = 0.16
-def _chin_transition_frames(old, new):
-    """Frame antara fade-slide panel lama->baru dari RAM cache:
-    crossfade alpha + panel baru meluncur naik 14px->0.
-    Blend/shift PIL di C, 4 frame sekali per pergantian halaman
-    (bukan render ulang teks/menu per frame)."""
-    out = []
-    for a in _CHIN_TRANSISI_LANGKAH:
-        dy = int(round(14 * (1.0 - a)))
-        shifted = Image.new("RGBA", new.size, (0, 0, 0, 0))
-        shifted.paste(new, (0, dy))
-        out.append(Image.blend(old, shifted, a).tobytes())
-    return out
-class ChinOverlayWriter:
-    """Kirim panel ke ffmpeg lewat pipe input wallclock.
-    Steady 1x/detik (3,7MB/dtk memcpy) menjaga framesync overlay
-    tanpa membebani CPU; saat halaman menu/info berubah, 4 frame
-    transisi fade-slide dari RAM dikirim paced 0,16 dtk lalu
-    frame final (total +-0,8 dtk). Input panel memakai
-    use_wallclock_as_timestamps supaya frame transisi tampil
-    saat tiba, bukan menunggu slot 1fps berikutnya (teruji
-    lokal: langkah alpha tampil tepat, frame main utuh)."""
-    def __init__(self, wfd):
-        self.wfd = wfd; self.stop = False
-    def _send(self, data):
-        view = memoryview(data)
-        while view and not self.stop:
-            n = os.write(self.wfd, view)
-            view = view[n:]
-    def run(self):
-        blank = None
-        last_img = None; last_bytes = None; last_seq = -1
-        next_steady = 0.0
-        while not self.stop:
-            img, seq, animate = _CHIN_STATE[0]
-            now = time.monotonic()
-            try:
-                if seq != last_seq:
-                    if img is None:
-                        if blank is None:
-                            blank = Image.new(
-                                "RGBA", (720, 1280),
-                                (0, 0, 0, 0)).tobytes()
-                        self._send(blank)
-                    else:
-                        if animate and last_img is not None:
-                            for frame in _chin_transition_frames(
-                                    last_img, img):
-                                if self.stop:
-                                    return
-                                self._send(frame)
-                                time.sleep(_CHIN_TRANSISI_JEDA)
-                        last_bytes = img.tobytes()
-                        self._send(last_bytes)
-                        last_img = img
-                    last_seq = seq
-                    next_steady = time.monotonic() + 1.0
-                elif now >= next_steady:
-                    self._send(last_bytes if last_bytes is not None
-                               else blank or Image.new(
-                                   "RGBA", (720, 1280),
-                                   (0, 0, 0, 0)).tobytes())
-                    next_steady = now + 1.0
-            except OSError:
-                return
-            time.sleep(0.05)
 def portrait_full_filter(vpts):
     """Kunci portrait full: game native 720x1280 TANPA
-    scale/pad/crop/stretch, dagu atas-bawah overlay fade-in
-    1,2 dtk, output selalu 720x1280 setsar=1.
-    Input: 0=game, 1=audio, 2=dagu 720x1280."""
+    scale/pad/crop/stretch, dagu atas-bawah sudah
+    dikomposit strip RAM di PIL (v1.0.177), output selalu
+    720x1280 setsar=1. Input: 0=game+dagu, 1=audio.
+    scale hanya konversi range/matrix pc->tv bt709 ukuran
+    sama; flags=fast_bilinear terukur lokal 62,1 vs 52,8
+    fps 1 core (PSNR vs default 34,5dB, beda subsampling
+    chroma saja), tanpa overlay/fade/format yuva420p."""
     return (
-        f"[0:v]{vpts}null[b];"
-        "[2:v]format=yuva420p,fade=t=in:st=0:d=1.2:alpha=1[s];"
-        "[b][s]overlay=0:0:repeatlast=1,"
-        "scale=in_range=pc:out_range=tv:out_color_matrix=bt709,"
-        "format=yuv420p,setsar=1[vout]")
+        f"[0:v]{vpts}"
+        "scale=in_range=pc:out_range=tv:out_color_matrix=bt709"
+        ":flags=fast_bilinear,format=yuv420p,setsar=1[vout]")
 
 def ffmpeg_cmd_prerender(audio_fd):
     """ffmpeg stream-copy: video segmen TS dari pipe feeder,
@@ -10851,8 +10818,9 @@ class SegmentFeeder:
 
 def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None,
                encoder_preset="superfast", chin_fd=None):
-    if chin_fd is None:
-        raise ValueError("portrait full terkunci: dagu overlay wajib ada")
+    # v1.0.177 dagu wajib ada di frame PIL (komposit strip
+    # RAM); chin_fd lama diabaikan, tidak ada pipe overlay.
+    _ = chin_fd
     # v1.0.92 pacing mulus 20fps: pacer mengirim TIAP slot absolut
     # 1/20 detik (frame unik, atau duplikat frame terakhir bila render
     # belum menghasilkan unik) sehingga gerakan terkuantisasi merata
@@ -10924,16 +10892,8 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None,
     # ffmpeg cukup satu input PCM, dipakai RTMP dan live web.
     cmd += ["-probesize", "32768", "-analyzeduration", "0",
             "-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
-    if True:
-        # Dagu (menu/QR/top fans) dari writer: steady 1fps,
-        # transisi fade-slide v1.0.170 burst 4 frame/0,8 dtk.
-        # Wallclock timestamps: frame transisi tampil saat tiba;
-        # framerate nominal 10 hanya cap rawvideo, writer tetap
-        # steady 1x/dtk di luar transisi (CPU tidak naik tetap).
-        cmd += ["-probesize", "32768", "-analyzeduration", "0",
-                "-use_wallclock_as_timestamps", "1",
-                "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "720x1280",
-                "-framerate", "10", "-i", f"/dev/fd/{chin_fd}"]
+    # v1.0.177 tidak ada input dagu kedua: menu/QR/fans
+    # sudah terkomposit di frame game oleh PIL.
     web = live and _prepare_web_live()
     # v1.0.154 SATU encode utama: HLS web publik bukan encode
     # kedua lagi (dulu split + scale 270x480/6fps + libx264
@@ -11058,7 +11018,7 @@ class FramePacer:
     unik = frame unik terkirim; hakim kesehatan gerakan adalah
     unik/detik + slot_terlewat, bukan speed.
     """
-    KEEPALIVE = 0.1  # v1.0.100: 200->100ms, celah maks 2 slot saat pacer hidup (burst maks 2 frame, bukan 4)
+    KEEPALIVE = 0.25  # v1.0.177: duplikat keepalive maks 4/dtk saat render stall (dulu 10/dtk ikut di-encode); CFR mengisi slot, watchdog pacer 8 dtk tetap aman
     def __init__(self, stream, epoch=None):
         self.stream = stream
         self.epoch = epoch if epoch is not None else time.monotonic()
@@ -11252,28 +11212,25 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     # Portrait full + dagu overlay terkunci: segmen pre-render
     # stream-copy tidak dipakai karena akan melewati dagu.
     _prerender = None
-    chin_rfd, chin_wfd = os.pipe()
     proc = subprocess.Popen(
         ffmpeg_cmd_prerender(audio.rfd) if _prerender else
         ffmpeg_cmd(live, audio.rfd, kbps, sync_start,
-                   adaptive.preset if adaptive else "superfast",
-                   chin_fd=chin_rfd), stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
-                            pass_fds=(audio.rfd, chin_rfd))
+                   adaptive.preset if adaptive else "superfast"),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, bufsize=0, pass_fds=(audio.rfd,))
     try:
         # v1.0.95: pipe video 1MB (< 1 frame 2,76MB, tidak bisa
         # mengantre frame basi): serah-terima pacer->ffmpeg lebih
         # halus, write terblokir lebih jarang = slot terlewat turun.
-        fcntl.fcntl(proc.stdin.fileno(), 1031, 1048576)  # F_SETPIPE_SZ
+        # v1.0.177 pipe 256KB (dulu 1MB): frame basi yang
+        # mengantre di pipe lebih sedikit, write pacer
+        # terblokir lebih awal = frame segar menimpa latest.
+        fcntl.fcntl(proc.stdin.fileno(), 1031, 262144)  # F_SETPIPE_SZ
     except Exception:
         pass
     try: os.close(audio.rfd)  # ujung baca milik ffmpeg sekarang
     except OSError: pass
     audio.rfd = -1
-    try: os.close(chin_rfd)
-    except OSError: pass
-    chin_writer = ChinOverlayWriter(chin_wfd)
-    threading.Thread(target=chin_writer.run, daemon=True).start()
     watchdog = FfmpegWatchdog()
     epoch = sync_epoch  # v1.0.92: epoch pacer = sync_start audio/video
     pacer = FramePacer(proc.stdin, epoch) if live and not _prerender else None
@@ -11597,9 +11554,6 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
         reason = "pipa ffmpeg putus" if live else ""
     finally:
         if pacer: pacer.stop = True
-        chin_writer.stop = True
-        try: os.close(chin_wfd)
-        except OSError: pass
         try: audio.close()
         except Exception: pass
         try: proc.stdin.close()
@@ -11625,7 +11579,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} portrait full terkunci 720x1280 game full lebar + dagu overlay (menu/QR/cara/fans/info) 20fps audio AAC 96k (v1.0.176; bitrate mengikuti jumlah tujuan)" if live
+    print(f"Mode LIVE {tujuan} portrait full terkunci 720x1280 game full lebar + dagu overlay (menu/QR/cara/fans/info) 20fps audio AAC 96k (v1.0.177 dagu komposit RAM; bitrate mengikuti jumlah tujuan)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():

@@ -614,10 +614,17 @@ def draw_scene(st, t):
     if now < st.flash_until:
         d.rectangle([0, 0, W, 10], fill=acc)
     update_chin_overlay(st)
+    # v1.0.177 dagu dikomposit strip RAM di PIL (diskala ke
+    # lebar scene 540), tanpa pipe/overlay ffmpeg.
+    strips = _CHIN_STRIPS[0]
+    if strips is not None:
+        img.paste(strips[0], (0, 0), strips[0])
+        img.paste(strips[1], (0, H - strips[1].height), strips[1])
     return img
 
 _chin_base_cache = [None]
 _CHIN_BYTES = [None]
+_CHIN_STRIPS = [None]  # strip dagu RAM skala scene (v1.0.177)
 def update_chin_overlay(st):
     """Dagu overlay 720x1280 RGBA transparan tengah:
     dagu atas 128px judul/stats, dagu bawah 128px chat/info.
@@ -645,50 +652,28 @@ def update_chin_overlay(st):
     teks(360, 1210, "Hozin Panel • Buka 24 jam • Like & Subscribe", 19, (255, 255, 255))
     _chin_base_cache[0] = (key, now, base)
     _CHIN_BYTES[0] = base.tobytes()
-
-class ChinOverlayWriter:
-    """Kirim dagu overlay 1x/detik; overlay ffmpeg menunggu
-    frame input kedua, menulis kontinu menjaga framesync."""
-    def __init__(self, wfd):
-        self.wfd = wfd; self.stop = False
-    def run(self):
-        blank = None
-        while not self.stop:
-            data = _CHIN_BYTES[0]
-            if data is None:
-                if blank is None:
-                    blank = Image.new("RGBA", (720, 1280),
-                                      (0, 0, 0, 0)).tobytes()
-                data = blank
-            try:
-                view = memoryview(data)
-                while view and not self.stop:
-                    n = os.write(self.wfd, view)
-                    view = view[n:]
-            except OSError:
-                return
-            time.sleep(1.0)
+    _CHIN_STRIPS[0] = (
+        base.crop((0, 0, 720, 128)).resize((W, round(128 * W / 720))),
+        base.crop((0, 1152, 720, 1280)).resize((W, round(128 * W / 720))))
 
 def ffmpeg_cmd(dests, chin_fd=None):
-    if chin_fd is None:
-        raise ValueError("portrait full terkunci: dagu overlay wajib ada")
+    # v1.0.177 dagu wajib terkomposit di frame PIL; chin_fd
+    # lama diabaikan, tidak ada pipe overlay kedua.
+    _ = chin_fd
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error",
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
            "-i", "-", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
-    cmd += ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", "720x1280",
-            "-framerate", "1", "-i", f"/dev/fd/{chin_fd}"]
     # Scene native 540x960 (9:16) selalu full 720x1280; dagu
-    # overlay transparan tengah, tanpa pad/crop/stretch/sisi.
-    fc = ("[0:v]scale=720:1280:flags=bilinear,setsar=1[b];"
-          "[2:v]format=yuva420p,fade=t=in:st=0:d=1.2:alpha=1[s];"
-          "[b][s]overlay=0:0:repeatlast=1,format=yuv420p,setsar=1[vout]")
+    # terkomposit RAM, tanpa pad/crop/stretch/sisi.
+    fc = ("[0:v]scale=720:1280:flags=fast_bilinear,"
+          "format=yuv420p,setsar=1[vout]")
     cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "1:a"]
     cmd += ["-c:v", "libx264", "-preset", "superfast",
            "-tune", "animation", "-pix_fmt", "yuv420p", "-profile:v", "high",
            "-b:v", "1200k", "-maxrate", "1200k", "-bufsize", "1200k",
-           "-threads", "2", "-g", str(2 * FPS), "-keyint_min", str(2 * FPS),
+           "-threads", "1", "-g", str(FPS), "-keyint_min", str(FPS),  # v1.0.177 1 thread kuota sandbox, GOP 1 dtk delay
            "-sc_threshold", "0", "-x264-params",
-           f"force-cfr=1:keyint={2 * FPS}:min-keyint={2 * FPS}:bframes=0:rc-lookahead=0",
+           f"force-cfr=1:keyint={FPS}:min-keyint={FPS}:bframes=0:rc-lookahead=0:sync-lookahead=0",
            "-r", str(FPS), "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",  # v1.0.99: 128k rekomendasi YouTube
            "-shortest"]
     if OUT_FILE:
@@ -724,14 +709,9 @@ def main():
         threading.Thread(target=demo_thread, daemon=True).start()
     threading.Thread(target=youtube_thread, daemon=True).start()
     threading.Thread(target=tiktok_thread, daemon=True).start()
-    chin_rfd, chin_wfd = os.pipe()
-    proc = subprocess.Popen(ffmpeg_cmd(dests, chin_rfd),
+    proc = subprocess.Popen(ffmpeg_cmd(dests),
                             stdin=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            pass_fds=(chin_rfd,))
-    os.close(chin_rfd)
-    chin_writer = ChinOverlayWriter(chin_wfd)
-    threading.Thread(target=chin_writer.run, daemon=True).start()
+                            stderr=subprocess.PIPE)
     secrets = [u for _n, u in dests]
     try:
         secrets += [d.get("key") or "" for d in
@@ -783,9 +763,6 @@ def main():
     except (BrokenPipeError, KeyboardInterrupt):
         pass
     finally:
-        chin_writer.stop = True
-        try: os.close(chin_wfd)
-        except OSError: pass
         try:
             proc.stdin.close()
         except Exception:
