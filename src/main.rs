@@ -2895,9 +2895,13 @@ fn egress_plan(budget: u32, bakso_tujuan: usize, hujan_tujuan: usize) -> EgressP
         // keluaran) Hujan mengalah ke 400k supaya total tetap
         // di dalam anggaran; 4 Bakso+1 Hujan lama terencana
         // 3240k > anggaran 3100k (lantai Bakso 400k).
-        else if bakso_tujuan >= 3 || hujan_tujuan >= 2 { 400 }
-        else if bakso_tujuan >= 2 { 550 }
-        else { 700 };
+        // v1.0.154: Hujan mengalah lebih jauh (video hujan
+        // 540x960/10fps, audio stereo tetap 128k) supaya Bakso
+        // naik dari 800k burik ke 900k pada kasus Kas
+        // YT+Telegram+Hujan tanpa menembus anggaran.
+        else if bakso_tujuan >= 3 || hujan_tujuan >= 2 { 250 }
+        else if bakso_tujuan >= 2 { 300 }
+        else { 400 };
     let hujan_total = hujan_tujuan as u32 * (hujan_video + EGRESS_AUDIO_KBPS);
     let bakso_video = if bakso_tujuan == 0 { 0 } else {
         let sisa = budget.saturating_sub(hujan_total)
@@ -3512,7 +3516,15 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
             let gat = it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
             if gpid > 0 && now().saturating_sub(gat) < 180 && pid_alive(gpid) {
                 let cmd = proc_cmdline(gpid);
-                if cmd.contains("main.py") && cmd.contains("python") {
+                // v1.0.154: pid penjaga adalah shell induk
+                // (cmdline sh, bukan python3 main.py) sehingga
+                // guard lama tidak pernah cocok dan main.py
+                // mulai dua kali berdekatan 14:13. Denyut game
+                // segar = instance itu hidup, adopsi shell-nya.
+                let denyut_segar = bakso_status(st)
+                    .map(|(umur, _, _, _)| umur <= 15.0).unwrap_or(false);
+                if (cmd.contains("main.py") && cmd.contains("python"))
+                    || denyut_segar {
                     let key = format!("app:{}", BAKSO_APP);
                     st.adopted.lock().unwrap().insert(key.clone(), gpid);
                     proc_pid_write(&st.home, &key, gpid);
@@ -4430,7 +4442,7 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
         // Sumber lama belum tentu 720x1280/H.264: selalu encode
         // mengikuti planner, tidak pernah 1300k melewati anggaran.
         let (w, h) = if plan.hujan_video_kbps >= 1300 { (720, 1280) } else { (540, 960) };
-        (format!("[0:v]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},fps=20,setsar=1[v];{}",
+        (format!("[0:v]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},fps=10,setsar=1[v];{}",
             w, h, w, h, rain_audio_chain_filter_input(
                 if legacy_tanpa_audio { "[3:a]" } else { "[0:a]" })),
          "[v]".to_string(),
@@ -4440,7 +4452,7 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
         (rain_audio_chain_filter().to_string(), "0:v".to_string(),
          "-c:v copy".to_string())
     } else {
-        (format!("[0:v]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=20,setsar=1[v];{}",
+        (format!("[0:v]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=10,setsar=1[v];{}",
             rain_audio_chain_filter()),
          "[v]".to_string(),
          format!("-c:v libx264 -preset ultrafast -tune zerolatency -b:v {}k -maxrate {}k -bufsize {}k -pix_fmt yuv420p -bf 0 -g 40 -keyint_min 40 -sc_threshold 0",
@@ -5391,7 +5403,7 @@ fn public_handle(v: &str) -> String {
 // dari realtime saat uplink berbagi dengan RTMP, pemutar tertinggal
 // dan buffering tidak pernah pulih; perlindungan uplink sekarang
 // dari bitrate web yang jauh lebih kecil (550k vs 1500k).
-const WEB_LIVE_MAX_VIEWERS: usize = 4;
+const WEB_LIVE_MAX_VIEWERS: usize = 1; // v1.0.154 HLS tee-copy bitrate utama: maks 1 penonton web supaya egress tidak merebut live utama
 const WEB_LIVE_MAX_DOWNLOADS: usize = 8;
 fn web_live_viewer_id(req: &Req) -> String {
     for part in req.qs.split('&') {
@@ -5492,7 +5504,7 @@ fn handle_web_live_file(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     let is_playlist = name == "stream.m3u8";
     if is_playlist && !web_live_admit(st, req) {
         respond(stream, 503, "text/plain; charset=utf-8",
-            "Live web sedang penuh (maks 4 penonton), coba lagi sebentar lagi.".as_bytes(),
+            "Live web sedang penuh (maks 1 penonton), coba lagi sebentar lagi.".as_bytes(),
             "Cache-Control: no-store\r\nRetry-After: 10\r\n");
         return;
     }
@@ -11814,7 +11826,7 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 50"),
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 51"),
             "v1.0.150 kualitas gambar harus sesi 48 di atas egress v1.0.149 sesi 46");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
@@ -11831,7 +11843,7 @@ mod tests {
         // 1 detik, render tidak turun, fallback preset hanya dari
         // sinyal CPU dan papan menu diperbesar.
         for wajib in [
-            "SESSION_VERSION = 50",
+            "SESSION_VERSION = 51",
             "ENCODER_PRESETS = (\"superfast\", \"ultrafast\")",
             "aq-mode=2:aq-strength=0.8:psy-rd=0.6",
             "deblock=-1,-1",
@@ -11901,7 +11913,7 @@ mod tests {
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
         // Di pohon v1.0.150 sesi game adalah 47.
         for wajib in [
-            "SESSION_VERSION = 50",
+            "SESSION_VERSION = 51",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -11929,7 +11941,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 50",
+            "SESSION_VERSION = 51",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -11953,7 +11965,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 50",
+            "SESSION_VERSION = 51",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -12687,7 +12699,7 @@ mod tests {
         // Game: kaki sekunder gagal tidak restart sesi, retry 30dtk.
         assert!(!BAKSO_MAIN_PY.contains("kaki RTMP tujuan gagal berulang (slave tee), restart sesi"));
         assert!(BAKSO_MAIN_PY.contains("recovery_wait_time=30"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 50"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 51"));
     }
     #[test]
     fn metric_cpu_sandbox_vs_efektif_throttling_per_proses() {
@@ -12739,7 +12751,7 @@ mod tests {
         assert!(src.contains("from_millis(1500)"));
         assert!(BAKSO_MAIN_PY.contains("CACHE_BUDGET = _cache_budget()"));
         assert!(BAKSO_MAIN_PY.contains("trim(0.90)"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 50"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 51"));
     }
     #[test]
     fn bitrate_menghitung_total_egress_termasuk_hujan() {
@@ -12751,13 +12763,14 @@ mod tests {
         assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (2500, 3078));
         let p = egress_plan(0, 2, 0);
         assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (1100, 2906));
-        // 1 Bakso + 1 Hujan: Hujan 700, Bakso 1600, total 3006.
+        // v1.0.154 Hujan mengalah: 1+1 Hujan 400, Bakso 1900,
+        // total 1900+128+528+450=3006.
         let p = egress_plan(0, 1, 1);
-        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (1600, 700, 3006));
-        // Kasus Kas YT+Telegram+Hujan: Hujan 550, Bakso 800,
-        // total 800x2+256+678+450=2984 <= anggaran 3100.
+        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (1900, 400, 3006));
+        // Kasus Kas YT+Telegram+Hujan: Hujan 300, Bakso 900,
+        // total 900x2+256+428+450=2934 <= anggaran 3100.
         let p = egress_plan(0, 2, 1);
-        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (800, 550, 2984));
+        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (900, 300, 2934));
         assert_eq!(p.cadangan_kbps, 450);
         assert!(p.terencana_kbps <= p.budget_kbps);
         // 3 Bakso + Hujan dan 2+2 tetap di dalam anggaran.
@@ -12777,7 +12790,7 @@ mod tests {
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3200);
         assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
         assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 50"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 51"));
         // Egress unik/detik: delta/dt nyata, sehat tidak turun,
         // lantai 700k, masa tenang 120 dtk, watchdog veto sehat.
         assert!(BAKSO_MAIN_PY.contains("/ (_now - _decision_unique_at[0])"));
@@ -12789,6 +12802,21 @@ mod tests {
         assert!(src.contains("egress game sehat"));
         assert!(src.contains("bakso-panel-start-guard"));
         assert!(BAKSO_MAIN_PY.contains("egress adaptif"));
+    }
+    #[test]
+    fn satu_encode_frame_ram_v154() {
+        // Kas 14:11 lag+burik sesudah v1.0.153: asumsi lama
+        // polling/cache/preset cukup dibantah; kerja tersembunyi
+        // encode HLS kedua + animasi latar tiap frame dipangkas.
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 51"));
+        assert!(BAKSO_MAIN_PY.contains("def _base_layer"));
+        assert!(BAKSO_MAIN_PY.contains("BAKSO_BASE_CACHE"));
+        assert!(BAKSO_MAIN_PY.contains("tee-copy, tanpa encode kedua"));
+        assert!(!BAKSO_MAIN_PY.contains("split=2[mainv][webv]"));
+        assert!(!BAKSO_MAIN_PY.contains("[webv]fps=6"));
+        let src = include_str!("main.rs");
+        assert!(src.contains("WEB_LIVE_MAX_VIEWERS: usize = 1"));
+        assert!(src.contains("fps=10,setsar=1"));
     }
     fn qr_saweria_username_dari_respons() {
         // v1.0.129: username kreator dari respons Saweria; kata
@@ -12807,7 +12835,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 50",
+            "SESSION_VERSION = 51",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",
