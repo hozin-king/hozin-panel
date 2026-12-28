@@ -13337,7 +13337,7 @@ mod tests {
             assert!(src.contains(wajib), "kehilangan {}", wajib);
         }
         assert!(BAKSO_MAIN_PY.contains("ffmpeg_cmd_prerender"));
-        assert!(BAKSO_MAIN_PY.contains('"-c:v", "copy"'));
+        assert!(BAKSO_MAIN_PY.contains("\"-c:v\", \"copy\""));
     }
     fn qr_saweria_username_dari_respons() {
         // v1.0.129: username kreator dari respons Saweria; kata
