@@ -556,8 +556,17 @@ function fmtUp(sec){sec=Math.max(0,Math.floor(sec||0));const d=Math.floor(sec/86
 function fillStatus(s){
   const set=(id,v)=>setText($(id),v);
   const bar=(id,p)=>{const e=$(id);if(!e)return;const w=Math.min(100,p).toFixed(1)+'%';if(e.style.width!==w)e.style.width=w};
-  set('st-cpu-t','CPU ('+s.cpu_cores+' core · '+scopeLabel(s.cpu_scope)+')');
-  set('st-cpu',s.cpu.toFixed(1)+'%');bar('st-cpu-bar',s.cpu);
+  const qS=s.cpu_quota_sandbox||s.cpu_cores||0,qE=s.cpu_quota_efektif||0;
+  set('st-cpu-t','CPU (kuota sandbox '+qS+' core'+(qE&&qE!==qS?' · efektif panel '+qE+' core':'')+' · '+scopeLabel(s.cpu_scope)+')');
+  set('st-cpu',s.cpu.toFixed(1)+'% dari kuota sandbox · '+(s.cpu_used_cores||0).toFixed(2)+' core terpakai');
+  bar('st-cpu-bar',s.cpu);
+  const thr=s.cpu_throttled_ms_per_s||0;
+  set('st-cpu-note',(qE&&qE!==qS?'Level cgroup panel ('+qE+' core) lebih kecil dari kuota sandbox Altare ('+qS+' core); angka utama mengikuti Altare. ':'')
+    +(thr>1?'PERINGATAN throttling CPU '+thr.toFixed(0)+' ms/detik ('+(s.cpu_nr_throttled_per_s||0).toFixed(1)+'x/detik): batas efektif benar-benar menggigit live.'
+      :'Throttling CPU: '+thr.toFixed(1)+' ms/detik (0 = batas CPU tidak menggigit).'));
+  const procs=s.cpu_procs||[];
+  setHtml($('st-cpu-procs'),procs.length?procs.map(x=>esc(x.label)+' (pid '+x.pid+'): <b>'+x.cores.toFixed(2)+' core</b>'+(qS?' ('+(x.cores/qS*100).toFixed(1)+'% kuota sandbox)':'')).join('<br>')
+    :'CPU per proses belum terbaca (sampel pertama).');
   set('st-ram-t','RAM ('+scopeLabel(s.mem_scope)+')');
   set('st-ram',fmt(s.mem_used)+' / '+fmt(s.mem_total));
   bar('st-ram-bar',s.mem_total?s.mem_used/s.mem_total*100:0);
@@ -603,7 +612,8 @@ async function beranda(){
   const s=await apiJ('GET','/api/status');if(cur!=='beranda')return;setText($('host'),s.host);
   const card=(tid,vid,bid)=>`<div class="card"><div class="muted" id="${tid}"></div><h2 id="${vid}"></h2><div class="bar"><i id="${bid}"></i></div></div>`;
   $('main').innerHTML='<div id="banners"></div><div class="grid">'
-    +card('st-cpu-t','st-cpu','st-cpu-bar')
+    +`<div class="card"><div class="muted" id="st-cpu-t"></div><h2 id="st-cpu"></h2><div class="bar"><i id="st-cpu-bar"></i></div>
+      <p class="muted" id="st-cpu-note"></p><p class="muted" id="st-cpu-procs" style="margin:6px 0"></p></div>`
     +card('st-ram-t','st-ram','st-ram-bar')
     +card('st-disk-t','st-disk','st-disk-bar')
     +`<div class="card"><div class="muted" id="st-srvup-t">Uptime VPS/sandbox</div><h2 id="st-srvup"></h2>

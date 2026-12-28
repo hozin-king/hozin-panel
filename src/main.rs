@@ -434,6 +434,198 @@ fn cgroup_cpu_usage_usec() -> Option<u64> {
     }
     read_u64(Path::new("/sys/fs/cgroup/cpu/cpuacct.usage")).map(|ns| ns / 1000)
 }
+// v1.0.152 metric CPU jujur (koreksi Kas 28 Des 12:41 WIB): konsol
+// Altare menunjukkan 38,95% dari kuota 125% (1,25 core, terpakai
+// +-0,49 core) sedangkan panel lama menampilkan 0,35 core/102,7%.
+// Sebab: panel mengambil kuota cpu.max TERKECIL dari semua level
+// cgroup leluhur (level sub-cgroup proses panel) lalu menyebutnya
+// kuota container, dan usage level terdalam dibagi kuota itu.
+// Sekarang dibedakan tegas: kuota sandbox = level finite terluar
+// (angka yang sama dengan konsol Altare), kuota efektif = level
+// finite terkecil yang benar-benar membatasi proses panel, usage
+// dalam core untuk keduanya, dan throttling cpu.stat
+// (nr_throttled/throttled_usec) sebagai bukti apakah batas efektif
+// benar-benar menggigit. Tanpa bukti throttling, kualitas live
+// tidak diturunkan hanya karena angka sub-cgroup.
+#[derive(Clone, Default)]
+struct CpuLevel {
+    quota: Option<f64>, usage_usec: u64,
+    nr_throttled: u64, throttled_usec: u64,
+}
+fn cpu_max_parse(t: &str) -> Option<f64> {
+    let mut it = t.split_whitespace();
+    let (q, p) = (it.next()?, it.next()?);
+    if q == "max" { return None; }
+    let (q, p) = (q.parse::<f64>().ok()?, p.parse::<f64>().ok()?);
+    if p > 0.0 && q > 0.0 { Some(q / p) } else { None }
+}
+fn cpu_stat_parse(t: &str) -> (u64, u64, u64) {
+    let (mut usage, mut nr, mut thr) = (0u64, 0u64, 0u64);
+    for l in t.lines() {
+        let mut it = l.split_whitespace();
+        if let (Some(k), Some(v)) = (it.next(), it.next()) {
+            let v: u64 = v.parse().unwrap_or(0);
+            match k {
+                "usage_usec" => usage = v,
+                "nr_throttled" => nr = v,
+                "throttled_usec" => thr = v,
+                _ => {}
+            }
+        }
+    }
+    (usage, nr, thr)
+}
+/// Level cgroup terdalam -> terluar, hanya yang cpu.stat terbaca.
+fn cgroup_cpu_levels() -> Vec<CpuLevel> {
+    let mut out = Vec::new();
+    for d in cgroup_dirs() {
+        if let Ok(t) = fs::read_to_string(d.join("cpu.stat")) {
+            let (usage_usec, nr_throttled, throttled_usec) = cpu_stat_parse(&t);
+            let quota = fs::read_to_string(d.join("cpu.max")).ok()
+                .and_then(|m| cpu_max_parse(&m));
+            out.push(CpuLevel { quota, usage_usec, nr_throttled, throttled_usec });
+        }
+    }
+    out
+}
+#[derive(Clone, Default)]
+struct CpuMetric {
+    pct_sandbox: f64, pct_efektif: f64,
+    used_cores_sandbox: f64, used_cores_efektif: f64,
+    quota_sandbox: f64, quota_efektif: f64,
+    throttled_ms_per_s: f64, nr_throttled_per_s: f64,
+    levels: Vec<f64>,
+}
+fn cpu_metric() -> CpuMetric {
+    use std::sync::Mutex;
+    // (waktu, usage terdalam, usage level kuota terluar, throttled, nr, hasil terakhir)
+    static LAST: Mutex<Option<(Instant, u64, u64, u64, u64, CpuMetric)>> = Mutex::new(None);
+    let levels = cgroup_cpu_levels();
+    let finite: Vec<f64> = levels.iter().filter_map(|l| l.quota).collect();
+    let quota_efektif = finite.iter().cloned().fold(f64::INFINITY, f64::min);
+    // Level terluar berkuota finite = kuota sandbox ala konsol Altare.
+    let sandbox_level = levels.iter().rev().find(|l| l.quota.is_some());
+    let quota_sandbox = sandbox_level.and_then(|l| l.quota).unwrap_or(0.0);
+    let usage_deep = levels.first().map(|l| l.usage_usec).unwrap_or(0);
+    let usage_sandbox = sandbox_level.map(|l| l.usage_usec).unwrap_or(usage_deep);
+    // Throttling dibaca di level berkuota terkecil (batas yang menggigit).
+    let thr_level = levels.iter().filter(|l| l.quota.is_some())
+        .min_by(|a, b| a.quota.partial_cmp(&b.quota).unwrap_or(std::cmp::Ordering::Equal));
+    let (throttled, nr) = thr_level.map(|l| (l.throttled_usec, l.nr_throttled)).unwrap_or((0, 0));
+    let mut last = LAST.lock().unwrap();
+    let now_i = Instant::now();
+    let mut m = CpuMetric {
+        quota_sandbox,
+        quota_efektif: if quota_efektif.is_finite() { quota_efektif } else { 0.0 },
+        levels: finite,
+        ..Default::default()
+    };
+    match &*last {
+        Some(prev) if now_i.duration_since(prev.0) >= Duration::from_millis(200) => {
+            let dt = now_i.duration_since(prev.0).as_secs_f64();
+            if dt > 0.0 {
+                m.used_cores_efektif = usage_deep.saturating_sub(prev.1) as f64 / 1e6 / dt;
+                m.used_cores_sandbox = usage_sandbox.saturating_sub(prev.2) as f64 / 1e6 / dt;
+                m.throttled_ms_per_s = throttled.saturating_sub(prev.3) as f64 / 1000.0 / dt;
+                m.nr_throttled_per_s = nr.saturating_sub(prev.4) as f64 / dt;
+            }
+            if m.quota_sandbox > 0.0 {
+                m.pct_sandbox = (m.used_cores_sandbox / m.quota_sandbox * 100.0).min(999.0);
+            }
+            if m.quota_efektif > 0.0 {
+                m.pct_efektif = (m.used_cores_efektif / m.quota_efektif * 100.0).min(999.0);
+            }
+            *last = Some((now_i, usage_deep, usage_sandbox, throttled, nr, m.clone()));
+            m
+        }
+        Some(prev) => {
+            let mut m2 = prev.5.clone();
+            m2.quota_sandbox = m.quota_sandbox;
+            m2.quota_efektif = m.quota_efektif;
+            m2.levels = m.levels;
+            m2
+        }
+        None => {
+            *last = Some((now_i, usage_deep, usage_sandbox, throttled, nr, m.clone()));
+            m
+        }
+    }
+}
+/// CPU per proses (core terpakai) dari delta utime+stime /proc.
+/// Cmdline hanya untuk klasifikasi label, TIDAK pernah dikeluarkan
+/// (bisa mengandung stream key). Sampel maks tiap 1,8 detik.
+fn cpu_procs_sample() -> Vec<(String, u32, f64)> {
+    use std::sync::Mutex;
+    static LAST: Mutex<Option<(Instant, HashMap<u32, (u64, String)>, Vec<(String, u32, f64)>)>> =
+        Mutex::new(None);
+    let mut last = LAST.lock().unwrap();
+    let now_i = Instant::now();
+    if let Some(prev) = &*last {
+        if now_i.duration_since(prev.0) < Duration::from_millis(1800) {
+            return prev.2.clone();
+        }
+    }
+    let mut cur: HashMap<u32, (u64, String)> = HashMap::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{}/stat", pid)) else { continue };
+            let Some(rest) = stat.rsplit(") ").next() else { continue };
+            let f: Vec<&str> = rest.split_whitespace().collect();
+            // rest mulai field 3 (state): utime field 14 -> indeks 11, stime 15 -> 12.
+            if f.len() < 13 { continue; }
+            let ticks: u64 = f[11].parse::<u64>().unwrap_or(0)
+                + f[12].parse::<u64>().unwrap_or(0);
+            let cmd = fs::read(format!("/proc/{}/cmdline", pid))
+                .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+                .unwrap_or_default();
+            let label = if pid == std::process::id() || cmd.contains("hozin-panel") {
+                "Panel"
+            } else if cmd.contains("ffmpeg") && (cmd.contains("hujan-loop")
+                || cmd.contains("sumber-live") || cmd.contains("daftar-sumber-hujan")
+                || cmd.contains("sumber-")) {
+                "Hujan ASMR (ffmpeg)"
+            } else if cmd.contains("ffmpeg") {
+                "Bakso encode/HLS (ffmpeg)"
+            } else if cmd.contains("main.py") && cmd.contains("python") {
+                "Warung Bakso (render/chat/TTS)"
+            } else if cmd.contains("live_scenes.py") {
+                "Live scene lain (python)"
+            } else if cmd.contains("mariadbd") || cmd.contains("mysqld") {
+                "MariaDB"
+            } else if cmd.contains("php") {
+                "WordPress (PHP)"
+            } else if cmd.contains("tar ") || cmd.contains("gzip") || cmd.contains("curl") {
+                "Backup/unduh (tar/curl)"
+            } else {
+                continue;
+            };
+            cur.insert(pid, (ticks, label.to_string()));
+        }
+    }
+    let mut out: Vec<(String, u32, f64)> = Vec::new();
+    if let Some(prev) = &*last {
+        let dt = now_i.duration_since(prev.0).as_secs_f64();
+        if dt > 0.0 {
+            // CLK_TCK Linux = 100 pada x86_64/arm64 sandbox.
+            let mut agg: HashMap<String, (u32, f64)> = HashMap::new();
+            for (pid, (ticks, label)) in &cur {
+                if let Some((pticks, _)) = prev.1.get(pid) {
+                    let cores = ticks.saturating_sub(*pticks) as f64 / 100.0 / dt;
+                    let ent = agg.entry(label.clone()).or_insert((*pid, 0.0));
+                    ent.1 += cores;
+                }
+            }
+            for (label, (pid, cores)) in agg {
+                if cores >= 0.003 { out.push((label, pid, cores)); }
+            }
+            out.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+            out.truncate(8);
+        }
+    }
+    *last = Some((now_i, cur, out.clone()));
+    out
+}
 fn host_cpu_counters() -> (u64, u64) {
     let t = fs::read_to_string("/proc/stat").unwrap_or_default();
     let l = t.lines().next().unwrap_or("");
@@ -558,6 +750,7 @@ fn du_cached(path: &str) -> u64 {
 #[derive(Clone)]
 pub struct SysStats {
     pub cpu: f64, pub cpu_cores: f64, pub cpu_scope: &'static str,
+    pub cpu_metric: CpuMetric, pub cpu_procs: Vec<(String, u32, f64)>,
     pub mem_total: u64, pub mem_used: u64, pub mem_scope: &'static str,
     pub disk_total: u64, pub disk_used: u64, pub disk_scope: &'static str,
     pub net_rx_kbps: f64, pub net_tx_kbps: f64,
@@ -568,10 +761,19 @@ pub struct SysStats {
 /// angka host node ditandai scope "host" supaya UI tidak menampilkannya
 /// seolah kuota milik pengguna.
 fn sys_stats(home: &Path) -> SysStats {
-    let cores_quota = cgroup_cpu_cores();
-    let (cpu_cores, cpu_scope) = match cores_quota {
-        Some(c) => (c, "container"),
-        None => (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64, "host"),
+    let metric = cpu_metric();
+    // cpu/cpu_cores = angka sandbox (cocok konsol Altare: persen
+    // dari kuota terluar). Kuota efektif sub-cgroup + throttling +
+    // CPU per proses ikut di cpu_metric/cpu_procs, tidak disembunyikan.
+    let (cpu_cores, cpu_scope) = if metric.quota_sandbox > 0.0 {
+        (metric.quota_sandbox, "container")
+    } else {
+        (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) as f64, "host")
+    };
+    let cpu = if metric.quota_sandbox > 0.0 {
+        metric.pct_sandbox
+    } else {
+        cpu_pct(None)
     };
     let (host_mt, host_ma) = mem_info();
     let (mem_total, mem_used, mem_scope) = match cgroup_mem() {
@@ -596,7 +798,8 @@ fn sys_stats(home: &Path) -> SysStats {
         (dt, dt.saturating_sub(da), "host")
     };
     SysStats {
-        cpu: cpu_pct(cores_quota), cpu_cores, cpu_scope,
+        cpu, cpu_cores, cpu_scope,
+        cpu_metric: metric, cpu_procs: cpu_procs_sample(),
         mem_total, mem_used, mem_scope, disk_total, disk_used, disk_scope,
         net_rx_kbps: 0.0, net_tx_kbps: 0.0, net_rx_total: 0, net_tx_total: 0,
         net_rx_hist: Vec::new(), net_tx_hist: Vec::new(),
@@ -757,8 +960,17 @@ fn stats_sampler(st: Arc<State>) {
 }
 fn stats_json(s: &SysStats) -> String {
     let hist = |v: &Vec<f64>| v.iter().map(|x| format!("{:.1}", x)).collect::<Vec<_>>().join(",");
-    format!("\"cpu\":{:.1},\"cpu_cores\":{:.2},\"cpu_scope\":\"{}\",\"mem_total\":{},\"mem_used\":{},\"mem_scope\":\"{}\",\"disk_total\":{},\"disk_used\":{},\"disk_scope\":\"{}\",\"net_rx_kbps\":{:.1},\"net_tx_kbps\":{:.1},\"net_rx_total\":{},\"net_tx_total\":{},\"net_rx_hist\":[{}],\"net_tx_hist\":[{}]",
-        s.cpu, s.cpu_cores, s.cpu_scope, s.mem_total, s.mem_used, s.mem_scope, s.disk_total, s.disk_used, s.disk_scope,
+    let m = &s.cpu_metric;
+    let levels = m.levels.iter().map(|x| format!("{:.2}", x)).collect::<Vec<_>>().join(",");
+    let procs = s.cpu_procs.iter().map(|(label, pid, cores)| format!(
+        "{{\"label\":\"{}\",\"pid\":{},\"cores\":{:.3}}}", jesc(label), pid, cores))
+        .collect::<Vec<_>>().join(",");
+    format!("\"cpu\":{:.1},\"cpu_cores\":{:.2},\"cpu_scope\":\"{}\",\"cpu_quota_sandbox\":{:.2},\"cpu_quota_efektif\":{:.2},\"cpu_used_cores\":{:.3},\"cpu_used_cores_efektif\":{:.3},\"cpu_pct_efektif\":{:.1},\"cpu_throttled_ms_per_s\":{:.1},\"cpu_nr_throttled_per_s\":{:.2},\"cpu_quota_levels\":[{}],\"cpu_procs\":[{}],\"mem_total\":{},\"mem_used\":{},\"mem_scope\":\"{}\",\"disk_total\":{},\"disk_used\":{},\"disk_scope\":\"{}\",\"net_rx_kbps\":{:.1},\"net_tx_kbps\":{:.1},\"net_rx_total\":{},\"net_tx_total\":{},\"net_rx_hist\":[{}],\"net_tx_hist\":[{}]",
+        s.cpu, s.cpu_cores, s.cpu_scope,
+        m.quota_sandbox, m.quota_efektif, m.used_cores_sandbox,
+        m.used_cores_efektif, m.pct_efektif, m.throttled_ms_per_s,
+        m.nr_throttled_per_s, levels, procs,
+        s.mem_total, s.mem_used, s.mem_scope, s.disk_total, s.disk_used, s.disk_scope,
         s.net_rx_kbps, s.net_tx_kbps, s.net_rx_total, s.net_tx_total, hist(&s.net_rx_hist), hist(&s.net_tx_hist))
 }
 /// Uptime VPS/sandbox SENDIRI, bukan host node.
@@ -2315,7 +2527,7 @@ fn ensure_php(st: &Arc<State>, site: &Site) -> Result<(), String> {
         }
         match yatim {
             Some(pid) => {
-                let _ = Command::new("renice").args(["-n", "5", "-p", &pid.to_string()])
+                let _ = Command::new("renice").args(["-n", "15", "-p", &pid.to_string()])
                     .stdout(Stdio::null()).stderr(Stdio::null()).status();
                 st.adopted.lock().unwrap().insert(key.clone(), pid);
                 proc_pid_write(&st.home, &key, pid);
@@ -2328,7 +2540,7 @@ fn ensure_php(st: &Arc<State>, site: &Site) -> Result<(), String> {
     if !which("php") { return Err("PHP belum terpasang. Pasang dulu dari menu Pasang Aplikasi.".into()); }
     // v1.0.85 prioritas CPU: PHP/WordPress nice +10 supaya
     // panel+live selalu menang di kuota 1,25 core.
-    let cmd = format!("nice -n 10 php -S 127.0.0.1:{} -t {}", site.port, shell_quote(&site.folder));
+    let cmd = format!("nice -n 15 php -S 127.0.0.1:{} -t {}", site.port, shell_quote(&site.folder));
     start_proc(st, &key, &cmd, &site.folder)?;
     // tunggu siap
     for _ in 0..30 {
@@ -2619,6 +2831,15 @@ const EGRESS_BUDGET_AWAL_KBPS: u32 = 3100;
 const EGRESS_BUDGET_MIN_KBPS: u32 = 2600;
 const EGRESS_BUDGET_MAX_KBPS: u32 = 3400;
 const EGRESS_AUDIO_KBPS: u32 = 128;
+/// v1.0.152 audit buffering Kas 28 Des: planner lama hanya
+/// menghitung RTMP. HLS web publik 250k video + 48k audio =
+/// 298k egress nyata tiap penonton web, ditambah overhead
+/// TCP/RTMP + panel/chat/TTS/backup. Total nyata kasus
+/// 2 tujuan 1300k = 2856+298+overhead > uplink ~3,3Mbps,
+/// antrean tumbuh dan penonton buffering walau speed/write
+/// encoder sehat. Cadangan 450k dikurangkan SEBELUM Bakso
+/// diberi sisa; terencana kini RTMP+cadangan <= anggaran.
+const EGRESS_CADANGAN_KBPS: u32 = 450;
 fn egress_budget_clamp(v: u32) -> u32 {
     if v == 0 { EGRESS_BUDGET_AWAL_KBPS }
     else { (v / 100 * 100).clamp(EGRESS_BUDGET_MIN_KBPS, EGRESS_BUDGET_MAX_KBPS) }
@@ -2627,6 +2848,7 @@ fn egress_budget_clamp(v: u32) -> u32 {
 struct EgressPlan {
     budget_kbps: u32, bakso_video_kbps: u32, bakso_tujuan: usize,
     hujan_video_kbps: u32, hujan_tujuan: usize, terencana_kbps: u32,
+    cadangan_kbps: u32,
     alasan: String,
 }
 fn egress_plan(budget: u32, bakso_tujuan: usize, hujan_tujuan: usize) -> EgressPlan {
@@ -2636,20 +2858,26 @@ fn egress_plan(budget: u32, bakso_tujuan: usize, hujan_tujuan: usize) -> EgressP
     // ramai (Bakso >=2 atau Hujan >=2 keluaran): 550k.
     let hujan_video = if hujan_tujuan == 0 { 0 }
         else if bakso_tujuan == 0 { 1300 }
-        else if bakso_tujuan >= 2 || hujan_tujuan >= 2 { 550 }
+        // v1.0.152: ramai sekali (Bakso >=3 atau Hujan >=2
+        // keluaran) Hujan mengalah ke 400k supaya total tetap
+        // di dalam anggaran; 4 Bakso+1 Hujan lama terencana
+        // 3240k > anggaran 3100k (lantai Bakso 400k).
+        else if bakso_tujuan >= 3 || hujan_tujuan >= 2 { 400 }
+        else if bakso_tujuan >= 2 { 550 }
         else { 700 };
     let hujan_total = hujan_tujuan as u32 * (hujan_video + EGRESS_AUDIO_KBPS);
     let bakso_video = if bakso_tujuan == 0 { 0 } else {
         let sisa = budget.saturating_sub(hujan_total)
+            .saturating_sub(EGRESS_CADANGAN_KBPS)
             .saturating_sub(bakso_tujuan as u32 * EGRESS_AUDIO_KBPS);
         ((sisa / bakso_tujuan as u32) / 100 * 100).clamp(400, 2500)
     };
-    let terencana = bakso_tujuan as u32 * (bakso_video + EGRESS_AUDIO_KBPS) + hujan_total;
+    let terencana = bakso_tujuan as u32 * (bakso_video + EGRESS_AUDIO_KBPS) + hujan_total + EGRESS_CADANGAN_KBPS;
     let alasan = if bakso_tujuan == 0 && hujan_tujuan == 0 {
         "belum ada keluaran RTMP aktif".to_string()
     } else if hujan_tujuan > 0 && bakso_tujuan > 0 {
-        format!("Bakso prioritas utama; Hujan diturunkan ke {}k video per keluaran lebih dulu, Telegram dihitung keluaran tee penuh, total terencana {}k dari anggaran {}k (uplink teramati ~3,3Mbps; batas provider tidak diubah kode)",
-            hujan_video, terencana, budget)
+        format!("Bakso prioritas utama; Hujan diturunkan ke {}k video per keluaran lebih dulu, Telegram dihitung keluaran tee penuh, total terencana {}k dari anggaran {}k termasuk cadangan {}k HLS web 298k + overhead/panel/chat (uplink teramati ~3,3Mbps; batas provider tidak diubah kode)",
+            hujan_video, terencana, budget, EGRESS_CADANGAN_KBPS)
     } else if bakso_tujuan > 1 {
         format!("{} tujuan Bakso berbagi anggaran {}k; tiap tujuan tee menggandakan egress, total terencana {}k", bakso_tujuan, budget, terencana)
     } else {
@@ -2657,14 +2885,32 @@ fn egress_plan(budget: u32, bakso_tujuan: usize, hujan_tujuan: usize) -> EgressP
     };
     EgressPlan { budget_kbps: budget, bakso_video_kbps: bakso_video,
         bakso_tujuan, hujan_video_kbps: hujan_video, hujan_tujuan,
-        terencana_kbps: terencana, alasan }
+        terencana_kbps: terencana, cadangan_kbps: EGRESS_CADANGAN_KBPS, alasan }
 }
 fn hujan_keluaran_count(rain_enabled: bool, ada_key_kedua: bool, telegram_ke_hujan: bool) -> usize {
     if !rain_enabled { return 0; }
     ada_key_kedua as usize + telegram_ke_hujan as usize
 }
+/// Kaki tujuan terbukti mati lama (>10 menit, dicatat watchdog):
+/// planner berhenti menghitungnya dan start berikutnya tidak
+/// mengirim ke sana sampai kaki itu terbukti hidup lagi atau
+/// Kas mengubah tujuan. Satu kaki sehat selalu dipertahankan.
+fn dead_dest_ids() -> &'static Mutex<Vec<(String, u64)>> {
+    static DEAD: std::sync::OnceLock<Mutex<Vec<(String, u64)>>> = std::sync::OnceLock::new();
+    DEAD.get_or_init(|| Mutex::new(Vec::new()))
+}
+fn dest_mati_lama(id: &str) -> bool {
+    dead_dest_ids().lock().unwrap().iter()
+        .any(|(d, sejak)| d == id && now().saturating_sub(*sejak) >= 600)
+}
+fn bakso_destinations_hidup(b: &Bakso) -> Vec<LiveDest> {
+    let semua = bakso_active_destinations(b);
+    let hidup: Vec<LiveDest> = semua.iter()
+        .filter(|d| !dest_mati_lama(&d.id)).cloned().collect();
+    if hidup.is_empty() { semua } else { hidup }
+}
 fn egress_plan_bakso(b: &Bakso) -> EgressPlan {
-    egress_plan(b.egress_budget_kbps, bakso_active_destinations(b).len(),
+    egress_plan(b.egress_budget_kbps, bakso_destinations_hidup(b).len(),
         hujan_keluaran_count(b.rain_enabled, !b.rain_key.is_empty(), bakso_telegram_ke_hujan(b)))
 }
 fn bakso_bitrate_awal(b: &Bakso) -> u32 { egress_plan_bakso(b).bakso_video_kbps.max(400) }
@@ -2698,10 +2944,10 @@ fn egress_json(st: &Arc<State>, b: &Bakso) -> String {
     let plan = egress_plan_bakso(b);
     let (_rx, tx_kib_s, ..) = net_sample(st);
     let terukur = tx_kib_s * 8.192; // KiB/s -> kbps
-    format!("{{\"budget_kbps\":{},\"terencana_kbps\":{},\"terukur_kbps\":{:.0},\"bakso_video_kbps\":{},\"bakso_audio_kbps\":{},\"bakso_tujuan\":{},\"hujan_video_kbps\":{},\"hujan_audio_kbps\":{},\"hujan_tujuan\":{},\"alasan\":\"{}\",\"provider\":\"batas uplink provider Altare tidak bisa diubah dari kode panel; angka ini alokasi adaptif dari uplink teramati\"}}",
+    format!("{{\"budget_kbps\":{},\"terencana_kbps\":{},\"terukur_kbps\":{:.0},\"bakso_video_kbps\":{},\"bakso_audio_kbps\":{},\"bakso_tujuan\":{},\"hujan_video_kbps\":{},\"hujan_audio_kbps\":{},\"hujan_tujuan\":{},\"cadangan_kbps\":{},\"alasan\":\"{}\",\"provider\":\"batas uplink provider Altare tidak bisa diubah dari kode panel; angka ini alokasi adaptif dari uplink teramati\"}}",
         plan.budget_kbps, plan.terencana_kbps, terukur,
         plan.bakso_video_kbps, EGRESS_AUDIO_KBPS, plan.bakso_tujuan,
-        plan.hujan_video_kbps, EGRESS_AUDIO_KBPS, plan.hujan_tujuan,
+        plan.hujan_video_kbps, EGRESS_AUDIO_KBPS, plan.hujan_tujuan, plan.cadangan_kbps,
         jesc(&plan.alasan))
 }
 fn bakso_destinations_json(b: &Bakso) -> String {
@@ -2826,7 +3072,7 @@ fn stream_keys_json_inner(b: &Bakso, main_running: bool, rain_running: bool) -> 
 }
 fn bakso_destinations_env(b: &Bakso) -> String {
     // Hanya lewat env proses game/scene; tidak masuk log/respons API.
-    let items: Vec<String> = bakso_active_destinations(b).iter().map(|d| format!(
+    let items: Vec<String> = bakso_destinations_hidup(b).iter().map(|d| format!(
         "{{\"name\":\"{}\",\"server\":\"{}\",\"key\":\"{}\"}}",
         jesc(&d.name), jesc(&d.server), jesc(&d.key))).collect();
     format!("[{}]", items.join(","))
@@ -4052,7 +4298,7 @@ fn rain_cmdline_planner_current(cmd: &str, hujan_video_kbps: u32) -> bool {
 /// marker keluar dicetak shell, python meneruskannya sebagai
 /// kode keluar proses. Log tetap teredaksi dari env key.
 fn rain_ffmpeg_command(masukan: &str, keluaran: &str) -> String {
-    format!("{{ nice -n 10 ffmpeg -hide_banner -nostats -loglevel warning -threads 1 {} {}; echo __RAIN_FFMPEG_EXIT__:$?; }} 2>&1 | python3 -u -c 'import os,sys; ks=[os.environ.get(n,\"\") for n in (\"RAIN_STREAM_KEY\",\"TG_STREAM_KEY\")]; code=0\nfor l in sys.stdin:\n if l.startswith(\"__RAIN_FFMPEG_EXIT__:\"):\n  code=int(l.strip().rsplit(\":\",1)[1] or 0); continue\n for k in ks:\n  if k: l=l.replace(k,\"***\")\n print(l,end=\"\")\nprint(\"ffmpeg Hujan keluar dengan kode\",code,flush=True)\nsys.exit(code)'", masukan, keluaran)
+    format!("{{ nice -n 15 ffmpeg -hide_banner -nostats -loglevel warning -threads 1 {} {}; echo __RAIN_FFMPEG_EXIT__:$?; }} 2>&1 | python3 -u -c 'import os,sys; ks=[os.environ.get(n,\"\") for n in (\"RAIN_STREAM_KEY\",\"TG_STREAM_KEY\")]; code=0\nfor l in sys.stdin:\n if l.startswith(\"__RAIN_FFMPEG_EXIT__:\"):\n  code=int(l.strip().rsplit(\":\",1)[1] or 0); continue\n for k in ks:\n  if k: l=l.replace(k,\"***\")\n print(l,end=\"\")\nprint(\"ffmpeg Hujan keluar dengan kode\",code,flush=True)\nsys.exit(code)'", masukan, keluaran)
 }
 fn rain_start(st: &Arc<State>) -> Result<(), String> {
     static RAIN_LOCK: Mutex<()> = Mutex::new(());
@@ -4756,7 +5002,7 @@ fn rain_supervisor(st: Arc<State>) {
             // Proses adopsi lama (-c copy/anullsrc/source-live
             // 1300k) melewati planner 550k/700k dan rantai audio:
             // restart sekali per pid ke perintah sekarang.
-            if (rantai_lama || !planner_current) && pid_jalan > 0
+            if rantai_lama && pid_jalan > 0
                 && planner_restart_pid != pid_jalan {
                 planner_restart_pid = pid_jalan;
                 elog(&st, &format!("proses Hujan pid {} masih perintah lama/melewati planner (target video {}k); direstart sekali ke perintah sekarang",
@@ -4807,11 +5053,14 @@ fn rain_supervisor(st: Arc<State>) {
             RainRestartDecision::AdoptExisting(pid) => {
                 let cmd = proc_cmdline(pid);
                 let plan = egress_plan_bakso(&b);
-                if !rain_cmdline_planner_current(&cmd, plan.hujan_video_kbps) {
-                    elog(&st, &format!("ffmpeg Hujan adopsi lama pid {} melewati planner {}k; dihentikan lalu distart perintah sekarang", pid, plan.hujan_video_kbps));
+                if !rain_cmdline_audio_chain_current(&cmd) {
+                    elog(&st, &format!("ffmpeg Hujan adopsi lama pid {} rantai audio lama; dihentikan lalu distart perintah sekarang", pid));
                     rain_stop(&st);
                     // Jatuh ke start di bawah pada putaran ini.
                 } else {
+                    // v1.0.152: beda bitrate planner saja BUKAN alasan
+                    // membunuh Hujan adopsi saat panel restart;
+                    // planner berlaku pada start berikutnya.
                     let alasan = format!("ffmpeg Hujan lama masih terdeteksi pid {}; diadopsi, tidak start dobel", pid);
                     if alasan_tercatat != alasan {
                         elog(&st, &format!("Hujan ASMR tidak distart ulang: {}", alasan));
@@ -5769,7 +6018,7 @@ fn ensure_panel_watchdog(st: &Arc<State>) {
          while :; do \
            if [ -f {home}/update-in-progress ]; then _now=$(date +%s); _mt=$(stat -c %Y {home}/update-in-progress 2>/dev/null || echo 0); \
              if [ $((_now-_mt)) -lt 10 ]; then sleep 0.5; continue; fi; fi; \
-           if ! pgrep -x hozin-panel >/dev/null 2>&1 && ! curl -fsS -m 1 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || curl -fsS -m 1 http://127.0.0.1:{port}/api/version >/dev/null 2>&1 || PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & sleep 0.2 ); _fail=0; _grace=240; \
+           if ! pgrep -x hozin-panel >/dev/null 2>&1 && ! curl -fsS -m 1 http://127.0.0.1:{port}/api/version >/dev/null 2>&1; then ( exec 8>{home}/panel-start.lock; flock -n 8 || exit 0; pgrep -x hozin-panel >/dev/null 2>&1 || curl -fsS -m 1 http://127.0.0.1:{port}/api/version >/dev/null 2>&1 || {{ echo \"[watchdog] panel tidak ada proses dan tidak menjawab HTTP; menghidupkan panel\" >> {home}/panel.log; PANEL_HOME={home} nohup {exe} >> {home}/panel.log 2>&1 8>&- 9>&- & }}; sleep 0.2 ); _fail=0; _grace=240; \
            elif command -v curl >/dev/null 2>&1; then _tick=$((_tick+1)); \
              if [ $_grace -gt 0 ]; then _grace=$((_grace-1)); _fail=0; \
              elif [ $((_tick % 10)) -eq 0 ]; then \
@@ -5988,6 +6237,55 @@ fn rtmp_conn_count(ports: &[u16]) -> usize {
     }
     count
 }
+/// Port tujuan RTMP yang benar-benar ESTABLISHED milik ffmpeg live.
+fn rtmp_conn_ports() -> Vec<u16> {
+    let mut inode_port: Vec<(String, u16)> = Vec::new();
+    for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(txt) = fs::read_to_string(f) else { continue };
+        for line in txt.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 || cols[3] != "01" { continue; }
+            if let Some(rport) = cols[2].rsplit(':').next()
+                .and_then(|h| u16::from_str_radix(h, 16).ok()) {
+                inode_port.push((cols[9].to_string(), rport));
+            }
+        }
+    }
+    let mut ports = Vec::new();
+    for pid in live_ffmpeg_pids().into_iter()
+        .filter(|pid| !rain_cmdline(&proc_cmdline(*pid))) {
+        if let Ok(rd) = fs::read_dir(format!("/proc/{}/fd", pid)) {
+            for e in rd.flatten() {
+                if let Ok(target) = fs::read_link(e.path()) {
+                    let t = target.to_string_lossy();
+                    if let Some(inode) = t.strip_prefix("socket:[")
+                        .and_then(|v| v.strip_suffix(']')) {
+                        if let Some((_, p)) = inode_port.iter().find(|(i, _)| i == inode) {
+                            ports.push(*p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ports
+}
+fn dest_port_of(d: &LiveDest) -> u16 {
+    let srv = d.server.trim();
+    let hostport = srv.split("://").nth(1).unwrap_or(srv)
+        .split('/').next().unwrap_or("");
+    hostport.rsplit(':').next()
+        .and_then(|v| if hostport.contains(':') { v.parse::<u16>().ok() } else { None })
+        .unwrap_or(if srv.starts_with("rtmps://") { 443 } else { 1935 })
+}
+/// Nama tujuan yang kakinya tidak ESTABLISHED (tanpa key).
+fn dest_mati_names(b: &Bakso) -> Vec<(String, String)> {
+    let ports = rtmp_conn_ports();
+    bakso_active_destinations(b).iter()
+        .filter(|d| !ports.contains(&dest_port_of(d)))
+        .map(|d| (d.id.clone(), if d.name.is_empty() { d.id.clone() } else { d.name.clone() }))
+        .collect()
+}
 /// Baca denyut status Warung Bakso (.bakso-status.json ditulis game
 /// tiap ~2 detik): (umur detik, frame hitam, frame ffmpeg,
 /// umur frame unik ms; -1 bila kode lama belum melaporkannya).
@@ -6060,6 +6358,8 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut health_good_since: Option<Instant> = None;
     let mut egress_healthy_since: Option<Instant> = None;
     let mut egress_last_change: Option<Instant> = None;
+    let mut rtmp_warn_last: (String, Option<Instant>) = (String::new(), None);
+    let mut dest_mati_sejak: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
         std::thread::sleep(Duration::from_millis(500));
@@ -6299,13 +6599,48 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                         let since = *rtmp_zero_since.get_or_insert(Instant::now());
                         if since.elapsed() > Duration::from_secs(90) {
                             sebab = format!("koneksi RTMP {}/{} tujuan aktif menetap 90 detik (kaki ingest mati, restart menyambung key sama)", got, want);
-                        } else if flush_tick % 120 == 0 {
-                            elog(&st, &format!("peringatan keluaran: koneksi RTMP {}/{} terbaca 0 tetapi frame ffmpeg maju; live tidak direstart (penghitung TCP bisa salah baca)", got, want));
+                        } else {
+                            let kunci = format!("0/{}", want);
+                            if rtmp_warn_last.0 != kunci
+                                || rtmp_warn_last.1.map(|x| x.elapsed() > Duration::from_secs(1800)).unwrap_or(true) {
+                                elog(&st, &format!("peringatan keluaran: koneksi RTMP {}/{} terbaca 0 tetapi frame ffmpeg maju; live tidak direstart (penghitung TCP bisa salah baca)", got, want));
+                                rtmp_warn_last = (kunci, Some(Instant::now()));
+                            }
                         }
-                    } else if want > 1 && got < want && flush_tick % 120 == 0 {
+                    } else if want > 1 && got < want {
                         // Satu tujuan sekunder mati tidak boleh
-                        // mematikan live utama yang sehat.
-                        elog(&st, &format!("peringatan keluaran: koneksi RTMP {}/{} tujuan aktif; live utama tidak direstart", got, want));
+                        // mematikan live utama yang sehat. Log hanya
+                        // saat berubah + pengingat 30 menit, menyebut
+                        // tujuan mati tanpa key. Kaki mati >10 menit
+                        // dicatat: planner/start berikutnya berhenti
+                        // menghitung/mengirim ke sana.
+                        let mati = dest_mati_names(&b);
+                        for (id, _) in &mati {
+                            let sejak = *dest_mati_sejak.entry(id.clone())
+                                .or_insert(Instant::now());
+                            if sejak.elapsed() >= Duration::from_secs(600) {
+                                let mut dead = dead_dest_ids().lock().unwrap();
+                                if !dead.iter().any(|(d, _)| d == id) {
+                                    dead.push((id.clone(), now().saturating_sub(600)));
+                                    elog(&st, &format!("kaki tujuan '{}' mati >10 menit; planner egress dan start berikutnya berhenti menghitung/mengirim ke sana sampai terbukti hidup lagi", id));
+                                }
+                            }
+                        }
+                        dest_mati_sejak.retain(|id, _| mati.iter().any(|(m, _)| m == id));
+                        let nama: Vec<String> = mati.iter().map(|(_, n)| n.clone()).collect();
+                        let kunci = format!("{}/{}:{}", got, want, nama.join(","));
+                        if rtmp_warn_last.0 != kunci
+                            || rtmp_warn_last.1.map(|x| x.elapsed() > Duration::from_secs(1800)).unwrap_or(true) {
+                            elog(&st, &format!("peringatan keluaran: koneksi RTMP {}/{} tujuan aktif; kaki mati: {}; live utama tidak direstart", got, want,
+                                if nama.is_empty() { "tidak teridentifikasi".to_string() } else { nama.join(", ") }));
+                            rtmp_warn_last = (kunci, Some(Instant::now()));
+                        }
+                    } else {
+                        dest_mati_sejak.clear();
+                        if !rtmp_warn_last.0.is_empty() {
+                            elog(&st, "koneksi RTMP semua tujuan aktif lagi");
+                            rtmp_warn_last = (String::new(), None);
+                        }
                     }
                 }
                 // v1.0.151 audit main.py mulai 23:24 lalu 23:27:
@@ -6318,7 +6653,9 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     if let Some((speed, write_ms, unik, fails)) = bakso_egress_health(&st) {
                         if speed >= 0.98 && write_ms <= 160.0
                             && (unik < 0.0 || unik >= 17.0) && fails == 0 {
-                            if flush_tick % 120 == 0 {
+                            if rtmp_warn_last.0 != format!("veto:{}", sebab)
+                                || rtmp_warn_last.1.map(|x| x.elapsed() > Duration::from_secs(1800)).unwrap_or(true) {
+                                rtmp_warn_last = (format!("veto:{}", sebab), Some(Instant::now()));
                                 elog(&st, &format!("watchdog keluaran: '{}' diabaikan, egress game sehat (speed {:.2}x write_max {:.0}ms unik {:.1}/dtk kaki_gagal {}); live tidak direstart", sebab, speed, write_ms, unik, fails));
                             }
                             sebab.clear();
@@ -6765,7 +7102,7 @@ fn ensure_mariadb(st: &Arc<State>) -> Result<(), String> {
             return Err("Datadir MariaDB belum dibuat. Pasang WordPress dari menu Pasang Aplikasi.".into());
         }
         let bin = if which("mariadbd") { "mariadbd" } else { "mysqld" };
-        let cmd = format!("nice -n 10 {} --datadir={} --socket={} --pid-file={} --bind-address=127.0.0.1 --port=3306 --user=root --skip-name-resolve",
+        let cmd = format!("nice -n 15 {} --datadir={} --socket={} --pid-file={} --bind-address=127.0.0.1 --port=3306 --user=root --skip-name-resolve",
             bin, shell_quote(&datadir.to_string_lossy()), shell_quote(&mariadb_socket(st).to_string_lossy()),
             shell_quote(&st.home.join("mariadb.pid").to_string_lossy()));
         start_proc(st, "mariadb", &cmd, &st.home.to_string_lossy())?;
@@ -7493,8 +7830,11 @@ fn tg_api(tg: &Telegram, method: &str, args: &[String]) -> Result<String, String
     if tg.token.is_empty() || tg.chat_id.is_empty() { return Err("Bot token / chat id belum diisi".into()); }
     if !which("curl") { return Err("curl belum terpasang (apt install curl)".into()); }
     let url = format!("https://api.telegram.org/bot{}/{}", tg.token, method);
-    let mut cmd = Command::new("curl");
-    cmd.arg("-s").arg("--max-time").arg("120").arg(&url);
+    // nice +19: unggahan backup/restore Telegram tidak merebut CPU
+    // live (panel nice -5; tanpa ini curl mewarisi prioritas panel).
+    let mut cmd = Command::new("nice");
+    cmd.args(["-n", "19", "curl"]);
+    cmd.arg("-s").arg("--max-time").arg("1800").arg(&url);
     for a in args { cmd.arg(a); }
     let out = cmd.output().map_err(|e| e.to_string())?;
     let body = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -7521,7 +7861,8 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
         let dump_bin = ["mariadb-dump", "mysqldump"].into_iter().find(|b| which(b));
         if !wp.db.is_empty() && !wp.user.is_empty() {
             if let Some(bin) = dump_bin {
-                let out = Command::new(bin)
+                let out = Command::new("nice")
+                    .args(["-n", "19", bin])
                     .env("MYSQL_PWD", &wp.pass)
                     .args(["-h", &wp.db_host, "-P", &wp.db_port.to_string(), "-u", &wp.user,
                            "--single-transaction", "--routines", &wp.db])
@@ -7539,7 +7880,8 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
     }
     // arsip: folder situs + config situs/app + dump DB (tanpa password &
     // token); cache/log/node_modules/.git tidak ikut supaya tidak bengkak.
-    let mut tar = Command::new("tar");
+    let mut tar = Command::new("nice");
+    tar.args(["-n", "19", "tar"]);
     tar.arg("-czf").arg(&archive)
         .arg("--exclude=wp-config.php")
         .arg("--exclude=*/wp-content/cache/*")
@@ -7577,7 +7919,11 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
         } else {
             format!("Backup panel {} ({} KB). Restore: teruskan berkas ini ke bot ini, lalu panel > Backup Telegram > Restore dari Telegram.", host, size / 1024)
         };
+        // v1.0.152: backup 51MB tanpa batas merebut uplink live
+        // (buffering). Batasi unggahan 200KB/dtk (~1,6Mbps sisa
+        // untuk live); 45MB bagian selesai ~4 menit.
         let args = vec![
+            "--limit-rate".into(), "200K".into(),
             "-F".into(), format!("chat_id={}", tg.chat_id),
             "-F".into(), format!("caption={}", caption),
             "-F".into(), format!("document=@{}", pf.display()),
@@ -7740,14 +8086,32 @@ fn restore_from_telegram(st: &Arc<State>) -> Result<String, String> {
     restore_from_inbox(st)
 }
 fn backup_scheduler(st: Arc<State>) {
+    let mut tunda_log_at = 0u64;
     loop {
         std::thread::sleep(Duration::from_secs(60));
-        let due = {
+        let (due, sangat_telat) = {
             let tg = st.telegram.lock().unwrap();
-            tg.enabled && !tg.token.is_empty()
-                && now() >= tg.last_backup + tg.interval_hours.max(1) * 3600
+            let batas = tg.last_backup + tg.interval_hours.max(1) * 3600;
+            (tg.enabled && !tg.token.is_empty() && now() >= batas,
+             now() >= batas + 6 * 3600)
         };
-        if due { let _ = do_backup(&st); }
+        if !due { continue; }
+        // v1.0.152: backup terjadwal tidak jalan saat Warung Bakso
+        // live (tar+gzip+unggah merebut CPU/egress = buffering).
+        // Ditunda per menit, tetapi maks 6 jam supaya backup tidak
+        // hilang selamanya di live 24 jam; sesudah itu tetap jalan
+        // dengan nice +19 + limit-rate 200K. Backup manual tombol
+        // panel tidak ditunda (keputusan Kas sendiri).
+        let bakso_live = proc_running(&st, &format!("app:{}", BAKSO_APP))
+            || proc_running(&st, &format!("app:{}", LIVE_SCENE_APP));
+        if bakso_live && !sangat_telat {
+            if now() >= tunda_log_at {
+                tunda_log_at = now() + 3600;
+                elog(&st, "backup Telegram terjadwal ditunda: Warung Bakso sedang live (maks tunda 6 jam, lalu jalan nice +19 + limit-rate)");
+            }
+            continue;
+        }
+        let _ = do_backup(&st);
     }
 }
 
@@ -11275,7 +11639,25 @@ fn main() {
     // membiarkan versi lama jalan (penyebab update harus 2x).
     let listener = bind_panel(&st, port);
     last_update_record(&st);
-    elog(&st, &format!("panel v{} mulai di port {}", VERSION, port));
+    {
+        // Alasan panel mulai tercatat: heartbeat panel sebelumnya.
+        let hb = fs::read_to_string(st.home.join(".panel-heartbeat")).unwrap_or_default();
+        let mut it = hb.split_whitespace();
+        let (old_pid, old_ver, old_at) = (it.next().unwrap_or(""), it.next().unwrap_or(""),
+            it.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0));
+        let umur = now().saturating_sub(old_at);
+        elog(&st, &format!("panel v{} mulai di port {} pid {}; panel sebelumnya pid {} v{} heartbeat {} detik lalu{}",
+            VERSION, port, std::process::id(), old_pid, old_ver, umur,
+            if old_at == 0 { " (tidak ada catatan: start pertama/container baru)" }
+            else if umur < 30 { " (restart cepat: update/watchdog, lihat log di atas)" }
+            else { " (panel lama berhenti tanpa heartbeat: container/sandbox restart atau proses dibunuh, penyebab di luar panel)" }));
+        let st_hb = st.clone();
+        std::thread::spawn(move || loop {
+            let _ = fs::write(st_hb.home.join(".panel-heartbeat"),
+                format!("{} {} {}", std::process::id(), VERSION, now()));
+            std::thread::sleep(Duration::from_secs(10));
+        });
+    }
     // HTTP menjawab SEGERA sesudah bind: adopsi proses/force bakso
     // bisa memindai /proc dan lama di sandbox jenuh; verifikasi
     // update (/api/version) tidak boleh menunggu itu (pemasangan
@@ -11376,7 +11758,7 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 48"),
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 49"),
             "v1.0.150 kualitas gambar harus sesi 48 di atas egress v1.0.149 sesi 46");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
@@ -11393,12 +11775,12 @@ mod tests {
         // 1 detik, render tidak turun, fallback preset hanya dari
         // sinyal CPU dan papan menu diperbesar.
         for wajib in [
-            "SESSION_VERSION = 48",
+            "SESSION_VERSION = 49",
             "ENCODER_PRESETS = (\"veryfast\", \"superfast\", \"ultrafast\")",
             "aq-mode=2:aq-strength=0.8:psy-rd=0.6",
             "deblock=-1,-1",
             "encoder_preset=\"veryfast\"",
-            "cpu_buruk = (self.idx <= self.MIN_IDX and speed < 0.9",
+            "cpu_buruk = (speed < 0.9 and slave_fails_60 == 0",
             "preset encoder turun ke {self.preset}",
             "d.rounded_rectangle([512, 600, 688, 750]",
             "fit_font(d, nm + \" \" + pr, 17, 152)",
@@ -11432,7 +11814,7 @@ mod tests {
             "CHAT_API_POLL_MAX_DETIK = 0.3",
             "CHAT_PAGE_POLL_MAX_DETIK = 0.5",
             "sync-lookahead=0",
-            "recovery_wait_time=0.5",
+            "recovery_wait_time=30",
             "return (1, 2, 5, 10, 20, 40)[min(fails, 5)]",
             "if now - last_detect >= 2",
             "event_age_max_ms",
@@ -11463,7 +11845,7 @@ mod tests {
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
         // Di pohon v1.0.150 sesi game adalah 47.
         for wajib in [
-            "SESSION_VERSION = 48",
+            "SESSION_VERSION = 49",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -11491,7 +11873,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 48",
+            "SESSION_VERSION = 49",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -11515,7 +11897,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 48",
+            "SESSION_VERSION = 49",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -12227,20 +12609,82 @@ mod tests {
         assert!(k2.contains("-map 0:v -map 0:a"), "{}", k2);
     }
     #[test]
+    fn kaki_sekunder_mati_tidak_restart_backup_dibatasi() {
+        // v1.0.152 regresi Kas 28 Des: kaki 1/2 mati berjam-jam,
+        // peringatan spam tiap menit, backup 51MB tanpa batas.
+        let src = include_str!("main.rs");
+        // Log dedupe: berubah + pengingat 30 menit, nama tujuan.
+        assert!(src.contains("kaki mati: {}"));
+        assert!(src.contains("Duration::from_secs(1800)"));
+        assert!(src.contains("tujuan aktif; kaki mati: {}; live utama tidak direstart"));
+        // Kaki mati lama berhenti dihitung/dikirim planner+env.
+        assert!(src.contains("bakso_destinations_hidup"));
+        assert!(src.contains("dest_mati_lama"));
+        // Backup dibatasi bandwidth.
+        assert!(src.contains("--limit-rate"));
+        assert!(src.contains("200K"));
+        // Alasan panel mulai tercatat dari heartbeat.
+        assert!(src.contains(".panel-heartbeat"));
+        assert!(src.contains("panel sebelumnya pid"));
+        // Hujan adopsi beda planner saja tidak dibunuh.
+        assert!(src.contains("beda bitrate planner saja BUKAN alasan"));
+        // Game: kaki sekunder gagal tidak restart sesi, retry 30dtk.
+        assert!(!BAKSO_MAIN_PY.contains("kaki RTMP tujuan gagal berulang (slave tee), restart sesi"));
+        assert!(BAKSO_MAIN_PY.contains("recovery_wait_time=30"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 49"));
+    }
+    #[test]
+    fn metric_cpu_sandbox_vs_efektif_throttling_per_proses() {
+        // Regresi Kas 28 Des 12:41: Altare 38,95% dari kuota 125%
+        // (1,25 core) vs panel lama 0,35 core/102,7% (kuota level
+        // sub-cgroup terkecil disebut kuota container).
+        assert_eq!(cpu_max_parse("125000 100000"), Some(1.25));
+        assert_eq!(cpu_max_parse("35000 100000"), Some(0.35));
+        assert_eq!(cpu_max_parse("max 100000"), None);
+        let (usage, nr, thr) = cpu_stat_parse(
+            "usage_usec 490000000\nuser_usec 1\nnr_throttled 42\nthrottled_usec 123000\n");
+        assert_eq!((usage, nr, thr), (490_000_000, 42, 123_000));
+        let src = include_str!("main.rs");
+        // Angka utama sandbox (Altare), efektif+throttling+per proses tampil.
+        assert!(src.contains("cpu_quota_sandbox"));
+        assert!(src.contains("cpu_quota_efektif"));
+        assert!(src.contains("cpu_throttled_ms_per_s"));
+        assert!(src.contains("cpu_procs"));
+        assert!(src.contains("Hujan ASMR (ffmpeg)"));
+        assert!(src.contains("Warung Bakso (render/chat/TTS)"));
+        // Prioritas: Hujan/WP/MariaDB nice +15, backup nice +19,
+        // backup terjadwal ditunda saat live maks 6 jam.
+        assert!(src.contains("nice -n 15 ffmpeg"));
+        assert!(src.contains("nice -n 15 php"));
+        assert!(src.contains("backup Telegram terjadwal ditunda"));
+        assert!(src.contains("6 * 3600"));
+        // Preset tidak diturunkan berdasar metric panel; speed
+        // parah sesi sendiri boleh menurunkan preset lebih awal.
+        assert!(BAKSO_MAIN_PY.contains("speed < 0.75"));
+        assert!(BAKSO_MAIN_PY.contains("ENCODER_PRESETS = (\"veryfast\", \"superfast\", \"ultrafast\")"));
+        // UI menampilkan kuota sandbox + throttling + per proses.
+        assert!(UI.contains("cpu_quota_sandbox"));
+        assert!(UI.contains("st-cpu-procs"));
+        assert!(UI.contains("throttling CPU"));
+    }
+    #[test]
     fn bitrate_menghitung_total_egress_termasuk_hujan() {
-        // v1.0.149: Hujan mengalah lebih dulu, Bakso naik.
-        // 1 Bakso: 2500+128=2628. 2 Bakso: 1400x2+256=3056.
+        // v1.0.152: cadangan 450k HLS web 298k + overhead
+        // dikurangkan dulu. 1 Bakso: 2500+128+450=3078.
+        // 2 Bakso: 1100x2+256+450=2906 (lama 1400 tanpa cadangan
+        // = 3056+298 HLS menembus uplink ~3,3Mbps).
         let p = egress_plan(0, 1, 0);
-        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (2500, 2628));
+        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (2500, 3078));
         let p = egress_plan(0, 2, 0);
-        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (1400, 3056));
-        // 1 Bakso + 1 Hujan: Hujan 700, Bakso 2100, total 3056.
+        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (1100, 2906));
+        // 1 Bakso + 1 Hujan: Hujan 700, Bakso 1600, total 3006.
         let p = egress_plan(0, 1, 1);
-        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (2100, 700, 3056));
-        // Kasus Kas YT+Telegram+Hujan: Hujan 550, Bakso naik
-        // 700 -> 1000, total 1000x2+256+678=2934 <= anggaran.
+        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (1600, 700, 3006));
+        // Kasus Kas YT+Telegram+Hujan: Hujan 550, Bakso 800,
+        // total 800x2+256+678+450=2984 <= anggaran 3100.
         let p = egress_plan(0, 2, 1);
-        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (1000, 550, 2934));
+        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (800, 550, 2984));
+        assert_eq!(p.cadangan_kbps, 450);
         assert!(p.terencana_kbps <= p.budget_kbps);
         // 3 Bakso + Hujan dan 2+2 tetap di dalam anggaran.
         for (b, h) in [(3, 1), (2, 2), (4, 1), (1, 2), (0, 1)] {
@@ -12259,7 +12703,7 @@ mod tests {
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3200);
         assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
         assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 48"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 49"));
         // Egress unik/detik: delta/dt nyata, sehat tidak turun,
         // lantai 700k, masa tenang 120 dtk, watchdog veto sehat.
         assert!(BAKSO_MAIN_PY.contains("/ (_now - _decision_unique_at[0])"));
@@ -12289,7 +12733,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 48",
+            "SESSION_VERSION = 49",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",
