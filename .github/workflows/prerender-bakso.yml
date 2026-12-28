@@ -1,0 +1,45 @@
+name: Pre-render Segmen Bakso
+# Prototipe v1.0.161: generate segmen Bakso di runner GitHub
+# (CPU besar, preset medium), publish ke branch yatim
+# data-segmen-bakso. Sandbox tinggal stream-copy seperti Hujan.
+# Manual + mingguan; tidak menyentuh release panel/auto-update.
+on:
+  workflow_dispatch:
+    inputs:
+      kbps:
+        description: "Bitrate video segmen (kbps)"
+        default: "1200"
+  schedule:
+    - cron: "23 3 * * 1"
+permissions:
+  contents: read
+concurrency:
+  group: prerender-bakso
+  cancel-in-progress: false
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write  # hanya push branch data-segmen-bakso
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - name: Pasang ffmpeg + Pillow
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3-pil
+      - name: Buat segmen 720x1280/20fps
+        run: python3 tools/prerender/buat_segmen.py /tmp/segmen-bakso --kbps "${{ inputs.kbps || '1200' }}"
+      - name: Publish ke branch yatim data-segmen-bakso
+        run: |
+          set -eu
+          git config user.name "hozin-panel prerender"
+          git config user.email "prerender@users.noreply.github.com"
+          git checkout --orphan data-segmen-tmp
+          git rm -rf . >/dev/null 2>&1 || true
+          cp /tmp/segmen-bakso/* .
+          git add .
+          git commit -m "segmen bakso pre-render $(date -u +%FT%TZ)"
+          git push --force origin HEAD:data-segmen-bakso
