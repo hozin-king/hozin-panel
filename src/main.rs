@@ -977,7 +977,7 @@ fn stats_sampler(st: Arc<State>) {
         net_apply(&st, &mut ss);
         *st.stats_cache.lock().unwrap() = Some((Instant::now(), ss));
         // v1.0.153: sampler 2 detik, UI polling 2 detik dari RAM.
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_secs(10)); // v1.0.155 panel idle mendekati nol saat live
     }
 }
 fn stats_json(s: &SysStats) -> String {
@@ -5012,6 +5012,22 @@ fn rain_supervisor(st: Arc<State>) {
             observed_started_at = 0;
             continue;
         }
+        // v1.0.155 darurat anti-lag: Hujan pause penuh saat Bakso
+        // speed<0,9/unik<17/write>160; lanjut otomatis saat sehat.
+        let bakso_bad = bakso_egress_health(&st).map(|(speed,write,unik,_)| speed < 0.9 || (unik >= 0.0 && unik < 17.0) || write > 160.0).unwrap_or(false);
+        if bakso_bad {
+            if running {
+                elog(&st, "mode darurat CPU anti-lag: Hujan ASMR dipause sementara supaya YouTube Bakso tidak lag/buffering; lanjut otomatis saat speed/unik/write sehat");
+                rain_stop(&st);
+            } else if alasan_tercatat != "darurat-cpu-bakso" {
+                elog(&st, "mode darurat CPU anti-lag: Hujan ASMR ditunda sampai Bakso sehat");
+                alasan_tercatat = "darurat-cpu-bakso".into();
+            }
+            was_running = false;
+            observed_started_at = 0;
+            continue;
+        }
+        if alasan_tercatat == "darurat-cpu-bakso" { alasan_tercatat.clear(); }
         if running {
             if !was_running {
                 let h = st.rain_health.lock().unwrap().clone();
@@ -6089,8 +6105,8 @@ fn autostart_supervisor(st: Arc<State>) {
     let mut fails: HashMap<String, u32> = HashMap::new();
     let backoff = |f: u32| Duration::from_secs((4u64 << f.min(4)).min(60));
     loop {
-        // v1.0.153: 5 detik cukup (backoff start min 4 detik).
-        std::thread::sleep(Duration::from_secs(5));
+        // v1.0.155: WordPress/app mengalah, cek 15 detik saat live.
+        std::thread::sleep(Duration::from_secs(15));
         let off = st.supervisor_off.lock().unwrap().clone();
         // WordPress
         let wp = st.wp.lock().unwrap().clone();
@@ -11826,7 +11842,7 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 51"),
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 52"),
             "v1.0.150 kualitas gambar harus sesi 48 di atas egress v1.0.149 sesi 46");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
@@ -11843,7 +11859,7 @@ mod tests {
         // 1 detik, render tidak turun, fallback preset hanya dari
         // sinyal CPU dan papan menu diperbesar.
         for wajib in [
-            "SESSION_VERSION = 51",
+            "SESSION_VERSION = 52",
             "ENCODER_PRESETS = (\"superfast\", \"ultrafast\")",
             "aq-mode=2:aq-strength=0.8:psy-rd=0.6",
             "deblock=-1,-1",
@@ -11913,7 +11929,7 @@ mod tests {
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
         // Di pohon v1.0.150 sesi game adalah 47.
         for wajib in [
-            "SESSION_VERSION = 51",
+            "SESSION_VERSION = 52",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -11941,7 +11957,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 51",
+            "SESSION_VERSION = 52",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -11965,7 +11981,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 51",
+            "SESSION_VERSION = 52",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -12699,7 +12715,7 @@ mod tests {
         // Game: kaki sekunder gagal tidak restart sesi, retry 30dtk.
         assert!(!BAKSO_MAIN_PY.contains("kaki RTMP tujuan gagal berulang (slave tee), restart sesi"));
         assert!(BAKSO_MAIN_PY.contains("recovery_wait_time=30"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 51"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 52"));
     }
     #[test]
     fn metric_cpu_sandbox_vs_efektif_throttling_per_proses() {
@@ -12723,6 +12739,7 @@ mod tests {
         // Prioritas: Hujan/WP/MariaDB nice +15, backup nice +19,
         // backup terjadwal ditunda saat live maks 6 jam.
         assert!(src.contains("nice -n 15 ffmpeg"));
+        assert!(src.contains("mode darurat CPU anti-lag: Hujan ASMR dipause"));
         assert!(src.contains("nice -n 15 php"));
         assert!(src.contains("backup Telegram terjadwal ditunda"));
         assert!(src.contains("6 * 3600"));
@@ -12740,7 +12757,7 @@ mod tests {
         // Kas 28 Des 13:18: kuota efektif 0,35 core 101,9%,
         // throttling 4851ms/dtk, Panel 0,13 core, RAM 666MB/4GB.
         let src = include_str!("main.rs");
-        assert!(UI.contains("const POLL_MS=2000"));
+        assert!(UI.contains("const POLL_MS=5000"));
         assert!(UI.contains("pollTick%15===1"));
         assert!(UI.contains("kuota efektif cgroup"));
         assert!(UI.contains("konsol Altare nominal 1,25 core"));
@@ -12751,7 +12768,7 @@ mod tests {
         assert!(src.contains("from_millis(1500)"));
         assert!(BAKSO_MAIN_PY.contains("CACHE_BUDGET = _cache_budget()"));
         assert!(BAKSO_MAIN_PY.contains("trim(0.90)"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 51"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 52"));
     }
     #[test]
     fn bitrate_menghitung_total_egress_termasuk_hujan() {
@@ -12790,7 +12807,7 @@ mod tests {
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3200);
         assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
         assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 51"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 52"));
         // Egress unik/detik: delta/dt nyata, sehat tidak turun,
         // lantai 700k, masa tenang 120 dtk, watchdog veto sehat.
         assert!(BAKSO_MAIN_PY.contains("/ (_now - _decision_unique_at[0])"));
@@ -12808,7 +12825,7 @@ mod tests {
         // Kas 14:11 lag+burik sesudah v1.0.153: asumsi lama
         // polling/cache/preset cukup dibantah; kerja tersembunyi
         // encode HLS kedua + animasi latar tiap frame dipangkas.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 51"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 52"));
         assert!(BAKSO_MAIN_PY.contains("def _base_layer"));
         assert!(BAKSO_MAIN_PY.contains("BAKSO_BASE_CACHE"));
         assert!(BAKSO_MAIN_PY.contains("tee-copy, tanpa encode kedua"));
@@ -12835,7 +12852,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 51",
+            "SESSION_VERSION = 52",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",

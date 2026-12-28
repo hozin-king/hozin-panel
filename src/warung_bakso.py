@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 51  # v1.0.154 satu encode utama (HLS tee-copy, bukan encode kedua) + cache siklus latar RAM 100 fase + Hujan mengalah; sesi 51 di atas v1.0.153. (50: v1.0.153 CPU->RAM cache maks 768MB formula 70%, pangkas lembut, preview cache 0,5dtk; sesi 50 di atas v1.0.152. (49: v1.0.152 buffering: cadangan egress HLS/overhead + kaki mati tidak restart/backpressure; sesi 49 di atas v1.0.151. (48: v1.0.151 restart Hujan cepat + crash-loop/backoff/status ffmpeg asli + egress unik/detik benar (delta/dt nyata, sehat tidak diturunkan); sesi 48 di atas v1.0.150. (47: v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
+SESSION_VERSION = 52  # v1.0.155 mode darurat CPU/throttling anti-lag/buffering: Uji Ramai/NPC/label/antre mengalah, YouTube+QR/menu prioritas; sesi 52 di atas v1.0.154. (51: v1.0.154 satu encode utama (HLS tee-copy, bukan encode kedua) + cache siklus latar RAM 100 fase + Hujan mengalah; sesi 51 di atas v1.0.153. (50: v1.0.153 CPU->RAM cache maks 768MB formula 70%, pangkas lembut, preview cache 0,5dtk; sesi 50 di atas v1.0.152. (49: v1.0.152 buffering: cadangan egress HLS/overhead + kaki mati tidak restart/backpressure; sesi 49 di atas v1.0.151. (48: v1.0.151 restart Hujan cepat + crash-loop/backoff/status ffmpeg asli + egress unik/detik benar (delta/dt nyata, sehat tidak diturunkan); sesi 48 di atas v1.0.150. (47: v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -5323,6 +5323,29 @@ class Scene:
     def _waiting_count(self):
         return len(self.queue) + len(getattr(self, "pending_orders", []))
 
+    def _cpu_emergency(self, t=None):
+        """v1.0.155: satu-satunya tujuan mode ini speed/unik/write
+        sehat berkelanjutan. Speed<0,9 atau unik<17 atau write>160
+        atau antre Uji Ramai besar = beban contoh mengalah. Keluar
+        hanya sesudah sehat 30 detik (histeresis anti kedip)."""
+        h=globals().get("_EGRESS_HEALTH",{})
+        speed=h.get("speed",-1); unik=h.get("unik_per_detik",-1); write=h.get("write_max_ms",0)
+        bad=((0 <= speed < 0.9) or (0 <= unik < 17) or write > 160
+             or (getattr(self,"uji_ramai",False) and self._waiting_count() >= 40))
+        now=time.monotonic() if t is None else t
+        if bad:
+            self._cpu_emergency_until=now+30
+            if not getattr(self,"_cpu_emergency_on",False):
+                self._cpu_emergency_on=True
+                print(f"mode darurat CPU anti-lag HIDUP: speed={speed:.2f}x unik={unik:.1f}/dtk write={write:.0f}ms antre={self._waiting_count()}; Uji Ramai/NPC/label/Hujan mengalah, YouTube+QR/menu prioritas",flush=True)
+            return True
+        if getattr(self,"_cpu_emergency_on",False) and now < getattr(self,"_cpu_emergency_until",0):
+            return True
+        if getattr(self,"_cpu_emergency_on",False):
+            self._cpu_emergency_on=False
+            print("mode darurat CPU anti-lag MATI: speed/unik/write sehat 30 detik",flush=True)
+        return False
+
     def _enqueue_pending(self, name, t, orders=None, viewer_key=None,
                          regular=False, takeaway=False, npc=False, uji=False,
                          owner=False):
@@ -5374,13 +5397,16 @@ class Scene:
         pending = getattr(self, "pending_orders", None)
         if not pending:
             return
+        promoted=0
         while pending and len(self.queue) < MAX_QUEUE \
-                and len(self.customers) < MAX_CUSTOMERS:
+                and len(self.customers) < MAX_CUSTOMERS and promoted < 2:
             # Penonton asli selalu didahulukan dari pelanggan uji:
             # mode Uji Ramai tidak boleh menahan pesanan sungguhan.
             idx = next((i for i, x in enumerate(pending)
                         if not x.get("uji")), 0)
             pd = pending[idx]
+            if pd.get("uji") and self._cpu_emergency(t):
+                break  # antre contoh tetap di RAM, tidak diproses visual
             if any(c["name"] == pd["name"] or
                    (pd.get("viewer_key") and c.get("viewer_key") == pd["viewer_key"])
                    for c in self.customers):
@@ -5394,7 +5420,7 @@ class Scene:
                            takeaway=pd.get("takeaway", False),
                            uji=pd.get("uji", False),
                            owner=pd.get("owner", False)):
-                pending.pop(idx)
+                pending.pop(idx); promoted += 1
             else:
                 break
 
@@ -6062,6 +6088,8 @@ class Scene:
                               or (self.level >= 2 and bool(dirty)))
 
     def _npc_maybe(self, t):
+        if self._cpu_emergency(t):
+            return
         if not getattr(self, "npc_enabled", True):
             return  # penonton asli ramai: NPC dimatikan (v1.0.85)
         if getattr(self, "uji_ramai", False):
@@ -6407,6 +6435,9 @@ class Scene:
     def _uji_tick(self, t):
         if not getattr(self, "uji_ramai", False):
             return
+        if self._cpu_emergency(t):
+            self._uji_until = getattr(self, "_uji_until", t) + 1 / FPS
+            return  # tidak tambah pelanggan/efek/TTS saat darurat
         if not getattr(self, "npc_enabled", True):
             # Jeda karena penonton asli ramai: durasi uji tidak
             # hangus, lanjut mengisi lagi saat warung sepi.
@@ -8671,7 +8702,7 @@ class Scene:
             # tetangga tidak lagi bertumpuk jadi satu baris rusak.
             ly -= (qi % 2) * 40
         self._text_label(img, d, name_label, c["shirt"], x, ly)
-        if carrying and menu:
+        if carrying and menu and not (self._cpu_emergency(t) and (c.get("uji") or c.get("npc"))):
             self._text_label(img, d, menu[0], (255, 150, 60),
                              x + 6 * s, ground - 187 * s - bob + 13)
         # Penanda alur antre: nomor antre / status layanan.
@@ -8700,7 +8731,7 @@ class Scene:
             status = "Kekenyangan..."
         elif c.get("sad"):
             status = "Sedih..."
-        if status:
+        if status and not (self._cpu_emergency(t) and (c.get("uji") or c.get("npc"))):
             self._text_label(img, d, status, (255, 176, 65), x, ly - 40)
 
     def _customer_body(self, img, d, c, x, sx, ground, s, walking, step, bob, lift, age, seated=False, carrying=False, costume=None, bag=False):
@@ -9435,7 +9466,9 @@ class Scene:
         img = self._base_layer(t)
         d = make_draw(img)
         self._renovation_overlay(img, d, t)
-        self.snowfall(d, t)
+        emergency=self._cpu_emergency(t)
+        if not emergency:
+            self.snowfall(d, t)
         self._active_overlay(img, d, t)
         # Papan stok/ruko di fasad gerobak: digambar sebelum
         # pelanggan & pembantu supaya tidak pernah menutupi mereka.
@@ -9445,18 +9478,25 @@ class Scene:
         if not getattr(self, "helper_task", None):
             self.helper_draw(d, t)
         # pelanggan (yang di belakang dulu menurut posisi lantainya)
+        shown_uji=0
         for c in sorted(self.customers, key=lambda c: c["pos"][1]):
+            if emergency and (c.get("uji") or c.get("npc")):
+                shown_uji += 1
+                if shown_uji > 8:
+                    continue  # sisanya tetap antre di RAM, tanpa sprite/label
             self.customer(img, d, c, t)
         if getattr(self, "helper_task", None):
             self.helper_draw(d, t)  # pembantu mengantar: di depan meja
-        self.snow_foreground(d, t)
+        if not emergency:
+            self.snow_foreground(d, t)
         if t < self.levelup_until:  # bintang level up
             for i in range(14):
                 x = 80 + (i * 43) % 560; y = 320 + (i * 67 + int(t * 36)) % 260
                 d.polygon([(x, y - 14), (x + 4, y - 4), (x + 14, y), (x + 4, y + 4),
                            (x, y + 14), (x - 4, y + 4), (x - 14, y), (x - 4, y - 4)],
                           fill=(255, 220, 90, 235))
-        self.effects(img, d, t)
+        if not emergency:
+            self.effects(img, d, t)
         self.sign(img, d, t)
         self.offer_draw(d, t)
         self._rotate_banner(t)

@@ -507,7 +507,7 @@ function setLive(on){
 // cache sampler (<100 ms, biasanya <5 ms) jadi CPU tidak terbebani.
 // Request paralel, tidak pernah tumpuk (in-flight guard), berhenti
 // saat tab tersembunyi, log dibatasi 1 detik.
-const POLL_MS=2000; // v1.0.153: 500ms mencuri CPU kuota efektif 0,35 core
+const POLL_MS=5000; // v1.0.153: 500ms mencuri CPU kuota efektif 0,35 core
 let pollTimer=null,lastWarn='',lastUpd='',lastUpdObj=null,lastWarnObj={items:[]},pollBusy=false,pollTick=0;
 async function poll(){
   if(pollBusy||document.hidden)return;
@@ -1749,7 +1749,7 @@ function startBaksoPreview(){
   const img=$('bakso-preview');if(!img)return;
   if(previewEl!==img){previewEl=img;if(previewUrl)img.src=previewUrl}
   refreshBaksoPreview();
-  if(!previewTimer)previewTimer=setInterval(refreshBaksoPreview,250);
+  if(!previewTimer)previewTimer=setInterval(refreshBaksoPreview,2000);
 }
 // Perbarui status kartu di tempat (tanpa render ulang, form & log tidak hilang).
 async function pollPasang(){
