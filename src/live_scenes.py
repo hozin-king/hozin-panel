@@ -16,12 +16,10 @@ Stream key hanya dari env panel, tidak pernah masuk log.
 import json, math, os, queue, random, re, subprocess, sys, threading, time, urllib.request
 
 W, H, FPS = 540, 960, 20
-# v1.0.164 kanvas persegi isi: broadcast existing persegi, scene
-# vertikal 540x960 utuh di tengah kanvas 960x960, sisi kiri/kanan
-# diisi judul/cara/stats (bukan dagu hitam/crop). Piksel keluaran
-# 960x960 = sama dengan upscale lama 720x1280, encode tidak naik.
-# Sakelar panel sama dengan Bakso (satu broadcast/key yang sama).
-KANVAS_PERSEGI = os.environ.get("BAKSO_KANVAS_PERSEGI", "1").strip() not in ("0", "false", "off", "")
+# v1.0.176 KUNCI TOTAL portrait full: scene 540x960 selalu
+# di-upscale proporsional ke 720x1280 full lebar/tinggi, lalu
+# dagu atas/bawah overlay. Tidak ada sakelar/env/konfigurasi.
+PORTRAIT_FULL = True
 SCENE = os.environ.get("LIVE_SCENE", "toko").strip() or "toko"
 DEMO = os.environ.get("LIVE_DEMO", "") == "1"
 DEMO_SECONDS = float(os.environ.get("LIVE_DEMO_SECONDS", "0") or 0)
@@ -615,22 +613,21 @@ def draw_scene(st, t):
         img.paste(li, (W - li.width - 28, SAFE_TOP + 15), li)
     if now < st.flash_until:
         d.rectangle([0, 0, W, 10], fill=acc)
-    if KANVAS_PERSEGI:
-        update_square_side(st)
+    update_chin_overlay(st)
     return img
 
-_sq_base_cache = [None]
-_SQ_SIDE_BYTES = [None]
-def update_square_side(st):
-    """Panel portrait 720x1280 RGBA transparan tengah
-    (scene 576x1024 x72 y128), dagu atas judul/stats,
-    dagu bawah chat/info, transisi zoom-out/fade. Cache RAM maks 1x/2 dtk."""
+_chin_base_cache = [None]
+_CHIN_BYTES = [None]
+def update_chin_overlay(st):
+    """Dagu overlay 720x1280 RGBA transparan tengah:
+    dagu atas 128px judul/stats, dagu bawah 128px chat/info.
+    Scene di bawahnya tetap full 720x1280. Cache RAM 1x/2 dtk."""
     import time as _time
     acc = ACCENT[SCENE]
     judul, sub = TITLES[SCENE]
     key = (SCENE, st.likes, st.gifts, st.follows)
     now = _time.monotonic()
-    cache = _sq_base_cache[0]
+    cache = _chin_base_cache[0]
     if cache and (cache[0] == key or now - cache[1] < 2.0):
         return
     base = Image.new("RGBA", (720, 1280), (0, 0, 0, 0))
@@ -638,9 +635,6 @@ def update_square_side(st):
     bg = BG[SCENE] + (255,)
     d.rectangle([0, 0, 720, 128], fill=bg, outline=acc, width=3)
     d.rectangle([0, 1152, 720, 1280], fill=bg, outline=acc, width=3)
-    d.rectangle([0, 128, 72, 1152], fill=bg)
-    d.rectangle([648, 128, 720, 1152], fill=bg)
-    d.rectangle([72, 128, 648, 1152], outline=acc, width=3)
     def teks(cx, y, txt, size, color, bold=False, max_w=680):
         li = fit_text(txt, size, bold, max_w, color)
         base.paste(li, (cx - li.width // 2, y), li)
@@ -649,18 +643,18 @@ def update_square_side(st):
     teks(360, 94, f"LIKE {st.likes}   GIFT {st.gifts}   FOLLOW {st.follows}", 19, (255, 255, 255))
     teks(360, 1168, "LIVE INTERAKTIF — chat kamu menggerakkan live ini!", 22, acc, True)
     teks(360, 1210, "Hozin Panel • Buka 24 jam • Like & Subscribe", 19, (255, 255, 255))
-    _sq_base_cache[0] = (key, now, base)
-    _SQ_SIDE_BYTES[0] = base.tobytes()
+    _chin_base_cache[0] = (key, now, base)
+    _CHIN_BYTES[0] = base.tobytes()
 
-class SquareSideWriter:
-    """Kirim strip samping 1x/detik; overlay ffmpeg menunggu
+class ChinOverlayWriter:
+    """Kirim dagu overlay 1x/detik; overlay ffmpeg menunggu
     frame input kedua, menulis kontinu menjaga framesync."""
     def __init__(self, wfd):
         self.wfd = wfd; self.stop = False
     def run(self):
         blank = None
         while not self.stop:
-            data = _SQ_SIDE_BYTES[0]
+            data = _CHIN_BYTES[0]
             if data is None:
                 if blank is None:
                     blank = Image.new("RGBA", (720, 1280),
@@ -675,27 +669,20 @@ class SquareSideWriter:
                 return
             time.sleep(1.0)
 
-def ffmpeg_cmd(dests, side_fd=None):
+def ffmpeg_cmd(dests, chin_fd=None):
+    if chin_fd is None:
+        raise ValueError("portrait full terkunci: dagu overlay wajib ada")
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error",
            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
            "-i", "-", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
-    persegi = bool(KANVAS_PERSEGI and side_fd is not None)
-    if persegi:
-        cmd += ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", "720x1280",
-                "-framerate", "1", "-i", f"/dev/fd/{side_fd}"]
-        # Kanvas persegi isi + transisi zoom-out/fade 24 frame:
-        # scene 540x960 utuh tengah, sisi judul/stats, latar
-        # selalu terisi (tanpa frame hitam).
-        fc = ("[0:v]scale=w='576+144*pow(1-min(n/24,1),3)':"
-              "h='1024+256*pow(1-min(n/24,1),3)':eval=frame:flags=bilinear,"
-              "pad=720:1280:x='(720-iw)/2':y='(1280-ih)/2':eval=frame:"
-              "color=0x101228[b];"
-              "[2:v]format=yuva420p,fade=t=in:st=0:d=1.2:alpha=1[s];"
-              "[b][s]overlay=0:0:repeatlast=1,format=yuv420p,setsar=1[vout]")
-        cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "1:a"]
-    else:
-        cmd += ["-map", "0:v", "-map", "1:a",
-                "-vf", "scale=720:1280:flags=bilinear"]
+    cmd += ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", "720x1280",
+            "-framerate", "1", "-i", f"/dev/fd/{chin_fd}"]
+    # Scene native 540x960 (9:16) selalu full 720x1280; dagu
+    # overlay transparan tengah, tanpa pad/crop/stretch/sisi.
+    fc = ("[0:v]scale=720:1280:flags=bilinear,setsar=1[b];"
+          "[2:v]format=yuva420p,fade=t=in:st=0:d=1.2:alpha=1[s];"
+          "[b][s]overlay=0:0:repeatlast=1,format=yuv420p,setsar=1[vout]")
+    cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "1:a"]
     cmd += ["-c:v", "libx264", "-preset", "superfast",
            "-tune", "animation", "-pix_fmt", "yuv420p", "-profile:v", "high",
            "-b:v", "1200k", "-maxrate", "1200k", "-bufsize", "1200k",
@@ -737,18 +724,14 @@ def main():
         threading.Thread(target=demo_thread, daemon=True).start()
     threading.Thread(target=youtube_thread, daemon=True).start()
     threading.Thread(target=tiktok_thread, daemon=True).start()
-    side_rfd = side_wfd = None
-    if KANVAS_PERSEGI:
-        side_rfd, side_wfd = os.pipe()
-    proc = subprocess.Popen(ffmpeg_cmd(dests, side_rfd),
+    chin_rfd, chin_wfd = os.pipe()
+    proc = subprocess.Popen(ffmpeg_cmd(dests, chin_rfd),
                             stdin=subprocess.PIPE,
                             stderr=subprocess.PIPE,
-                            pass_fds=(side_rfd,) if side_rfd is not None else ())
-    side_writer = None
-    if side_wfd is not None:
-        os.close(side_rfd)
-        side_writer = SquareSideWriter(side_wfd)
-        threading.Thread(target=side_writer.run, daemon=True).start()
+                            pass_fds=(chin_rfd,))
+    os.close(chin_rfd)
+    chin_writer = ChinOverlayWriter(chin_wfd)
+    threading.Thread(target=chin_writer.run, daemon=True).start()
     secrets = [u for _n, u in dests]
     try:
         secrets += [d.get("key") or "" for d in
@@ -800,10 +783,9 @@ def main():
     except (BrokenPipeError, KeyboardInterrupt):
         pass
     finally:
-        if side_writer:
-            side_writer.stop = True
-            try: os.close(side_wfd)
-            except OSError: pass
+        chin_writer.stop = True
+        try: os.close(chin_wfd)
+        except OSError: pass
         try:
             proc.stdin.close()
         except Exception:

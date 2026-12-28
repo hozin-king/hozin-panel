@@ -843,13 +843,6 @@ async function baksoTts(test,btn){
   catch(e){alert(e.message)}
   if(btn)btn.disabled=false;
 }
-async function baksoKanvasSave(btn){
-  if(btn)btn.disabled=true;
-  try{const j=await apiJ('POST','/api/bakso/kanvas',{kanvas_persegi:$('kanvaspersegi').checked?'1':'0'});
-    alert(j.msg||'Pengaturan kanvas tersimpan.');pollPasang();}
-  catch(e){alert(e.message)}
-  if(btn)btn.disabled=false;
-}
 async function baksoBotSave(btn){
   if(btn)btn.disabled=true;
   try{const j=await apiJ('POST','/api/bakso/bot',{
@@ -1657,15 +1650,9 @@ async function pasang(){
         <button class="alt" onclick="baksoTts(true,this)">Tes suara</button>
       </div>
     </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>4. Portrait isi atas-bawah (dagu menu/QR/info)</b>
-      <p class="muted">Untuk broadcast YouTube yang kanvasnya persegi: live dikirim <b>960x960 penuh</b>,
-      game utuh di tengah tanpa dagu hitam/crop, sisi kiri menu+harga, sisi kanan QR Saweria +
-      penggemar teratas + info. Masuknya transisi zoom-out halus. Matikan hanya bila broadcast
-      vertikal penuh. Berlaku saat live start/restart berikutnya. Hujan ASMR tidak ikut.</p>
-      <div class="grid">
-        <label><input id="kanvaspersegi" type="checkbox" ${bk.kanvas_persegi===false?'':'checked'}> Portrait isi atas-bawah 720x1280</label>
-      </div>
-      <div class="row"><button class="alt" onclick="baksoKanvasSave(this)">Simpan kanvas</button></div>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>4. Portrait full 720x1280 (terkunci)</b>
+      <p class="muted">Live selalu <b>portrait full panjang 720x1280</b>: game/scene memenuhi lebar dan tinggi,
+      dagu atas menu/QR/info dan dagu bawah cara/fans/info tampil sebagai overlay. Tidak ada sakelar mode lain.</p>
     </div>
     <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>5. Bot Chat (gaya Nightbot)</b>
       <p id="bk-bot-st">${bkBotLabel(bk)}</p>
