@@ -1,6 +1,6 @@
 [package]
 name = "hozin-panel"
-version = "1.0.175"
+version = "1.0.176"
 edition = "2021"
 
 [dependencies]
