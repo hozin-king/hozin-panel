@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 52  # v1.0.155 mode darurat CPU/throttling anti-lag/buffering: Uji Ramai/NPC/label/antre mengalah, YouTube+QR/menu prioritas; sesi 52 di atas v1.0.154. (51: v1.0.154 satu encode utama (HLS tee-copy, bukan encode kedua) + cache siklus latar RAM 100 fase + Hujan mengalah; sesi 51 di atas v1.0.153. (50: v1.0.153 CPU->RAM cache maks 768MB formula 70%, pangkas lembut, preview cache 0,5dtk; sesi 50 di atas v1.0.152. (49: v1.0.152 buffering: cadangan egress HLS/overhead + kaki mati tidak restart/backpressure; sesi 49 di atas v1.0.151. (48: v1.0.151 restart Hujan cepat + crash-loop/backoff/status ffmpeg asli + egress unik/detik benar (delta/dt nyata, sehat tidak diturunkan); sesi 48 di atas v1.0.150. (47: v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
+SESSION_VERSION = 53  # v1.0.156 audio Bakso 128k->96k + menu Es Teh Jumbo + alias konteks 'jumbo' (perilaku game berubah, alasan naik sesi) + status penonton untuk tunda restart sesi saat ramai; render tetap 720x1280@20fps. (52: v1.0.155 mode darurat CPU/throttling anti-lag/buffering: Uji Ramai/NPC/label/antre mengalah, YouTube+QR/menu prioritas; sesi 52 di atas v1.0.154. (51: v1.0.154 satu encode utama (HLS tee-copy, bukan encode kedua) + cache siklus latar RAM 100 fase + Hujan mengalah; sesi 51 di atas v1.0.153. (50: v1.0.153 CPU->RAM cache maks 768MB formula 70%, pangkas lembut, preview cache 0,5dtk; sesi 50 di atas v1.0.152. (49: v1.0.152 buffering: cadangan egress HLS/overhead + kaki mati tidak restart/backpressure; sesi 49 di atas v1.0.151. (48: v1.0.151 restart Hujan cepat + crash-loop/backoff/status ffmpeg asli + egress unik/detik benar (delta/dt nyata, sehat tidak diturunkan); sesi 48 di atas v1.0.150. (47: v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -1583,6 +1583,8 @@ MENU = [("bakso natal", "Bakso Natal", 18000, "natal"),
         ("jus mangga", "Jus Mangga", 10000, "jusmangga"),
         ("es boba", "Es Boba", 10000, "esboba"),
         ("boba", "Es Boba", 10000, "esboba"),
+        ("es teh jumbo", "Es Teh Jumbo", 10000, "estehjumbo"),
+        ("teh jumbo", "Es Teh Jumbo", 10000, "estehjumbo"),
         ("es teh manis", "Es Teh Manis", 5000, "esteh"), ("esteh manis", "Es Teh Manis", 5000, "esteh"),
         ("es kopi susu", "Es Kopi Susu", 8000, "esteh"), ("kopi susu", "Kopi Susu", 7000, "esteh"),
         ("es kopi", "Es Kopi", 7000, "esteh"), ("kopi", "Kopi", 5000, "esteh"),
@@ -1610,7 +1612,7 @@ def _clamp_price(v, default=10000, slug=None):
     return max(MENU_MIN_PRICES.get(slug, 500),
                min(MENU_MAX_PRICES.get(slug, 100000),
                    round(v / 500) * 500))
-MENU_ITEMS = [('bakso-biasa', 'Bakso Biasa', 10000), ('bakso-urat', 'Bakso Urat', 15000), ('bakso-halus', 'Bakso Halus', 12000), ('bakso-telur', 'Bakso Telur', 14000), ('bakso-beranak', 'Bakso Beranak', 50000), ('bakso-pedas', 'Bakso Pedas', 15000), ('bakso-mercon', 'Bakso Mercon', 18000), ('bakso-jumbo', 'Bakso Jumbo', 45000), ('bakso-keju', 'Bakso Keju', 17000), ('bakso-campur', 'Bakso Campur', 18000), ('bakso-tetelan', 'Bakso Tetelan', 18000), ('bakso-iga', 'Bakso Iga', 25000), ('bakso-bakar', 'Bakso Bakar', 10000), ('bakso-tusuk', 'Bakso Tusuk', 8000), ('bakso-goreng', 'Bakso Goreng', 10000), ('tahu-bakso', 'Tahu Bakso', 10000), ('siomay-bakso', 'Siomay Bakso', 12000), ('bakso-aci', 'Bakso Aci', 10000), ('mie-ayam', 'Mie Ayam', 12000), ('mie-ayam-bakso', 'Mie Ayam Bakso', 17000), ('mie-bakso', 'Mie Bakso', 15000), ('mie', 'Mie', 8000), ('pangsit-bakso', 'Pangsit Bakso', 14000), ('pangsit-kuah', 'Pangsit Kuah', 12000), ('es-teh', 'Es Teh', 5000), ('es-teh-manis', 'Es Teh Manis', 5000), ('kopi', 'Kopi', 5000), ('kopi-susu', 'Kopi Susu', 7000), ('es-kopi', 'Es Kopi', 7000), ('es-kopi-susu', 'Es Kopi Susu', 8000), ('susu-hangat', 'Susu Hangat', 7000), ('es-susu', 'Es Susu', 7000), ('es-kelapa-muda', 'Es Kelapa Muda', 10000), ('es-buah', 'Es Buah', 10000), ('soda-gembira', 'Soda Gembira', 10000), ('es-jeruk', 'Es Jeruk', 10000), ('es-campur', 'Es Campur', 8000), ('teh-hangat', 'Teh Hangat', 4000), ('jeruk-hangat', 'Jeruk Hangat', 5000), ('air-mineral', 'Air Mineral', 4000), ('air-putih', 'Air Putih', 3000), ('kerupuk', 'Kerupuk', 3000), ('bakso-natal', 'Bakso Natal', 18000), ('bakso-tahun-baru', 'Bakso Tahun Baru', 20000), ('kolak-takjil', 'Kolak Takjil', 8000), ('bakso-ketupat', 'Bakso Ketupat', 20000), ('bakso-merah-putih', 'Bakso Merah Putih', 17000), ('bakso-labu', 'Bakso Labu', 16000), ('bakso-hoki', 'Bakso Hoki', 19000), ('bakso-bola', 'Bakso Bola', 500000), ('bakso-sapi', 'Bakso Sapi', 25000), ('mie-ayam-bakso-pangsit', 'Mie Ayam Bakso Pangsit', 25000), ('mie-ayam-bakso-urat', 'Mie Ayam Bakso Urat', 26000), ('es-boba', 'Es Boba', 10000), ('jus-buah-naga', 'Jus Buah Naga', 10000), ('jus-mangga', 'Jus Mangga', 10000)]
+MENU_ITEMS = [('bakso-biasa', 'Bakso Biasa', 10000), ('bakso-urat', 'Bakso Urat', 15000), ('bakso-halus', 'Bakso Halus', 12000), ('bakso-telur', 'Bakso Telur', 14000), ('bakso-beranak', 'Bakso Beranak', 50000), ('bakso-pedas', 'Bakso Pedas', 15000), ('bakso-mercon', 'Bakso Mercon', 18000), ('bakso-jumbo', 'Bakso Jumbo', 45000), ('bakso-keju', 'Bakso Keju', 17000), ('bakso-campur', 'Bakso Campur', 18000), ('bakso-tetelan', 'Bakso Tetelan', 18000), ('bakso-iga', 'Bakso Iga', 25000), ('bakso-bakar', 'Bakso Bakar', 10000), ('bakso-tusuk', 'Bakso Tusuk', 8000), ('bakso-goreng', 'Bakso Goreng', 10000), ('tahu-bakso', 'Tahu Bakso', 10000), ('siomay-bakso', 'Siomay Bakso', 12000), ('bakso-aci', 'Bakso Aci', 10000), ('mie-ayam', 'Mie Ayam', 12000), ('mie-ayam-bakso', 'Mie Ayam Bakso', 17000), ('mie-bakso', 'Mie Bakso', 15000), ('mie', 'Mie', 8000), ('pangsit-bakso', 'Pangsit Bakso', 14000), ('pangsit-kuah', 'Pangsit Kuah', 12000), ('es-teh', 'Es Teh', 5000), ('es-teh-jumbo', 'Es Teh Jumbo', 10000), ('es-teh-manis', 'Es Teh Manis', 5000), ('kopi', 'Kopi', 5000), ('kopi-susu', 'Kopi Susu', 7000), ('es-kopi', 'Es Kopi', 7000), ('es-kopi-susu', 'Es Kopi Susu', 8000), ('susu-hangat', 'Susu Hangat', 7000), ('es-susu', 'Es Susu', 7000), ('es-kelapa-muda', 'Es Kelapa Muda', 10000), ('es-buah', 'Es Buah', 10000), ('soda-gembira', 'Soda Gembira', 10000), ('es-jeruk', 'Es Jeruk', 10000), ('es-campur', 'Es Campur', 8000), ('teh-hangat', 'Teh Hangat', 4000), ('jeruk-hangat', 'Jeruk Hangat', 5000), ('air-mineral', 'Air Mineral', 4000), ('air-putih', 'Air Putih', 3000), ('kerupuk', 'Kerupuk', 3000), ('bakso-natal', 'Bakso Natal', 18000), ('bakso-tahun-baru', 'Bakso Tahun Baru', 20000), ('kolak-takjil', 'Kolak Takjil', 8000), ('bakso-ketupat', 'Bakso Ketupat', 20000), ('bakso-merah-putih', 'Bakso Merah Putih', 17000), ('bakso-labu', 'Bakso Labu', 16000), ('bakso-hoki', 'Bakso Hoki', 19000), ('bakso-bola', 'Bakso Bola', 500000), ('bakso-sapi', 'Bakso Sapi', 25000), ('mie-ayam-bakso-pangsit', 'Mie Ayam Bakso Pangsit', 25000), ('mie-ayam-bakso-urat', 'Mie Ayam Bakso Urat', 26000), ('es-boba', 'Es Boba', 10000), ('jus-buah-naga', 'Jus Buah Naga', 10000), ('jus-mangga', 'Jus Mangga', 10000)]
 MENU_DEFAULT_PRICES = {slug: price for slug, _label, price in MENU_ITEMS}
 MENU_LABEL_SLUG = {label: slug for slug, label, _price in MENU_ITEMS}
 MENU_PRICES = dict(MENU_DEFAULT_PRICES)
@@ -1769,6 +1771,37 @@ def _sapi_order_tokens(tokens):
         else:
             out.append(tok)
     return out
+
+def _jumbo_order_tokens(tokens):
+    """Token 'jumbo' tunggal jadi Bakso Jumbo hanya dalam
+    konteks pesanan jelas: berdiri sendiri, jumlah/kata pesan/
+    penghubung bersebelahan, atau ada menu lain disebut
+    'esteh jumbo' adalah Es Teh Jumbo (menu sendiri), bukan
+    Bakso Jumbo: 'bakso mercon esteh jumbo' = Mercon + Es Teh Jumbo.
+    Di luar konteks itu (mis. 'pesawat jumbo lewat') bukan
+    pesanan dan bukan menu baru."""
+    menu_words = {"bakso", "mie", "es", "esteh", "kopi", "teh",
+                  "urat", "mercon", "beranak", "pangsit", "sapi"}
+    ada_menu_lain = any(t in menu_words for t in tokens)
+    out = []
+    for i, tok in enumerate(tokens):
+        if tok != "jumbo" or (out and out[-1] in ("bakso", "teh")):
+            out.append(tok)
+            continue
+        prev = tokens[i - 1] if i else ""
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
+        jelas = (
+            ada_menu_lain or len(tokens) == 1
+            or _qty_token(prev) is not None or _qty_token(nxt) is not None
+            or prev in ("mau", "pesan", "beli", "minta", "tambah",
+                        "sama", "dan", "plus")
+            or nxt in ("sama", "dan", "plus", "dong", "ya", "bang",
+                       "kak", "x"))
+        if jelas:
+            out.extend(["bakso", "jumbo"])
+        else:
+            out.append(tok)
+    return out
 def find_menu(msg):
     if _is_sapi_question(msg):
         # Tanya sapi/lembu bukan pesanan; menu lain yang disebut
@@ -1776,7 +1809,7 @@ def find_menu(msg):
         msg = " ".join(_sapi_order_tokens(_norm_order(msg).split()))
         if not msg:
             return None
-    m = " ".join(_sapi_order_tokens(_norm_order(msg).split()))
+    m = " ".join(_jumbo_order_tokens(_sapi_order_tokens(_norm_order(msg).split())))
     squashed = m.replace(" ", "")
     for kw, label, price, kind in MENU:
         if kw in m or kw.replace(" ", "") in squashed:
@@ -1840,7 +1873,7 @@ def parse_orders(msg):
     # 'mie ayam bakso + 3 esteh' jelas jumlahnya milik esteh,
     # sedangkan tanpa tanda pun menu berikutnya tetap terbaca.
     m = _norm_order(re.sub(r"\+", " plus ", msg or "").replace("&", " dan "))
-    tokens = _sapi_order_tokens(m.split())
+    tokens = _jumbo_order_tokens(_sapi_order_tokens(m.split()))
     m = " ".join(tokens)
     scanned = _scan_menus(tokens)
     if not scanned:
@@ -5498,7 +5531,7 @@ class Scene:
 
     def _stock_key(self, menu):
         kind = menu[2]
-        if kind in ("esteh", "esjeruk", "esboba", "jusnaga", "jusmangga", "takjil", "escampur"):
+        if kind in ("esteh", "estehjumbo", "esjeruk", "esboba", "jusnaga", "jusmangga", "takjil", "escampur"):
             return "minuman"
         if kind == "mie":
             return "mie"
@@ -5808,7 +5841,7 @@ class Scene:
         """Wadah kotor yang ditinggal menu ini: mangkuk, piring, gelas."""
         label = (menu[0] if menu else "").lower()
         kind = menu[2] if menu and len(menu) > 2 else "bakso"
-        if kind in ("esteh", "esjeruk", "esboba", "jusnaga", "jusmangga", "escampur") or any(
+        if kind in ("esteh", "estehjumbo", "esjeruk", "esboba", "jusnaga", "jusmangga", "escampur") or any(
                 w in label for w in ("kopi", "teh", "susu", "jus", "soda",
                                      "boba", "matcha", "air mineral")):
             return "glass"
@@ -6527,7 +6560,7 @@ class Scene:
         for i, c in enumerate(self.queue):
             if c["state"] != "queue" or c["moving"]:
                 continue
-            drink = c["menu"][2] in ("esteh", "esjeruk", "esboba", "jusnaga", "jusmangga", "takjil", "escampur")
+            drink = c["menu"][2] in ("esteh", "estehjumbo", "esjeruk", "esboba", "jusnaga", "jusmangga", "takjil", "escampur")
             # Adaptif: minuman dibuat pembantu (cepat), bakso penjual;
             # antrean panjang semua tangan membuat pesanan bergilir.
             if drink and self.helper_active and "helper" not in busy and i <= 2:
@@ -7870,6 +7903,8 @@ class Scene:
             [("EsJeruk", "Es Jeruk"), ("EsBoba", "Es Boba"),
              ("JusNaga", "Jus Buah Naga"), ("JusMangga", "Jus Mangga"),
              ("EsBuah", "Es Buah"), ("Soda", "Soda Gembira")],
+            [("EsTehJumbo", "Es Teh Jumbo"), ("EsTeh", "Es Teh"),
+             ("Jumbo", "Bakso Jumbo")],
         ]
         page = int(getattr(self, "_menu_board_page", 0)) % len(halaman)
         for i, (nm, label) in enumerate(halaman[page]):
@@ -8019,8 +8054,11 @@ class Scene:
 
     def menu_item(self, d, x, y, s, menu, label=True):
         kind = menu[2] if menu else "bakso"
-        if kind in ("esteh", "esjeruk", "esboba", "jusnaga", "jusmangga"):
-            col = {"esteh": (245, 166, 66), "esjeruk": (250, 140, 40),
+        if kind in ("esteh", "estehjumbo", "esjeruk", "esboba", "jusnaga", "jusmangga"):
+            if kind == "estehjumbo":  # gelas Es Teh Jumbo lebih besar
+                s = s * 1.35
+            col = {"esteh": (245, 166, 66), "estehjumbo": (245, 166, 66),
+                   "esjeruk": (250, 140, 40),
                    "esboba": (238, 205, 165), "jusnaga": (232, 62, 120),
                    "jusmangga": (252, 176, 44)}[kind]
             d.polygon([(x - 26 * s, y - 58 * s), (x + 26 * s, y - 58 * s),
@@ -9598,7 +9636,11 @@ def _write_bakso_status(img, ffmpeg_frame):
                        "egress_write_max_ms": _EGRESS_HEALTH["write_max_ms"],
                        "egress_unik_per_detik": _EGRESS_HEALTH["unik_per_detik"],
                        "egress_slave_fails_60": _EGRESS_HEALTH["slave_fails_60"],
-                       "egress_bitrate_kbps": _EGRESS_HEALTH["bitrate_kbps"]}, f)
+                       "egress_bitrate_kbps": _EGRESS_HEALTH["bitrate_kbps"],
+                       "viewers_youtube": (CHAT_STATUS.get("viewers_youtube")
+                                           if time.time() - (CHAT_STATUS.get("viewers_youtube_at") or 0) <= 45 else -1),
+                       "viewers_tiktok": (CHAT_STATUS.get("viewers_tiktok")
+                                          if time.time() - (CHAT_STATUS.get("viewers_tiktok_at") or 0) <= 45 else -1)}, f)
         os.replace(tmp, path)
     except Exception:
         pass
@@ -10260,7 +10302,7 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None,
             ":bframes=0:rc-lookahead=0:sync-lookahead=0:"
             + ENCODER_X264_PARAMS,
             _fps_mode_opt(), "cfr", "-r", str(FPS),
-            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",  # v1.0.99: 64k -> 128k sesuai rekomendasi YouTube
+            "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2",  # v1.0.156: audio Bakso 96k (Hujan tetap 128k)
             "-af", f"{apts}aresample=async=1:first_pts=0"]
     if not live:
         cmd += ["-shortest", "pratinjau.mp4"]
@@ -10853,7 +10895,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} 720x1280 20fps audio AAC 128k (v1.0.118 optimal live: bitrate mengikuti jumlah tujuan, lihat baris optimal live)" if live
+    print(f"Mode LIVE {tujuan} 720x1280 20fps audio AAC 96k (v1.0.156 optimal live: bitrate mengikuti jumlah tujuan, lihat baris optimal live)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
@@ -10899,7 +10941,7 @@ def main():
     except ValueError:
         pass
     print(f"egress adaptif v1.0.154 satu encode utama superfast/AQ2:  {_ndest} tujuan Bakso, bitrate awal "
-          f"{_start_kbps}k, 720x1280/20fps, audio 128k", flush=True)
+          f"{_start_kbps}k, 720x1280/20fps, audio 96k", flush=True)
     adaptive = AdaptiveBitrate(_start_kbps)
     while True:
         session_start = time.monotonic()

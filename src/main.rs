@@ -167,7 +167,7 @@ struct RainSource { id: u64, name: String, info: String, enabled: bool }
 #[derive(Clone, Default)]
 struct LiveDest { id: String, name: String, server: String, key: String, enabled: bool }
 #[derive(Clone, Default)]
-struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_enabled: bool, rain_server: String, rain_key: String, rain_started: u64, rain_name: String, rain_source_name: String, rain_source_info: String, rain_sources: Vec<RainSource>, rain_audio_chain_applied: u64, telegram_source: String, egress_budget_kbps: u32 }
+struct Bakso { key: String, video_id: String, handle: String, installed: bool, saweria_token: String, saweria_qr: String, price: i64, menu_prices: std::collections::BTreeMap<String, i64>, tiktok_server: String, tiktok_key: String, tiktok_user: String, tts_voice: String, destinations: Vec<LiveDest>, active_live: String, scene_until: u64, bot_enabled: bool, bot_welcome: bool, bot_commands: bool, bot_spam: bool, bot_timer_mins: u64, bot_welcome_text: String, bot_timer_text: String, bot_custom: String, rain_enabled: bool, rain_server: String, rain_key: String, rain_started: u64, rain_name: String, rain_source_name: String, rain_source_info: String, rain_sources: Vec<RainSource>, rain_audio_chain_applied: u64, telegram_source: String, egress_budget_kbps: u32, egress_cadangan_kbps: u32 }
 struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: String }
 #[derive(Clone)]
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
@@ -2636,7 +2636,7 @@ const SAWERIA_QR_DEFAULT: &str = "hozinking";
 // semua pembersih ffmpeg ekstra wajib mengecualikannya.
 const RAIN_APP: &str = "hujan-asmr";
 const RAIN_LOOP: &[u8] = include_bytes!("hujan-loop.mp4");
-const BAKSO_MENU: &[(&str, &str, i64)] = &[("bakso-biasa", "Bakso Biasa", 10000), ("bakso-urat", "Bakso Urat", 15000), ("bakso-halus", "Bakso Halus", 12000), ("bakso-telur", "Bakso Telur", 14000), ("bakso-beranak", "Bakso Beranak", 50000), ("bakso-pedas", "Bakso Pedas", 15000), ("bakso-mercon", "Bakso Mercon", 18000), ("bakso-jumbo", "Bakso Jumbo", 45000), ("bakso-keju", "Bakso Keju", 17000), ("bakso-campur", "Bakso Campur", 18000), ("bakso-tetelan", "Bakso Tetelan", 18000), ("bakso-iga", "Bakso Iga", 25000), ("bakso-bakar", "Bakso Bakar", 10000), ("bakso-tusuk", "Bakso Tusuk", 8000), ("bakso-goreng", "Bakso Goreng", 10000), ("tahu-bakso", "Tahu Bakso", 10000), ("siomay-bakso", "Siomay Bakso", 12000), ("bakso-aci", "Bakso Aci", 10000), ("mie-ayam", "Mie Ayam", 12000), ("mie-ayam-bakso", "Mie Ayam Bakso", 17000), ("mie-bakso", "Mie Bakso", 15000), ("mie", "Mie", 8000), ("pangsit-bakso", "Pangsit Bakso", 14000), ("pangsit-kuah", "Pangsit Kuah", 12000), ("es-teh", "Es Teh", 5000), ("es-teh-manis", "Es Teh Manis", 5000), ("kopi", "Kopi", 5000), ("kopi-susu", "Kopi Susu", 7000), ("es-kopi", "Es Kopi", 7000), ("es-kopi-susu", "Es Kopi Susu", 8000), ("susu-hangat", "Susu Hangat", 7000), ("es-susu", "Es Susu", 7000), ("es-kelapa-muda", "Es Kelapa Muda", 10000), ("es-buah", "Es Buah", 10000), ("soda-gembira", "Soda Gembira", 10000), ("es-jeruk", "Es Jeruk", 10000), ("es-campur", "Es Campur", 8000), ("teh-hangat", "Teh Hangat", 4000), ("jeruk-hangat", "Jeruk Hangat", 5000), ("air-mineral", "Air Mineral", 4000), ("air-putih", "Air Putih", 3000), ("kerupuk", "Kerupuk", 3000), ("bakso-natal", "Bakso Natal", 18000), ("bakso-tahun-baru", "Bakso Tahun Baru", 20000), ("kolak-takjil", "Kolak Takjil", 8000), ("bakso-ketupat", "Bakso Ketupat", 20000), ("bakso-merah-putih", "Bakso Merah Putih", 17000), ("bakso-labu", "Bakso Labu", 16000), ("bakso-hoki", "Bakso Hoki", 19000), ("bakso-bola", "Bakso Bola", 500000), ("bakso-sapi", "Bakso Sapi", 25000), ("mie-ayam-bakso-pangsit", "Mie Ayam Bakso Pangsit", 25000), ("mie-ayam-bakso-urat", "Mie Ayam Bakso Urat", 26000), ("es-boba", "Es Boba", 10000), ("jus-buah-naga", "Jus Buah Naga", 10000), ("jus-mangga", "Jus Mangga", 10000)];
+const BAKSO_MENU: &[(&str, &str, i64)] = &[("bakso-biasa", "Bakso Biasa", 10000), ("bakso-urat", "Bakso Urat", 15000), ("bakso-halus", "Bakso Halus", 12000), ("bakso-telur", "Bakso Telur", 14000), ("bakso-beranak", "Bakso Beranak", 50000), ("bakso-pedas", "Bakso Pedas", 15000), ("bakso-mercon", "Bakso Mercon", 18000), ("bakso-jumbo", "Bakso Jumbo", 45000), ("bakso-keju", "Bakso Keju", 17000), ("bakso-campur", "Bakso Campur", 18000), ("bakso-tetelan", "Bakso Tetelan", 18000), ("bakso-iga", "Bakso Iga", 25000), ("bakso-bakar", "Bakso Bakar", 10000), ("bakso-tusuk", "Bakso Tusuk", 8000), ("bakso-goreng", "Bakso Goreng", 10000), ("tahu-bakso", "Tahu Bakso", 10000), ("siomay-bakso", "Siomay Bakso", 12000), ("bakso-aci", "Bakso Aci", 10000), ("mie-ayam", "Mie Ayam", 12000), ("mie-ayam-bakso", "Mie Ayam Bakso", 17000), ("mie-bakso", "Mie Bakso", 15000), ("mie", "Mie", 8000), ("pangsit-bakso", "Pangsit Bakso", 14000), ("pangsit-kuah", "Pangsit Kuah", 12000), ("es-teh", "Es Teh", 5000), ("es-teh-jumbo", "Es Teh Jumbo", 10000), ("es-teh-manis", "Es Teh Manis", 5000), ("kopi", "Kopi", 5000), ("kopi-susu", "Kopi Susu", 7000), ("es-kopi", "Es Kopi", 7000), ("es-kopi-susu", "Es Kopi Susu", 8000), ("susu-hangat", "Susu Hangat", 7000), ("es-susu", "Es Susu", 7000), ("es-kelapa-muda", "Es Kelapa Muda", 10000), ("es-buah", "Es Buah", 10000), ("soda-gembira", "Soda Gembira", 10000), ("es-jeruk", "Es Jeruk", 10000), ("es-campur", "Es Campur", 8000), ("teh-hangat", "Teh Hangat", 4000), ("jeruk-hangat", "Jeruk Hangat", 5000), ("air-mineral", "Air Mineral", 4000), ("air-putih", "Air Putih", 3000), ("kerupuk", "Kerupuk", 3000), ("bakso-natal", "Bakso Natal", 18000), ("bakso-tahun-baru", "Bakso Tahun Baru", 20000), ("kolak-takjil", "Kolak Takjil", 8000), ("bakso-ketupat", "Bakso Ketupat", 20000), ("bakso-merah-putih", "Bakso Merah Putih", 17000), ("bakso-labu", "Bakso Labu", 16000), ("bakso-hoki", "Bakso Hoki", 19000), ("bakso-bola", "Bakso Bola", 500000), ("bakso-sapi", "Bakso Sapi", 25000), ("mie-ayam-bakso-pangsit", "Mie Ayam Bakso Pangsit", 25000), ("mie-ayam-bakso-urat", "Mie Ayam Bakso Urat", 26000), ("es-boba", "Es Boba", 10000), ("jus-buah-naga", "Jus Buah Naga", 10000), ("jus-mangga", "Jus Mangga", 10000)];
 fn bakso_menu_min_price(slug: &str) -> i64 {
     // v1.0.146 batas minimum resmi Kas.
     match slug {
@@ -2755,6 +2755,7 @@ fn bakso_load(st: &Arc<State>) {
                                   name: f[2].into(), info: f[3].into() }); } } },
                       "telegram_source" => b.telegram_source = v.into(),
                       "egress_budget_kbps" => b.egress_budget_kbps = v.parse().unwrap_or(0),
+                      "egress_cadangan_kbps" => b.egress_cadangan_kbps = v.parse().unwrap_or(0),
                       "price" => b.price = v.parse().unwrap_or(10000),
                       "menu_prices" => { for part in v.split(',') { if let Some((slug, price)) = part.split_once(':') {
                           if BAKSO_MENU.iter().any(|(s, _, _)| *s == slug) {
@@ -2863,16 +2864,17 @@ fn bakso_active_destinations(b: &Bakso) -> Vec<LiveDest> {
 const EGRESS_BUDGET_AWAL_KBPS: u32 = 3100;
 const EGRESS_BUDGET_MIN_KBPS: u32 = 2600;
 const EGRESS_BUDGET_MAX_KBPS: u32 = 3400;
-const EGRESS_AUDIO_KBPS: u32 = 128;
-/// v1.0.152 audit buffering Kas 28 Des: planner lama hanya
-/// menghitung RTMP. HLS web publik 250k video + 48k audio =
-/// 298k egress nyata tiap penonton web, ditambah overhead
-/// TCP/RTMP + panel/chat/TTS/backup. Total nyata kasus
-/// 2 tujuan 1300k = 2856+298+overhead > uplink ~3,3Mbps,
-/// antrean tumbuh dan penonton buffering walau speed/write
-/// encoder sehat. Cadangan 450k dikurangkan SEBELUM Bakso
-/// diberi sisa; terencana kini RTMP+cadangan <= anggaran.
-const EGRESS_CADANGAN_KBPS: u32 = 450;
+const EGRESS_AUDIO_KBPS: u32 = 128; // audio Hujan tetap 128k
+const EGRESS_BAKSO_AUDIO_KBPS: u32 = 96; // v1.0.156 audio Bakso 96k
+/// v1.0.156: cadangan dapat dikonfigurasi (egress_cadangan_kbps
+/// di bakso.conf), bawaan aman 350k untuk konfigurasi lama.
+/// Total terencana TIDAK pernah melewati anggaran: semua
+/// pembulatan ke bawah dan verifikasi akhir di egress_plan.
+/// Render Bakso 720x1280@20fps (bukan @30).
+const EGRESS_CADANGAN_KBPS: u32 = 350;
+fn egress_cadangan_clamp(v: u32) -> u32 {
+    if v == 0 { EGRESS_CADANGAN_KBPS } else { v.min(1000) }
+}
 fn egress_budget_clamp(v: u32) -> u32 {
     if v == 0 { EGRESS_BUDGET_AWAL_KBPS }
     else { (v / 100 * 100).clamp(EGRESS_BUDGET_MIN_KBPS, EGRESS_BUDGET_MAX_KBPS) }
@@ -2884,45 +2886,44 @@ struct EgressPlan {
     cadangan_kbps: u32,
     alasan: String,
 }
+#[allow(dead_code)]
 fn egress_plan(budget: u32, bakso_tujuan: usize, hujan_tujuan: usize) -> EgressPlan {
+    egress_plan_cadangan(budget, bakso_tujuan, hujan_tujuan, EGRESS_CADANGAN_KBPS)
+}
+fn egress_plan_cadangan(budget: u32, bakso_tujuan: usize, hujan_tujuan: usize, cadangan: u32) -> EgressPlan {
     let budget = egress_budget_clamp(budget);
-    // Hujan mengalah lebih dulu. Tanpa Bakso, Hujan boleh tetap
-    // 1300k copy. Satu Bakso + satu Hujan: 700k. Berebut lebih
-    // ramai (Bakso >=2 atau Hujan >=2 keluaran): 550k.
-    let hujan_video = if hujan_tujuan == 0 { 0 }
-        else if bakso_tujuan == 0 { 1300 }
-        // v1.0.152: ramai sekali (Bakso >=3 atau Hujan >=2
-        // keluaran) Hujan mengalah ke 400k supaya total tetap
-        // di dalam anggaran; 4 Bakso+1 Hujan lama terencana
-        // 3240k > anggaran 3100k (lantai Bakso 400k).
-        // v1.0.154: Hujan mengalah lebih jauh (video hujan
-        // 540x960/10fps, audio stereo tetap 128k) supaya Bakso
-        // naik dari 800k burik ke 900k pada kasus Kas
-        // YT+Telegram+Hujan tanpa menembus anggaran.
-        else if bakso_tujuan >= 3 || hujan_tujuan >= 2 { 250 }
-        else if bakso_tujuan >= 2 { 300 }
-        else { 400 };
+    let cadangan = egress_cadangan_clamp(cadangan).min(budget);
+    // Hujan berebut selalu 250k video (audio tetap 128k);
+    // tanpa Bakso boleh 1300k, tetap dibatasi anggaran.
+    let hujan_desired = if hujan_tujuan == 0 { 0 }
+        else if bakso_tujuan == 0 { 1300 } else { 250 };
+    let hujan_video = if hujan_tujuan == 0 { 0 } else {
+        let maks = (budget.saturating_sub(cadangan) / hujan_tujuan as u32)
+            .saturating_sub(EGRESS_AUDIO_KBPS);
+        hujan_desired.min(maks / 50 * 50)
+    };
     let hujan_total = hujan_tujuan as u32 * (hujan_video + EGRESS_AUDIO_KBPS);
     let bakso_video = if bakso_tujuan == 0 { 0 } else {
         let sisa = budget.saturating_sub(hujan_total)
-            .saturating_sub(EGRESS_CADANGAN_KBPS)
-            .saturating_sub(bakso_tujuan as u32 * EGRESS_AUDIO_KBPS);
-        ((sisa / bakso_tujuan as u32) / 100 * 100).clamp(400, 2500)
+            .saturating_sub(cadangan)
+            .saturating_sub(bakso_tujuan as u32 * EGRESS_BAKSO_AUDIO_KBPS);
+        let mut v = (sisa / bakso_tujuan as u32) / 100 * 100; // bulat ke bawah
+        if bakso_tujuan == 1 && hujan_tujuan > 0 { v = v.min(1500); }
+        v.min(2500)
     };
-    let terencana = bakso_tujuan as u32 * (bakso_video + EGRESS_AUDIO_KBPS) + hujan_total + EGRESS_CADANGAN_KBPS;
-    let alasan = if bakso_tujuan == 0 && hujan_tujuan == 0 {
-        "belum ada keluaran RTMP aktif".to_string()
-    } else if hujan_tujuan > 0 && bakso_tujuan > 0 {
-        format!("Bakso prioritas utama; Hujan diturunkan ke {}k video per keluaran lebih dulu, Telegram dihitung keluaran tee penuh, total terencana {}k dari anggaran {}k termasuk cadangan {}k HLS web 298k + overhead/panel/chat (uplink teramati ~3,3Mbps; batas provider tidak diubah kode)",
-            hujan_video, terencana, budget, EGRESS_CADANGAN_KBPS)
-    } else if bakso_tujuan > 1 {
-        format!("{} tujuan Bakso berbagi anggaran {}k; tiap tujuan tee menggandakan egress, total terencana {}k", bakso_tujuan, budget, terencana)
-    } else {
-        format!("satu keluaran utama memakai sisa anggaran {}k, total terencana {}k", budget, terencana)
-    };
+    let terencana = bakso_tujuan as u32 * (bakso_video + EGRESS_BAKSO_AUDIO_KBPS)
+        + hujan_total + cadangan;
+    debug_assert!(terencana <= budget, "egress terencana {} > anggaran {}", terencana, budget);
+    let mut alasan = format!("alokasi egress: Bakso {}k video + {}k audio x{} tujuan, Hujan {}k video + {}k audio x{} keluaran, cadangan {}k, total terencana {}k dari anggaran {}k (render 720x1280@20fps; uplink provider tidak diubah kode)",
+        bakso_video, EGRESS_BAKSO_AUDIO_KBPS, bakso_tujuan,
+        hujan_video, EGRESS_AUDIO_KBPS, hujan_tujuan,
+        cadangan, terencana, budget);
+    if bakso_tujuan > 0 && bakso_video < 600 {
+        alasan.push_str(&format!("; PERINGATAN Bakso {}k/tujuan <600k: tujuan terlalu banyak untuk anggaran {}k, kurangi tujuan atau naikkan anggaran bila uplink terbukti sanggup", bakso_video, budget));
+    }
     EgressPlan { budget_kbps: budget, bakso_video_kbps: bakso_video,
         bakso_tujuan, hujan_video_kbps: hujan_video, hujan_tujuan,
-        terencana_kbps: terencana, cadangan_kbps: EGRESS_CADANGAN_KBPS, alasan }
+        terencana_kbps: terencana, cadangan_kbps: cadangan, alasan }
 }
 fn hujan_keluaran_count(rain_enabled: bool, ada_key_kedua: bool, telegram_ke_hujan: bool) -> usize {
     if !rain_enabled { return 0; }
@@ -2947,10 +2948,10 @@ fn bakso_destinations_hidup(b: &Bakso) -> Vec<LiveDest> {
     if hidup.is_empty() { semua } else { hidup }
 }
 fn egress_plan_bakso(b: &Bakso) -> EgressPlan {
-    egress_plan(b.egress_budget_kbps, bakso_destinations_hidup(b).len(),
-        hujan_keluaran_count(b.rain_enabled, !b.rain_key.is_empty(), bakso_telegram_ke_hujan(b)))
+    egress_plan_cadangan(b.egress_budget_kbps, bakso_destinations_hidup(b).len(),
+        hujan_keluaran_count(b.rain_enabled, !b.rain_key.is_empty(), bakso_telegram_ke_hujan(b)), b.egress_cadangan_kbps)
 }
-fn bakso_bitrate_awal(b: &Bakso) -> u32 { egress_plan_bakso(b).bakso_video_kbps.max(400) }
+fn bakso_bitrate_awal(b: &Bakso) -> u32 { egress_plan_bakso(b).bakso_video_kbps.max(100) }
 /// Keputusan anggaran dari bukti kesehatan. Buruk = speed
 /// <0,85x, write_max >250ms, frame unik <12/dtk, atau kaki
 /// RTMP gagal >=3/menit: turun 200k cepat (lantai 2600k).
@@ -2983,7 +2984,7 @@ fn egress_json(st: &Arc<State>, b: &Bakso) -> String {
     let terukur = tx_kib_s * 8.192; // KiB/s -> kbps
     format!("{{\"budget_kbps\":{},\"terencana_kbps\":{},\"terukur_kbps\":{:.0},\"bakso_video_kbps\":{},\"bakso_audio_kbps\":{},\"bakso_tujuan\":{},\"hujan_video_kbps\":{},\"hujan_audio_kbps\":{},\"hujan_tujuan\":{},\"cadangan_kbps\":{},\"alasan\":\"{}\",\"provider\":\"batas uplink provider Altare tidak bisa diubah dari kode panel; angka ini alokasi adaptif dari uplink teramati\"}}",
         plan.budget_kbps, plan.terencana_kbps, terukur,
-        plan.bakso_video_kbps, EGRESS_AUDIO_KBPS, plan.bakso_tujuan,
+        plan.bakso_video_kbps, EGRESS_BAKSO_AUDIO_KBPS, plan.bakso_tujuan,
         plan.hujan_video_kbps, EGRESS_AUDIO_KBPS, plan.hujan_tujuan, plan.cadangan_kbps,
         jesc(&plan.alasan))
 }
@@ -3131,7 +3132,7 @@ fn bakso_save(st: &Arc<State>) {
             if r.enabled { 1 } else { 0 },
             bakso_dest_clean(&r.name), bakso_dest_clean(&r.info)));
     }
-    txt.push_str(&format!("telegram_source={}\negress_budget_kbps={}\n", bakso_telegram_source(&b), egress_budget_clamp(b.egress_budget_kbps)));
+    txt.push_str(&format!("telegram_source={}\negress_budget_kbps={}\negress_cadangan_kbps={}\n", bakso_telegram_source(&b), egress_budget_clamp(b.egress_budget_kbps), egress_cadangan_clamp(b.egress_cadangan_kbps)));
     for d in &b.destinations {
         txt.push_str(&format!("dest={}\t{}\t{}\t{}\t{}\n", bakso_dest_clean(&d.id),
             bakso_dest_clean(&d.name), bakso_dest_clean(&d.server),
@@ -3585,6 +3586,7 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
     let started = start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
                    &bakso_dir(st).to_string_lossy(), &envs);
     if started.is_ok() {
+        elog(st, &egress_plan_bakso(&b).alasan);
         let pid = proc_pid(st, &format!("app:{}", BAKSO_APP));
         if pid > 0 {
             let _ = fs::write(bakso_dir(st).join(".bakso-panel-start-guard"),
@@ -4971,6 +4973,53 @@ fn rain_restart_decision(enabled: bool, manual_off: bool, running: bool,
 /// (hidup lagi sesudah crash/putus RTMP/update panel/sandbox),
 /// rain_enabled=0 = harus mati. Backoff supaya key salah/ingest
 /// menolak tidak jadi loop restart membakar CPU/log.
+
+/// v1.0.156 histeresis Hujan: pause hanya buruk >=30 detik,
+/// lanjut hanya sehat >=120 detik dan pause minimum 180 detik.
+/// Denyut hilang (None) = tidak tahu: keadaan dipertahankan,
+/// tidak start. Unik rendah hanya buruk bila dikuatkan
+/// speed/write (pelajaran v1.0.151).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum RainHystAction { None, Pause, Resume }
+#[derive(Clone, Default)]
+struct RainHysteresis { paused: bool, bad_since: Option<u64>,
+    good_since: Option<u64>, paused_at: u64 }
+fn rain_health_class(speed: f64, write: f64, unik: f64) -> i8 {
+    // 1 buruk, -1 sehat, 0 netral
+    let unik_buruk = unik >= 0.0 && unik < 17.0 && (speed < 0.95 || write > 160.0);
+    if speed < 0.9 || write > 160.0 || unik_buruk { return 1; }
+    if speed >= 0.95 && write <= 160.0 && (unik < 0.0 || unik >= 17.0) { return -1; }
+    0
+}
+impl RainHysteresis {
+    fn update(&mut self, now_s: u64, health: Option<(f64, f64, f64)>) -> RainHystAction {
+        let Some((speed, write, unik)) = health else {
+            self.bad_since = None; self.good_since = None;
+            return RainHystAction::None;
+        };
+        match rain_health_class(speed, write, unik) {
+            1 => {
+                self.good_since = None;
+                let since = *self.bad_since.get_or_insert(now_s);
+                if !self.paused && now_s.saturating_sub(since) >= 30 {
+                    self.paused = true; self.paused_at = now_s;
+                    return RainHystAction::Pause;
+                }
+            }
+            -1 => {
+                self.bad_since = None;
+                let since = *self.good_since.get_or_insert(now_s);
+                if self.paused && now_s.saturating_sub(since) >= 120
+                    && now_s.saturating_sub(self.paused_at) >= 180 {
+                    self.paused = false; self.good_since = None;
+                    return RainHystAction::Resume;
+                }
+            }
+            _ => { self.bad_since = None; self.good_since = None; }
+        }
+        RainHystAction::None
+    }
+}
 fn rain_supervisor(st: Arc<State>) {
     let mut pertama = true;
     let mut alasan_tercatat = String::new();
@@ -4978,6 +5027,7 @@ fn rain_supervisor(st: Arc<State>) {
     let mut was_running = false;
     let mut observed_started_at: u64 = 0;
     let mut planner_restart_pid: u32 = 0;
+    let mut rain_hyst = RainHysteresis::default();
     loop {
         if pertama { pertama = false; } else {
             // v1.0.153 CPU seminim mungkin: supervisor 5 detik.
@@ -5012,22 +5062,27 @@ fn rain_supervisor(st: Arc<State>) {
             observed_started_at = 0;
             continue;
         }
-        // v1.0.155 darurat anti-lag: Hujan pause penuh saat Bakso
-        // speed<0,9/unik<17/write>160; lanjut otomatis saat sehat.
-        let bakso_bad = bakso_egress_health(&st).map(|(speed,write,unik,_)| speed < 0.9 || (unik >= 0.0 && unik < 17.0) || write > 160.0).unwrap_or(false);
-        if bakso_bad {
-            if running {
-                elog(&st, "mode darurat CPU anti-lag: Hujan ASMR dipause sementara supaya YouTube Bakso tidak lag/buffering; lanjut otomatis saat speed/unik/write sehat");
-                rain_stop(&st);
-            } else if alasan_tercatat != "darurat-cpu-bakso" {
-                elog(&st, "mode darurat CPU anti-lag: Hujan ASMR ditunda sampai Bakso sehat");
-                alasan_tercatat = "darurat-cpu-bakso".into();
+        // v1.0.156 histeresis: tidak berputar pause/start tiap
+        // sampel; denyut hilang mempertahankan keadaan.
+        let health = bakso_egress_health(&st).map(|(sp, wr, un, _)| (sp, wr, un));
+        match rain_hyst.update(now(), health) {
+            RainHystAction::Pause => {
+                let (sp, wr, un) = health.unwrap_or((0.0, 0.0, -1.0));
+                elog(&st, &format!("mode darurat CPU anti-lag: Hujan ASMR dipause (Bakso buruk >=30 detik: speed {:.2}x write_max {:.0}ms unik {:.1}/dtk); lanjut sesudah sehat >=120 detik dan pause >=180 detik", sp, wr, un));
+                if running { rain_stop(&st); }
             }
+            RainHystAction::Resume => {
+                let (sp, wr, un) = health.unwrap_or((0.0, 0.0, -1.0));
+                elog(&st, &format!("mode darurat CPU anti-lag: Hujan ASMR dilanjut (Bakso sehat >=120 detik: speed {:.2}x write_max {:.0}ms unik {:.1}/dtk)", sp, wr, un));
+            }
+            RainHystAction::None => {}
+        }
+        if rain_hyst.paused {
+            if running { rain_stop(&st); }
             was_running = false;
             observed_started_at = 0;
             continue;
         }
-        if alasan_tercatat == "darurat-cpu-bakso" { alasan_tercatat.clear(); }
         if running {
             if !was_running {
                 let h = st.rain_health.lock().unwrap().clone();
@@ -6298,21 +6353,38 @@ fn rtmp_conn_count(ports: &[u16]) -> usize {
     }
     count
 }
-/// Port tujuan RTMP yang benar-benar ESTABLISHED milik ffmpeg live.
-fn rtmp_conn_ports() -> Vec<u16> {
-    let mut inode_port: Vec<(String, u16)> = Vec::new();
+/// v1.0.156: endpoint RTMP ESTABLISHED milik ffmpeg live
+/// sebagai (IP tujuan, port tujuan), bukan port saja: dua
+/// tujuan sama-sama port 1935 tetap terbedakan.
+fn parse_proc_remote(addr: &str) -> Option<(String, u16)> {
+    let (ip_hex, port_hex) = addr.rsplit_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    let ip = if ip_hex.len() == 8 {
+        let v = u32::from_str_radix(ip_hex, 16).ok()?;
+        std::net::Ipv4Addr::from(v.to_le_bytes()).to_string()
+    } else if ip_hex.len() == 32 {
+        let mut bytes = [0u8; 16];
+        for i in 0..4 {
+            let v = u32::from_str_radix(&ip_hex[i*8..i*8+8], 16).ok()?;
+            bytes[i*4..i*4+4].copy_from_slice(&v.to_le_bytes());
+        }
+        std::net::Ipv6Addr::from(bytes).to_string()
+    } else { return None; };
+    Some((ip, port))
+}
+fn rtmp_conn_endpoints() -> Vec<(String, u16)> {
+    let mut inode_ep: Vec<(String, (String, u16))> = Vec::new();
     for f in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let Ok(txt) = fs::read_to_string(f) else { continue };
         for line in txt.lines().skip(1) {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() < 10 || cols[3] != "01" { continue; }
-            if let Some(rport) = cols[2].rsplit(':').next()
-                .and_then(|h| u16::from_str_radix(h, 16).ok()) {
-                inode_port.push((cols[9].to_string(), rport));
+            if let Some(ep) = parse_proc_remote(cols[2]) {
+                inode_ep.push((cols[9].to_string(), ep));
             }
         }
     }
-    let mut ports = Vec::new();
+    let mut eps = Vec::new();
     for pid in live_ffmpeg_pids().into_iter()
         .filter(|pid| !rain_cmdline(&proc_cmdline(*pid))) {
         if let Ok(rd) = fs::read_dir(format!("/proc/{}/fd", pid)) {
@@ -6321,15 +6393,28 @@ fn rtmp_conn_ports() -> Vec<u16> {
                     let t = target.to_string_lossy();
                     if let Some(inode) = t.strip_prefix("socket:[")
                         .and_then(|v| v.strip_suffix(']')) {
-                        if let Some((_, p)) = inode_port.iter().find(|(i, _)| i == inode) {
-                            ports.push(*p);
+                        if let Some((_, ep)) = inode_ep.iter().find(|(i, _)| i == inode) {
+                            eps.push(ep.clone());
                         }
                     }
                 }
             }
         }
     }
-    ports
+    eps
+}
+#[allow(dead_code)]
+fn rtmp_conn_ports() -> Vec<u16> {
+    rtmp_conn_endpoints().into_iter().map(|(_, p)| p).collect()
+}
+fn dest_host_of(d: &LiveDest) -> String {
+    let srv = d.server.trim();
+    let hostport = srv.split("://").nth(1).unwrap_or(srv)
+        .split('/').next().unwrap_or("");
+    hostport.rsplit_once(':')
+        .filter(|(_, p)| p.parse::<u16>().is_ok())
+        .map(|(h, _)| h.to_string())
+        .unwrap_or_else(|| hostport.to_string())
 }
 fn dest_port_of(d: &LiveDest) -> u16 {
     let srv = d.server.trim();
@@ -6339,13 +6424,53 @@ fn dest_port_of(d: &LiveDest) -> u16 {
         .and_then(|v| if hostport.contains(':') { v.parse::<u16>().ok() } else { None })
         .unwrap_or(if srv.starts_with("rtmps://") { 443 } else { 1935 })
 }
-/// Nama tujuan yang kakinya tidak ESTABLISHED (tanpa key).
+/// Resolusi host tujuan di-cache RAM 10 menit (DNS tidak
+/// dipanggil tiap putaran supervisor).
+fn dest_ips_cached(host: &str) -> Vec<String> {
+    use std::net::ToSocketAddrs;
+    static CACHE: std::sync::OnceLock<Mutex<std::collections::HashMap<String, (u64, Vec<String>)>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Some((at, ips)) = cache.lock().unwrap().get(host).cloned() {
+        if now().saturating_sub(at) < 600 { return ips; }
+    }
+    let ips: Vec<String> = format!("{}:1935", host).to_socket_addrs()
+        .map(|it| it.map(|a| a.ip().to_string()).collect())
+        .unwrap_or_default();
+    cache.lock().unwrap().insert(host.to_string(), (now(), ips.clone()));
+    ips
+}
+/// Tujuan yang kakinya tidak ESTABLISHED: (id, nama, kunci
+/// stabil id+host:port). Kecocokan dari IP+port tujuan;
+/// resolusi gagal = cadangan port saja, kunci tetap per tujuan.
+fn dest_mati_detail(b: &Bakso) -> Vec<(String, String, String)> {
+    let eps = rtmp_conn_endpoints();
+    bakso_active_destinations(b).iter().filter(|d| {
+        let port = dest_port_of(d);
+        let ips = dest_ips_cached(&dest_host_of(d));
+        if ips.is_empty() {
+            !eps.iter().any(|(_, p)| *p == port)
+        } else {
+            !eps.iter().any(|(ip, p)| *p == port && ips.contains(ip))
+        }
+    }).map(|d| (d.id.clone(),
+        if d.name.is_empty() { d.id.clone() } else { d.name.clone() },
+        format!("{}@{}:{}", d.id, dest_host_of(d), dest_port_of(d))))
+    .collect()
+}
+#[allow(dead_code)]
 fn dest_mati_names(b: &Bakso) -> Vec<(String, String)> {
-    let ports = rtmp_conn_ports();
-    bakso_active_destinations(b).iter()
-        .filter(|d| !ports.contains(&dest_port_of(d)))
-        .map(|d| (d.id.clone(), if d.name.is_empty() { d.id.clone() } else { d.name.clone() }))
-        .collect()
+    dest_mati_detail(b).into_iter().map(|(id, n, _)| (id, n)).collect()
+}
+/// v1.0.156 state peringatan per cabang/kunci: peringatan
+/// yang sama maks sekali per 30 menit walau cabang lain
+/// menyela (dulu satu rtmp_warn_last bersama saling menimpa).
+fn rtmp_warn_due(state: &mut std::collections::HashMap<String, u64>,
+                 kunci: &str, now_s: u64) -> bool {
+    match state.get(kunci) {
+        Some(at) if now_s.saturating_sub(*at) < 1800 => false,
+        _ => { state.insert(kunci.to_string(), now_s); true }
+    }
 }
 /// Baca denyut status Warung Bakso (.bakso-status.json ditulis game
 /// tiap ~2 detik): (umur detik, frame hitam, frame ffmpeg,
@@ -6394,6 +6519,22 @@ fn bakso_egress_health(st: &Arc<State>) -> Option<(f64, f64, f64, u32)> {
           num("egress_unik_per_detik").unwrap_or(-1.0),
           num("egress_slave_fails_60").unwrap_or(0.0) as u32))
 }
+/// Penonton platform segar dari denyut game (YouTube+TikTok);
+/// None bila data tidak tersedia/basi.
+fn bakso_viewers(st: &Arc<State>) -> Option<i64> {
+    let txt = fs::read_to_string(bakso_dir(st).join(".bakso-status.json")).ok()?;
+    let num = |k: &str| txt.split(&format!("\"{}\":", k)).nth(1)
+        .and_then(|t| t.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')).next())
+        .and_then(|t| t.parse::<f64>().ok());
+    let ts = num("ts")?;
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    if now_s - ts > 15.0 { return None; }
+    let yt = num("viewers_youtube").unwrap_or(-1.0);
+    let tt = num("viewers_tiktok").unwrap_or(-1.0);
+    if yt < 0.0 && tt < 0.0 { return None; }
+    Some(yt.max(0.0) as i64 + tt.max(0.0) as i64)
+}
 fn bakso_brutal_supervisor(st: Arc<State>) {
     let key = format!("app:{}", BAKSO_APP);
     let mut fails: u32 = 0;
@@ -6419,7 +6560,11 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut health_good_since: Option<Instant> = None;
     let mut egress_healthy_since: Option<Instant> = None;
     let mut egress_last_change: Option<Instant> = None;
-    let mut rtmp_warn_last: (String, Option<Instant>) = (String::new(), None);
+    let mut rtmp_warn_state: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut rtmp_was_bad = false;
+    let mut bakso_death_cause = String::new();
+    let mut manual_stop_logged = false;
+    let mut session_delay_logged_for: i64 = 0;
     let mut dest_mati_sejak: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
@@ -6546,8 +6691,14 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
         // Stop manual Kas menang atas mode brutal (v1.0.119):
         // tidak dihidupkan lagi sampai Start/Restart manual.
         if manual_off_contains(&st, &key) {
+            if was_running && !manual_stop_logged {
+                manual_stop_logged = true;
+                bakso_death_cause = "stop manual dari panel".into();
+                elog(&st, "Warung Bakso berhenti: sebab stop manual dari panel; supervisor tidak menghidupkan lagi sampai Start manual");
+            }
             was_running = false; started = None; continue;
         }
+        manual_stop_logged = false;
         // v1.0.149: anggaran egress persisten mengikuti bukti
         // kesehatan game, diperiksa tiap 30 detik. Perubahan
         // berlaku pada start/restart Bakso/Hujan berikutnya;
@@ -6661,11 +6812,9 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                         if since.elapsed() > Duration::from_secs(90) {
                             sebab = format!("koneksi RTMP {}/{} tujuan aktif menetap 90 detik (kaki ingest mati, restart menyambung key sama)", got, want);
                         } else {
-                            let kunci = format!("0/{}", want);
-                            if rtmp_warn_last.0 != kunci
-                                || rtmp_warn_last.1.map(|x| x.elapsed() > Duration::from_secs(1800)).unwrap_or(true) {
+                            rtmp_was_bad = true;
+                            if rtmp_warn_due(&mut rtmp_warn_state, &format!("nol:0/{}", want), now()) {
                                 elog(&st, &format!("peringatan keluaran: koneksi RTMP {}/{} terbaca 0 tetapi frame ffmpeg maju; live tidak direstart (penghitung TCP bisa salah baca)", got, want));
-                                rtmp_warn_last = (kunci, Some(Instant::now()));
                             }
                         }
                     } else if want > 1 && got < want {
@@ -6675,8 +6824,9 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                         // tujuan mati tanpa key. Kaki mati >10 menit
                         // dicatat: planner/start berikutnya berhenti
                         // menghitung/mengirim ke sana.
-                        let mati = dest_mati_names(&b);
-                        for (id, _) in &mati {
+                        rtmp_was_bad = true;
+                        let mati = dest_mati_detail(&b);
+                        for (id, _, _) in &mati {
                             let sejak = *dest_mati_sejak.entry(id.clone())
                                 .or_insert(Instant::now());
                             if sejak.elapsed() >= Duration::from_secs(600) {
@@ -6687,20 +6837,25 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                                 }
                             }
                         }
-                        dest_mati_sejak.retain(|id, _| mati.iter().any(|(m, _)| m == id));
-                        let nama: Vec<String> = mati.iter().map(|(_, n)| n.clone()).collect();
-                        let kunci = format!("{}/{}:{}", got, want, nama.join(","));
-                        if rtmp_warn_last.0 != kunci
-                            || rtmp_warn_last.1.map(|x| x.elapsed() > Duration::from_secs(1800)).unwrap_or(true) {
+                        dest_mati_sejak.retain(|id, _| mati.iter().any(|(m, _, _)| m == id));
+                        let nama: Vec<String> = mati.iter().map(|(_, n, _)| n.clone()).collect();
+                        let kunci = format!("mati:{}", mati.iter().map(|(_, _, k)| k.clone()).collect::<Vec<_>>().join(","));
+                        if rtmp_warn_due(&mut rtmp_warn_state, &kunci, now()) {
                             elog(&st, &format!("peringatan keluaran: koneksi RTMP {}/{} tujuan aktif; kaki mati: {}; live utama tidak direstart", got, want,
                                 if nama.is_empty() { "tidak teridentifikasi".to_string() } else { nama.join(", ") }));
-                            rtmp_warn_last = (kunci, Some(Instant::now()));
+                        }
+                        // Ringkasan berkala kaki mati menetap >1 jam.
+                        for (id, nama_mati, kunci_mati) in &mati {
+                            if dest_mati_sejak.get(id).map(|t| t.elapsed() >= Duration::from_secs(3600)).unwrap_or(false)
+                                && rtmp_warn_due(&mut rtmp_warn_state, &format!("ringkasan:{}", kunci_mati), now()) {
+                                elog(&st, &format!("ringkasan keluaran: kaki tujuan {} ({}) masih mati >1 jam; live utama tetap jalan, planner tidak menghitung kaki ini", nama_mati, kunci_mati));
+                            }
                         }
                     } else {
                         dest_mati_sejak.clear();
-                        if !rtmp_warn_last.0.is_empty() {
+                        if rtmp_was_bad {
                             elog(&st, "koneksi RTMP semua tujuan aktif lagi");
-                            rtmp_warn_last = (String::new(), None);
+                            rtmp_was_bad = false;
                         }
                     }
                 }
@@ -6714,9 +6869,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     if let Some((speed, write_ms, unik, fails)) = bakso_egress_health(&st) {
                         if speed >= 0.98 && write_ms <= 160.0
                             && (unik < 0.0 || unik >= 17.0) && fails == 0 {
-                            if rtmp_warn_last.0 != format!("veto:{}", sebab)
-                                || rtmp_warn_last.1.map(|x| x.elapsed() > Duration::from_secs(1800)).unwrap_or(true) {
-                                rtmp_warn_last = (format!("veto:{}", sebab), Some(Instant::now()));
+                            if rtmp_warn_due(&mut rtmp_warn_state, &format!("veto:{}", sebab), now()) {
                                 elog(&st, &format!("watchdog keluaran: '{}' diabaikan, egress game sehat (speed {:.2}x write_max {:.0}ms unik {:.1}/dtk kaki_gagal {}); live tidak direstart", sebab, speed, write_ms, unik, fails));
                             }
                             sebab.clear();
@@ -6756,6 +6909,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                         if health_restarts.len() < 2
                             || health_restarts.last().map(|t| t.elapsed() > Duration::from_secs(600)).unwrap_or(true) {
                             health_restarts.push(Instant::now());
+                            bakso_death_cause = format!("watchdog keluaran: {}", sebab);
                             elog(&st, &format!("watchdog keluaran: {}; Warung Bakso direstart bersih supaya live tampil lagi", sebab));
                             health_bad_since = None;
                             last_ffmpeg_frame = -1;
@@ -6868,6 +7022,22 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                         if !was_running { was_running = true; started = Some(Instant::now()); }
                         continue;
                     }
+                    // v1.0.156: live ramai (>=5 penonton platform
+                    // segar) menunda restart penerapan sesi maks
+                    // 30 menit sejak terdeteksi; sesudah itu tetap
+                    // diterapkan. Data penonton tidak ada = jalan.
+                    if seen_at.elapsed() < Duration::from_secs(1800) {
+                        if let Some(penonton) = bakso_viewers(&st) {
+                            if penonton >= 5 {
+                                if session_delay_logged_for != want_sess {
+                                    session_delay_logged_for = want_sess;
+                                    elog(&st, &format!("penerapan kode sesi v{} ditunda: live sedang ramai ({} penonton); diterapkan saat penonton <5 atau maks 30 menit sejak terdeteksi", want_sess, penonton));
+                                }
+                                if !was_running { was_running = true; started = Some(Instant::now()); }
+                                continue;
+                            }
+                        }
+                    }
                     // Penanda persisten anti-loop.
                     let marker = bakso_dir(&st).join(".bakso-session-applied");
                     let (mut attempts, mut last_at) = (0u32, 0u64);
@@ -6895,6 +7065,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                     }
                     let _ = fs::write(&marker, format!("{} {} {}\n", want_sess, attempts + 1, now()));
                     let t0 = Instant::now();
+                    bakso_death_cause = format!("penerapan kode sesi v{}", want_sess);
                     elog(&st, &format!("menerapkan kode sesi Warung Bakso v{} sekarang: restart cepat terkendali (satu instance, tidak dobel)", want_sess));
                     bakso_cleanup_old(&st);
                     kill_extra_live_ffmpeg(&st, "bakso");
@@ -6933,6 +7104,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
                         // ack hilang/terlambat.
                         elog(&st, "ack hot-reload tidak datang tetapi frame Warung Bakso segar; live tidak direstart");
                     } else {
+                        bakso_death_cause = "hot-reload tidak terkonfirmasi dan pratinjau basi".into();
                         elog(&st, "hot-reload tidak terkonfirmasi dan pratinjau basi; restart Warung Bakso otomatis sebagai cadangan");
                         let _ = stop_proc(&st, &key);
                         was_running = false; started = None; next = Instant::now();
@@ -6960,7 +7132,17 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             next = if fails > 1 {
                 Instant::now() + Duration::from_secs((1u64 << fails.min(5)).min(30))
             } else { Instant::now() };
-            elog(&st, "mode brutal: Warung Bakso berhenti, dihidupkan lagi sekarang");
+            let sebab = if bakso_death_cause.is_empty() {
+                let exit = {
+                    let mut procs = st.procs.lock().unwrap();
+                    procs.get_mut(&key).and_then(|c| c.try_wait().ok().flatten())
+                        .map(|stt| stt.to_string())
+                        .unwrap_or_else(|| "kode keluar tidak terbaca (proses adopsi)".into())
+                };
+                format!("proses mati sendiri ({}), umur proses {} detik", exit, lived.as_secs())
+            } else { bakso_death_cause.clone() };
+            elog(&st, &format!("mode brutal: Warung Bakso berhenti (sebab: {}; umur proses {} detik), dihidupkan lagi sekarang", sebab, lived.as_secs()));
+            bakso_death_cause.clear();
         }
         if Instant::now() < next { continue; }
         if st.install_state.lock().unwrap().get("bakso").map(|v| v.as_str()) == Some("running") { continue; }
@@ -8493,6 +8675,24 @@ fn sh_quote(p: &Path) -> String { format!("'{}'", p.display().to_string().replac
 fn set_progress(st: &Arc<State>, pct: u32, stage: &str) {
     let mut u = st.update.lock().unwrap(); u.progress = pct; u.stage = stage.into();
 }
+/// v1.0.156: verifikasi aset binary + checksum benar-benar ada
+/// (HEAD mengikuti redirect) sebelum auto-apply; tag terlihat
+/// sebelum workflow selesai bukan lagi unduhan 404 berisik.
+fn http_head_status(url: &str) -> Result<u32, String> {
+    if !which("curl") { return Err("curl belum terpasang (apt install curl)".into()); }
+    let out = Command::new("curl").args(["-sS", "-I", "-L",
+        "--connect-timeout", "5", "--max-time", "15",
+        "-H", &format!("User-Agent: hozin-panel/{}", VERSION),
+        "-o", "/dev/null", "-w", "%{http_code}", url])
+        .output().map_err(|e| e.to_string())?;
+    String::from_utf8_lossy(&out.stdout).trim().parse::<u32>()
+        .map_err(|_| format!("status HTTP aset tidak terbaca: {}",
+            String::from_utf8_lossy(&out.stderr).trim()))
+}
+fn update_assets_ready(info: &UpdateInfo) -> Result<bool, String> {
+    Ok(http_head_status(&info.url)? == 200
+        && http_head_status(&info.checksum_url)? == 200)
+}
 fn apply_update(st: &Arc<State>) -> Result<String, String> {
     let info = {
         let cur = st.update.lock().unwrap().clone();
@@ -8500,6 +8700,22 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
     };
     if !info.available { return Err(format!("Sudah versi terbaru (v{})", VERSION)); }
     if info.checksum_url.is_empty() { return Err("Rilis tidak menyediakan checksum, update ditolak demi keamanan".into()); }
+    match update_assets_ready(&info) {
+        Ok(true) => {}
+        Ok(false) => {
+            update_retry_record(&st.home, &info.latest, 60, now());
+            { let mut u = st.update.lock().unwrap();
+              u.state = "idle".into(); u.error = String::new();
+              u.stage = format!("menunggu aset rilis v{}", info.latest); }
+            elog(st, &format!("menunggu aset rilis v{}: binary/checksum belum tersedia, coba lagi 60 detik; panel v{} tetap jalan", info.latest, VERSION));
+            return Err(format!("menunggu aset rilis v{}", info.latest));
+        }
+        Err(e) => {
+            update_retry_record(&st.home, &info.latest, 60, now());
+            elog(st, &format!("menunggu aset rilis v{}: verifikasi aset belum berhasil ({}), coba lagi 60 detik", info.latest, e));
+            return Err(format!("menunggu aset rilis v{}", info.latest));
+        }
+    }
     {
         let mut u = st.update.lock().unwrap();
         if u.state == "running" { return Err("Update sedang berjalan".into()); }
@@ -8536,10 +8752,15 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
         "--connect-timeout", "10", "--max-time", "180",
         "--speed-limit", "10240", "--speed-time", "20",
         "--limit-rate", "1500k", "--retry", "2", "--retry-delay", "2",
-        "-o"]).arg(&newbin).arg(&info.url).output()
+        "-w", "%{http_code}", "-o"]).arg(&newbin).arg(&info.url).output()
         .map_err(|e| fail(st, e.to_string()))?;
-    elog(st, &format!("update ke v{}: unduh binary selesai dalam {} ms", info.latest, dl_t0.elapsed().as_millis()));
-    if !dl.status.success() { return Err(fail(st, format!("unduh binary gagal: {}", String::from_utf8_lossy(&dl.stderr).trim()))); }
+    let http_code = String::from_utf8_lossy(&dl.stdout).trim().to_string();
+    if !dl.status.success() {
+        return Err(fail(st, format!("unduh binary gagal (HTTP {}): {}",
+            if http_code.is_empty() { "?".into() } else { http_code },
+            String::from_utf8_lossy(&dl.stderr).trim())));
+    }
+    elog(st, &format!("update ke v{}: unduh binary selesai (HTTP {}) dalam {} ms", info.latest, http_code, dl_t0.elapsed().as_millis()));
     set_progress(st, 60, "Mengunduh checksum");
     let sumtxt = curl_get(&info.checksum_url).map_err(|e| fail(st, format!("unduh checksum gagal: {}", e)))?;
     let expected = sumtxt.split_whitespace().next().unwrap_or("").to_lowercase();
@@ -8686,7 +8907,9 @@ fn maybe_auto_update(st: &Arc<State>) -> bool {
             }
             elog(st, &format!("auto-update: memasang v{} sekarang (panel + aplikasi restart otomatis)", info.latest));
             if let Err(e) = apply_update(st) {
-                elog(st, &format!("PERINGATAN auto-update v{} gagal: {}", info.latest, e));
+                if !e.starts_with("menunggu aset rilis") {
+                    elog(st, &format!("PERINGATAN auto-update v{} gagal: {}", info.latest, e));
+                }
             }
             true
         }
@@ -11842,7 +12065,7 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 52"),
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 53"),
             "v1.0.150 kualitas gambar harus sesi 48 di atas egress v1.0.149 sesi 46");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
@@ -11859,7 +12082,7 @@ mod tests {
         // 1 detik, render tidak turun, fallback preset hanya dari
         // sinyal CPU dan papan menu diperbesar.
         for wajib in [
-            "SESSION_VERSION = 52",
+            "SESSION_VERSION = 53",
             "ENCODER_PRESETS = (\"superfast\", \"ultrafast\")",
             "aq-mode=2:aq-strength=0.8:psy-rd=0.6",
             "deblock=-1,-1",
@@ -11929,7 +12152,7 @@ mod tests {
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
         // Di pohon v1.0.150 sesi game adalah 47.
         for wajib in [
-            "SESSION_VERSION = 52",
+            "SESSION_VERSION = 53",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -11957,7 +12180,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 52",
+            "SESSION_VERSION = 53",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -11981,7 +12204,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 52",
+            "SESSION_VERSION = 53",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -12715,7 +12938,7 @@ mod tests {
         // Game: kaki sekunder gagal tidak restart sesi, retry 30dtk.
         assert!(!BAKSO_MAIN_PY.contains("kaki RTMP tujuan gagal berulang (slave tee), restart sesi"));
         assert!(BAKSO_MAIN_PY.contains("recovery_wait_time=30"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 52"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 53"));
     }
     #[test]
     fn metric_cpu_sandbox_vs_efektif_throttling_per_proses() {
@@ -12768,27 +12991,32 @@ mod tests {
         assert!(src.contains("from_millis(1500)"));
         assert!(BAKSO_MAIN_PY.contains("CACHE_BUDGET = _cache_budget()"));
         assert!(BAKSO_MAIN_PY.contains("trim(0.90)"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 52"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 53"));
     }
     #[test]
     fn bitrate_menghitung_total_egress_termasuk_hujan() {
-        // v1.0.152: cadangan 450k HLS web 298k + overhead
-        // dikurangkan dulu. 1 Bakso: 2500+128+450=3078.
-        // 2 Bakso: 1100x2+256+450=2906 (lama 1400 tanpa cadangan
-        // = 3056+298 HLS menembus uplink ~3,3Mbps).
+        // v1.0.156: cadangan bawaan 350k, audio Bakso 96k,
+        // Hujan berebut 250k+128k, bulat ke bawah, total
+        // tidak pernah melewati anggaran. Render 720x1280@20.
         let p = egress_plan(0, 1, 0);
-        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (2500, 3078));
+        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (2500, 2946));
         let p = egress_plan(0, 2, 0);
-        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (1100, 2906));
-        // v1.0.154 Hujan mengalah: 1+1 Hujan 400, Bakso 1900,
-        // total 1900+128+528+450=3006.
+        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (1200, 2942));
         let p = egress_plan(0, 1, 1);
-        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (1900, 400, 3006));
-        // Kasus Kas YT+Telegram+Hujan: Hujan 300, Bakso 900,
-        // total 900x2+256+428+450=2934 <= anggaran 3100.
+        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (1500, 250, 2324));
         let p = egress_plan(0, 2, 1);
-        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (900, 300, 2934));
-        assert_eq!(p.cadangan_kbps, 450);
+        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (1000, 250, 2920));
+        assert_eq!(p.cadangan_kbps, 350);
+        // Target lantai 2600k persis prompt v1.0.156.
+        assert_eq!(egress_plan(2600, 2, 1).bakso_video_kbps, 800);
+        assert_eq!(egress_plan(2600, 1, 1).bakso_video_kbps, 1500);
+        assert_eq!(egress_plan(2600, 2, 0).bakso_video_kbps, 1000);
+        // Semua kombinasi tujuan 0-4 x Hujan 0-2 di lantai.
+        for b in 0..=4 { for h in 0..=2 {
+            let p = egress_plan(2600, b, h);
+            assert!(p.terencana_kbps <= 2600, "{}+{} {:?}", b, h, p);
+        } }
+        assert!(egress_plan(2600, 4, 2).alasan.contains("tujuan terlalu banyak"));
         assert!(p.terencana_kbps <= p.budget_kbps);
         // 3 Bakso + Hujan dan 2+2 tetap di dalam anggaran.
         for (b, h) in [(3, 1), (2, 2), (4, 1), (1, 2), (0, 1)] {
@@ -12807,7 +13035,7 @@ mod tests {
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3200);
         assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
         assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 52"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 53"));
         // Egress unik/detik: delta/dt nyata, sehat tidak turun,
         // lantai 700k, masa tenang 120 dtk, watchdog veto sehat.
         assert!(BAKSO_MAIN_PY.contains("/ (_now - _decision_unique_at[0])"));
@@ -12825,7 +13053,7 @@ mod tests {
         // Kas 14:11 lag+burik sesudah v1.0.153: asumsi lama
         // polling/cache/preset cukup dibantah; kerja tersembunyi
         // encode HLS kedua + animasi latar tiap frame dipangkas.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 52"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 53"));
         assert!(BAKSO_MAIN_PY.contains("def _base_layer"));
         assert!(BAKSO_MAIN_PY.contains("BAKSO_BASE_CACHE"));
         assert!(BAKSO_MAIN_PY.contains("tee-copy, tanpa encode kedua"));
@@ -12834,6 +13062,67 @@ mod tests {
         let src = include_str!("main.rs");
         assert!(src.contains("WEB_LIVE_MAX_VIEWERS: usize = 1"));
         assert!(src.contains("fps=10,setsar=1"));
+    }
+    #[test]
+    fn perbaikan_live_v156() {
+        // Tugas 1: kedip 1/2 <-> 2/2 tiap menit 1 jam maks 3
+        // baris; cabang lain menyela tidak mereset kunci mati.
+        let mut st = std::collections::HashMap::new();
+        let mut baris = 0;
+        for menit in 0..=60u64 {
+            if menit % 2 == 0
+                && rtmp_warn_due(&mut st, "mati:yt@a.rtmp.youtube.com:1935", menit * 60) {
+                baris += 1;
+            }
+            let _ = rtmp_warn_due(&mut st, "veto:uji", menit * 60);
+            let _ = rtmp_warn_due(&mut st, "nol:0/2", menit * 60);
+        }
+        assert!(baris <= 3, "baris peringatan {}", baris);
+        // IP+port terbedakan walau port sama 1935.
+        assert_eq!(parse_proc_remote("0100007F:0791"),
+            Some(("127.0.0.1".into(), 1937)));
+        assert_ne!(parse_proc_remote("0100007F:0791"),
+            parse_proc_remote("0200007F:0791"));
+        // Tugas 2: buruk-sehat bergantian 10 detik = nol aksi;
+        // buruk menetap = tepat satu pause, sehat = satu lanjut.
+        let mut h = RainHysteresis::default();
+        for t in (0..600u64).step_by(10) {
+            let health = if (t / 10) % 2 == 0 { (0.7, 300.0, 5.0) } else { (1.0, 50.0, 19.0) };
+            assert_eq!(h.update(t, Some(health)), RainHystAction::None);
+        }
+        assert_eq!(h.update(600, None), RainHystAction::None);
+        assert!(!h.paused);
+        let mut pauses = 0;
+        for t in (700..=1000u64).step_by(10) {
+            if h.update(t, Some((0.7, 300.0, 5.0))) == RainHystAction::Pause { pauses += 1; }
+        }
+        assert_eq!(pauses, 1);
+        assert_eq!(h.update(1010, None), RainHystAction::None);
+        assert!(h.paused, "denyut hilang mempertahankan pause");
+        let mut resumes = 0;
+        for t in (1100..=1500u64).step_by(10) {
+            if h.update(t, Some((1.0, 50.0, 19.0))) == RainHystAction::Resume { resumes += 1; }
+        }
+        assert_eq!(resumes, 1);
+        // Unik rendah sendiri bukan buruk.
+        assert_eq!(rain_health_class(1.0, 50.0, 5.0), 0);
+        // Tugas 4/5 + sesi: penanda di sumber.
+        let src = include_str!("main.rs");
+        for wajib in ["menunggu aset rilis", "update_assets_ready",
+                      "sebab: {}", "penerapan kode sesi v{} ditunda",
+                      "egress_cadangan_kbps", "720x1280@20fps"] {
+            assert!(src.contains(wajib), "kehilangan {}", wajib);
+        }
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 53"));
+        assert!(BAKSO_MAIN_PY.contains("\"-b:a\", \"96k\""));
+        assert!(BAKSO_MAIN_PY.contains("viewers_youtube"));
+        // Es Teh Jumbo menu resmi Rp10.000: frasa persis Kas
+        // 'bakso mercon esteh jumbo' = Mercon + Es Teh Jumbo
+        // (bukan Bakso Jumbo); 'bakso jumbo' tetap Bakso Jumbo.
+        assert!(BAKSO_MAIN_PY.contains("def _jumbo_order_tokens"));
+        assert!(BAKSO_MAIN_PY.contains(
+            "(\"es teh jumbo\", \"Es Teh Jumbo\", 10000, \"estehjumbo\")"));
+        assert!(BAKSO_MENU.contains(&("es-teh-jumbo", "Es Teh Jumbo", 10000)));
     }
     fn qr_saweria_username_dari_respons() {
         // v1.0.129: username kreator dari respons Saweria; kata
@@ -12852,7 +13141,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 52",
+            "SESSION_VERSION = 53",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",
