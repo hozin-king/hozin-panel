@@ -622,10 +622,9 @@ def draw_scene(st, t):
 _sq_base_cache = [None]
 _SQ_SIDE_BYTES = [None]
 def update_square_side(st):
-    """Panel samping 960x960 RGBA transparan tengah (kiri judul/cara,
-    kanan stats) untuk overlay ffmpeg; cache RAM, bangun ulang
-    maks 1x/2 dtk bila stats berubah. Komposisi persegi +
-    transisi zoom-out/fade dikerjakan filter ffmpeg."""
+    """Panel portrait 720x1280 RGBA transparan tengah
+    (scene 576x1024 x72 y128), dagu atas judul/stats,
+    dagu bawah chat/info, transisi zoom-out/fade. Cache RAM maks 1x/2 dtk."""
     import time as _time
     acc = ACCENT[SCENE]
     judul, sub = TITLES[SCENE]
@@ -634,29 +633,22 @@ def update_square_side(st):
     cache = _sq_base_cache[0]
     if cache and (cache[0] == key or now - cache[1] < 2.0):
         return
-    base = Image.new("RGBA", (960, 960), (0, 0, 0, 0))
+    base = Image.new("RGBA", (720, 1280), (0, 0, 0, 0))
     d = ImageDraw.Draw(base)
-    for x0 in (0, 750):
-        d.rectangle([x0, 0, x0 + 210, 960], fill=BG[SCENE] + (255,), outline=acc, width=3)
-    def teks(cx, y, txt, size, color, bold=False):
-        li = fit_text(txt, size, bold, 190, color)
+    bg = BG[SCENE] + (255,)
+    d.rectangle([0, 0, 720, 128], fill=bg, outline=acc, width=3)
+    d.rectangle([0, 1152, 720, 1280], fill=bg, outline=acc, width=3)
+    d.rectangle([0, 128, 72, 1152], fill=bg)
+    d.rectangle([648, 128, 720, 1152], fill=bg)
+    d.rectangle([72, 128, 648, 1152], outline=acc, width=3)
+    def teks(cx, y, txt, size, color, bold=False, max_w=680):
+        li = fit_text(txt, size, bold, max_w, color)
         base.paste(li, (cx - li.width // 2, y), li)
-    y = 40
-    for k in judul.split():
-        teks(105, y, k, 26, (255, 255, 255), True); y += 36
-    y += 16
-    for baris in wrap(sub, F_SMALL, 186):
-        teks(105, y, baris, 17, acc); y += 26
-    teks(855, 60, "LIVE", 30, acc, True)
-    teks(855, 110, "INTERAKTIF", 20, (255, 255, 255), True)
-    for i, baris in enumerate((f"LIKE {st.likes}", f"GIFT {st.gifts}",
-                               f"FOLLOW {st.follows}")):
-        teks(855, 190 + i * 40, baris, 19, (255, 255, 255))
-    teks(855, 420, "Chat kamu", 18, acc)
-    teks(855, 450, "menggerakkan", 18, acc)
-    teks(855, 480, "live ini!", 18, acc)
-    teks(105, 880, "Hozin Panel", 16, (200, 205, 220))
-    teks(855, 880, "Buka 24 jam", 16, (200, 205, 220))
+    teks(360, 14, judul, 34, (255, 255, 255), True)
+    teks(360, 60, sub, 20, acc, max_w=660)
+    teks(360, 94, f"LIKE {st.likes}   GIFT {st.gifts}   FOLLOW {st.follows}", 19, (255, 255, 255))
+    teks(360, 1168, "LIVE INTERAKTIF — chat kamu menggerakkan live ini!", 22, acc, True)
+    teks(360, 1210, "Hozin Panel • Buka 24 jam • Like & Subscribe", 19, (255, 255, 255))
     _sq_base_cache[0] = (key, now, base)
     _SQ_SIDE_BYTES[0] = base.tobytes()
 
@@ -671,7 +663,7 @@ class SquareSideWriter:
             data = _SQ_SIDE_BYTES[0]
             if data is None:
                 if blank is None:
-                    blank = Image.new("RGBA", (960, 960),
+                    blank = Image.new("RGBA", (720, 1280),
                                       (0, 0, 0, 0)).tobytes()
                 data = blank
             try:
@@ -689,15 +681,15 @@ def ffmpeg_cmd(dests, side_fd=None):
            "-i", "-", "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
     persegi = bool(KANVAS_PERSEGI and side_fd is not None)
     if persegi:
-        cmd += ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", "960x960",
+        cmd += ["-f", "rawvideo", "-pix_fmt", "rgba", "-s", "720x1280",
                 "-framerate", "1", "-i", f"/dev/fd/{side_fd}"]
         # Kanvas persegi isi + transisi zoom-out/fade 24 frame:
         # scene 540x960 utuh tengah, sisi judul/stats, latar
         # selalu terisi (tanpa frame hitam).
-        fc = ("[0:v]scale=w='540+180*pow(1-min(n/24,1),3)':"
-              "h='960+320*pow(1-min(n/24,1),3)':eval=frame:flags=bilinear,"
-              "pad=960:1280:x='(960-iw)/2':y='(1280-ih)/2':eval=frame:"
-              "color=0x101228,crop=960:960[b];"
+        fc = ("[0:v]scale=w='576+144*pow(1-min(n/24,1),3)':"
+              "h='1024+256*pow(1-min(n/24,1),3)':eval=frame:flags=bilinear,"
+              "pad=720:1280:x='(720-iw)/2':y='(1280-ih)/2':eval=frame:"
+              "color=0x101228[b];"
               "[2:v]format=yuva420p,fade=t=in:st=0:d=1.2:alpha=1[s];"
               "[b][s]overlay=0:0:repeatlast=1,format=yuv420p,setsar=1[vout]")
         cmd += ["-filter_complex", fc, "-map", "[vout]", "-map", "1:a"]

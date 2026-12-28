@@ -87,6 +87,143 @@ fn wp_secrets_key_new() -> Result<String, String> {
     Ok(base64_encode(&buf))
 }
 
+
+// ---------- Enkripsi rahasia panel (v1.0.165) ----------
+// Stream key/token TIDAK lagi plaintext di bakso.conf/telegram.conf.
+// At-rest: XChaCha20-Poly1305, kunci perangkat panel-secret.key
+// (32 byte acak, mode 600, TIDAK ikut backup/zip). Backup: rahasia
+// diekspor ulang dengan KEK turunan password admin (lihat
+// secrets_export_text) sehingga arsip yang didapat orang tidak bisa
+// didekripsi di VPS lain tanpa password admin; restore meminta
+// password itu. AAD = nama field, ciphertext tidak bisa ditukar
+// antar field. Format baru v1.0.166: enc:v2:!<nonce b64url>@<ct b64url>#
+// (simbol ASCII umum hanya encoding, TIDAK menambah keamanan; keamanan
+// dari XChaCha20-Poly1305+kunci). Format lama enc:v1 hex dan enc:v2
+// simbol lama (§¶†) tetap dibaca/migrasi saat ditulis ulang.
+fn unhex(t: &str) -> Option<Vec<u8>> {
+    if t.len() % 2 != 0 { return None; }
+    (0..t.len()).step_by(2).map(|i| u8::from_str_radix(&t[i..i+2], 16).ok()).collect()
+}
+
+fn b64url(b:&[u8])->String{const T:&[u8]=b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";let mut o=String::new();for c in b.chunks(3){let n=c.len();let v=((c[0]as u32)<<16)|((*c.get(1).unwrap_or(&0)as u32)<<8)|(*c.get(2).unwrap_or(&0)as u32);o.push(T[(v>>18)as usize&63]as char);o.push(T[(v>>12)as usize&63]as char);if n>1{o.push(T[(v>>6)as usize&63]as char);}if n>2{o.push(T[v as usize&63]as char);}}o}
+fn unb64url(t:&str)->Option<Vec<u8>>{let mut v=0u32;let mut bits=0;let mut o=Vec::new();for ch in t.bytes(){let d=match ch{b'A'..=b'Z'=>(ch-b'A')as u32,b'a'..=b'z'=>(ch-b'a'+26)as u32,b'0'..=b'9'=>(ch-b'0'+52)as u32,b'-'=>62,b'_'=>63,_=>return None};v=(v<<6)|d;bits+=6;if bits>=8{bits-=8;o.push((v>>bits)as u8);}}Some(o)}
+fn secret_encrypt_with(key: &[u8; 32], field: &str, plain: &str) -> Result<String, String> {
+    if plain.is_empty() { return Ok(String::new()); }
+    use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, XChaCha20Poly1305, XNonce};
+    let mut nonce = [0u8; 24];
+    fill_random(&mut nonce)?;
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let ct = cipher.encrypt(XNonce::from_slice(&nonce),
+        Payload { msg: plain.as_bytes(), aad: field.as_bytes() })
+        .map_err(|_| "enkripsi rahasia gagal".to_string())?;
+    Ok(format!("enc:v2:!{}@{}#", b64url(&nonce), b64url(&ct)))
+}
+/// Ok((nilai, terenkripsi?)). Nilai lama plaintext dikembalikan apa
+/// adanya dengan terenkripsi=false supaya pemanggil memigrasi.
+fn secret_decrypt_with(key: &[u8; 32], field: &str, stored: &str) -> Result<(String, bool), String> {
+    if !stored.starts_with("enc:v1:") && !stored.starts_with("enc:v2:") {
+        return Ok((stored.to_string(), false));
+    }
+    use chacha20poly1305::{aead::{Aead, KeyInit, Payload}, XChaCha20Poly1305, XNonce};
+    let (nonce, ct) = if let Some(rest) = stored.strip_prefix("enc:v2:!") {
+        let (n, c) = rest.split_once('@').ok_or("format rahasia terenkripsi rusak")?;
+        let c = c.strip_suffix('#').ok_or("format rahasia terenkripsi rusak")?;
+        (unb64url(n).filter(|n| n.len() == 24).ok_or("nonce rahasia rusak")?,
+         unb64url(c).ok_or("ciphertext rahasia rusak")?)
+    } else if let Some(rest) = stored.strip_prefix("enc:v2:§") {
+        let (n, c) = rest.split_once('¶').ok_or("format rahasia terenkripsi rusak")?;
+        let c = c.strip_suffix('†').ok_or("format rahasia terenkripsi rusak")?;
+        (unb64url(n).filter(|n| n.len() == 24).ok_or("nonce rahasia rusak")?,
+         unb64url(c).ok_or("ciphertext rahasia rusak")?)
+    } else {
+        let rest = stored.strip_prefix("enc:v1:").unwrap();
+        let (nonce_hex, ct_hex) = rest.split_once(':').ok_or("format rahasia terenkripsi rusak")?;
+        (unhex(nonce_hex).filter(|n| n.len() == 24).ok_or("nonce rahasia rusak")?,
+         unhex(ct_hex).ok_or("ciphertext rahasia rusak")?)
+    };
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let pt = cipher.decrypt(XNonce::from_slice(&nonce),
+        Payload { msg: &ct, aad: field.as_bytes() })
+        .map_err(|_| "dekripsi rahasia gagal (kunci/password tidak cocok atau data diubah)".to_string())?;
+    Ok((String::from_utf8(pt).map_err(|_| "rahasia bukan UTF-8".to_string())?, true))
+}
+fn panel_secret_key_path(st: &Arc<State>) -> PathBuf { st.home.join("panel-secret.key") }
+fn read_device_key(path: &Path) -> Option<[u8; 32]> {
+    let t = fs::read_to_string(path).ok()?;
+    let b = unhex(t.trim())?;
+    if b.len() != 32 { return None; }
+    let mut k = [0u8; 32]; k.copy_from_slice(&b); Some(k)
+}
+/// Kunci perangkat: dibuat sekali (fail-closed, tidak pernah nol),
+/// mode 600. Hilang/berubah = rahasia at-rest tidak terbaca dan
+/// harus diisi ulang / restore backup dengan password admin.
+fn panel_device_key(st: &Arc<State>) -> Result<[u8; 32], String> {
+    let path = panel_secret_key_path(st);
+    if let Some(k) = read_device_key(&path) { return Ok(k); }
+    if path.exists() { return Err("panel-secret.key rusak; rahasia tidak bisa didekripsi, isi ulang stream key atau restore backup".into()); }
+    let mut k = [0u8; 32];
+    fill_random(&mut k)?;
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&path)
+        .map_err(|e| format!("tidak bisa membuat panel-secret.key: {}", e))?;
+    f.write_all(hex(&k).as_bytes()).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
+    elog(st, "kunci perangkat panel dibuat (panel-secret.key, mode 600, tidak ikut backup)");
+    Ok(k)
+}
+fn secret_encrypt(st: &Arc<State>, field: &str, plain: &str) -> Result<String, String> {
+    secret_encrypt_with(&panel_device_key(st)?, field, plain)
+}
+/// Dekripsi at-rest; mencoba kunci sekarang lalu kunci lama hasil
+/// rotasi yang belum dibersihkan (pemulihan crash di tengah rotasi).
+fn secret_decrypt(st: &Arc<State>, field: &str, stored: &str) -> Result<(String, bool), String> {
+    let key = panel_device_key(st)?;
+    match secret_decrypt_with(&key, field, stored) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let old = st.home.join("panel-secret.key.old");
+            if let Some(ok) = read_device_key(&old) {
+                if let Ok(v) = secret_decrypt_with(&ok, field, stored) { return Ok(v); }
+            }
+            Err(e)
+        }
+    }
+}
+/// Rotasi kunci perangkat: kunci lama disimpan .old sampai semua
+/// conf tertulis ulang dengan kunci baru, lalu .old dihapus.
+fn secret_rotate(st: &Arc<State>) -> Result<(), String> {
+    let path = panel_secret_key_path(st);
+    let _ = panel_device_key(st)?; // pastikan kunci lama ada
+    let mut k = [0u8; 32];
+    fill_random(&mut k)?;
+    let tmp = st.home.join("panel-secret.key.new");
+    fs::write(&tmp, hex(&k)).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)); }
+    let old = st.home.join("panel-secret.key.old");
+    let _ = fs::remove_file(&old);
+    fs::rename(&path, &old).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::rename(&old, &path);
+        return Err(e.to_string());
+    }
+    bakso_save(st);
+    tg_save(st);
+    // Verifikasi conf terbaca dengan kunci baru sebelum .old dibuang.
+    let t = fs::read_to_string(bakso_conf_path(st)).unwrap_or_default();
+    let mut ok = true;
+    for line in t.lines() {
+        if let Some((kk, v)) = line.split_once('=') {
+            if ["key", "tiktok_key", "rain_key", "saweria_token"].contains(&kk)
+                && v.starts_with("enc:") && secret_decrypt_with(&k, kk, v).is_err() { ok = false; }
+        }
+    }
+    if !ok { return Err("rotasi kunci gagal verifikasi; kunci lama dipertahankan di panel-secret.key.old".into()); }
+    let _ = fs::remove_file(&old);
+    elog(st, "kunci perangkat panel dirotasi; semua stream key/token dienkripsi ulang");
+    Ok(())
+}
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 fn panel_started() -> Instant {
     use std::sync::OnceLock;
@@ -101,7 +238,7 @@ struct Site { name: String, folder: String, kind: String, port: u16, domain: Str
 struct App { name: String, command: String, cwd: String, autostart: bool }
 struct State {
     home: PathBuf,
-    pass_hash: String, // salt:hash
+    pass_hash: Mutex<String>, // argon2id:... atau legacy salt:iter:hash
     sessions: Mutex<HashMap<String, (u64, String)>>, // hash token -> (kedaluwarsa unix, cwd terminal); persisten di sessions.conf
     sites: Mutex<Vec<Site>>,
     apps: Mutex<Vec<App>>,
@@ -290,7 +427,7 @@ fn respond_parts(stream: &mut TcpStream, code: u16, ctype: &str, parts: &[&[u8]]
     let _ = stream.write_all(head.as_bytes());
     for p in parts { let _ = stream.write_all(p); }
 }
-fn json(stream: &mut TcpStream, code: u16, body: String) { respond(stream, code, "application/json", body.as_bytes(), ""); }
+fn json(stream: &mut TcpStream, code: u16, body: String) { respond(stream, code, "application/json", body.as_bytes(), "X-Robots-Tag: noindex, nofollow\r\nCache-Control: no-store\r\n"); }
 fn err(stream: &mut TcpStream, code: u16, msg: &str) { json(stream, code, format!("{{\"ok\":false,\"error\":\"{}\"}}", jesc(msg))); }
 
 // ---------- Resep pasang aplikasi ----------
@@ -2176,7 +2313,57 @@ fn install_log_tail(st: &Arc<State>, id: &str, lines: usize) -> (String, String,
 }
 
 // ---------- Hosting ----------
+/// 404 generik yang sama untuk semua jalur tidak dikenal/sensitif:
+/// dorking tidak bisa membedakan ada/tidaknya berkas panel.
+fn generic_404(stream: &mut TcpStream) {
+    respond(stream, 404, "text/html; charset=utf-8",
+        b"<!doctype html><html><head><title>404</title></head><body><h1>404 - Tidak ditemukan</h1></body></html>",
+        "X-Robots-Tag: noindex, nofollow\r\nCache-Control: no-store\r\n");
+}
+/// Jalur sensitif yang tidak pernah disajikan dari web root situs
+/// mana pun (static/PHP/proxy): env, config, kunci, log, backup,
+/// panel-data. File sensitif panel sendiri ada di home, di luar
+/// folder situs (home/sites/*), ini lapis kedua bila berkas
+/// sensitif tertaruh di dalam folder situs.
+fn path_sensitif(rel: &str) -> bool {
+    let lower = rel.to_lowercase();
+    let segs: Vec<&str> = lower.split('/').filter(|x| !x.is_empty()).collect();
+    for seg in &segs {
+        if seg.starts_with(".env") || *seg == ".git" || *seg == ".svn"
+            || *seg == "panel-data" || *seg == "mariadb-data"
+            || *seg == "wp-config.php" || *seg == ".htpasswd"
+            || seg.starts_with("panel-secret.key") || *seg == "password.hash"
+            || *seg == "secrets.enc" || seg.starts_with("backup-")
+            || seg.starts_with("restore-") || seg.starts_with(".bakso-")
+            || seg.starts_with("id_rsa") || seg.starts_with("id_ed25519")
+            || seg.ends_with(".conf") || seg.ends_with(".key")
+            || seg.ends_with(".hash") || seg.ends_with(".log")
+            || seg.ends_with(".sql") || seg.ends_with(".pem")
+            || seg.contains(".tar.gz") {
+            return true;
+        }
+    }
+    false
+}
+/// Allowlist file publik langsung (anti-dorking v1.0.165): situs
+/// statis hanya menyajikan URL path lengkap ke berkas publik
+/// (gambar.jpg, style.css, index.html, ...). Ekstensi lain,
+/// listing direktori, dan config = generic 404 yang sama.
+/// Login panel/terminal SSH tidak kena aturan ini.
+fn file_publik_diizinkan(rel: &str) -> bool {
+    let lower = rel.to_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or("");
+    if name.is_empty() { return true; } // direktori -> index.html saja
+    match name.rsplit('.').next().unwrap_or("") {
+        "html" | "htm" | "css" | "js" | "mjs" | "txt" | "xml"
+        | "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "ico" | "avif"
+        | "mp4" | "webm" | "mp3" | "ogg" | "wav" | "m4a"
+        | "woff" | "woff2" | "ttf" | "otf" | "pdf" => true,
+        _ => false,
+    }
+}
 fn serve_static(stream: &mut TcpStream, folder: &str, rel: &str) {
+    if path_sensitif(rel) || !file_publik_diizinkan(rel) { generic_404(stream); return; }
     let base = match fs::canonicalize(folder) { Ok(b) => b, Err(_) => { err(stream, 404, "Folder situs tidak ada"); return; } };
     let mut target = base.join(rel.trim_start_matches('/'));
     if target.is_dir() {
@@ -2185,9 +2372,10 @@ fn serve_static(stream: &mut TcpStream, folder: &str, rel: &str) {
     }
     let canon = match fs::canonicalize(&target) { Ok(c) => c, Err(_) => { respond(stream, 404, "text/html; charset=utf-8", b"<h1>404 - Tidak ditemukan</h1>", ""); return; } };
     if !canon.starts_with(&base) { err(stream, 400, "Path tidak valid"); return; }
+    if canon.is_dir() { generic_404(stream); return; }
     match fs::read(&canon) {
         Ok(data) => respond(stream, 200, mime(&canon.to_string_lossy()), &data, ""),
-        Err(_) => respond(stream, 404, "text/html; charset=utf-8", b"<h1>404</h1>", ""),
+        Err(_) => generic_404(stream),
     }
 }
 /// Host publik asli dari reverse proxy di depan panel (mis. HTTPS Altare:
@@ -2683,6 +2871,7 @@ fn ensure_php(st: &Arc<State>, site: &Site) -> Result<(), String> {
 }
 fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 fn serve_site(st: &Arc<State>, stream: &mut TcpStream, req: &Req, site: &Site, rel: &str, prefix: &str) {
+    if path_sensitif(rel) { generic_404(stream); return; }
     // Routing admin WordPress: tautan admin kadang tiba di root
     // (/update-core.php) padahal file aslinya di wp-admin/. Bila file
     // .php tidak ada di root situs tapi ada di wp-admin/, alihkan ke
@@ -2816,6 +3005,22 @@ fn bakso_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("bakso.conf") }
 fn bakso_dir(st: &Arc<State>) -> PathBuf { st.home.join("apps").join(BAKSO_APP) }
 fn bakso_load(st: &Arc<State>) {
     let t = fs::read_to_string(bakso_conf_path(st)).unwrap_or_default();
+    bakso_load_text(st, &t, true);
+}
+/// Muat bakso.conf dari teks. decrypt=true: nilai enc:v1: dibuka
+/// dengan kunci perangkat; plaintext lama ditandai untuk migrasi
+/// (ditulis ulang terenkripsi). decrypt=false: teks hasil restore
+/// yang rahasianya sudah dibuka dengan password admin di memori.
+fn bakso_load_text(st: &Arc<State>, t: &str, decrypt: bool) {
+    let mut plaintext_lama = false;
+    let mut dekripsi_gagal = 0usize;
+    let mut buka = |field: &str, v: &str| -> String {
+        if !decrypt || v.is_empty() { return v.to_string(); }
+        match secret_decrypt(st, field, v) {
+            Ok((plain, terenkripsi)) => { if !terenkripsi { plaintext_lama = true; } plain }
+            Err(_) => { dekripsi_gagal += 1; String::new() }
+        }
+    };
     let mut b = Bakso::default();
     // Bot Chat v1.0.88: DEFAULT MATI. Sub-fitur boleh siap (true),
     // tetapi bot_enabled hanya true bila bakso.conf eksplisit 1
@@ -2831,16 +3036,16 @@ fn bakso_load(st: &Arc<State>) {
     b.saweria_qr = SAWERIA_QR_DEFAULT.into();
     for line in t.lines() {
         if let Some((k, v)) = line.split_once('=') {
-            match k { "key" => b.key = v.into(), "video_id" => b.video_id = v.into(), "handle" => b.handle = v.into(),
+            match k { "key" => b.key = buka("key", v), "video_id" => b.video_id = v.into(), "handle" => b.handle = v.into(),
                       "installed" => b.installed = v == "1",
-                      "saweria_token" => b.saweria_token = v.into(), "saweria_qr" => b.saweria_qr = bakso_saweria_qr(v),
-                      "tiktok_server" => b.tiktok_server = v.into(), "tiktok_key" => b.tiktok_key = v.into(),
+                      "saweria_token" => b.saweria_token = buka("saweria_token", v), "saweria_qr" => b.saweria_qr = bakso_saweria_qr(v),
+                      "tiktok_server" => b.tiktok_server = v.into(), "tiktok_key" => b.tiktok_key = buka("tiktok_key", v),
                       "active_live" => b.active_live = v.into(),
                       "scene_until" => b.scene_until = v.parse().unwrap_or(0),
                       "dest" => { let f: Vec<&str> = v.split('\t').collect();
                           if f.len() == 5 { b.destinations.push(LiveDest {
                               id: f[0].into(), name: f[1].into(), server: f[2].into(),
-                              key: f[3].into(), enabled: f[4] == "1" }); } },
+                              key: buka(&format!("dest:{}", f[0]), f[3]), enabled: f[4] == "1" }); } },
                       "tiktok_user" => b.tiktok_user = v.trim_start_matches('@').into(),
                       "tts_voice" => b.tts_voice = bakso_tts_voice(v),
                       "bot_enabled" => b.bot_enabled = v == "1",
@@ -2853,7 +3058,7 @@ fn bakso_load(st: &Arc<State>) {
                       "bot_custom" => b.bot_custom = bakso_bot_custom(v),
                       "rain_enabled" => b.rain_enabled = v == "1",
                       "rain_server" => b.rain_server = v.into(),
-                      "rain_key" => b.rain_key = v.into(),
+                      "rain_key" => b.rain_key = buka("rain_key", v),
                       "rain_started" => b.rain_started = v.parse().unwrap_or(0),
                       "rain_audio_chain_applied" => b.rain_audio_chain_applied = v.parse().unwrap_or(0),
                       "rain_name" => b.rain_name = v.into(),
@@ -2890,6 +3095,12 @@ fn bakso_load(st: &Arc<State>) {
         b.active_live = "bakso".into();
     }
     *st.bakso.lock().unwrap() = b;
+    if dekripsi_gagal > 0 {
+        elog(st, &format!("PERINGATAN {} stream key/token tidak bisa didekripsi (kunci perangkat berubah/hilang); isi ulang di menu Stream Key atau restore backup dengan password admin", dekripsi_gagal));
+    } else if plaintext_lama {
+        bakso_save(st);
+        elog(st, "stream key/token lama dimigrasi ke enkripsi at-rest (XChaCha20-Poly1305, kunci perangkat)");
+    }
 }
 fn bakso_dest_clean(v: &str) -> String {
     v.chars().filter(|c| *c != '\t' && *c != '\n' && *c != '\r').collect::<String>().trim().to_string()
@@ -3102,8 +3313,9 @@ fn egress_json(st: &Arc<State>, b: &Bakso) -> String {
 fn bakso_destinations_json(b: &Bakso) -> String {
     // Publik ke panel: nama/server/status saja, key TIDAK pernah ikut.
     let items: Vec<String> = b.destinations.iter().map(|d| format!(
-        "{{\"id\":\"{}\",\"name\":\"{}\",\"server\":\"{}\",\"enabled\":{},\"has_key\":{}}}",
-        jesc(&d.id), jesc(&d.name), jesc(&d.server), d.enabled, !d.key.is_empty())).collect();
+        "{{\"id\":\"{}\",\"name\":\"{}\",\"server\":\"{}\",\"enabled\":{},\"has_key\":{},\"masked\":\"{}\"}}",
+        jesc(&d.id), jesc(&d.name), jesc(&d.server), d.enabled, !d.key.is_empty(),
+        jesc(&mask_token(&d.key)))).collect();
     format!("[{}]", items.join(","))
 }
 // ---- Daftar stream key terpadu (v1.0.111) ----
@@ -3199,10 +3411,11 @@ fn stream_keys_json_inner(b: &Bakso, main_running: bool, rain_running: bool) -> 
         } else { ("bebas", "Belum dipakai — cadangan".to_string()) };
         let bebas = status == "bebas";
         items.push(format!(
-            "{{\"id\":\"{}\",\"source\":\"tujuan\",\"name\":\"{}\",\"server\":\"{}\",\"platform\":\"{}\",\"fingerprint\":\"{}\",\"has_key\":{},\"status\":\"{}\",\"used_by\":\"{}\",\"bisa_utama\":{},\"bisa_hujan\":{}}}",
+            "{{\"id\":\"{}\",\"source\":\"tujuan\",\"name\":\"{}\",\"server\":\"{}\",\"platform\":\"{}\",\"fingerprint\":\"{}\",\"masked\":\"{}\",\"has_key\":{},\"status\":\"{}\",\"used_by\":\"{}\",\"bisa_utama\":{},\"bisa_hujan\":{}}}",
             jesc(&d.id), jesc(&d.name), jesc(&d.server),
             jesc(&key_platform(&d.id, &d.name, &d.server)),
             if d.key.is_empty() { String::new() } else { key_fingerprint(&d.key) },
+            jesc(&mask_token(&d.key)),
             !d.key.is_empty(), status, jesc(&used_by),
             bebas, bebas && b.rain_key.is_empty()));
     }
@@ -3211,10 +3424,11 @@ fn stream_keys_json_inner(b: &Bakso, main_running: bool, rain_running: bool) -> 
         let status = if b.rain_key.is_empty() { "belum-ada-key" }
             else if rain_running { "dipakai" } else { "terpasang" };
         items.push(format!(
-            "{{\"id\":\"__rain__\",\"source\":\"hujan\",\"name\":\"{}\",\"server\":\"{}\",\"platform\":\"{}\",\"fingerprint\":\"{}\",\"has_key\":{},\"status\":\"{}\",\"used_by\":\"Live kedua — Hujan ASMR\",\"bisa_utama\":false,\"bisa_hujan\":false}}",
+            "{{\"id\":\"__rain__\",\"source\":\"hujan\",\"name\":\"{}\",\"server\":\"{}\",\"platform\":\"{}\",\"fingerprint\":\"{}\",\"masked\":\"{}\",\"has_key\":{},\"status\":\"{}\",\"used_by\":\"Live kedua — Hujan ASMR\",\"bisa_utama\":false,\"bisa_hujan\":false}}",
             jesc(&name), jesc(&b.rain_server),
             jesc(&key_platform("__rain__", &name, &b.rain_server)),
             if b.rain_key.is_empty() { String::new() } else { key_fingerprint(&b.rain_key) },
+            jesc(&mask_token(&b.rain_key)),
             !b.rain_key.is_empty(), status));
     }
     format!("[{}]", items.join(","))
@@ -3226,16 +3440,15 @@ fn bakso_destinations_env(b: &Bakso) -> String {
         jesc(&d.name), jesc(&d.server), jesc(&d.key))).collect();
     format!("[{}]", items.join(","))
 }
-fn bakso_save(st: &Arc<State>) {
-    let b = st.bakso.lock().unwrap().clone();
-    let mut txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\nmenu_prices={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\ntts_voice={}\nactive_live={}\nscene_until={}\nbot_enabled={}\nbot_welcome={}\nbot_commands={}\nbot_spam={}\nbot_timer_mins={}\nbot_welcome_text={}\nbot_timer_text={}\nbot_custom={}\n", b.key, b.video_id, b.handle, if b.installed {1} else {0}, b.saweria_token, b.saweria_qr, bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_text(&b), b.tiktok_server, b.tiktok_key, b.tiktok_user, bakso_tts_voice(&b.tts_voice), if b.active_live.is_empty() { "bakso" } else { &b.active_live }, b.scene_until,
+fn bakso_conf_text(b: &Bakso, enc: &dyn Fn(&str, &str) -> Result<String, String>) -> Result<String, String> {
+    let mut txt = format!("key={}\nvideo_id={}\nhandle={}\ninstalled={}\nsaweria_token={}\nsaweria_qr={}\nprice={}\nmenu_prices={}\ntiktok_server={}\ntiktok_key={}\ntiktok_user={}\ntts_voice={}\nactive_live={}\nscene_until={}\nbot_enabled={}\nbot_welcome={}\nbot_commands={}\nbot_spam={}\nbot_timer_mins={}\nbot_welcome_text={}\nbot_timer_text={}\nbot_custom={}\n", enc("key", &b.key)?, b.video_id, b.handle, if b.installed {1} else {0}, enc("saweria_token", &b.saweria_token)?, b.saweria_qr, bakso_menu_prices(&b)["bakso-biasa"], bakso_menu_prices_text(&b), b.tiktok_server, enc("tiktok_key", &b.tiktok_key)?, b.tiktok_user, bakso_tts_voice(&b.tts_voice), if b.active_live.is_empty() { "bakso" } else { &b.active_live }, b.scene_until,
         if b.bot_enabled {1} else {0}, if b.bot_welcome {1} else {0},
         if b.bot_commands {1} else {0}, if b.bot_spam {1} else {0},
         b.bot_timer_mins.min(120), bakso_bot_text(&b.bot_welcome_text, ""),
         bakso_bot_text(&b.bot_timer_text, ""), bakso_bot_custom(&b.bot_custom));
     txt.push_str(&format!("rain_enabled={}\nrain_server={}\nrain_key={}\nrain_started={}\nrain_audio_chain_applied={}\nrain_name={}\nrain_source_name={}\nrain_source_info={}\n",
         if b.rain_enabled {1} else {0},
-        bakso_dest_clean(&b.rain_server), bakso_dest_clean(&b.rain_key),
+        bakso_dest_clean(&b.rain_server), enc("rain_key", &bakso_dest_clean(&b.rain_key))?,
         b.rain_started, b.rain_audio_chain_applied, bakso_dest_clean(&b.rain_name),
         bakso_dest_clean(&b.rain_source_name), bakso_dest_clean(&b.rain_source_info)));
     for r in &b.rain_sources {
@@ -3247,11 +3460,21 @@ fn bakso_save(st: &Arc<State>) {
     for d in &b.destinations {
         txt.push_str(&format!("dest={}\t{}\t{}\t{}\t{}\n", bakso_dest_clean(&d.id),
             bakso_dest_clean(&d.name), bakso_dest_clean(&d.server),
-            bakso_dest_clean(&d.key), if d.enabled { 1 } else { 0 }));
+            enc(&format!("dest:{}", d.id), &bakso_dest_clean(&d.key))?, if d.enabled { 1 } else { 0 }));
     }
-    let _ = fs::write(bakso_conf_path(st), txt);
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(bakso_conf_path(st), fs::Permissions::from_mode(0o600)); }
+    Ok(txt)
+}
+fn bakso_save(st: &Arc<State>) {
+    let b = st.bakso.lock().unwrap().clone();
+    // Enkripsi gagal = conf lama dipertahankan, TIDAK menulis plaintext.
+    match bakso_conf_text(&b, &|field, plain| secret_encrypt(st, field, plain)) {
+        Ok(txt) => {
+            let _ = fs::write(bakso_conf_path(st), txt);
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(bakso_conf_path(st), fs::Permissions::from_mode(0o600)); }
+        }
+        Err(e) => elog(st, &format!("PERINGATAN bakso.conf tidak disimpan: {}", e)),
+    }
 }
 fn bakso_saweria_qr(v: &str) -> String {
     // Username/link publik Saweria untuk QR donasi. Token/stream key
@@ -8400,11 +8623,20 @@ fn warnings_uncached(st: &Arc<State>) -> Vec<String> {
 fn tg_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("telegram.conf") }
 fn tg_load(st: &Arc<State>) {
     let t = fs::read_to_string(tg_conf_path(st)).unwrap_or_default();
+    tg_load_text(st, &t, true);
+}
+fn tg_load_text(st: &Arc<State>, t: &str, decrypt: bool) {
+    let mut plaintext_lama = false;
     let mut tg = Telegram::default();
     for line in t.lines() {
         if let Some((k, v)) = line.split_once('=') {
             match k {
-                "token" => tg.token = v.into(),
+                "token" => tg.token = if decrypt && !v.is_empty() {
+                    match secret_decrypt(st, "telegram_token", v) {
+                        Ok((plain, terenkripsi)) => { if !terenkripsi { plaintext_lama = true; } plain }
+                        Err(_) => { elog(st, "PERINGATAN token Telegram tidak bisa didekripsi (kunci perangkat berubah/hilang); isi ulang token backup"); String::new() }
+                    }
+                } else { v.into() },
                 "chat_id" => tg.chat_id = v.into(),
                 "interval_hours" => tg.interval_hours = v.parse().unwrap_or(6),
                 "enabled" => tg.enabled = v == "1",
@@ -8426,14 +8658,26 @@ fn tg_load(st: &Arc<State>) {
         return;
     }
     *st.telegram.lock().unwrap() = tg;
+    if plaintext_lama {
+        tg_save(st);
+        elog(st, "token Telegram lama dimigrasi ke enkripsi at-rest");
+    }
+}
+fn tg_conf_text(tg: &Telegram, enc: &dyn Fn(&str, &str) -> Result<String, String>) -> Result<String, String> {
+    Ok(format!("token={}\nchat_id={}\ninterval_hours={}\nenabled={}\nlast_backup={}\nlast_result={}\n",
+        enc("telegram_token", &tg.token)?, tg.chat_id, tg.interval_hours,
+        if tg.enabled {1} else {0}, tg.last_backup, tg.last_result.replace('\n', " ")))
 }
 fn tg_save(st: &Arc<State>) {
     let tg = st.telegram.lock().unwrap().clone();
-    let txt = format!("token={}\nchat_id={}\ninterval_hours={}\nenabled={}\nlast_backup={}\nlast_result={}\n",
-        tg.token, tg.chat_id, tg.interval_hours, if tg.enabled {1} else {0}, tg.last_backup, tg.last_result.replace('\n', " "));
-    let _ = fs::write(tg_conf_path(st), txt);
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(tg_conf_path(st), fs::Permissions::from_mode(0o600)); }
+    match tg_conf_text(&tg, &|field, plain| secret_encrypt(st, field, plain)) {
+        Ok(txt) => {
+            let _ = fs::write(tg_conf_path(st), txt);
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(tg_conf_path(st), fs::Permissions::from_mode(0o600)); }
+        }
+        Err(e) => elog(st, &format!("PERINGATAN telegram.conf tidak disimpan: {}", e)),
+    }
 }
 fn tg_api(tg: &Telegram, method: &str, args: &[String]) -> Result<String, String> {
     if tg.token.is_empty() || tg.chat_id.is_empty() { return Err("Bot token / chat id belum diisi".into()); }
@@ -8455,6 +8699,144 @@ fn tg_api(tg: &Telegram, method: &str, args: &[String]) -> Result<String, String
         Err(format!("Telegram: {}", desc))
     }
 }
+
+// ---------- Backup rahasia terikat password admin (v1.0.165) ----------
+// Arsip backup memuat secrets.enc: bakso.conf + telegram.conf yang
+// nilai rahasianya dienkripsi ulang dengan KEK turunan password
+// admin. Kunci perangkat dan password.hash TIDAK ikut arsip, jadi
+// arsip yang didapat orang tidak bisa didekripsi/direstore di VPS
+// lain tanpa password admin. Restore meminta password itu; salah
+// password = seluruh restore ditolak sebelum apa pun diekstrak.
+fn backup_kek(material_hex: &str, backup_salt_hex: &str) -> [u8; 32] {
+    // material = hash password admin (Argon2id/legacy). Iterasi
+    // tambahan memisahkan KEK backup dari hash login.
+    let mut h = sha256(format!("hozin-panel-backup-v1:{}:{}", backup_salt_hex, material_hex).as_bytes());
+    for _ in 1..100_000 { h = sha256(&h); }
+    h
+}
+/// (alg, salt, iter/m, t, p, material hash hex) dari pass_hash.
+fn pass_material(stored: &str) -> Option<(String, String, u32, u32, u32, String)> {
+    if let Some(rest) = stored.strip_prefix("argon2id:") {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 3 { return None; }
+        let (mut m, mut t, mut p) = (ARGON_M_KIB, ARGON_T, ARGON_P);
+        for kv in parts[0].split(',') {
+            if let Some((k, v)) = kv.split_once('=') {
+                match k { "m" => m = v.parse().ok()?, "t" => t = v.parse().ok()?,
+                          "p" => p = v.parse().ok()?, _ => {} }
+            }
+        }
+        return Some(("argon2id".into(), parts[1].into(), m, t, p, parts[2].into()));
+    }
+    let parts: Vec<&str> = stored.split(':').collect();
+    match parts.len() {
+        3 => Some(("legacy".into(), parts[0].into(), parts[1].parse().ok()?, 0, 0, parts[2].into())),
+        2 => Some(("legacy".into(), parts[0].into(), 1, 0, 0, parts[1].into())),
+        _ => None,
+    }
+}
+fn secrets_export_text(st: &Arc<State>) -> Result<String, String> {
+    let stored = st.pass_hash.lock().unwrap().clone();
+    let (alg, salt, m, t, p, material) = pass_material(&stored)
+        .ok_or("hash password admin tidak dikenal; backup rahasia dibatalkan")?;
+    let mut bsalt = [0u8; 16];
+    fill_random(&mut bsalt)?;
+    let kek = backup_kek(&material, &hex(&bsalt));
+    let b = st.bakso.lock().unwrap().clone();
+    let tg = st.telegram.lock().unwrap().clone();
+    let bakso_txt = bakso_conf_text(&b, &|field, plain| secret_encrypt_with(&kek, field, plain))?;
+    let tg_txt = tg_conf_text(&tg, &|field, plain| secret_encrypt_with(&kek, field, plain))?;
+    Ok(format!("hozin-panel-secrets-v1\nalg={}\nadmin_salt={}\nadmin_m={}\nadmin_t={}\nadmin_p={}\nbackup_salt={}\n===bakso.conf===\n{}===telegram.conf===\n{}",
+        alg, salt, m, t, p, hex(&bsalt), bakso_txt, tg_txt))
+}
+/// Buka secrets.enc dengan password admin -> (bakso.conf, telegram.conf)
+/// plaintext HANYA di memori. Salah password gagal di tag AEAD.
+fn secrets_import_text(text: &str, password: &str) -> Result<(String, String), String> {
+    let mut meta: HashMap<String, String> = HashMap::new();
+    let mut section = "";
+    let mut bakso_txt = String::new();
+    let mut tg_txt = String::new();
+    for line in text.lines() {
+        match line {
+            "===bakso.conf===" => { section = "bakso"; continue; }
+            "===telegram.conf===" => { section = "telegram"; continue; }
+            _ => {}
+        }
+        match section {
+            "bakso" => { bakso_txt.push_str(line); bakso_txt.push('\n'); }
+            "telegram" => { tg_txt.push_str(line); tg_txt.push('\n'); }
+            _ => {
+                if let Some((k, v)) = line.split_once('=') { meta.insert(k.into(), v.into()); }
+            }
+        }
+    }
+    if !text.starts_with("hozin-panel-secrets-v1") || bakso_txt.is_empty() {
+        return Err("secrets.enc tidak dikenal".into());
+    }
+    if password.is_empty() {
+        return Err("Backup ini terenkripsi password admin. Isi password admin panel asal untuk restore.".into());
+    }
+    let alg = meta.get("alg").cloned().unwrap_or_default();
+    let salt = meta.get("admin_salt").cloned().unwrap_or_default();
+    let m: u32 = meta.get("admin_m").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let material = if alg == "argon2id" {
+        let t: u32 = meta.get("admin_t").and_then(|v| v.parse().ok()).unwrap_or(0);
+        let p: u32 = meta.get("admin_p").and_then(|v| v.parse().ok()).unwrap_or(0);
+        if !(8..=262144).contains(&m) || !(1..=10).contains(&t) || !(1..=8).contains(&p) {
+            return Err("parameter Argon2id backup tidak wajar".into());
+        }
+        let salt_b = unhex(&salt).ok_or("salt backup rusak")?;
+        hex(&argon2id_hash(password, &salt_b, m, t, p)?)
+    } else if alg == "legacy" {
+        if m == 0 || m > 1_000_000 { return Err("parameter hash backup tidak wajar".into()); }
+        hash_pass(&salt, password, m)
+    } else {
+        return Err("algoritme backup tidak dikenal".into());
+    };
+    let bsalt = meta.get("backup_salt").cloned().unwrap_or_default();
+    let kek = backup_kek(&material, &bsalt);
+    let buka_conf = |txt: &str, fields: &[&str]| -> Result<String, String> {
+        let mut out = String::new();
+        for line in txt.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                if k == "dest" {
+                    let f: Vec<&str> = v.split('\t').collect();
+                    if f.len() == 5 {
+                        let (plain, _) = secret_decrypt_with(&kek, &format!("dest:{}", f[0]), f[3])
+                            .map_err(|_| "password admin salah atau backup diubah".to_string())?;
+                        out.push_str(&format!("dest={}\t{}\t{}\t{}\t{}\n", f[0], f[1], f[2], plain, f[4]));
+                        continue;
+                    }
+                }
+                if fields.contains(&k) && v.starts_with("enc:") {
+                    let (plain, _) = secret_decrypt_with(&kek, k, v)
+                        .map_err(|_| "password admin salah atau backup diubah".to_string())?;
+                    out.push_str(&format!("{}={}\n", k, plain));
+                    continue;
+                }
+            }
+            out.push_str(line); out.push('\n');
+        }
+        Ok(out)
+    };
+    // Field bakso memakai nama field yang sama; token telegram
+    // field-nya telegram_token walau kunci conf-nya "token".
+    let bakso_plain = buka_conf(&bakso_txt, &["key", "tiktok_key", "rain_key", "saweria_token"])?;
+    let mut tg_plain = String::new();
+    for line in tg_txt.lines() {
+        if let Some(v) = line.strip_prefix("token=") {
+            if v.starts_with("enc:") {
+                let (plain, _) = secret_decrypt_with(&kek, "telegram_token", v)
+                    .map_err(|_| "password admin salah atau backup diubah".to_string())?;
+                tg_plain.push_str(&format!("token={}\n", plain));
+                continue;
+            }
+        }
+        tg_plain.push_str(line); tg_plain.push('\n');
+    }
+    Ok((bakso_plain, tg_plain))
+}
+
 fn do_backup(st: &Arc<State>) -> Result<String, String> {
     let tg = st.telegram.lock().unwrap().clone();
     if tg.token.is_empty() || tg.chat_id.is_empty() { return Err("Bot token / chat id belum diisi".into()); }
@@ -8465,6 +8847,12 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
     let stage = st.home.join(format!("backup-stage-{}", stamp));
     let _ = fs::remove_dir_all(&stage);
     let _ = fs::create_dir_all(stage.join("db"));
+    // Rahasia ikut backup HANYA sebagai secrets.enc terikat
+    // password admin; panel-secret.key/password.hash tidak ikut.
+    match secrets_export_text(st) {
+        Ok(txt) => { let _ = fs::write(stage.join("secrets.enc"), txt); }
+        Err(e) => return Err(format!("backup rahasia gagal dibuat: {}", e)),
+    }
     {
         let wp = st.wp.lock().unwrap().clone();
         let dump_bin = ["mariadb-dump", "mysqldump"].into_iter().find(|b| which(b));
@@ -8493,6 +8881,9 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
     tar.args(["-n", "19", "tar"]);
     tar.arg("-czf").arg(&archive)
         .arg("--exclude=wp-config.php")
+        .arg("--exclude=panel-secret.key")
+        .arg("--exclude=panel-secret.key.old")
+        .arg("--exclude=password.hash")
         .arg("--exclude=*/wp-content/cache/*")
         .arg("--exclude=*.log")
         .arg("--exclude=*/node_modules/*")
@@ -8501,7 +8892,7 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
     for item in ["sites", "sites.tsv", "apps.tsv"] {
         if st.home.join(item).exists() { tar.arg(item); }
     }
-    tar.arg("-C").arg(&stage).arg("db");
+    tar.arg("-C").arg(&stage).arg("db").arg("secrets.enc");
     let out = tar.output().map_err(|e| format!("tar gagal: {}", e))?;
     let _ = fs::remove_dir_all(&stage);
     if !out.status.success() { return Err(format!("tar gagal: {}", String::from_utf8_lossy(&out.stderr))); }
@@ -8561,7 +8952,7 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
 /// terkumpul di restore-inbox). Kondisi sekarang dicadangkan dulu ke
 /// restore-snapshot-<waktu>.tar.gz; isi arsip divalidasi hanya
 /// sites/, sites.tsv, apps.tsv, db/ sebelum diekstrak.
-fn do_restore(st: &Arc<State>, archive: &Path) -> Result<String, String> {
+fn do_restore(st: &Arc<State>, archive: &Path, password: &str) -> Result<String, String> {
     let list = Command::new("tar").arg("-tzf").arg(archive).output()
         .map_err(|e| format!("tar gagal: {}", e))?;
     if !list.status.success() {
@@ -8570,10 +8961,25 @@ fn do_restore(st: &Arc<State>, archive: &Path) -> Result<String, String> {
     for line in String::from_utf8_lossy(&list.stdout).lines() {
         let l = line.trim_start_matches("./");
         let ok = l == "sites" || l.starts_with("sites/") || l == "sites.tsv"
-            || l == "apps.tsv" || l == "db" || l.starts_with("db/");
+            || l == "apps.tsv" || l == "db" || l.starts_with("db/")
+            || l == "secrets.enc";
         if !ok || l.contains("..") {
             return Err(format!("Arsip ditolak, berisi jalur tidak dikenal: {}", line));
         }
+    }
+    // Backup terenkripsi: password admin diverifikasi DULU dari
+    // secrets.enc di arsip; salah password = tidak ada yang
+    // diekstrak/ditimpa.
+    let mut secrets_plain: Option<(String, String)> = None;
+    if String::from_utf8_lossy(&list.stdout).lines()
+        .any(|l| l.trim_start_matches("./") == "secrets.enc") {
+        let out = Command::new("tar").arg("-xzOf").arg(archive).arg("secrets.enc").output()
+            .map_err(|e| format!("tar gagal: {}", e))?;
+        if !out.status.success() {
+            return Err("secrets.enc di backup tidak terbaca".into());
+        }
+        secrets_plain = Some(secrets_import_text(
+            &String::from_utf8_lossy(&out.stdout), password)?);
     }
     // Cadangkan kondisi sekarang sebelum ditimpa.
     let snap = st.home.join(format!("restore-snapshot-{}.tar.gz", now()));
@@ -8621,6 +9027,17 @@ fn do_restore(st: &Arc<State>, archive: &Path) -> Result<String, String> {
     let php_keys: Vec<String> = st.procs.lock().unwrap().keys()
         .filter(|k| k.starts_with("php:")).cloned().collect();
     for k in php_keys { let _ = stop_proc(st, &k); }
+    if let Some((bakso_txt, tg_txt)) = secrets_plain {
+        // Rahasia dibuka di memori, lalu disimpan ulang terenkripsi
+        // kunci perangkat VPS ini. Berkas secrets.enc hasil ekstrak
+        // dihapus supaya tidak tertinggal di panel-data.
+        bakso_load_text(st, &bakso_txt, false);
+        bakso_save(st);
+        tg_load_text(st, &tg_txt, false);
+        tg_save(st);
+        let _ = fs::remove_file(st.home.join("secrets.enc"));
+        db_note.push_str(" + stream key/token (terenkripsi ulang kunci perangkat ini)");
+    }
     elog(st, &format!("restore backup selesai{}; snapshot sebelum restore: {}", db_note, snap.display()));
     Ok(format!("Restore selesai{}. Snapshot kondisi sebelumnya: {}", db_note,
         snap.file_name().unwrap_or_default().to_string_lossy()))
@@ -8631,7 +9048,7 @@ fn restore_inbox(st: &Arc<State>) -> PathBuf {
     d
 }
 /// Gabungkan pecahan .partNNN di inbox (atau pakai .tar.gz utuh) lalu restore.
-fn restore_from_inbox(st: &Arc<State>) -> Result<String, String> {
+fn restore_from_inbox(st: &Arc<State>, password: &str) -> Result<String, String> {
     let inbox = restore_inbox(st);
     let mut names: Vec<String> = fs::read_dir(&inbox).map(|rd| rd.flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
@@ -8648,7 +9065,7 @@ fn restore_from_inbox(st: &Arc<State>) -> Result<String, String> {
         fs::write(&joined, &buf).map_err(|e| e.to_string())?;
         joined
     };
-    let r = do_restore(st, &archive);
+    let r = do_restore(st, &archive, password);
     if r.is_ok() {
         for n in &names { let _ = fs::remove_file(inbox.join(n)); }
         let _ = fs::remove_file(inbox.join("restore-joined.tar.gz"));
@@ -8659,7 +9076,7 @@ fn restore_from_inbox(st: &Arc<State>) -> Result<String, String> {
 /// bot (pemilik meneruskan berkas dari grup ke bot). Bot API tidak bisa
 /// mengambil pesan dari tautan t.me, jadi jalur teruskan-ke-bot ini yang
 /// dipakai.
-fn restore_from_telegram(st: &Arc<State>) -> Result<String, String> {
+fn restore_from_telegram(st: &Arc<State>, password: &str) -> Result<String, String> {
     let tg = st.telegram.lock().unwrap().clone();
     if tg.token.is_empty() { return Err("Bot token belum diisi".into()); }
     let updates = tg_api(&tg, "getUpdates", &["-d".into(), "limit=100".into()])?;
@@ -8692,7 +9109,7 @@ fn restore_from_telegram(st: &Arc<State>) -> Result<String, String> {
         got += 1;
     }
     if got == 0 { return Err("Tidak ada bagian backup terbaru yang bisa diunduh".into()); }
-    restore_from_inbox(st)
+    restore_from_inbox(st, password)
 }
 fn backup_scheduler(st: Arc<State>) {
     let mut tunda_log_at = 0u64;
@@ -9471,7 +9888,7 @@ fn agent_path(st: &Arc<State>, p: &str) -> Result<PathBuf, String> {
         }
     }
     if !norm.starts_with(&base) { return Err("Agen hanya boleh mengakses folder panel".into()); }
-    if norm.ends_with("password.hash") || norm.ends_with("telegram.conf") || norm.ends_with("agent.conf")
+    if norm.ends_with("password.hash") || norm.ends_with("panel-secret.key") || norm.ends_with("secrets.enc") || norm.ends_with("telegram.conf") || norm.ends_with("agent.conf")
         || norm.ends_with("wordpress.conf") || norm.ends_with("otp.conf") || norm.ends_with("bakso.conf") || norm.ends_with("wp-config.php")
         || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.ends_with("network-totals.conf") || norm.ends_with("sandbox-uptime.conf") || norm.ends_with("saweria-pending.jsonl") || norm.ends_with("bakso-viewers.db") || norm.ends_with("bakso-viewers.db-wal") || norm.ends_with("bakso-viewers.db-shm") || norm.to_string_lossy().contains("/mariadb-data/") {
         return Err("File rahasia panel tidak bisa diakses agen".into());
@@ -9616,25 +10033,79 @@ fn handle_agent(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
 
 // ---------- Auth ----------
 fn hash_pass(salt: &str, pass: &str, iter: u32) -> String {
+    // Legacy (sebelum v1.0.165): SHA-256 beriterasi. Hanya untuk
+    // verifikasi hash lama; login sukses langsung di-rehash Argon2id.
     let mut h = sha256(format!("{}:{}", salt, pass).as_bytes());
     for _ in 1..iter { h = sha256(&h); }
     hex(&h)
 }
-fn make_pass_hash(pass: &str) -> Result<String, String> {
-    let token = rand_token()?;
-    let salt = &token[..16];
-    Ok(format!("{}:100000:{}", salt, hash_pass(salt, pass, 100000)))
+const ARGON_M_KIB: u32 = 65536; // 64 MiB
+const ARGON_T: u32 = 3;
+const ARGON_P: u32 = 1;
+fn argon2id_hash(pass: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Result<[u8; 32], String> {
+    let params = argon2::Params::new(m_kib, t, p, Some(32)).map_err(|e| e.to_string())?;
+    let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut out = [0u8; 32];
+    a.hash_password_into(pass.as_bytes(), salt, &mut out).map_err(|e| e.to_string())?;
+    Ok(out)
 }
-fn check_pass(st: &State, pass: &str) -> bool {
-    let parts: Vec<&str> = st.pass_hash.split(':').collect();
+/// Format: argon2id:m=65536,t=3,p=1:<salt hex 16B>:<hash hex>
+fn make_pass_hash(pass: &str) -> Result<String, String> {
+    let mut salt = [0u8; 16];
+    fill_random(&mut salt)?;
+    let h = argon2id_hash(pass, &salt, ARGON_M_KIB, ARGON_T, ARGON_P)?;
+    Ok(format!("argon2id:m={},t={},p={}:{}:{}", ARGON_M_KIB, ARGON_T, ARGON_P, hex(&salt), hex(&h)))
+}
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).fold(0u8, |x, (p, q)| x | (p ^ q)) == 0
+}
+fn check_pass_hash(stored: &str, pass: &str) -> bool {
+    if let Some(rest) = stored.strip_prefix("argon2id:") {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 3 { return false; }
+        let mut m = ARGON_M_KIB; let mut t = ARGON_T; let mut p = ARGON_P;
+        for kv in parts[0].split(',') {
+            if let Some((k, v)) = kv.split_once('=') {
+                match k { "m" => m = v.parse().unwrap_or(0), "t" => t = v.parse().unwrap_or(0),
+                          "p" => p = v.parse().unwrap_or(0), _ => {} }
+            }
+        }
+        // Batas wajar: hash rusak/bermusuhan tidak boleh OOM panel.
+        if !(8..=262144).contains(&m) || !(1..=10).contains(&t) || !(1..=8).contains(&p) { return false; }
+        let (Some(salt), Some(want)) = (unhex(parts[1]), unhex(parts[2])) else { return false };
+        return match argon2id_hash(pass, &salt, m, t, p) {
+            Ok(got) => ct_eq_bytes(&got, &want),
+            Err(_) => false,
+        };
+    }
+    let parts: Vec<&str> = stored.split(':').collect();
     let (salt, iter, hash) = match parts.len() {
         3 => (parts[0], parts[1].parse().unwrap_or(1), parts[2]),
         2 => (parts[0], 1, parts[1]),
         _ => return false,
     };
-    let calc = hash_pass(salt, pass, iter);
-    // perbandingan konstan sederhana
-    calc.len() == hash.len() && calc.bytes().zip(hash.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+    if iter > 1_000_000 { return false; }
+    ct_eq_bytes(hash_pass(salt, pass, iter).as_bytes(), hash.as_bytes())
+}
+fn check_pass(st: &State, pass: &str) -> bool {
+    check_pass_hash(&st.pass_hash.lock().unwrap().clone(), pass)
+}
+/// Sesudah login sukses dengan hash legacy: rehash Argon2id dan
+/// simpan. Gagal rehash tidak menggagalkan login.
+fn maybe_rehash_pass(st: &Arc<State>, pass: &str) {
+    if st.pass_hash.lock().unwrap().starts_with("argon2id:") { return; }
+    match make_pass_hash(pass) {
+        Ok(h) if check_pass_hash(&h, pass) => {
+            let path = st.home.join("password.hash");
+            if fs::write(&path, &h).is_ok() {
+                #[cfg(unix)]
+                { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
+                *st.pass_hash.lock().unwrap() = h;
+                elog(st, "hash password admin dimigrasi ke Argon2id (m=64MiB,t=3,p=1)");
+            }
+        }
+        _ => {}
+    }
 }
 fn session_token(req: &Req) -> Option<String> {
     let cookie = req.headers.get("cookie")?;
@@ -9666,11 +10137,11 @@ fn authed(st: &Arc<State>, req: &Req) -> Option<(String, bool)> {
 
 fn is_secret(st: &Arc<State>, p: &str) -> bool {
     let canon = fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
-    canon == st.home.join("password.hash") || canon == st.home.join("telegram.conf")
+    canon == st.home.join("password.hash") || canon == st.home.join("panel-secret.key") || canon == st.home.join("panel-secret.key.old") || canon == st.home.join("secrets.enc") || canon == st.home.join("telegram.conf")
         || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf") || canon == st.home.join("bakso.conf")
         || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("github-webhook.conf") || canon == st.home.join("network-totals.conf") || canon == st.home.join("sandbox-uptime.conf") || canon == st.home.join("saweria-pending.jsonl") || canon == st.home.join("bakso-uji-auto.conf") || canon == st.home.join("bakso-viewers.db") || canon == st.home.join("bakso-viewers.db-wal") || canon == st.home.join("bakso-viewers.db-shm")
         || canon.starts_with(st.home.join("mariadb-data"))
-        || p.ends_with("password.hash") || p.ends_with("telegram.conf")
+        || p.ends_with("password.hash") || p.ends_with("panel-secret.key") || p.ends_with("panel-secret.key.old") || p.ends_with("secrets.enc") || p.ends_with("telegram.conf")
         || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf") || p.ends_with("bakso.conf")
         || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("github-webhook.conf") || p.ends_with("network-totals.conf") || p.ends_with("sandbox-uptime.conf") || p.ends_with("saweria-pending.jsonl") || p.ends_with("bakso-uji-auto.conf") || p.ends_with("bakso-viewers.db") || p.ends_with("bakso-viewers.db-wal") || p.ends_with("bakso-viewers.db-shm")
         || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
@@ -9709,7 +10180,7 @@ fn run_zip_python(mode: &str, src: &Path, dst: &Path) -> Result<String, String> 
     let script = r#"
 import os, sys, zipfile, stat
 mode, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
-SECRET = {"password.hash","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","network-totals.conf","sandbox-uptime.conf","saweria-pending.jsonl","bakso-uji-auto.conf","bakso-viewers.db","bakso-viewers.db-wal","bakso-viewers.db-shm","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
+SECRET = {"password.hash","panel-secret.key","panel-secret.key.old","secrets.enc","telegram.conf","agent.conf","wordpress.conf","otp.conf","bakso.conf","panel.conf","network-totals.conf","sandbox-uptime.conf","saweria-pending.jsonl","bakso-uji-auto.conf","bakso-viewers.db","bakso-viewers.db-wal","bakso-viewers.db-shm","wp-config.php","wordpress-db-ca.pem","wordpress-db-ca-test.pem"}
 MAXU = 1024*1024*1024
 if mode == "zip":
     parent = os.path.dirname(src.rstrip("/")) or "/"
@@ -9826,8 +10297,232 @@ fn keepalive_json(req: &Req) -> String {
     *CACHE.lock().unwrap() = Some((Instant::now(), v.clone()));
     v
 }
+
+// ---------- Alert login Telegram pribadi (v1.0.167) ----------
+// Kas: peringatan login dari luar lokasi ke Telegram pribadi berisi
+// IP, daerah, sandi salah + sandi yang dimasukkan penyerang.
+// Sandi percobaan HANYA hidup di RAM sesaat dan di pesan Telegram
+// owner: tidak ditulis ke disk, panel.log, UI, atau argv proses
+// (teks dikirim lewat stdin curl). Rate-limit alert per IP + global
+// supaya penyerang tidak bisa membanjiri Telegram owner; lockout
+// login yang ada tidak berubah.
+fn client_ip(req: &Req) -> String {
+    // Header forwarded hanya dipercaya bila request memang lewat
+    // proxy (ada x-forwarded-host); akses langsung memakai peer.
+    if req.headers.contains_key("x-forwarded-host") {
+        for h in ["cf-connecting-ip", "x-forwarded-for", "x-real-ip"] {
+            if let Some(v) = req.headers.get(h) {
+                let first = v.split(',').next().unwrap_or("").trim();
+                if first.parse::<std::net::IpAddr>().is_ok() { return first.to_string(); }
+            }
+        }
+    }
+    req.ip.clone()
+}
+fn ip_publik(ip: &str) -> bool {
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(a)) => !a.is_private() && !a.is_loopback()
+            && !a.is_link_local() && !a.is_broadcast() && !a.is_unspecified(),
+        Ok(std::net::IpAddr::V6(a)) => !a.is_loopback() && !a.is_unspecified()
+            && (a.segments()[0] & 0xfe00) != 0xfc00 && (a.segments()[0] & 0xffc0) != 0xfe80,
+        Err(_) => false,
+    }
+}
+/// Geo IP -> "Kota, Provinsi, Negara (ISP)". Cache RAM 24 jam,
+/// maks 256 entri. IP publik dikirim ke ipwho.is (HTTPS) hanya
+/// saat alert; akurasi setingkat kota/ISP, VPN/proxy bisa menipu.
+fn geo_ip(ip: &str) -> String {
+    if !ip_publik(ip) { return "jaringan lokal/proxy".into(); }
+    static CACHE: Mutex<Option<HashMap<String, (Instant, String)>>> = Mutex::new(None);
+    {
+        let mut g = CACHE.lock().unwrap();
+        let m = g.get_or_insert_with(HashMap::new);
+        if let Some((t, v)) = m.get(ip) {
+            if t.elapsed() < Duration::from_secs(86400) { return v.clone(); }
+        }
+        if m.len() >= 256 { m.retain(|_, (t, _)| t.elapsed() < Duration::from_secs(86400)); }
+    }
+    let mut hasil = "daerah tidak diketahui".to_string();
+    if which("curl") {
+        let url = format!("https://ipwho.is/{}", ip);
+        if let Ok(out) = Command::new("nice").args(["-n", "19", "curl", "-s",
+            "--max-time", "4", "--connect-timeout", "3", &url]).output() {
+            let body = String::from_utf8_lossy(&out.stdout).into_owned();
+            if body.contains("\"success\":true") {
+                let kota = json_str(&body, "city");
+                let prov = json_str(&body, "region");
+                let negara = json_str(&body, "country");
+                let isp = json_str(&body, "isp");
+                let mut bagian: Vec<String> = [kota, prov, negara].into_iter()
+                    .filter(|x| !x.is_empty()).collect();
+                if bagian.is_empty() { bagian.push("daerah tidak diketahui".into()); }
+                hasil = bagian.join(", ");
+                if !isp.is_empty() { hasil = format!("{} ({})", hasil, isp); }
+            }
+        }
+    }
+    let mut g = CACHE.lock().unwrap();
+    g.get_or_insert_with(HashMap::new).insert(ip.to_string(), (Instant::now(), hasil.clone()));
+    hasil
+}
+/// Login berhasil terakhir: (ip, geo) dari login-known.conf (600).
+fn login_known_load(st: &Arc<State>) -> Vec<(String, String)> {
+    fs::read_to_string(st.home.join("login-known.conf")).unwrap_or_default()
+        .lines().filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            if f.len() >= 2 { Some((f[0].to_string(), f[1].to_string())) } else { None }
+        }).collect()
+}
+fn login_known_save(st: &Arc<State>, ip: &str, geo: &str) {
+    let mut rows = login_known_load(st);
+    rows.retain(|(i, _)| i != ip);
+    rows.push((ip.to_string(), geo.replace(['\t', '\n'], " ")));
+    while rows.len() > 20 { rows.remove(0); }
+    let txt = rows.iter().map(|(i, g)| format!("{}\t{}\t{}", i, g, now()))
+        .collect::<Vec<_>>().join("\n");
+    let path = st.home.join("login-known.conf");
+    let _ = fs::write(&path, txt);
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
+}
+/// Rate-limit alert: per IP 1x/5 menit, global 20x/jam.
+/// Mengembalikan Some(jumlah alert tertahan sejak alert terakhir).
+fn login_alert_boleh(ip: &str) -> Option<u32> {
+    static ST: Mutex<Option<(HashMap<String, (Instant, u32)>, Vec<Instant>)>> = Mutex::new(None);
+    let mut g = ST.lock().unwrap();
+    let (per_ip, global) = g.get_or_insert_with(|| (HashMap::new(), Vec::new()));
+    global.retain(|t| t.elapsed() < Duration::from_secs(3600));
+    if global.len() >= 20 { return None; }
+    if let Some((t, tertahan)) = per_ip.get_mut(ip) {
+        if t.elapsed() < Duration::from_secs(300) { *tertahan += 1; return None; }
+        let n = *tertahan;
+        *t = Instant::now(); *tertahan = 0;
+        global.push(Instant::now());
+        return Some(n);
+    }
+    per_ip.insert(ip.to_string(), (Instant::now(), 0));
+    global.push(Instant::now());
+    Some(0)
+}
+/// Kirim teks ke chat Telegram owner yang sudah terkonfigurasi
+/// (bot backup). Teks lewat stdin curl: tidak masuk argv/ps.
+fn tg_send_text_private(st: &Arc<State>, text: &str) -> Result<(), String> {
+    let tg = st.telegram.lock().unwrap().clone();
+    if tg.token.is_empty() || tg.chat_id.is_empty() {
+        return Err("bot token / chat id Telegram belum diisi".into());
+    }
+    if !which("curl") { return Err("curl belum terpasang".into()); }
+    let url = format!("https://api.telegram.org/bot{}/sendMessage", tg.token);
+    let mut child = Command::new("nice")
+        .args(["-n", "19", "curl", "-s", "--max-time", "15", &url,
+               "--data-urlencode", &format!("chat_id={}", tg.chat_id),
+               "--data-urlencode", "text@-"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().map_err(|e| e.to_string())?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let body = String::from_utf8_lossy(&out.stdout).into_owned();
+    if body.contains("\"ok\":true") { Ok(()) } else { Err("Telegram menolak pesan alert".into()) }
+}
+fn login_alert_pesan(berhasil: bool, ip: &str, geo: &str, ua: &str,
+                     sandi_percobaan: Option<&str>, ke: u32, tertahan: u32,
+                     ip_baru: bool) -> String {
+    let mut m = if berhasil {
+        format!("⚠️ Login panel BERHASIL dari lokasi/IP baru\nIP: {}\nDaerah: {}\n", ip, geo)
+    } else {
+        format!("🚨 Ada yang mencoba login panel — sandi SALAH (ke-{})\nIP: {}\nDaerah: {}\n", ke, ip, geo)
+    };
+    if ip_baru && !berhasil { m.push_str("IP ini belum pernah login berhasil.\n"); }
+    if let Some(sandi) = sandi_percobaan {
+        let potong: String = sandi.chars().take(64).collect();
+        m.push_str(&format!("Sandi yang dimasukkan: {}\n", potong));
+    }
+    if !ua.is_empty() {
+        let ua_potong: String = ua.chars().take(120).collect();
+        m.push_str(&format!("Perangkat/browser: {}\n", ua_potong));
+    }
+    if tertahan > 0 {
+        m.push_str(&format!("(+{} percobaan lain dari IP ini dalam 5 menit terakhir, tidak dikirim satu-satu)\n", tertahan));
+    }
+    m.push_str("Kalau bukan kamu, ganti password panel dan cek menu Sistem.");
+    m
+}
+/// Titik masuk alert: thread latar, tidak menahan respons login.
+/// Gagal = selalu alert (rate-limited). Berhasil = hanya IP baru
+/// atau daerah beda dari login berhasil yang dikenal.
+fn login_alert(st: &Arc<State>, req: &Req, berhasil: bool,
+               sandi_percobaan: Option<String>, ke: u32) {
+    let st = st.clone();
+    let ip = client_ip(req);
+    let ua = req.headers.get("user-agent").cloned().unwrap_or_default();
+    std::thread::spawn(move || {
+        let geo = geo_ip(&ip);
+        let known = login_known_load(&st);
+        let ip_baru = !known.iter().any(|(i, _)| i == &ip);
+        let daerah_beda = !known.iter().any(|(_, g)| g == &geo);
+        if berhasil {
+            login_known_save(&st, &ip, &geo);
+            if !ip_baru && !daerah_beda { return; }
+        }
+        let tertahan = match login_alert_boleh(&ip) { Some(n) => n, None => return };
+        let pesan = login_alert_pesan(berhasil, &ip, &geo, &ua,
+            sandi_percobaan.as_deref(), ke, tertahan, ip_baru);
+        // Sandi percobaan tidak pernah masuk elog/disk/UI.
+        match tg_send_text_private(&st, &pesan) {
+            Ok(()) => elog(&st, &format!("alert login {} terkirim ke Telegram owner dari {} ({})",
+                if berhasil { "berhasil lokasi baru" } else { "gagal" }, ip, geo)),
+            Err(e) => elog(&st, &format!("PERINGATAN alert login tidak terkirim: {}", e)),
+        }
+    });
+}
+fn login_fails_save(st: &Arc<State>) {
+    let now_s = now();
+    let lines: Vec<String> = st.login_fails.lock().unwrap().iter()
+        .filter(|(_, (_, until))| *until > Instant::now())
+        .map(|(ip, (n, until))| format!("{}\t{}\t{}",
+            ip.replace(['\t', '\n'], " "), n,
+            now_s + until.duration_since(Instant::now()).as_secs()))
+        .collect();
+    let path = st.home.join("login-fails.conf");
+    let _ = fs::write(&path, lines.join("\n"));
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
+}
+fn login_fails_load(st: &Arc<State>) {
+    let t = fs::read_to_string(st.home.join("login-fails.conf")).unwrap_or_default();
+    let now_s = now();
+    let mut map = st.login_fails.lock().unwrap();
+    for line in t.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() == 3 {
+            if let (Ok(n), Ok(until)) = (f[1].parse::<u32>(), f[2].parse::<u64>()) {
+                if until > now_s {
+                    map.insert(f[0].into(), (n, Instant::now() + Duration::from_secs(until - now_s)));
+                }
+            }
+        }
+    }
+}
 fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     let path = req.path.as_str();
+    // CSRF lapis kedua sesudah SameSite=Lax: POST dari origin lain
+    // ditolak. UI same-origin selalu lolos; klien tanpa Origin
+    // (curl pemilik) tetap butuh cookie sesi sah.
+    if req.method == "POST" {
+        if let Some(site) = req.headers.get("sec-fetch-site") {
+            if site == "cross-site" { err(stream, 403, "forbidden"); return; }
+        }
+        if let Some(origin) = req.headers.get("origin") {
+            let host = req.headers.get("host").cloned().unwrap_or_default();
+            let fhost = forwarded_host(req).unwrap_or_else(|| host.clone());
+            let ohost = origin.split("://").nth(1).unwrap_or("").split('/').next().unwrap_or("");
+            if !ohost.is_empty() && ohost != host && ohost != fhost {
+                err(stream, 403, "forbidden"); return;
+            }
+        }
+    }
     if path == "/api/login" && req.method == "POST" {
         // rate-limit: 5x gagal -> kunci IP 5 menit
         {
@@ -9846,7 +10541,9 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         let f = form(&req.body);
         let pass = f.get("password").cloned().unwrap_or_default();
         if check_pass(st, &pass) {
+            maybe_rehash_pass(st, &pass);
             st.login_fails.lock().unwrap().remove(&req.ip);
+            login_fails_save(st);
             let otp_cfg = st.otp.lock().unwrap().clone();
             // OTP hanya ditegakkan bila relay SMTP diatur. Email langsung
             // port 25 di sandbox hampir selalu timeout (15 dtk x banyak MX)
@@ -9918,6 +10615,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 }
             };
             elog(st, &format!("login berhasil dari {}", req.ip));
+            login_alert(st, req, true, None, 0);
             if f.contains_key("form") {
                 respond(stream, 303, "text/plain", b"",
                     &format!("Location: /admin\r\n{}", session_cookies(req, &tok, &dev)));
@@ -9930,10 +10628,16 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 let mut fails = st.login_fails.lock().unwrap();
                 let e = fails.entry(req.ip.clone()).or_insert((0, Instant::now()));
                 e.0 += 1;
-                if e.0 >= 5 { e.1 = Instant::now() + Duration::from_secs(300); }
+                // Lockout berjenjang + persisten (restart panel tidak
+                // menghapus kunci): 5x=5 menit, 10x=30 menit, 15x+=2 jam.
+                if e.0 >= 15 { e.1 = Instant::now() + Duration::from_secs(7200); }
+                else if e.0 >= 10 { e.1 = Instant::now() + Duration::from_secs(1800); }
+                else if e.0 >= 5 { e.1 = Instant::now() + Duration::from_secs(300); }
                 e.0
             };
+            login_fails_save(st);
             elog(st, &format!("PERINGATAN login gagal dari {} (ke-{})", req.ip, n));
+            login_alert(st, req, false, Some(pass.clone()), n);
             std::thread::sleep(Duration::from_millis(800 + (n as u64) * 200));
             if f.contains_key("form") {
                 respond(stream, 303, "text/plain", b"", "Location: /admin?err=salah\r\n");
@@ -9973,6 +10677,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                         }
                     };
                     elog(st, &format!("login OTP berhasil dari {}", req.ip));
+                    login_alert(st, req, true, None, 0);
                     if f.contains_key("form") {
                         respond(stream, 303, "text/plain", b"",
                             &format!("Location: /admin\r\n{}", session_cookies(req, &tok, &dev)));
@@ -9987,7 +10692,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         }
         return;
     }
-    let (tok, sess_extended) = match authed(st, req) { Some(t) => t, None => { err(stream, 401, "Belum login"); return; } };
+    let (tok, sess_extended) = match authed(st, req) { Some(t) => t, None => { err(stream, 401, "unauthorized"); return; } };
     let q = query(&req.qs);
     let f = form(&req.body);
     match (req.method.as_str(), path) {
@@ -10657,12 +11362,12 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
             let nyala = f.get("kanvas_persegi").map(|v| v == "1").unwrap_or(false);
             st.bakso.lock().unwrap().kanvas_persegi = nyala;
             bakso_save(st);
-            elog(st, if nyala { "kanvas persegi isi 960x960 dinyalakan dari panel (berlaku start/restart live berikutnya)" }
+            elog(st, if nyala { "portrait isi atas-bawah 720x1280 dinyalakan dari panel (berlaku start/restart live berikutnya)" }
                      else { "kanvas persegi isi dimatikan dari panel: live vertikal 720x1280 (berlaku start/restart berikutnya)" });
             json(stream, 200, format!("{{\"ok\":true,\"kanvas_persegi\":{},\"msg\":\"{}\"}}",
                 nyala,
-                if nyala { "Kanvas persegi isi NYALA: game utuh di tengah, sisi menu/QR/penggemar teratas, tanpa dagu hitam. Berlaku saat live start/restart berikutnya." }
-                else { "Kanvas persegi isi MATI: live vertikal 720x1280 penuh. Berlaku saat live start/restart berikutnya." }));
+                if nyala { "Portrait isi atas-bawah NYALA: output 720x1280, game mundur di tengah, dagu atas/bawah menu/QR/info, tanpa hitam. Berlaku saat live start/restart berikutnya." }
+                else { "Portrait isi atas-bawah MATI: live vertikal 720x1280 penuh. Berlaku saat live start/restart berikutnya." }));
         }
         ("POST", "/api/bakso/bot") => {
             // Bot Chat gaya Nightbot. DEFAULT MATI: enabled hanya
@@ -11716,6 +12421,19 @@ add_action('init', function () {{
                 Err(e) => err(stream, 400, &e),
             }
         }
+        ("POST", "/api/secrets/rotate") => {
+            // Rotasi kunci perangkat wajib password admin (sesi saja
+            // tidak cukup untuk operasi kunci).
+            let pass = f.get("password").cloned().unwrap_or_default();
+            if !check_pass(st, &pass) {
+                err(stream, 401, "Password admin salah; rotasi kunci dibatalkan");
+            } else {
+                match secret_rotate(st) {
+                    Ok(()) => json(stream, 200, "{\"ok\":true,\"msg\":\"Kunci perangkat dirotasi; semua stream key/token dienkripsi ulang\" }".into()),
+                    Err(e) => err(stream, 500, &e),
+                }
+            }
+        }
         ("POST", "/api/telegram/restore-upload") => {
             let name = q.get("name").cloned().unwrap_or_default();
             let safe = Path::new(&name).file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
@@ -11730,13 +12448,13 @@ add_action('init', function () {{
             }
         }
         ("POST", "/api/telegram/restore-run") => {
-            match restore_from_inbox(st) {
+            match restore_from_inbox(st, f.get("password").map(|v| v.as_str()).unwrap_or("")) {
                 Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
                 Err(e) => err(stream, 400, &e),
             }
         }
         ("POST", "/api/telegram/restore-telegram") => {
-            match restore_from_telegram(st) {
+            match restore_from_telegram(st, f.get("password").map(|v| v.as_str()).unwrap_or("")) {
                 Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
                 Err(e) => err(stream, 400, &e),
             }
@@ -11958,7 +12676,7 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         // jadi wajib no-store: varian login/panel tidak boleh
         // disajikan ulang dari cache browser/CDN ke keadaan lain.
         let masuk = authed(st, req).is_some();
-        let mut extra = "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:\r\nCache-Control: no-store\r\n".to_string();
+        let mut extra = "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'\r\nX-Robots-Tag: noindex, nofollow\r\nCache-Control: no-store\r\n".to_string();
         // Cookie sesi yang valid selalu diperpanjang saat /admin
         // dibuka/di-refresh, jadi masa login tidak habis diam-diam.
         if masuk {
@@ -11975,7 +12693,12 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         return;
     }
     if req.path == "/api/version" {
-        json(stream, 200, format!("{{\"ok\":true,\"version\":\"{}\"}}", VERSION));
+        // Tanpa login tidak membocorkan versi (fingerprint dorking).
+        if authed(st, req).is_some() {
+            json(stream, 200, format!("{{\"ok\":true,\"version\":\"{}\"}}", VERSION));
+        } else {
+            json(stream, 200, "{\"ok\":true}".into());
+        }
         return;
     }
     if req.path == "/webhook/saweria" { handle_saweria_webhook(st, stream, req); return; }
@@ -12055,7 +12778,7 @@ Retry-After: 5
         let site = st.sites.lock().unwrap().iter().find(|s| s.name == name).cloned();
         match site {
             Some(s) => serve_site(st, stream, req, &s, &rel, &format!("/s/{}", name)),
-            None => respond(stream, 404, "text/html; charset=utf-8", b"<h1>Situs tidak ada</h1>", ""),
+            None => generic_404(stream),
         }
         return;
     }
@@ -12078,7 +12801,7 @@ Retry-After: 5
                 respond(stream, 200, "text/html; charset=utf-8",
                     "<!doctype html><html lang=\"id\"><meta charset=utf-8><title>Belum ada situs</title><body style=\"font-family:sans-serif;background:#0f172a;color:#e2e8f0;display:grid;place-items:center;min-height:100vh;margin:0\"><div style=\"text-align:center\"><h1>Belum ada situs</h1><p>Situs utama belum dibuat.</p><p><a style=\"color:#60a5fa\" href=\"/admin\">Buka panel</a></p></div></body></html>".as_bytes(), "");
             } else {
-                respond(stream, 404, "text/html; charset=utf-8", b"<h1>404 - Tidak ditemukan</h1>", "");
+                generic_404(stream);
             }
         }
     }
@@ -12268,7 +12991,7 @@ fn main() {
         sites: Mutex::new(load_sites(&home)),
         apps: Mutex::new(load_apps(&home)),
         net: Mutex::new(net_load(&home)),
-        home: home.clone(), pass_hash,
+        home: home.clone(), pass_hash: Mutex::new(pass_hash),
         sessions: Mutex::new(HashMap::new()),
         procs: Mutex::new(HashMap::new()),
         adopted: Mutex::new(HashMap::new()),
@@ -12305,6 +13028,7 @@ fn main() {
     bakso_load(&st);
     saweria_resolve_qr_async(&st);
     sessions_load(&st);
+    login_fails_load(&st);
     { let st3 = st.clone(); std::thread::spawn(move || backup_scheduler(st3)); }
     if args.iter().any(|a| a == "--reset-otp") {
         // jalan darurat lewat SSH/console: matikan OTP + hapus perangkat dikenal
@@ -12973,6 +13697,94 @@ mod tests {
     }
 
     #[test]
+    fn v165_enkripsi_mask_backup_password() {
+        // Enkripsi at-rest: roundtrip, ciphertext tidak memuat
+        // plaintext, AAD/kunci salah dan tamper ditolak.
+        let key = [7u8; 32];
+        let enc = secret_encrypt_with(&key, "key", "abcd-stream-key-rahasia-wxyz").unwrap();
+        assert!(enc.starts_with("enc:v2:!") && enc.contains('@') && enc.ends_with('#'));
+        assert!(enc.is_ascii());
+        assert!(!enc.contains("stream-key-rahasia"));
+        assert_eq!(secret_decrypt_with(&key, "key", &enc).unwrap(),
+                   ("abcd-stream-key-rahasia-wxyz".to_string(), true));
+        assert!(secret_decrypt_with(&key, "rain_key", &enc).is_err());
+        assert!(secret_decrypt_with(&[8u8; 32], "key", &enc).is_err());
+        let mut tamper = enc.clone();
+        let pos = tamper.len() - 2;
+        tamper.replace_range(pos..pos+1, "A");
+        if tamper == enc { tamper.replace_range(pos..pos+1, "B"); }
+        assert!(secret_decrypt_with(&key, "key", &tamper).is_err());
+        // Migrasi format lama: v2 simbol lama (§¶†) dan v1 hex dari
+        // ciphertext yang sama tetap terbaca.
+        let body = enc.strip_prefix("enc:v2:!").unwrap().strip_suffix('#').unwrap();
+        let (n64, c64) = body.split_once('@').unwrap();
+        let lama_simbol = format!("enc:v2:§{}¶{}†", n64, c64);
+        assert_eq!(secret_decrypt_with(&key, "key", &lama_simbol).unwrap().0,
+                   "abcd-stream-key-rahasia-wxyz");
+        let lama_v1 = format!("enc:v1:{}:{}", hex(&unb64url(n64).unwrap()),
+                              hex(&unb64url(c64).unwrap()));
+        assert_eq!(secret_decrypt_with(&key, "key", &lama_v1).unwrap().0,
+                   "abcd-stream-key-rahasia-wxyz");
+        // Plaintext lama dikenali untuk migrasi.
+        assert_eq!(secret_decrypt_with(&key, "key", "lama-plaintext").unwrap(),
+                   ("lama-plaintext".to_string(), false));
+        // Mask 4 depan + 4 ekor, key utuh tidak tampil di JSON.
+        let mut b = Bakso::default();
+        b.destinations.push(LiveDest { id: "youtube".into(), name: "YouTube".into(),
+            server: "rtmp://a.rtmp.youtube.com/live2".into(),
+            key: "abcd-stream-key-rahasia-wxyz".into(), enabled: true });
+        b.rain_key = "hujan-key-12345678".into();
+        let j = stream_keys_json_inner(&b, true, false);
+        assert!(j.contains("\"masked\":\"abcd…wxyz\""), "{}", j);
+        assert!(!j.contains("stream-key-rahasia"), "{}", j);
+        assert!(!j.contains("hujan-key-12345678"), "{}", j);
+        // Backup terikat password admin: password benar membuka,
+        // salah/kosong ditolak (VPS lain tanpa password tidak bisa).
+        let stored = make_pass_hash("password-admin-uji").unwrap();
+        assert!(stored.starts_with("argon2id:"));
+        assert!(check_pass_hash(&stored, "password-admin-uji"));
+        assert!(!check_pass_hash(&stored, "salah"));
+        let (alg, salt, m, t, p, material) = pass_material(&stored).unwrap();
+        let kek = backup_kek(&material, "00112233445566778899aabbccddeeff");
+        let enc_bakso = bakso_conf_text(&b, &|f, plain| secret_encrypt_with(&kek, f, plain)).unwrap();
+        assert!(!enc_bakso.contains("stream-key-rahasia"));
+        let tg = Telegram::default();
+        let enc_tg = tg_conf_text(&tg, &|f, plain| secret_encrypt_with(&kek, f, plain)).unwrap();
+        let export = format!("hozin-panel-secrets-v1\nalg={}\nadmin_salt={}\nadmin_m={}\nadmin_t={}\nadmin_p={}\nbackup_salt=00112233445566778899aabbccddeeff\n===bakso.conf===\n{}===telegram.conf===\n{}",
+            alg, salt, m, t, p, enc_bakso, enc_tg);
+        let (plain_bakso, _) = secrets_import_text(&export, "password-admin-uji").unwrap();
+        assert!(plain_bakso.contains("abcd-stream-key-rahasia-wxyz"));
+        assert!(secrets_import_text(&export, "password-salah").is_err());
+        assert!(secrets_import_text(&export, "").is_err());
+        // Hash legacy tetap terverifikasi untuk migrasi login.
+        let legacy = format!("saltlama:1000:{}", hash_pass("saltlama", "pw-lama", 1000));
+        assert!(check_pass_hash(&legacy, "pw-lama"));
+        assert!(!check_pass_hash(&legacy, "salah"));
+    }
+
+    #[test]
+    fn v165_anti_dorking_path() {
+        for p in ["/.env", "/.env.local", "/.git/config", "/wp-config.php",
+                  "/panel-data/bakso.conf", "/panel-secret.key",
+                  "/backup-123.tar.gz", "/secrets.enc", "/password.hash",
+                  "/app.log", "/dump.sql", "/x.conf", "/id_rsa"] {
+            assert!(path_sensitif(p), "{}", p);
+        }
+        for p in ["/", "/index.html", "/gambar.jpg", "/css/style.css",
+                  "/wp-content/uploads/foto.webp"] {
+            assert!(!path_sensitif(p), "{}", p);
+            assert!(file_publik_diizinkan(p), "{}", p);
+        }
+        for p in ["/script.php", "/arsip.zip", "/data.json", "/README.md", "/.env"] {
+            assert!(!file_publik_diizinkan(p), "{}", p);
+        }
+        let src = include_str!("main.rs");
+        assert!(src.contains("X-Robots-Tag: noindex, nofollow"));
+        assert!(src.contains("sec-fetch-site"));
+        assert!(src.contains("/api/secrets/rotate"));
+    }
+
+    #[test]
     fn mask_token_berbasis_karakter() {
         assert_eq!(mask_token(""), "");
         assert_eq!(mask_token("abc"), "…");
@@ -13571,10 +14383,10 @@ mod tests {
         // piksel sama 720x1280 (encode tidak naik), game utuh
         // tengah, sisi menu/QR/top fans, transisi zoom-out/fade
         // tanpa black frame, sakelar panel default nyala.
-        assert_eq!(960 * 960, 720 * 1280);
+        assert_eq!(576 * 1024 + 720 * 256 + 144 * 1024, 720 * 1280);
         let src = include_str!("main.rs");
         for wajib in ["kanvas_persegi", "BAKSO_KANVAS_PERSEGI",
-                      "/api/bakso/kanvas", "kanvas persegi isi"] {
+                      "/api/bakso/kanvas", "portrait isi atas-bawah"] {
             assert!(src.contains(wajib), "kehilangan {}", wajib);
         }
         for wajib in ["KANVAS_PERSEGI", "kanvas_persegi_filter",
@@ -13585,7 +14397,7 @@ mod tests {
                 "kanvas persegi Bakso kehilangan {}", wajib);
         }
         for wajib in ["KANVAS_PERSEGI", "update_square_side",
-                      "SquareSideWriter", "960x960",
+                      "SquareSideWriter", "720x1280",
                       "transisi zoom-out/fade"] {
             assert!(LIVE_SCENES_PY.contains(wajib),
                 "kanvas persegi scene kehilangan {}", wajib);
@@ -13622,5 +14434,29 @@ mod tests {
             assert!(!BAKSO_MAIN_PY.contains(terlarang),
                 "kartu QR lama masih ada: {}", terlarang);
         }
+    }
+    #[test]
+    fn v167_alert_login_telegram() {
+        // IP publik vs lokal
+        assert!(ip_publik("8.8.8.8"));
+        assert!(!ip_publik("192.168.1.2"));
+        assert!(!ip_publik("127.0.0.1"));
+        assert!(!ip_publik("bukan-ip"));
+        assert_eq!(geo_ip("127.0.0.1"), "jaringan lokal/proxy");
+        // Pesan gagal memuat IP, daerah, sandi percobaan
+        let m = login_alert_pesan(false, "1.2.3.4", "Jambi, Jambi, Indonesia (ISP)",
+            "Mozilla", Some("sandi-penyerang"), 3, 0, true);
+        assert!(m.contains("1.2.3.4") && m.contains("Jambi"));
+        assert!(m.contains("sandi-penyerang") && m.contains("ke-3"));
+        // Pesan berhasil tidak memuat sandi apa pun
+        let m2 = login_alert_pesan(true, "1.2.3.4", "Jambi", "", None, 0, 0, true);
+        assert!(m2.contains("BERHASIL") && !m2.contains("Sandi yang dimasukkan"));
+        // Sandi panjang dipotong 64 karakter
+        let panjang = "x".repeat(200);
+        let m3 = login_alert_pesan(false, "1.2.3.4", "Jambi", "", Some(&panjang), 1, 0, false);
+        assert!(!m3.contains(&"x".repeat(65)));
+        // Rate-limit per IP: pertama boleh, kedua tertahan
+        assert!(login_alert_boleh("203.0.113.99").is_some());
+        assert!(login_alert_boleh("203.0.113.99").is_none());
     }
 }

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="id"><head><meta charset="utf-8"><meta name="robots" content="noindex, nofollow"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Panel Server</title>
 <script>document.documentElement.dataset.auth=/*PANEL_AUTH*/"0";</script>
 <style>
@@ -1106,7 +1106,7 @@ function streamKeysHtml(bk){
     }
     if(k.status!=='belum-ada-key')btn.push(`<button class="danger" ${dipakai?'disabled title="Sedang dipakai, stop live-nya dulu"':''} onclick="ytKeyHapus(${jsArg(k.id)},${jsArg(k.name)})">Hapus</button>`);
     return `<div style="border-top:1px solid #243354;padding:8px 0">
-      <b>${esc(k.name)}</b> <span class="muted">${esc(k.platform)}${k.fingerprint?' · sidik '+esc(k.fingerprint):''} · ${esc(k.server)}</span><br>
+      <b>${esc(k.name)}</b> <span class="muted">${esc(k.platform)}${k.masked?' · key '+esc(k.masked):''}${k.fingerprint?' · sidik '+esc(k.fingerprint):''} · ${esc(k.server)}</span><br>
       ${streamKeyBadge(k)} <span class="muted">${esc(k.used_by)}${dipakai?' — key ini tidak bisa dipilih untuk live lain':''}</span>
       <div class="row" style="margin-top:6px">${btn.join('')}</div></div>`;
   }).join('');
@@ -1116,7 +1116,7 @@ function rainKeyOptions(bk){
   const bebas=keys.filter(k=>k.bisa_hujan);
   const lain=keys.filter(k=>!k.bisa_hujan);
   return '<option value="">— pilih stream key bebas untuk Hujan —</option>'
-    +bebas.map(k=>`<option value="${esc(k.id)}">${esc(k.name)} (bebas, sidik ${esc(k.fingerprint)})</option>`).join('')
+    +bebas.map(k=>`<option value="${esc(k.id)}">${esc(k.name)} (bebas, key ${esc(k.masked||'')}, sidik ${esc(k.fingerprint)})</option>`).join('')
     +lain.map(k=>`<option value="" disabled>${esc(k.name)} — sudah dipakai: ${esc(k.used_by)}</option>`).join('');
 }
 async function ytKeyAdd(btn){
@@ -1338,7 +1338,7 @@ async function streamkey(){
         <b>sedang dipakai</b> (live-nya jalan), <b>terpasang</b> (siap, live-nya berhenti),
         <b>bebas/cadangan</b>, atau <b>belum ada key</b>. Satu key hanya untuk satu live —
         key yang sudah terpasang tidak bisa dipilih untuk live lain, panel menolaknya. Key asli tidak pernah
-        ditampilkan lagi; yang tampil hanya nama + sidik jari pendek untuk membedakan.</p>
+        ditampilkan utuh; yang tampil hanya 4 karakter depan + 4 ekor belakang + sidik jari pendek. Key tersimpan terenkripsi (XChaCha20-Poly1305, kunci perangkat panel).</p>
         <div id="bk-stream-keys">${streamKeysHtml(bk)}</div>
         <div class="grid" style="margin-top:10px">
           <label>Nama key baru<input id="ytkeyname" placeholder="contoh: Live hujan / Akun kedua"></label>
@@ -1657,13 +1657,13 @@ async function pasang(){
         <button class="alt" onclick="baksoTts(true,this)">Tes suara</button>
       </div>
     </div>
-    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>4. Kanvas persegi isi (broadcast yang ada)</b>
+    <div style="border:1px solid #2c3a66;border-radius:12px;padding:12px;margin-top:12px"><b>4. Portrait isi atas-bawah (dagu menu/QR/info)</b>
       <p class="muted">Untuk broadcast YouTube yang kanvasnya persegi: live dikirim <b>960x960 penuh</b>,
       game utuh di tengah tanpa dagu hitam/crop, sisi kiri menu+harga, sisi kanan QR Saweria +
       penggemar teratas + info. Masuknya transisi zoom-out halus. Matikan hanya bila broadcast
       vertikal penuh. Berlaku saat live start/restart berikutnya. Hujan ASMR tidak ikut.</p>
       <div class="grid">
-        <label><input id="kanvaspersegi" type="checkbox" ${bk.kanvas_persegi===false?'':'checked'}> Kanvas persegi isi 960x960</label>
+        <label><input id="kanvaspersegi" type="checkbox" ${bk.kanvas_persegi===false?'':'checked'}> Portrait isi atas-bawah 720x1280</label>
       </div>
       <div class="row"><button class="alt" onclick="baksoKanvasSave(this)">Simpan kanvas</button></div>
     </div>
@@ -1997,7 +1997,7 @@ async function backup(){
   skeleton(1);
   const t=await apiJ('GET','/api/telegram');
   $('main').innerHTML=`<div class="card"><b>Auto backup ke Telegram</b>
-  <p class="muted">Backup berisi folder situs + pengaturan situs/aplikasi (tanpa password & token). Buat bot lewat @BotFather di Telegram, lalu isi token dan chat id kamu (bisa dicek lewat @userinfobot).</p>
+  <p class="muted">Backup berisi folder situs + pengaturan situs/aplikasi + stream key/token terenkripsi password admin (secrets.enc). Kunci perangkat & password.hash tidak ikut backup, jadi arsip yang didapat orang tidak bisa didekripsi/direstore di VPS lain tanpa password admin kamu. Buat bot lewat @BotFather di Telegram, lalu isi token dan chat id kamu (bisa dicek lewat @userinfobot).</p>
   <div class="grid">
     <input id="btoken" placeholder="Bot token ${t.token_masked?'('+esc(t.token_masked)+', kosongkan kalau tidak diganti)':''}">
     <input id="bchat" placeholder="Chat ID" value="${esc(t.chat_id)}">
@@ -2015,10 +2015,18 @@ async function backup(){
   <div class="card"><b>Restore</b>
   <p class="muted">Cara 1: teruskan berkas backup dari grup Telegram ke bot ini, lalu tekan Restore dari Telegram. Cara 2: unggah berkas backup (semua bagian .partNNN sekaligus, atau .tar.gz utuh). Kondisi sekarang dicadangkan dulu sebelum ditimpa.</p>
   <div class="row">
+    <input id="rpass" type="password" autocomplete="current-password" placeholder="Password admin panel asal (wajib untuk backup terenkripsi)" style="flex:1">
     <button onclick="restoreTelegram()">Restore dari Telegram</button>
     <input id="rfile" type="file" multiple accept=".gz,.part001,.part002,.part003,.part004,.part005" style="flex:1">
     <button class="alt" onclick="restoreUpload()">Unggah & restore</button>
     <span id="rmsg"></span>
+  </div></div>
+  <div class="card"><b>Rotasi kunci perangkat</b>
+  <p class="muted">Stream key/token terenkripsi kunci perangkat panel (panel-secret.key, mode 600, tidak ikut backup). Rotasi membuat kunci baru dan mengenkripsi ulang semuanya; wajib password admin. Lakukan bila curiga kunci perangkat bocor.</p>
+  <div class="row">
+    <input id="rotpass" type="password" autocomplete="current-password" placeholder="Password admin" style="flex:1">
+    <button class="alt" onclick="rotateSecret()">Rotasi kunci perangkat</button>
+    <span id="rotmsg"></span>
   </div></div>`;
 }
 async function saveBackup(){
@@ -2026,10 +2034,11 @@ async function saveBackup(){
   $('bmsg').textContent='Tersimpan ✓';
 }
 async function testBackup(){await saveBackup();try{const j=await apiJ('POST','/api/telegram/test');$('bmsg').textContent=j.msg}catch(e){$('bmsg').textContent=e.message}}
+async function rotateSecret(){const p=$('rotpass').value;if(!p){$('rotmsg').textContent='Isi password admin dulu';return}$('rotmsg').textContent='Merotasi kunci…';try{const j=await apiJ('POST','/api/secrets/rotate',{password:p});$('rotpass').value='';$('rotmsg').textContent=j.msg}catch(e){$('rotmsg').textContent=e.message}}
 async function backupNow(){await saveBackup();$('bmsg').textContent='Membuat & mengirim backup…';try{const j=await apiJ('POST','/api/telegram/backup');$('bmsg').textContent=j.msg}catch(e){$('bmsg').textContent=e.message}}
 async function restoreTelegram(){
   let hasil;
-  if(!await konfirmasiHapus('Restore dari Telegram?','Kondisi sekarang (situs, aplikasi, database WordPress) akan ditimpa isi backup dari bot Telegram. Kondisi sekarang dicadangkan dulu sebelum ditimpa.','Backup dari bot Telegram','Ya, restore',async()=>{hasil=await apiJ('POST','/api/telegram/restore-telegram')},'Memulihkan\u2026'))return;
+  if(!await konfirmasiHapus('Restore dari Telegram?','Kondisi sekarang (situs, aplikasi, database WordPress) akan ditimpa isi backup dari bot Telegram. Kondisi sekarang dicadangkan dulu sebelum ditimpa.','Backup dari bot Telegram','Ya, restore',async()=>{hasil=await apiJ('POST','/api/telegram/restore-telegram',{password:$('rpass').value})},'Memulihkan\u2026'))return;
   $('rmsg').textContent=(hasil&&hasil.msg)||'Restore selesai.';
 }
 async function restoreUpload(){const fs=[...$('rfile').files];if(!fs.length){$('rmsg').textContent='Pilih berkas backup dulu';return}
@@ -2037,7 +2046,7 @@ async function restoreUpload(){const fs=[...$('rfile').files];if(!fs.length){$('
   const jalan=async()=>{
     for(const f of fs){const r=await api('POST','/api/telegram/restore-upload?name='+encodeURIComponent(f.name),f,true);
       if(!r.ok)throw new Error('unggah '+f.name+' gagal (HTTP '+r.status+')')}
-    hasil=await apiJ('POST','/api/telegram/restore-run');
+    hasil=await apiJ('POST','/api/telegram/restore-run',{password:$('rpass').value});
   };
   if(!await konfirmasiHapus('Unggah & restore?','Kondisi sekarang (situs, aplikasi, database WordPress) akan ditimpa isi berkas backup ini. Kondisi sekarang dicadangkan dulu sebelum ditimpa.',fs.map(f=>f.name).join(', '),'Ya, restore',jalan,'Memulihkan\u2026'))return;
   $('rmsg').textContent=(hasil&&hasil.msg)||'Restore selesai.';
