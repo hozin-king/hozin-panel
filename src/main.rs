@@ -107,6 +107,7 @@ struct State {
     apps: Mutex<Vec<App>>,
     procs: Mutex<HashMap<String, Child>>, // "app:<name>" / "php:<site>"
     adopted: Mutex<HashMap<String, u32>>, // proses lama diambil alih panel baru: update TIDAK mematikan aplikasi
+    proc_last_exit: Mutex<HashMap<String, String>>, // v1.0.160 sebab keluar terakhir (tidak hilang saat entri child dibuang)
     install_state: Mutex<HashMap<String, String>>, // recipe -> running/done/error
     install_lock: Mutex<()>, // antrean pasang: apt tidak boleh paralel (lock dpkg)
     login_fails: Mutex<HashMap<String, (u32, Instant)>>, // ip -> (gagal, kunci sampai)
@@ -1911,6 +1912,26 @@ fn exit_reason(status: &std::process::ExitStatus) -> String {
         None => "alasan keluar tidak terbaca".into(),
     }
 }
+fn crash_stderr_tail(st: &Arc<State>, key: &str) -> String {
+    // v1.0.160: ekor log aplikasi untuk sebab crash, disensor
+    // baris yang mungkin memuat key/token/URL RTMP.
+    let tail = tail_log(st, key, 40);
+    let mut lines: Vec<String> = tail.lines().map(clean_log_line)
+        .filter(|l| !l.is_empty()
+            && !l.to_lowercase().contains("stream_key")
+            && !l.to_lowercase().contains("token")
+            && !l.contains("rtmp://") && !l.contains("rtmps://"))
+        .collect();
+    if lines.len() > 8 { lines = lines.split_off(lines.len() - 8); }
+    lines.join(" | ").chars().take(900).collect()
+}
+fn bakso_exit_file_reason(st: &Arc<State>) -> String {
+    // Wrapper shell Warung Bakso menulis kode keluar python ke
+    // .bakso-exit; panel baru/adopsi tetap bisa membacanya.
+    let txt = fs::read_to_string(bakso_dir(st).join(".bakso-exit")).unwrap_or_default();
+    let code = txt.split_whitespace().next().unwrap_or("");
+    if code.is_empty() { String::new() } else { format!("kode keluar {} (catatan wrapper)", code) }
+}
 fn proc_running(st: &Arc<State>, key: &str) -> bool {
     {
         let mut p = st.procs.lock().unwrap();
@@ -1930,8 +1951,9 @@ fn proc_running(st: &Arc<State>, key: &str) -> bool {
                         h.last_exit = exit_reason(&status);
                         h.last_died_at = now();
                     }
-                    log_proc_death(st, key,
-                        &format!("pid {} {}", pid, exit_reason(&status)));
+                    let reason = format!("pid {} {}", pid, exit_reason(&status));
+                    st.proc_last_exit.lock().unwrap().insert(key.to_string(), reason.clone());
+                    log_proc_death(st, key, &reason);
                     return false;
                 }
                 Err(_) => {}
@@ -1944,10 +1966,17 @@ fn proc_running(st: &Arc<State>, key: &str) -> bool {
         Some(pid) => {
             st.adopted.lock().unwrap().remove(key);
             let _ = fs::remove_file(proc_pid_path(&st.home, key));
-            // Proses adopsi bukan anak panel: kode/sinyal tidak bisa
-            // dibaca, tapi kematiannya tetap dicatat sekali.
-            log_proc_death(st, key, &format!(
-                "pid {} (adopsi) hilang; kode/sinyal tidak terbaca karena bukan anak panel", pid));
+            // v1.0.160 adopsi tidak lagi kehilangan kode: wrapper
+            // shell menulis .bakso-exit; proses lama tanpa wrapper
+            // memakai ekor stderr log sebagai sebab.
+            let file_reason = if key == format!("app:{}", BAKSO_APP) { bakso_exit_file_reason(st) } else { String::new() };
+            let reason = if !file_reason.is_empty() {
+                format!("pid {} (adopsi) {}", pid, file_reason)
+            } else {
+                format!("pid {} (adopsi) hilang; kode tidak terbaca (proses lama tanpa wrapper), ekor log: {}", pid, crash_stderr_tail(st, key))
+            };
+            st.proc_last_exit.lock().unwrap().insert(key.to_string(), reason.clone());
+            log_proc_death(st, key, &reason);
             false
         }
         None => false,
@@ -2636,7 +2665,7 @@ const SAWERIA_QR_DEFAULT: &str = "hozinking";
 // semua pembersih ffmpeg ekstra wajib mengecualikannya.
 const RAIN_APP: &str = "hujan-asmr";
 const RAIN_LOOP: &[u8] = include_bytes!("hujan-loop.mp4");
-const BAKSO_MENU: &[(&str, &str, i64)] = &[("bakso-biasa", "Bakso Biasa", 10000), ("bakso-urat", "Bakso Urat", 15000), ("bakso-halus", "Bakso Halus", 12000), ("bakso-telur", "Bakso Telur", 14000), ("bakso-beranak", "Bakso Beranak", 50000), ("bakso-pedas", "Bakso Pedas", 15000), ("bakso-mercon", "Bakso Mercon", 18000), ("bakso-jumbo", "Bakso Jumbo", 45000), ("bakso-keju", "Bakso Keju", 17000), ("bakso-campur", "Bakso Campur", 18000), ("bakso-tetelan", "Bakso Tetelan", 18000), ("bakso-iga", "Bakso Iga", 25000), ("bakso-bakar", "Bakso Bakar", 10000), ("bakso-tusuk", "Bakso Tusuk", 8000), ("bakso-goreng", "Bakso Goreng", 10000), ("tahu-bakso", "Tahu Bakso", 10000), ("siomay-bakso", "Siomay Bakso", 12000), ("bakso-aci", "Bakso Aci", 10000), ("mie-ayam", "Mie Ayam", 12000), ("mie-ayam-bakso", "Mie Ayam Bakso", 17000), ("mie-bakso", "Mie Bakso", 15000), ("mie", "Mie", 8000), ("pangsit-bakso", "Pangsit Bakso", 14000), ("pangsit-kuah", "Pangsit Kuah", 12000), ("es-teh", "Es Teh", 5000), ("es-teh-jumbo", "Es Teh Jumbo", 15000), ("es-teh-manis", "Es Teh Manis", 5000), ("kopi", "Kopi", 5000), ("kopi-susu", "Kopi Susu", 7000), ("es-kopi", "Es Kopi", 7000), ("es-kopi-susu", "Es Kopi Susu", 8000), ("susu-hangat", "Susu Hangat", 7000), ("es-susu", "Es Susu", 7000), ("es-kelapa-muda", "Es Kelapa Muda", 10000), ("es-buah", "Es Buah", 10000), ("soda-gembira", "Soda Gembira", 10000), ("es-jeruk", "Es Jeruk", 10000), ("es-campur", "Es Campur", 8000), ("teh-hangat", "Teh Hangat", 4000), ("jeruk-hangat", "Jeruk Hangat", 5000), ("air-mineral", "Air Mineral", 4000), ("air-putih", "Air Putih", 3000), ("kerupuk", "Kerupuk", 3000), ("bakso-natal", "Bakso Natal", 18000), ("bakso-tahun-baru", "Bakso Tahun Baru", 20000), ("kolak-takjil", "Kolak Takjil", 8000), ("bakso-ketupat", "Bakso Ketupat", 20000), ("bakso-merah-putih", "Bakso Merah Putih", 17000), ("bakso-labu", "Bakso Labu", 16000), ("bakso-hoki", "Bakso Hoki", 19000), ("bakso-bola", "Bakso Bola", 500000), ("bakso-sapi", "Bakso Sapi", 25000), ("mie-ayam-bakso-pangsit", "Mie Ayam Bakso Pangsit", 25000), ("mie-ayam-bakso-urat", "Mie Ayam Bakso Urat", 26000), ("es-boba", "Es Boba", 10000), ("jus-buah-naga", "Jus Buah Naga", 10000), ("jus-mangga", "Jus Mangga", 10000)];
+const BAKSO_MENU: &[(&str, &str, i64)] = &[("bakso-biasa", "Bakso Biasa", 10000), ("bakso-urat", "Bakso Urat", 15000), ("bakso-halus", "Bakso Halus", 12000), ("bakso-telur", "Bakso Telur", 14000), ("bakso-beranak", "Bakso Beranak", 50000), ("bakso-pedas", "Bakso Pedas", 15000), ("bakso-mercon", "Bakso Mercon", 18000), ("bakso-jumbo", "Bakso Jumbo", 45000), ("bakso-keju", "Bakso Keju", 17000), ("bakso-campur", "Bakso Campur", 18000), ("bakso-tetelan", "Bakso Tetelan", 18000), ("bakso-iga", "Bakso Iga", 25000), ("bakso-bakar", "Bakso Bakar", 10000), ("bakso-tusuk", "Bakso Tusuk", 8000), ("bakso-goreng", "Bakso Goreng", 10000), ("tahu-bakso", "Tahu Bakso", 10000), ("siomay-bakso", "Siomay Bakso", 12000), ("bakso-aci", "Bakso Aci", 10000), ("mie-ayam", "Mie Ayam", 12000), ("mie-ayam-bakso", "Mie Ayam Bakso", 17000), ("mie-bakso", "Mie Bakso", 15000), ("mie", "Mie", 8000), ("pangsit-bakso", "Pangsit Bakso", 14000), ("pangsit-kuah", "Pangsit Kuah", 12000), ("es-teh", "Es Teh", 5000), ("es-teh-jumbo", "Es Teh Jumbo", 15000), ("es-teh-manis", "Es Teh Manis", 5000), ("kopi", "Kopi", 5000), ("kopi-susu", "Kopi Susu", 7000), ("es-kopi", "Es Kopi", 7000), ("es-kopi-susu", "Es Kopi Susu", 8000), ("susu-hangat", "Susu Hangat", 7000), ("es-susu", "Es Susu", 7000), ("es-kelapa-muda", "Es Kelapa Muda", 10000), ("es-buah", "Es Buah", 10000), ("soda-gembira", "Soda Gembira", 10000), ("es-jeruk", "Es Jeruk", 10000), ("es-campur", "Es Campur", 8000), ("teh-hangat", "Teh Hangat", 4000), ("jeruk-hangat", "Jeruk Hangat", 5000), ("air-mineral", "Air Mineral", 4000), ("air-putih", "Air Putih", 3000), ("kerupuk", "Kerupuk", 3000), ("bakso-natal", "Bakso Natal", 18000), ("bakso-tahun-baru", "Bakso Tahun Baru", 20000), ("kolak-takjil", "Kolak Takjil", 8000), ("bakso-ketupat", "Bakso Ketupat", 20000), ("bakso-merah-putih", "Bakso Merah Putih", 17000), ("bakso-labu", "Bakso Labu", 16000), ("bakso-hoki", "Bakso Hoki", 19000), ("bakso-bola", "Bakso Bola", 500000), ("bakso-sapi", "Bakso Sapi", 25000), ("mie-ayam-bakso-pangsit", "Mie Ayam Bakso Pangsit", 25000), ("mie-ayam-bakso-urat", "Mie Ayam Bakso Urat", 26000), ("es-boba", "Es Boba", 10000), ("jus-buah-naga", "Jus Buah Naga", 10000), ("jus-mangga", "Jus Mangga", 10000), ("ayam-bakar", "Ayam Bakar", 18000), ("sop-buah", "Sop Buah", 12000), ("es-krim", "Es Krim", 10000)];
 fn bakso_menu_min_price(slug: &str) -> i64 {
     // v1.0.146 batas minimum resmi Kas.
     match slug {
@@ -3583,8 +3612,17 @@ fn bakso_start(st: &Arc<State>) -> Result<(), String> {
                     ("BAKSO_BOT_TIMER_TEXT".to_string(), bakso_bot_text(&b.bot_timer_text, "")),
                     ("BAKSO_BOT_CUSTOM".to_string(), bakso_bot_custom(&b.bot_custom)),
                     ("BAKSO_BITRATE_KBPS".to_string(), bakso_bitrate_awal(&b).to_string()),
-                    ("BAKSO_LIVE_DESTINATIONS".to_string(), bakso_destinations_env(&b))];
-    let started = start_proc_env(st, &format!("app:{}", BAKSO_APP), "python3 main.py",
+                    ("BAKSO_LIVE_DESTINATIONS".to_string(), bakso_destinations_env(&b)),
+                    // v1.0.161 prototipe pre-render: aktif hanya bila
+                    // segmen hasil Actions/manual ada di folder Bakso;
+                    // tanpa segmen env 0 = mode lama persis.
+                    ("BAKSO_PRERENDER".to_string(),
+                     if bakso_dir(st).join("segmen-bakso/manifest.json").is_file() { "1".into() } else { "0".into() }),
+                    ("BAKSO_SEGMENT_DIR".to_string(),
+                     bakso_dir(st).join("segmen-bakso").to_string_lossy().into_owned())];
+    let _ = fs::remove_file(bakso_dir(st).join(".bakso-exit"));
+    let started = start_proc_env(st, &format!("app:{}", BAKSO_APP),
+                   "python3 main.py; c=$?; echo $c > .bakso-exit; exit $c",
                    &bakso_dir(st).to_string_lossy(), &envs);
     if started.is_ok() {
         elog(st, &egress_plan_bakso(&b).alasan);
@@ -3852,6 +3890,7 @@ fn rain_ffmpeg_pids() -> Vec<u32> {
 fn rain_cmdline(cmd: &str) -> bool {
     cmd.contains("hujan-loop.mp4") || cmd.contains("sumber-live.mp4")
         || cmd.contains("daftar-sumber-hujan.txt")
+        || cmd.contains("/dev/shm/hozin-panel-hujan")
 }
 /// v1.0.131: sumber live Hujan berupa DAFTAR video MP4 unggahan
 /// Kas (permintaan 27 Des 2026: tidak cuma 1 sumber, bisa upload
@@ -4348,6 +4387,88 @@ fn rain_cmdline_planner_current(cmd: &str, hujan_video_kbps: u32) -> bool {
 fn rain_ffmpeg_command(masukan: &str, keluaran: &str) -> String {
     format!("{{ nice -n 15 ffmpeg -hide_banner -nostats -loglevel warning -threads 1 {} {}; echo __RAIN_FFMPEG_EXIT__:$?; }} 2>&1 | python3 -u -c 'import os,sys; ks=[os.environ.get(n,\"\") for n in (\"RAIN_STREAM_KEY\",\"TG_STREAM_KEY\")]; code=0\nfor l in sys.stdin:\n if l.startswith(\"__RAIN_FFMPEG_EXIT__:\"):\n  code=int(l.strip().rsplit(\":\",1)[1] or 0); continue\n for k in ks:\n  if k: l=l.replace(k,\"***\")\n print(l,end=\"\")\nprint(\"ffmpeg Hujan keluar dengan kode\",code,flush=True)\nsys.exit(code)'", masukan, keluaran)
 }
+/// v1.0.161 Hujan full RAM: sumber MP4 disalin sekali ke tmpfs
+/// /dev/shm (page cache terkendali), ffmpeg membaca dari RAM,
+/// tidak baca disk berulang tiap loop. Batas aman: maks 512MB
+/// dan menyisakan >=768MB MemAvailable; RAM kurang/tmpfs tidak
+/// ada = fallback berkas disk lama, live tetap jalan.
+fn rain_ram_limit_bytes(mem_available: u64) -> u64 {
+    let cap = 512 * 1024 * 1024u64;
+    cap.min(mem_available.saturating_sub(768 * 1024 * 1024))
+}
+fn rain_mem_available() -> u64 {
+    fs::read_to_string("/proc/meminfo").unwrap_or_default().lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))
+        .and_then(|v| v.split_whitespace().next())
+        .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) * 1024
+}
+fn rain_ram_dir() -> PathBuf { PathBuf::from("/dev/shm/hozin-panel-hujan") }
+fn rain_ram_copy(src: &Path, nama: &str) -> Option<PathBuf> {
+    let meta = fs::metadata(src).ok()?;
+    let mtime = meta.modified().ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs()).unwrap_or(0);
+    let dir = rain_ram_dir();
+    fs::create_dir_all(&dir).ok()?;
+    let dst = dir.join(format!("{}-{}-{}.mp4", nama, meta.len(), mtime));
+    if fs::metadata(&dst).map(|m| m.len() == meta.len()).unwrap_or(false) {
+        return Some(dst); // sudah di RAM, nol baca disk
+    }
+    let tmp = dir.join(format!(".tmp-{}", std::process::id()));
+    fs::copy(src, &tmp).ok()?;
+    fs::rename(&tmp, &dst).ok()?;
+    Some(dst)
+}
+/// Kembalikan (input ffmpeg, label sumber, bytes RAM) atau None
+/// untuk fallback disk.
+fn rain_ram_input(st: &Arc<State>, b: &Bakso, aktif: usize, legacy: bool)
+    -> Option<(String, String, u64)> {
+    let mut berkas: Vec<(PathBuf, String)> = Vec::new();
+    if aktif > 0 {
+        for r in rain_sources_enabled(b) {
+            let f = rain_source_file(st, r.id);
+            if fs::metadata(&f).map(|m| m.len() > 0).unwrap_or(false) {
+                berkas.push((f, format!("sumber-{}", r.id)));
+            }
+        }
+    } else if legacy {
+        berkas.push((rain_legacy_path(st), "sumber-live".into()));
+    } else {
+        berkas.push((rain_dir(st).join("hujan-loop.mp4"), "hujan-loop".into()));
+    }
+    if berkas.is_empty() { return None; }
+    let total: u64 = berkas.iter()
+        .map(|(f, _)| fs::metadata(f).map(|m| m.len()).unwrap_or(0)).sum();
+    if total == 0 || total > rain_ram_limit_bytes(rain_mem_available()) {
+        return None;
+    }
+    let mut ram: Vec<PathBuf> = Vec::new();
+    for (src, nama) in &berkas {
+        ram.push(rain_ram_copy(src, nama)?);
+    }
+    // Pangkas cache RAM lama yang tidak dipakai lagi.
+    if let Ok(rd) = fs::read_dir(rain_ram_dir()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().map(|x| x == "mp4").unwrap_or(false)
+                && !ram.contains(&p) { let _ = fs::remove_file(p); }
+        }
+    }
+    if ram.len() == 1 {
+        Some((format!("-stream_loop -1 -re -i {}", ram[0].display()),
+              format!("RAM tmpfs {}MB (tanpa baca disk berulang)", total / 1048576),
+              total))
+    } else {
+        let list = rain_ram_dir().join("daftar-sumber-hujan-ram.txt");
+        let isi: String = ram.iter()
+            .map(|p| format!("file '{}'\n", p.display())).collect();
+        fs::write(&list, isi).ok()?;
+        Some((format!("-stream_loop -1 -re -f concat -safe 0 -i {}", list.display()),
+              format!("playlist RAM tmpfs {} berkas {}MB", ram.len(), total / 1048576),
+              total))
+    }
+}
+
 fn rain_start(st: &Arc<State>) -> Result<(), String> {
     static RAIN_LOCK: Mutex<()> = Mutex::new(());
     let _guard = RAIN_LOCK.lock().unwrap();
@@ -4428,7 +4549,10 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
     let legacy_tanpa_audio = legacy && (b.rain_source_info.contains("tanpa audio")
         || rain_probe_mp4(&rain_legacy_path(st))
             .map(|info| info.contains("tanpa audio")).unwrap_or(false));
-    let sumber = if aktif > 0 {
+    let ram = rain_ram_input(st, &b, aktif, legacy);
+    let sumber = if let Some((input, _label, _bytes)) = &ram {
+        input.clone()
+    } else if aktif > 0 {
         // Playlist sumber aktif: berurutan lalu loop dari awal.
         "-stream_loop -1 -re -f concat -safe 0 -i daftar-sumber-hujan.txt".to_string()
     } else if legacy {
@@ -4487,7 +4611,8 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
         }
         elog(st, &format!("Hujan ASMR start proses baru: rantai audio v{}, sumber {}, video {}k per keluaran (egress terencana {}k dari anggaran {}k, Bakso prioritas), lapisan hujan stereo dua seed skala 0,30 target mean sekitar -30,3 dB, AAC 128k",
             RAIN_AUDIO_CHAIN_VERSION,
-            if aktif > 0 { "playlist unggahan (cache, tanpa normalisasi ulang)" }
+            if let Some((_i, label, _b)) = &ram { label.as_str() }
+            else if aktif > 0 { "playlist unggahan (cache, tanpa normalisasi ulang)" }
             else if legacy { "sumber-live lama langsung lewat planner" }
             else { "loop bawaan" },
             plan.hujan_video_kbps, plan.terencana_kbps, plan.budget_kbps));
@@ -6536,6 +6661,45 @@ fn bakso_viewers(st: &Arc<State>) -> Option<i64> {
     if yt < 0.0 && tt < 0.0 { return None; }
     Some(yt.max(0.0) as i64 + tt.max(0.0) as i64)
 }
+/// v1.0.161 anti black screen: keepalive segmen idle dari RAM
+/// (tmpfs) stream-copy ke tujuan Bakso HANYA saat proses Bakso
+/// mati (crash/restart/update) dan bukan stop manual. Dihentikan
+/// SEBELUM Bakso start: satu stream key tidak pernah berebut.
+/// Tanpa segmen pre-render tidak ada keepalive (mode lama).
+const KEEPALIVE_APP: &str = "bakso-keepalive";
+fn keepalive_stop(st: &Arc<State>) {
+    if proc_running(st, &format!("app:{}", KEEPALIVE_APP)) {
+        let _ = stop_proc(st, &format!("app:{}", KEEPALIVE_APP));
+        elog(st, "anti black screen: keepalive segmen RAM berhenti, Warung Bakso mengambil alih stream key");
+    }
+}
+fn keepalive_start(st: &Arc<State>, b: &Bakso) {
+    if proc_running(st, &format!("app:{}", BAKSO_APP))
+        || proc_running(st, &format!("app:{}", KEEPALIVE_APP))
+        || manual_off_contains(st, &format!("app:{}", BAKSO_APP)) { return; }
+    let seg = bakso_dir(st).join("segmen-bakso/idle.ts");
+    if !seg.is_file() { return; }
+    let ram = rain_ram_copy(&seg, "bakso-idle").unwrap_or(seg);
+    let dests = bakso_active_destinations(b);
+    if dests.is_empty() { return; }
+    let khusus = |k: &str| k.chars().any(|c| "|[]'\"$`\\".contains(c));
+    if dests.iter().any(|d| khusus(&d.key)) { return; }
+    let mut envs: Vec<(String, String)> = Vec::new();
+    let mut slaves: Vec<String> = Vec::new();
+    for (i, d) in dests.iter().enumerate() {
+        envs.push((format!("KEEPALIVE_DEST_{}", i),
+                   format!("{}/{}", d.server.trim().trim_end_matches('/'), d.key)));
+        slaves.push(format!("[f=flv:rtmp_buffer=100:tcp_nodelay=1:flush_packets=1:onfail=ignore]$KEEPALIVE_DEST_{}", i));
+    }
+    let cmd = format!(
+        "nice -n 5 ffmpeg -hide_banner -nostats -loglevel warning -threads 1 -stream_loop -1 -re -i {} -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100 -map 0:v -map 1:a -c:v copy -c:a aac -b:a 96k -ar 44100 -ac 2 -avoid_negative_ts make_zero -flush_packets 1 -use_fifo 1 -fifo_options queue_size=30:drop_pkts_on_overflow=1:attempt_recovery=1:recover_any_error=1:max_recovery_attempts=100:recovery_wait_time=30:restart_with_keyframe=1 -f tee '{}' 2>&1 | python3 -u -c 'import os,sys; ks=[v for k,v in os.environ.items() if k.startswith(\"KEEPALIVE_DEST_\")]; [print(l.replace(k,\"***\") if k else l,end=\"\") for l in sys.stdin for k in ks[:1]]'",
+        ram.display(), slaves.join("|"));
+    if start_proc_env(st, &format!("app:{}", KEEPALIVE_APP), &cmd,
+                      &bakso_dir(st).to_string_lossy(), &envs).is_ok() {
+        elog(st, "anti black screen: keepalive segmen idle RAM stream-copy jalan selama Warung Bakso crash/restart/update");
+    }
+}
+
 fn bakso_brutal_supervisor(st: Arc<State>) {
     let key = format!("app:{}", BAKSO_APP);
     let mut fails: u32 = 0;
@@ -6692,6 +6856,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
         // Stop manual Kas menang atas mode brutal (v1.0.119):
         // tidak dihidupkan lagi sampai Start/Restart manual.
         if manual_off_contains(&st, &key) {
+            keepalive_stop(&st); // stop manual = tidak ada keepalive
             if was_running && !manual_stop_logged {
                 manual_stop_logged = true;
                 bakso_death_cause = "stop manual dari panel".into();
@@ -7128,26 +7293,34 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             was_running = false;
             let lived = started.map(|s| s.elapsed()).unwrap_or(Duration::ZERO);
             started = None;
-            if lived < Duration::from_secs(60) { fails += 1; } else { fails = 0; }
-            // Crash-loop tidak dihidupkan tiap 500ms tanpa jeda
-            // (CPU jenuh, log membengkak): jeda naik maks 30 detik
-            // hanya untuk kematian beruntun <60 detik.
-            next = if fails > 1 {
-                Instant::now() + Duration::from_secs((1u64 << fails.min(5)).min(30))
+            let is_crash = bakso_death_cause.is_empty();
+            if lived < Duration::from_secs(180) { fails += 1; } else { fails = 0; }
+            // v1.0.160 crash (bukan restart sesi/watchdog/manual)
+            // umur <180 dtk atau beruntun: jeda 5/15/30 dtk supaya
+            // tidak restart beruntun layar hitam. Restart sesi
+            // terencana tetap cepat. Frame keepalive terakhir
+            // disemai sesi baru (pacer seed), panel tidak membuat
+            // proses RTMP kedua yang berebut key.
+            next = if is_crash && fails > 1 {
+                let jeda = [5u64, 15, 30][(fails - 2).min(2) as usize];
+                elog(&st, &format!("mode brutal: crash Warung Bakso beruntun {}x, jeda {} detik sebelum start lagi (anti restart beruntun hitam)", fails, jeda));
+                Instant::now() + Duration::from_secs(jeda)
             } else { Instant::now() };
-            let sebab = if bakso_death_cause.is_empty() {
-                let exit = {
-                    let mut procs = st.procs.lock().unwrap();
-                    procs.get_mut(&key).and_then(|c| c.try_wait().ok().flatten())
-                        .map(|stt| stt.to_string())
-                        .unwrap_or_else(|| "kode keluar tidak terbaca (proses adopsi)".into())
-                };
-                format!("proses mati sendiri ({}), umur proses {} detik", exit, lived.as_secs())
+            let sebab = if is_crash {
+                let exit = st.proc_last_exit.lock().unwrap().get(&key).cloned()
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| {
+                        let fr = bakso_exit_file_reason(&st);
+                        if !fr.is_empty() { fr } else { format!("kode tidak terbaca, ekor log: {}", crash_stderr_tail(&st, &key)) }
+                    });
+                format!("CRASH proses mati sendiri ({}), umur proses {} detik", exit, lived.as_secs())
             } else { bakso_death_cause.clone() };
-            elog(&st, &format!("mode brutal: Warung Bakso berhenti (sebab: {}; umur proses {} detik), dihidupkan lagi sekarang", sebab, lived.as_secs()));
+            elog(&st, &format!("mode brutal: Warung Bakso berhenti (sebab: {}; umur proses {} detik){}", sebab, lived.as_secs(),
+                if is_crash && fails > 1 { ", dihidupkan lagi sesudah jeda anti-loop" } else { ", dihidupkan lagi sekarang" }));
             bakso_death_cause.clear();
+            keepalive_start(&st, &b); // anti black screen selama jeda/restart
         }
-        if Instant::now() < next { continue; }
+        if Instant::now() < next { keepalive_start(&st, &b); continue; }
         if st.install_state.lock().unwrap().get("bakso").map(|v| v.as_str()) == Some("running") { continue; }
         if !bakso_deps_ok() {
             st.install_state.lock().unwrap().insert("bakso".into(), "running".into());
@@ -7162,6 +7335,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
             st.bakso.lock().unwrap().installed = true;
             bakso_save(&st);
         }
+        keepalive_stop(&st); // satu stream key: keepalive mati dulu
         match bakso_start(&st) {
             Ok(()) => {
                 was_running = true; started = Some(Instant::now());
@@ -10890,7 +11064,14 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 "restart" => { let _ = bakso_stop(st); bakso_start(st) }
                 _ => Err("Aksi tidak dikenal".into()),
             };
-            match r { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e) }
+            match r {
+                Ok(()) => json(stream, 200, "{\"ok\":true,\"msg\":\"Warung Bakso jalan\"}".into()),
+                // v1.0.160 Start saat sudah jalan = info hijau,
+                // bukan gagal merah.
+                Err(e) if action == "start" && e.contains("sudah jalan") =>
+                    json(stream, 200, "{\"ok\":true,\"already_running\":true,\"msg\":\"Warung Bakso sudah jalan, tidak dobel\"}".into()),
+                Err(e) => err(stream, 400, &e),
+            }
         }
         ("POST", "/api/bakso/test") => {
             // Kirim event contoh ke aplikasi warung bakso yang sedang jalan
@@ -11287,7 +11468,12 @@ add_action('init', function () {{
                         "restart" => { let _ = stop_proc(st, &key); start_proc(st, &key, &cmd, &cwd) }
                         _ => Err("Aksi tidak dikenal".into()),
                     };
-                    match r { Ok(()) => json(stream, 200, "{\"ok\":true}".into()), Err(e) => err(stream, 400, &e) }
+                    match r {
+                        Ok(()) => json(stream, 200, "{\"ok\":true,\"msg\":\"Aplikasi jalan\"}".into()),
+                        Err(e) if action == "start" && e.to_lowercase().contains("sudah jalan") =>
+                            json(stream, 200, format!("{{\"ok\":true,\"already_running\":true,\"msg\":\"{} sudah jalan, tidak dobel\"}}", jesc(&name))),
+                        Err(e) => err(stream, 400, &e),
+                    }
                 }
             }
         }
@@ -11802,14 +11988,14 @@ fn bind_panel(st: &Arc<State>, port: u16) -> TcpListener {
     std::process::exit(1);
 }
 fn main() {
-    // v1.0.85 prioritas CPU: panel dicoba nice -5 (anak live
-    // mewarisi), PHP/MariaDB nice +10. /api/version 17 detik +
-    // live buffering 27 Des = CPU jenuh dibagi rata; panel+live
-    // harus menang. Container bisa menolak nice negatif
-    // (CAP_SYS_NICE, terukur di VM uji): keunggulan relatif tetap
-    // didapat dari PHP/MariaDB +10. Gagal renice diabaikan.
+    // v1.0.161 alokasi CPU: Bakso Live terbesar. Panel sendiri
+    // nice +5 (dulu -5 dan panel terukur 0,14 core terbesar di
+    // screenshot Kas 28 Des), Hujan/WP/MariaDB +15, backup/
+    // update +19, Bakso python mencoba nice negatif sendiri.
+    // Tugas auto panel: metric 10dtk cache RAM, supervisor
+    // event/interval panjang, backup/update tunda saat live.
     let _ = Command::new("renice")
-        .args(["-n", "-5", "-p", &std::process::id().to_string()])
+        .args(["-n", "5", "-p", &std::process::id().to_string()])
         .stdout(Stdio::null()).stderr(Stdio::null()).status();
     let _ = panel_started();
     let args: Vec<String> = std::env::args().collect();
@@ -11894,6 +12080,7 @@ fn main() {
         sessions: Mutex::new(HashMap::new()),
         procs: Mutex::new(HashMap::new()),
         adopted: Mutex::new(HashMap::new()),
+        proc_last_exit: Mutex::new(HashMap::new()),
         install_state: Mutex::new(HashMap::new()),
         install_lock: Mutex::new(()),
         login_fails: Mutex::new(HashMap::new()),
@@ -12075,7 +12262,7 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 55"),
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 57"),
             "v1.0.150 kualitas gambar harus sesi 48 di atas egress v1.0.149 sesi 46");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
@@ -12092,7 +12279,7 @@ mod tests {
         // 1 detik, render tidak turun, fallback preset hanya dari
         // sinyal CPU dan papan menu diperbesar.
         for wajib in [
-            "SESSION_VERSION = 55",
+            "SESSION_VERSION = 57",
             "ENCODER_PRESETS = (\"superfast\", \"ultrafast\")",
             "aq-mode=2:aq-strength=0.8:psy-rd=0.6",
             "deblock=-1,-1",
@@ -12162,7 +12349,7 @@ mod tests {
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
         // Di pohon v1.0.150 sesi game adalah 47.
         for wajib in [
-            "SESSION_VERSION = 55",
+            "SESSION_VERSION = 57",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -12190,7 +12377,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 55",
+            "SESSION_VERSION = 57",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -12214,7 +12401,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 55",
+            "SESSION_VERSION = 57",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -12956,7 +13143,7 @@ mod tests {
         // Game: kaki sekunder gagal tidak restart sesi, retry 30dtk.
         assert!(!BAKSO_MAIN_PY.contains("kaki RTMP tujuan gagal berulang (slave tee), restart sesi"));
         assert!(BAKSO_MAIN_PY.contains("recovery_wait_time=30"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 55"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 57"));
     }
     #[test]
     fn metric_cpu_sandbox_vs_efektif_throttling_per_proses() {
@@ -13009,7 +13196,7 @@ mod tests {
         assert!(src.contains("from_millis(1500)"));
         assert!(BAKSO_MAIN_PY.contains("CACHE_BUDGET = _cache_budget()"));
         assert!(BAKSO_MAIN_PY.contains("trim(0.90)"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 55"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 57"));
     }
     #[test]
     fn bitrate_menghitung_total_egress_termasuk_hujan() {
@@ -13053,7 +13240,7 @@ mod tests {
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3200);
         assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
         assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 55"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 57"));
         // Egress unik/detik: delta/dt nyata, sehat tidak turun,
         // lantai 700k, masa tenang 120 dtk, watchdog veto sehat.
         assert!(BAKSO_MAIN_PY.contains("/ (_now - _decision_unique_at[0])"));
@@ -13071,7 +13258,7 @@ mod tests {
         // Kas 14:11 lag+burik sesudah v1.0.153: asumsi lama
         // polling/cache/preset cukup dibantah; kerja tersembunyi
         // encode HLS kedua + animasi latar tiap frame dipangkas.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 55"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 57"));
         assert!(BAKSO_MAIN_PY.contains("def _base_layer"));
         assert!(BAKSO_MAIN_PY.contains("BAKSO_BASE_CACHE"));
         assert!(BAKSO_MAIN_PY.contains("tee-copy, tanpa encode kedua"));
@@ -13131,7 +13318,7 @@ mod tests {
                       "egress_cadangan_kbps", "720x1280@20fps"] {
             assert!(src.contains(wajib), "kehilangan {}", wajib);
         }
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 55"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 57"));
         assert!(BAKSO_MAIN_PY.contains("\"-b:a\", \"96k\""));
         assert!(BAKSO_MAIN_PY.contains("viewers_youtube"));
         // Es Teh Jumbo menu resmi Rp10.000: frasa persis Kas
@@ -13141,6 +13328,16 @@ mod tests {
         assert!(BAKSO_MAIN_PY.contains(
             "(\"es teh jumbo\", \"Es Teh Jumbo\", 15000, \"estehjumbo\")"));
         assert!(BAKSO_MENU.contains(&("es-teh-jumbo", "Es Teh Jumbo", 15000)));
+        // v1.0.161 pre-render + Hujan RAM + anti black screen.
+        assert_eq!(rain_ram_limit_bytes(4 * 1024 * 1024 * 1024), 512 * 1024 * 1024);
+        assert_eq!(rain_ram_limit_bytes(512 * 1024 * 1024), 0);
+        for wajib in ["rain_ram_input", "/dev/shm/hozin-panel-hujan",
+                      "keepalive_start", "anti black screen",
+                      "BAKSO_PRERENDER"] {
+            assert!(src.contains(wajib), "kehilangan {}", wajib);
+        }
+        assert!(BAKSO_MAIN_PY.contains("ffmpeg_cmd_prerender"));
+        assert!(BAKSO_MAIN_PY.contains('"-c:v", "copy"'));
     }
     fn qr_saweria_username_dari_respons() {
         // v1.0.129: username kreator dari respons Saweria; kata
@@ -13159,7 +13356,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 55",
+            "SESSION_VERSION = 57",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",

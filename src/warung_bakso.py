@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 55  # v1.0.158 harga bahan bertanda tangan Ed25519 dari GitHub Actions (poll ETag 30mnt, cache RAM, gagal=algoritma lokal); perilaku game berubah. (54: v1.0.157 mesin harga pasar bahan basis Jakarta internal di RAM (hitung maks 1x/10mnt, frame baca dict) + Es Teh Jumbo min Rp15rb; perilaku game berubah. (53: v1.0.156 audio Bakso 128k->96k + menu Es Teh Jumbo + alias konteks 'jumbo' (perilaku game berubah, alasan naik sesi) + status penonton untuk tunda restart sesi saat ramai; render tetap 720x1280@20fps. (52: v1.0.155 mode darurat CPU/throttling anti-lag/buffering: Uji Ramai/NPC/label/antre mengalah, YouTube+QR/menu prioritas; sesi 52 di atas v1.0.154. (51: v1.0.154 satu encode utama (HLS tee-copy, bukan encode kedua) + cache siklus latar RAM 100 fase + Hujan mengalah; sesi 51 di atas v1.0.153. (50: v1.0.153 CPU->RAM cache maks 768MB formula 70%, pangkas lembut, preview cache 0,5dtk; sesi 50 di atas v1.0.152. (49: v1.0.152 buffering: cadangan egress HLS/overhead + kaki mati tidak restart/backpressure; sesi 49 di atas v1.0.151. (48: v1.0.151 restart Hujan cepat + crash-loop/backoff/status ffmpeg asli + egress unik/detik benar (delta/dt nyata, sehat tidak diturunkan); sesi 48 di atas v1.0.150. (47: v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
+SESSION_VERSION = 57  # v1.0.161 prototipe pre-render segmen Bakso stream-copy + Hujan RAM; perilaku game berubah. (56: v1.0.160 parser frasa log Kas + anti spike render/TTS + Start sudah jalan bukan gagal; perilaku game berubah. (55: v1.0.158 harga bahan bertanda tangan Ed25519 dari GitHub Actions (poll ETag 30mnt, cache RAM, gagal=algoritma lokal); perilaku game berubah. (54: v1.0.157 mesin harga pasar bahan basis Jakarta internal di RAM (hitung maks 1x/10mnt, frame baca dict) + Es Teh Jumbo min Rp15rb; perilaku game berubah. (53: v1.0.156 audio Bakso 128k->96k + menu Es Teh Jumbo + alias konteks 'jumbo' (perilaku game berubah, alasan naik sesi) + status penonton untuk tunda restart sesi saat ramai; render tetap 720x1280@20fps. (52: v1.0.155 mode darurat CPU/throttling anti-lag/buffering: Uji Ramai/NPC/label/antre mengalah, YouTube+QR/menu prioritas; sesi 52 di atas v1.0.154. (51: v1.0.154 satu encode utama (HLS tee-copy, bukan encode kedua) + cache siklus latar RAM 100 fase + Hujan mengalah; sesi 51 di atas v1.0.153. (50: v1.0.153 CPU->RAM cache maks 768MB formula 70%, pangkas lembut, preview cache 0,5dtk; sesi 50 di atas v1.0.152. (49: v1.0.152 buffering: cadangan egress HLS/overhead + kaki mati tidak restart/backpressure; sesi 49 di atas v1.0.151. (48: v1.0.151 restart Hujan cepat + crash-loop/backoff/status ffmpeg asli + egress unik/detik benar (delta/dt nyata, sehat tidak diturunkan); sesi 48 di atas v1.0.150. (47: v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -1207,6 +1207,11 @@ def _ensure_edge_tts():
     global _EDGE_OK
     if _TTS_MODE in ("piper", "espeak", "off") or _edge_available():
         return
+    # v1.0.160: pip install/upgrade TIDAK pernah jalan saat live
+    # (CPU+egress berebut render/RTMP, spike render_max log Kas).
+    # Paket dipasang jalur Pasang panel; live cukup klunting.
+    print("edge-tts belum terpasang; TTS klunting saja, pip tidak dijalankan saat live.", flush=True)
+    return
     def pasang():
         global _EDGE_OK
         for cmd in ([sys.executable, "-m", "pip", "install", "-q",
@@ -1229,7 +1234,8 @@ def _ensure_edge_tts():
         pasang()
     threading.Thread(target=pasang, daemon=True).start()
 def _edge_upgrade_once():
-    """Upgrade edge-tts sekali per proses sesudah sintesis gagal."""
+    """v1.0.160: upgrade pip dilarang saat live; cooldown saja."""
+    return
     global _EDGE_OK
     if _EDGE_UPGRADE_TRIED[0]:
         return
@@ -1287,6 +1293,8 @@ def _espeak_indonesian():
     return _ESPEAK_ID
 _TTS_CACHE = ByteLRU(TTS_BUDGET)
 _EDGE_FAIL_UNTIL = [0.0]  # circuit breaker edge-tts (monotonic)
+_EDGE_FAIL_STREAK = [0]
+_EDGE_LOG_AT = [0.0]
 _EDGE_UPGRADE_TRIED = [False]
 def tts_available():
     if _TTS_MODE == "off":
@@ -1310,13 +1318,13 @@ def _edge_tts_samples(text):
     # v1.0.104: SATU percobaan maks 6 dtk di jalur sapaan live;
     # retry 2x12 dtk lama membuat nama terbaca belasan detik telat.
     # Gagal = klunting+banner saja, circuit breaker 5 menit jalan.
-    mp3 = asyncio.run(asyncio.wait_for(ambil(), timeout=6))
+    mp3 = asyncio.run(asyncio.wait_for(ambil(), timeout=3))
     if len(mp3) < 1000:
         return None
     raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "s16le",
+        ["nice", "-n", "10", "ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "s16le",
          "-ar", str(SR), "-ac", "1", "pipe:1"],
-        input=mp3, capture_output=True, timeout=15).stdout
+        input=mp3, capture_output=True, timeout=5).stdout
     if len(raw) < SR:  # kurang dari 0,5 detik = bukan suara utuh
         return None
     pcm = array.array("h"); pcm.frombytes(raw[:len(raw) // 2 * 2])
@@ -1372,17 +1380,20 @@ def _tts_text_samples(text):
         try:
             samples = fn(text)
         except Exception as e:
-            print(f"TTS {nama} gagal ({e}); coba fallback berikutnya.",
-                  flush=True)
             samples = None
             if nama == "edge-tts":
-                # v1.0.95: jangan coba endpoint gagal 2x12 detik di
-                # tiap sapaan (narator telat + akhirnya robot).
-                # Istirahat 5 menit, upgrade edge-tts sekali di
-                # latar (versi lama sering ditolak endpoint).
-                _EDGE_FAIL_UNTIL[0] = time.monotonic() + 300
-                _edge_upgrade_once()
+                # v1.0.160 cooldown bertingkat 5/15/30 menit, log
+                # maks 1x/5 menit, TANPA pip upgrade saat live.
+                _EDGE_FAIL_STREAK[0] += 1
+                jeda = (300, 900, 1800)[min(_EDGE_FAIL_STREAK[0] - 1, 2)]
+                _EDGE_FAIL_UNTIL[0] = time.monotonic() + jeda
+                if time.monotonic() - _EDGE_LOG_AT[0] >= 300:
+                    _EDGE_LOG_AT[0] = time.monotonic()
+                    print(f"TTS edge-tts gagal ({e}); cooldown {jeda//60} menit, klunting saja.", flush=True)
+            else:
+                print(f"TTS {nama} gagal ({e}); coba fallback berikutnya.", flush=True)
         if samples is not None and len(samples) > SR // 4:
+            if nama == "edge-tts": _EDGE_FAIL_STREAK[0] = 0
             print(f"TTS bicara via {nama}"
                   + (f" {_TTS_VOICE} rate {_TTS_RATE}" if nama == "edge-tts" else "")
                   + f": {text[:60]}", flush=True)
@@ -1598,6 +1609,9 @@ MENU = [("bakso natal", "Bakso Natal", 18000, "natal"),
         ("jeruk hangat", "Jeruk Hangat", 5000, "esjeruk"), ("jeruk panas", "Jeruk Hangat", 5000, "esjeruk"),
         ("air mineral", "Air Mineral", 4000, "esteh"), ("air putih", "Air Putih", 3000, "esteh"),
         ("kerupuk", "Kerupuk", 3000, "kerupuk"),
+        ("ayam bakar", "Ayam Bakar", 18000, "bakar"),
+        ("sop buah", "Sop Buah", 12000, "escampur"),
+        ("es krim", "Es Krim", 10000, "escampur"),
         ("bakso", "Bakso Biasa", 10000, "bakso")]
 # Harga TIAP menu terpisah dan bisa diatur sendiri-sendiri di panel
 # (Mie Ayam, Es Teh, dst. tidak ikut harga Bakso Biasa). Tersimpan di
@@ -1612,7 +1626,7 @@ def _clamp_price(v, default=10000, slug=None):
     return max(MENU_MIN_PRICES.get(slug, 500),
                min(MENU_MAX_PRICES.get(slug, 100000),
                    round(v / 500) * 500))
-MENU_ITEMS = [('bakso-biasa', 'Bakso Biasa', 10000), ('bakso-urat', 'Bakso Urat', 15000), ('bakso-halus', 'Bakso Halus', 12000), ('bakso-telur', 'Bakso Telur', 14000), ('bakso-beranak', 'Bakso Beranak', 50000), ('bakso-pedas', 'Bakso Pedas', 15000), ('bakso-mercon', 'Bakso Mercon', 18000), ('bakso-jumbo', 'Bakso Jumbo', 45000), ('bakso-keju', 'Bakso Keju', 17000), ('bakso-campur', 'Bakso Campur', 18000), ('bakso-tetelan', 'Bakso Tetelan', 18000), ('bakso-iga', 'Bakso Iga', 25000), ('bakso-bakar', 'Bakso Bakar', 10000), ('bakso-tusuk', 'Bakso Tusuk', 8000), ('bakso-goreng', 'Bakso Goreng', 10000), ('tahu-bakso', 'Tahu Bakso', 10000), ('siomay-bakso', 'Siomay Bakso', 12000), ('bakso-aci', 'Bakso Aci', 10000), ('mie-ayam', 'Mie Ayam', 12000), ('mie-ayam-bakso', 'Mie Ayam Bakso', 17000), ('mie-bakso', 'Mie Bakso', 15000), ('mie', 'Mie', 8000), ('pangsit-bakso', 'Pangsit Bakso', 14000), ('pangsit-kuah', 'Pangsit Kuah', 12000), ('es-teh', 'Es Teh', 5000), ('es-teh-jumbo', 'Es Teh Jumbo', 15000), ('es-teh-manis', 'Es Teh Manis', 5000), ('kopi', 'Kopi', 5000), ('kopi-susu', 'Kopi Susu', 7000), ('es-kopi', 'Es Kopi', 7000), ('es-kopi-susu', 'Es Kopi Susu', 8000), ('susu-hangat', 'Susu Hangat', 7000), ('es-susu', 'Es Susu', 7000), ('es-kelapa-muda', 'Es Kelapa Muda', 10000), ('es-buah', 'Es Buah', 10000), ('soda-gembira', 'Soda Gembira', 10000), ('es-jeruk', 'Es Jeruk', 10000), ('es-campur', 'Es Campur', 8000), ('teh-hangat', 'Teh Hangat', 4000), ('jeruk-hangat', 'Jeruk Hangat', 5000), ('air-mineral', 'Air Mineral', 4000), ('air-putih', 'Air Putih', 3000), ('kerupuk', 'Kerupuk', 3000), ('bakso-natal', 'Bakso Natal', 18000), ('bakso-tahun-baru', 'Bakso Tahun Baru', 20000), ('kolak-takjil', 'Kolak Takjil', 8000), ('bakso-ketupat', 'Bakso Ketupat', 20000), ('bakso-merah-putih', 'Bakso Merah Putih', 17000), ('bakso-labu', 'Bakso Labu', 16000), ('bakso-hoki', 'Bakso Hoki', 19000), ('bakso-bola', 'Bakso Bola', 500000), ('bakso-sapi', 'Bakso Sapi', 25000), ('mie-ayam-bakso-pangsit', 'Mie Ayam Bakso Pangsit', 25000), ('mie-ayam-bakso-urat', 'Mie Ayam Bakso Urat', 26000), ('es-boba', 'Es Boba', 10000), ('jus-buah-naga', 'Jus Buah Naga', 10000), ('jus-mangga', 'Jus Mangga', 10000)]
+MENU_ITEMS = [('bakso-biasa', 'Bakso Biasa', 10000), ('bakso-urat', 'Bakso Urat', 15000), ('bakso-halus', 'Bakso Halus', 12000), ('bakso-telur', 'Bakso Telur', 14000), ('bakso-beranak', 'Bakso Beranak', 50000), ('bakso-pedas', 'Bakso Pedas', 15000), ('bakso-mercon', 'Bakso Mercon', 18000), ('bakso-jumbo', 'Bakso Jumbo', 45000), ('bakso-keju', 'Bakso Keju', 17000), ('bakso-campur', 'Bakso Campur', 18000), ('bakso-tetelan', 'Bakso Tetelan', 18000), ('bakso-iga', 'Bakso Iga', 25000), ('bakso-bakar', 'Bakso Bakar', 10000), ('bakso-tusuk', 'Bakso Tusuk', 8000), ('bakso-goreng', 'Bakso Goreng', 10000), ('tahu-bakso', 'Tahu Bakso', 10000), ('siomay-bakso', 'Siomay Bakso', 12000), ('bakso-aci', 'Bakso Aci', 10000), ('mie-ayam', 'Mie Ayam', 12000), ('mie-ayam-bakso', 'Mie Ayam Bakso', 17000), ('mie-bakso', 'Mie Bakso', 15000), ('mie', 'Mie', 8000), ('pangsit-bakso', 'Pangsit Bakso', 14000), ('pangsit-kuah', 'Pangsit Kuah', 12000), ('es-teh', 'Es Teh', 5000), ('es-teh-jumbo', 'Es Teh Jumbo', 15000), ('es-teh-manis', 'Es Teh Manis', 5000), ('kopi', 'Kopi', 5000), ('kopi-susu', 'Kopi Susu', 7000), ('es-kopi', 'Es Kopi', 7000), ('es-kopi-susu', 'Es Kopi Susu', 8000), ('susu-hangat', 'Susu Hangat', 7000), ('es-susu', 'Es Susu', 7000), ('es-kelapa-muda', 'Es Kelapa Muda', 10000), ('es-buah', 'Es Buah', 10000), ('soda-gembira', 'Soda Gembira', 10000), ('es-jeruk', 'Es Jeruk', 10000), ('es-campur', 'Es Campur', 8000), ('teh-hangat', 'Teh Hangat', 4000), ('jeruk-hangat', 'Jeruk Hangat', 5000), ('air-mineral', 'Air Mineral', 4000), ('air-putih', 'Air Putih', 3000), ('kerupuk', 'Kerupuk', 3000), ('bakso-natal', 'Bakso Natal', 18000), ('bakso-tahun-baru', 'Bakso Tahun Baru', 20000), ('kolak-takjil', 'Kolak Takjil', 8000), ('bakso-ketupat', 'Bakso Ketupat', 20000), ('bakso-merah-putih', 'Bakso Merah Putih', 17000), ('bakso-labu', 'Bakso Labu', 16000), ('bakso-hoki', 'Bakso Hoki', 19000), ('bakso-bola', 'Bakso Bola', 500000), ('bakso-sapi', 'Bakso Sapi', 25000), ('mie-ayam-bakso-pangsit', 'Mie Ayam Bakso Pangsit', 25000), ('mie-ayam-bakso-urat', 'Mie Ayam Bakso Urat', 26000), ('es-boba', 'Es Boba', 10000), ('jus-buah-naga', 'Jus Buah Naga', 10000), ('jus-mangga', 'Jus Mangga', 10000), ('ayam-bakar', 'Ayam Bakar', 18000), ('sop-buah', 'Sop Buah', 12000), ('es-krim', 'Es Krim', 10000)]
 MENU_DEFAULT_PRICES = {slug: price for slug, _label, price in MENU_ITEMS}
 MENU_LABEL_SLUG = {label: slug for slug, label, _price in MENU_ITEMS}
 MENU_PRICES = dict(MENU_DEFAULT_PRICES)
@@ -1946,7 +1960,8 @@ def _norm_order(msg):
     m = _norm_chat(msg)
     m = re.sub(r"([a-z])(\d)", r"\1 \2", m)
     m = re.sub(r"(\d)([a-z])", r"\1 \2", m)
-    alias = {"mi": "mie", "baksoo": "bakso", "esteh": "es teh",
+    alias = {"mi": "mie", "baksoo": "bakso", "baso": "bakso",
+             "pedes": "pedas", "esteh": "es teh",
              "esjeruk": "es jeruk", "esboba": "es boba", "mieayam": "mie ayam",
              "donk": "dong", "plis": "tolong", "please": "tolong",
              "pengen": "mau", "pingin": "mau", "ingin": "mau",
@@ -1958,9 +1973,9 @@ _QTY_WORDS = {"satu": 1, "se": 1, "dua": 2, "tiga": 3, "empat": 4,
 def _order_qty(text):
     m = _norm_order(text)
     mm = re.search(r"\bx\s*(\d{1,2})\b|\b(\d{1,2})\s*x\b", m)
-    if mm: return max(1, min(20, int(mm.group(1) or mm.group(2))))
+    if mm: return max(1, min(99, int(mm.group(1) or mm.group(2))))
     mm = re.search(r"\b(\d{1,2})\s*(?:porsi|gelas|bungkus|biji|buah|mangkok|mangkuk)?\b", m)
-    if mm: return max(1, min(20, int(mm.group(1))))
+    if mm: return max(1, min(99, int(mm.group(1))))
     for w, n in _QTY_WORDS.items():
         if re.search(rf"\b{w}\s*(?:porsi|gelas|bungkus|biji|buah|mangkok|mangkuk)?\b", m):
             return n
@@ -2063,13 +2078,26 @@ _QTY_UNITS = {"porsi", "gelas", "bungkus", "biji", "buah", "mangkok",
 def _qty_token(tok):
     """Nilai jumlah dari satu token (angka/kata/seporsi), atau None."""
     if tok.isdigit() and len(tok) <= 2:
-        return max(1, min(20, int(tok)))
+        return max(1, min(99, int(tok)))
     if tok in _QTY_WORDS:
         return _QTY_WORDS[tok]
     if tok in ("seporsi", "segelas", "sebungkus", "sebiji", "sebuah",
                "semangkok", "semangkuk"):
         return 1
     return None
+_MENU_KEYWORDS_CACHE = [None, None]
+def _menu_keywords():
+    # v1.0.160: kata kunci menu di-precompute RAM; dulu daftar
+    # ~120 kata kunci dibangun+diurutkan ulang TIAP pesan chat.
+    sig = (len(MENU), MENU[0][1] if MENU else "", MENU[-1][1] if MENU else "")
+    if _MENU_KEYWORDS_CACHE[0] != sig:
+        _MENU_KEYWORDS_CACHE[0] = sig
+        _MENU_KEYWORDS_CACHE[1] = sorted(
+            ((tuple(_norm_order(kw).split()), label, price, kind)
+             for kw, label, price, kind in MENU
+             for kw in (kw, label)),
+            key=lambda item: -len(item[0]))
+    return _MENU_KEYWORDS_CACHE[1]
 def _scan_menus(tokens):
     """Semua menu yang disebut dalam token chat, urut kemunculan:
     [(awal, akhir, menu_tuple), ...]. Di tiap posisi kata kunci
@@ -2079,11 +2107,7 @@ def _scan_menus(tokens):
     # Nama lengkap menu ikut jadi kata kunci: sebagian menu hanya
     # punya kata kunci pendek ('urat', 'ketupat', 'merah putih'),
     # tanpa ini 'bakso urat' terbaca dua menu ('bakso' + 'urat').
-    keywords = sorted(
-        ((tuple(_norm_order(kw).split()), label, price, kind)
-         for kw, label, price, kind in MENU
-         for kw in (kw, label)),
-        key=lambda item: -len(item[0]))
+    keywords = _menu_keywords()
     found = []
     i = 0
     while i < len(tokens):
@@ -2164,7 +2188,7 @@ def parse_orders(msg):
         qty = qty or 1
         if menu[0] in found:
             found[menu[0]] = (found[menu[0]][0],
-                              min(20, found[menu[0]][1] + qty))
+                              min(99, found[menu[0]][1] + qty))
         else:
             found[menu[0]] = (menu, qty)
     return list(found.values())
@@ -2381,39 +2405,68 @@ def restore_dynamic_menus(raw):
                  if isinstance(data, dict)][-DYNAMIC_MENU_MAX:]
         for label, data in valid:
             register_dynamic_menu(label, data.get("price"), data.get("kind"))
+_GENERIC_ORDER_WORDS = {
+    "beli", "mau", "pesan", "minta", "tolong", "boleh", "ada", "jual",
+    "minum", "makanan", "makan", "toko", "warung", "keluarga", "dong",
+    "ya", "kak", "bang", "mas", "mbak", "aku", "saya", "lagi", "buat",
+    "untuk", "nya", "ini", "itu", "aja", "saja", "menu", "harga",
+    "level", "antre", "stok", "ruko", "joget", "lompat", "halo", "hai",
+    "like", "subscribe", "share", "pulang", "pergi", "lihat", "nonton",
+    "main", "tidur", "duduk", "berdiri", "traktir", "yang", "apa",
+}
+_KNOWN_FOOD_WORDS = {
+    "bakso", "mie", "nasi", "ayam", "bebek", "ikan", "sate", "es",
+    "jus", "kopi", "susu", "soda", "boba", "gorengan", "martabak",
+    "soto", "sop", "pizza", "burger", "sushi", "ramen", "seafood",
+    "udang", "cumi", "rendang", "bubur", "lontong", "siomay",
+    "batagor", "pempek", "kebab", "donat", "roti", "kue", "pasta",
+    "spaghetti", "steak", "rawon", "pecel", "ketoprak", "matcha",
+    "coklat", "kwetiau", "bihun", "capcay", "hotdog", "kentang",
+}
 def requested_new_menu(msg):
-    """Nama makanan/minuman yang diminta tapi belum ada, atau None.
-    Hanya pola pesanan jelas supaya komentar biasa tidak jadi menu."""
+    """Menu baru HANYA frasa makanan/minuman jelas (v1.0.160).
+
+    Kata kerja/generik bukan menu: 'beli minum 28 buat keluarga',
+    'mau beli dong', 'aku mau beli toko nya' -> None. Menu resmi
+    yang sudah terbaca (termasuk gabungan) dilayani apa adanya.
+    """
     if _is_sapi_question(msg):
         return None
     m = _norm_order(msg)
-    orders = parse_orders(m)
-    # Pesanan gabungan menu yang sudah ada ('mie ayam bakso esteh')
-    # dilayani apa adanya, bukan dijadikan menu baru karangan.
-    if len(orders) >= 2: return None
-    if orders and not detect_unavailable_menu(m): return None
+    if parse_orders(m):
+        return None
+    unavailable = detect_unavailable_menu(m)
+    if unavailable:
+        return unavailable
     mm = re.search(r"\b(?:aku\s+)?(?:mau|pesan|beli|minta|tolong|boleh|ada|jual)\s+(.+)$", m)
-    if not mm: return None
-    phrase = mm.group(1)
-    phrase = re.split(r"\b(?:dong|ya|kak|bang|mas|mbak|tolong|please)\b", phrase)[0]
-    words = [w for w in phrase.split() if w not in _QTY_WORDS and not w.isdigit()
-             and w not in ("porsi", "gelas", "bungkus", "biji", "buah", "mangkok", "mangkuk", "x", "menu", "yang", "ini", "itu", "aja", "saja")]
-    if not words or len(words) > 4: return None
-    if words[0] in ("joget", "lompat", "halo", "hai", "like", "subscribe", "share", "pulang", "pergi", "lihat", "nonton", "main", "tidur", "duduk", "berdiri", "traktir", "harga", "level", "antre", "stok", "ruko"): return None
-    label = " ".join(words).title()
-    known_food = detect_unavailable_menu(m) or any(w in words for w in ("bakso", "mie", "nasi", "ayam", "bebek", "ikan", "sate", "es", "jus", "kopi", "susu", "soda", "boba", "gorengan", "martabak", "soto", "pizza", "burger", "sushi", "ramen", "seafood", "udang", "cumi", "rendang", "bubur", "lontong", "siomay", "batagor", "pempek", "kebab", "donat", "roti", "kue"))
-    return label if known_food else None
+    if not mm:
+        return None
+    phrase = re.split(r"\b(?:buat|untuk|dong|ya|kak|bang|mas|mbak|tolong)\b", mm.group(1))[0]
+    words = [w for w in phrase.split()
+             if w not in _QTY_WORDS and not w.isdigit()
+             and w not in _QTY_UNITS]
+    # Buang kata kerja beruntun di depan ('mau beli X' -> X).
+    while words and words[0] in _GENERIC_ORDER_WORDS:
+        words.pop(0)
+    if not words or len(words) > 4:
+        return None
+    if any(w in _GENERIC_ORDER_WORDS for w in words):
+        return None
+    if not any(w in _KNOWN_FOOD_WORDS for w in words):
+        return None
+    return " ".join(words).title()
+
 # Makanan/minuman yang TIDAK dijual warung: penonton memintanya ->
-# penjual menyodorkan menu yang tersedia (bukan diam / salah pesan).
+# menu baru otomatis berharga wajar (bukan diam / salah pesan).
 UNAVAILABLE_FOODS = [
     "nasi goreng", "nasi padang", "nasi ayam", "nasi bebek", "nasi",
-    "sate", "rendang", "ayam goreng", "ayam bakar", "bebek goreng",
+    "sate", "rendang", "ayam goreng", "bebek goreng",
     "pizza", "burger", "sushi", "ramen", "pasta", "spaghetti",
     "steak", "seafood", "soto", "rawon", "gado gado", "pecel",
     "bubur ayam", "bubur", "lontong", "ketoprak", "batagor",
     "pempek", "martabak", "gorengan", "tempe", "tahu goreng",
     "ikan bakar", "udang", "cumi", "kepiting", "kebab", "hotdog",
-    "kentang goreng", "roti bakar", "donat", "kue", "es krim",
+    "kentang goreng", "roti bakar", "donat", "kue",
     "matcha", "coklat",
     "mie goreng", "mie kuah", "kwetiau", "bihun", "capcay",
     "bakso cumi", "bakso lobster",
@@ -2423,23 +2476,21 @@ _BAKSO_VARIANTS = {"natal", "tahun", "ketupat", "merah", "labu", "hoki",
                    "urat", "mercon", "beranak", "telur", "biasa", "sapi", "bola", "lembu",
                    "tusuk", "bakar", "jumbo", "keju", "campur", "tetelan", "halus", "iga", "goreng", "aci",
                    "asli", "satu", "dua", "tiga", "pedas", "enak",
-                   # Kata sesudah 'bakso' yang memulai menu berikutnya
-                   # dalam pesanan gabungan ('mie ayam bakso esteh',
-                   # 'bakso es teh', 'bakso kopi') bukan varian asing.
                    "es", "esteh", "esjeruk", "esboba", "jus", "boba", "kopi", "teh", "susu",
-                   "air", "soda", "kerupuk", "pangsit", "mie",
+                   "air", "soda", "kerupuk", "pangsit", "mie", "ayam",
                    "sama", "dan", "plus", "tambah", "dong", "ya"}
 def detect_unavailable_menu(msg):
-    """Label menu yang diminta tapi tidak dijual, atau None.
-    Menangkap makanan dikenal, varian bakso asing (bakso keju), dan
-    pola permintaan umum (mau/pesan/ada X) yang bukan menu warung."""
+    """Makanan dikenal yang belum ada / varian bakso asing.
+
+    v1.0.160: pola umum mau/beli+X DIHAPUS -- pola itu yang
+    membuat 'mau beli dong' jadi menu Beli dan 'beli minum 28
+    buat keluarga' jadi Minum Buat Keluarga.
+    """
     if _is_sapi_question(msg):
         return None
-    m = _norm_chat(msg)
+    m = _norm_order(msg)
     if not m:
         return None
-    # Varian bakso yang tidak ada: find_menu akan salah menangkapnya
-    # sebagai Bakso Biasa, jadi cek lebih dulu.
     words = m.split()
     for i, w in enumerate(words[:-1]):
         if w == "bakso" and words[i + 1] not in _BAKSO_VARIANTS \
@@ -2448,30 +2499,7 @@ def detect_unavailable_menu(msg):
     for food in UNAVAILABLE_FOODS:
         if re.search(rf"\b{re.escape(food)}\b", m):
             return food.title()
-    if find_menu(msg):
-        return None
-    # Pola umum: mau/pesan/order/beli/minta/pengen/ada/jual + frasa.
-    mm = re.search(
-        r"\b(?:mau|pesan|order|beli|minta|pengen|ingin|ada|jual)\s+"
-        r"(?:menu\s+)?([a-z]+(?:\s+[a-z]+){0,2})", m)
-    if not mm:
-        return None
-    stop = {"dong", "ya", "kak", "bang", "satu", "dua", "tiga", "1",
-            "joget", "lompat", "halo", "hai", "like", "subscribe",
-            "share", "traktir", "menu", "harga", "level", "antre",
-            "stok", "ruko", "yang", "ini", "itu", "aja", "saja",
-            "tolong", "please", "kakak", "abang", "mas", "mbak",
-            "apa", "aja", "saja", "dong", "nih", "deh", "sih"}
-    phrase = [w for w in mm.group(1).split() if w not in stop]
-    # Buang kata ekor permintaan.
-    while phrase and phrase[-1] in stop:
-        phrase.pop()
-    if not phrase or phrase[0] in stop:
-        return None
-    if any(w in ("bakso", "mie", "es", "kerupuk", "kolak", "takjil",
-                 "ketupat") for w in phrase):
-        return None  # menu warung, biar find_menu yang menangani
-    return " ".join(phrase).title()[:28]
+    return None
 
 # ---------- sumber event ----------
 def file_watcher():
@@ -4948,7 +4976,7 @@ class ViewerStore:
                               (key,)).fetchone()
         if row and row["last_orders"]:
             try:
-                return [(menu_by_label(label), max(1, min(20, int(qty))))
+                return [(menu_by_label(label), max(1, min(99, int(qty))))
                         for label, qty in json.loads(row["last_orders"])]
             except (ValueError, TypeError):
                 pass
@@ -5348,8 +5376,11 @@ class Scene:
               if c["state"] != "leaving" and not c.get("uji")],
         })
     def cache_mb(self):
-        return (self._layer_bytes + _SPRITE_CACHE.bytes + _TEXT_SPRITE.bytes
-                + _TTS_CACHE.bytes) // 1048576
+        # v1.0.160: siklus base RAM ikut dihitung (dulu tidak,
+        # log cache 53->365MB tidak menjelaskan RSS).
+        base = len(getattr(self, "_base_cache", {}) or {}) * OUT_W * OUT_H * 3
+        return (self._layer_bytes + base + _SPRITE_CACHE.bytes
+                + _TEXT_SPRITE.bytes + _TTS_CACHE.bytes) // 1048576
 
     def _memory_guard(self, t):
         """Anti-OOM + anti-penumpukan berjam-jam (v1.0.74):
@@ -5390,15 +5421,15 @@ class Scene:
         Kunci berubah (event/meja/level/harga) -> gambar ulang sekali."""
         fade_bucket = int(t - self._event_fade_at) \
             if self.event_prev is not None else -1
-        menu_page = int(t // 8) % 3
-        if getattr(self, "_menu_board_page", None) != menu_page:
-            self._menu_board_page = menu_page
-            self.bg = None  # papan menu ada di latar statis
+        # v1.0.160 dirty-layer: halaman papan menu + harga menu
+        # BUKAN kunci layer statis lagi. Dulu tiap 8 detik bg=None
+        # -> latar SSAA dibangun ulang + siklus base RAM dibuang
+        # (spike render_max 390-994ms log Kas). Papan kini sprite
+        # overlay ter-cache per halaman/harga (menu_board_draw).
         key = (self.event["key"] if self.event else "",
                self.event_prev["key"] if self.event_prev else "",
                fade_bucket, self.open_tables, self.level, BAKSO_PRICE,
-               self.upgrade_tier, getattr(self, "property_stage", 0),
-               menu_page, tuple(sorted(MENU_PRICES.items())))
+               self.upgrade_tier, getattr(self, "property_stage", 0))
         if getattr(self, "_static_img", None) is None or \
                 getattr(self, "_static_key", None) != key:
             self._static_key = key
@@ -5453,15 +5484,15 @@ class Scene:
             cache = {}
             self._base_cache = cache
             self._base_cache_key = key
-        phase = int(t * 10) % 100
+        phase = int(t * 5) % 50  # v1.0.160 200ms, maks 50 frame (~138MB) bukan 100
         img = cache.get(phase)
         if img is None:
             img = self._static_layer(t)
             d = make_draw(img)
             # Fase deterministik 0..9,9 detik: siklus mulus,
             # tidak bergantung jam absolut sesi.
-            self._animated_layer(img, d, phase / 10.0)
-            if len(cache) < 100:
+            self._animated_layer(img, d, phase / 5.0)
+            if len(cache) < 50:
                 cache[phase] = img
             return img.copy()
         return img.copy()
@@ -5563,7 +5594,7 @@ class Scene:
         if len(self.queue) >= MAX_QUEUE: return False
         if any(c["name"] == name for c in self.customers): return False
         if orders:
-            orders = [(menu_by_label(m[0]), max(1, min(20, int(q)))) for m, q in orders]
+            orders = [(menu_by_label(m[0]), max(1, min(99, int(q)))) for m, q in orders]
             menu = orders[0][0]
         elif menu is not None:
             menu = menu_by_label(menu[0])  # harga selalu mengikuti panel
@@ -6220,7 +6251,7 @@ class Scene:
         c["order_dur"] = random.uniform(1.5, 2.3) * speed
         c["serve_dur"] = random.uniform(1.8, 2.8) * speed
         orders = c.get("orders") or [(c["menu"], 1)]
-        orders = [(menu_by_label(m[0]), max(1, min(20, int(q)))) for m, q in orders]
+        orders = [(menu_by_label(m[0]), max(1, min(99, int(q)))) for m, q in orders]
         c["orders"] = orders; c["menu"] = orders[0][0]
         # Meja & kursi sudah penuh saat pesan/bayar: langsung dibungkus,
         # tidak menunggu kursi kosong sambil berdiri.
@@ -7276,7 +7307,7 @@ class Scene:
                 banner(f"{short_name(name)}, belum ada pesanan terakhir. Ketik nama menunya dulu ya")
                 return True
             mult = _order_qty(cmd)
-            orders = [(menu_by_label(m[0]), min(20, q * mult)) for m, q in last]
+            orders = [(menu_by_label(m[0]), min(99, q * mult)) for m, q in last]
             over = self._order_gate(key, name, orders, t)
             if over is None: return True
             if mine is not None and mine["state"] in ("to_queue", "queue"):
@@ -8130,15 +8161,13 @@ class Scene:
                 d.ellipse([bx - 8, by - 13, bx + 4, by - 4], fill=(196, 152, 108))
         d.line([(112, 734), (196, 606)], fill=(255, 255, 255, 70), width=7)
         d.line([(196, 734), (262, 634)], fill=(255, 255, 255, 45), width=5)
-        # papan menu kanan
-        # Papan menu di kanan jauh: pembantu (x=462) tidak menutupinya.
-        d.rounded_rectangle([512, 600, 688, 750], 10, fill=(38, 44, 52),
-                            outline=(150, 110, 70), width=5)
-        d.text((600, 620), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
-        # v1.0.146: papan menu tiga halaman bergantian tiap 8 detik
-        # (kunci layer statis memuat halaman), supaya menu baru
-        # tampil tanpa mengecilkan huruf sampai tidak terbaca dan
-        # tanpa menutup layout. Enam baris per halaman.
+    def menu_board_draw(self, img, t):
+        """Papan menu sprite overlay ter-cache (dirty layer).
+
+        Halaman berganti tiap 8 detik / harga berubah hanya
+        membangun sprite 176x150 sekali, bukan latar SSAA +
+        siklus base RAM. Harga dibaca dari dict RAM.
+        """
         halaman = [
             [("Urat", "Bakso Urat"), ("Pedas", "Bakso Pedas"),
              ("Mercon", "Bakso Mercon"), ("Beranak", "Bakso Beranak"),
@@ -8149,15 +8178,26 @@ class Scene:
             [("EsJeruk", "Es Jeruk"), ("EsBoba", "Es Boba"),
              ("JusNaga", "Jus Buah Naga"), ("JusMangga", "Jus Mangga"),
              ("EsBuah", "Es Buah"), ("Soda", "Soda Gembira")],
-            [("EsTehJumbo", "Es Teh Jumbo"), ("EsTeh", "Es Teh"),
-             ("Jumbo", "Bakso Jumbo")],
+            [("EsTehJumbo", "Es Teh Jumbo"), ("AyamBakar", "Ayam Bakar"),
+             ("SopBuah", "Sop Buah"), ("EsKrim", "Es Krim")],
         ]
-        page = int(getattr(self, "_menu_board_page", 0)) % len(halaman)
-        for i, (nm, label) in enumerate(halaman[page]):
-            pr = fmt_k(menu_price(label))
-            mf = fit_font(d, nm + " " + pr, 17, 152)
-            d.text((524, 642 + i * 19), nm, font=mf, fill=(235, 240, 245), anchor="lm")
-            d.text((676, 642 + i * 19), pr, font=mf, fill=(255, 214, 120), anchor="rm")
+        page = int(t // 8) % len(halaman)
+        prices = tuple(menu_price(label) for _nm, label in halaman[page])
+        key = ("menuboard", page, prices)
+        spr = _SPRITE_CACHE.get(key)
+        if spr is None:
+            spr = Image.new("RGBA", (176, 150), (0, 0, 0, 0))
+            d = ImageDraw.Draw(spr)
+            d.rounded_rectangle([0, 0, 176, 150], 10, fill=(38, 44, 52),
+                                outline=(150, 110, 70), width=5)
+            d.text((88, 20), "MENU", font=F_SMALL, fill=(255, 214, 120), anchor="mm")
+            for i, (nm, label) in enumerate(halaman[page]):
+                pr = fmt_k(prices[i])
+                mf = fit_font(d, nm + " " + pr, 17, 152)
+                d.text((12, 42 + i * 19), nm, font=mf, fill=(235, 240, 245), anchor="lm")
+                d.text((164, 42 + i * 19), pr, font=mf, fill=(255, 214, 120), anchor="rm")
+            _SPRITE_CACHE.put(key, spr, _img_bytes(spr))
+        img.paste(spr, (512, 600), spr)
     def stall(self, img, d, t, neutral=False):
         glow, _, puff = sprites()
         # neutral=True untuk frame layer yang di-cache: lampu mati + uap
@@ -9758,6 +9798,7 @@ class Scene:
         # Papan stok/ruko di fasad gerobak: digambar sebelum
         # pelanggan & pembantu supaya tidak pernah menutupi mereka.
         self.stock_property_hud(img, d, t)
+        self.menu_board_draw(img, t)
         self.led_draw(img, d, t)
         self.dirty_dishes_draw(d, t)
         if not getattr(self, "helper_task", None):
@@ -10431,6 +10472,110 @@ def _prepare_web_live():
               "RTMP utama tetap jalan.", flush=True)
         return False
 
+# ---------- v1.0.161 prototipe pre-render segmen (seperti Hujan) ----------
+# BAKSO_PRERENDER=1 + BAKSO_SEGMENT_DIR berisi manifest.json +
+# segmen .ts hasil tools/prerender/buat_segmen.py (GitHub Actions/
+# manual). Sandbox stream-copy video (-c:v copy), audio mixer
+# tetap dinamis (backsound Kas/TTS) di-encode AAC 96k saja.
+# Reaksi chat memilih segmen berikutnya di batas segmen (2 dtk,
+# jadi reaksi 0-4 dtk termasuk delay platform), BUKAN overlay
+# teks bebas. Manifest rusak/segmen hilang = fallback mode lama.
+PRERENDER_REAKSI = queue.Queue(maxsize=8)
+def prerender_manifest():
+    if os.environ.get("BAKSO_PRERENDER", "0") != "1":
+        return None
+    d = os.environ.get("BAKSO_SEGMENT_DIR", "segmen-bakso").strip()
+    try:
+        m = json.load(open(os.path.join(d, "manifest.json")))
+        if (m.get("lebar"), m.get("tinggi"), m.get("fps")) != (OUT_W, OUT_H, FPS):
+            raise ValueError("format segmen tidak cocok 720x1280/20")
+        seg = m["segmen"]
+        for nama in ("idle", "order", "like", "subscribe"):
+            f = os.path.join(d, seg[nama]["file"])
+            if os.path.getsize(f) < 10000:
+                raise ValueError(f"segmen {nama} kosong")
+            seg[nama]["_path"] = f
+            seg[nama]["_bytes"] = open(f, "rb").read()  # cache RAM
+        m["_dir"] = d
+        return m
+    except Exception as e:
+        print(f"pre-render segmen nonaktif ({e}); fallback render lama.",
+              flush=True)
+        return None
+
+def ffmpeg_cmd_prerender(audio_fd):
+    """ffmpeg stream-copy: video segmen TS dari pipe feeder,
+    audio mixer PCM dinamis, tee tujuan + HLS copy."""
+    cmd = [os.environ.get("FFMPEG_BIN", "ffmpeg"), "-y", "-nostdin",
+           "-fflags", "+genpts", "-f", "mpegts", "-i", "pipe:0",  # feeder yang pacing, bukan -re (dobel pacing teruji lambat)
+           "-probesize", "32768", "-analyzeduration", "0",
+           "-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}",
+           "-nostats", "-progress", "pipe:1", "-stats_period", "1",
+           "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+           "-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2",
+           "-af", "aresample=async=1:first_pts=0",
+           "-avoid_negative_ts", "make_zero"]
+    dests = live_destinations()
+    def _esc(u):
+        return (u.replace("\\", "\\\\").replace(":", "\\:")
+                 .replace("|", "\\|").replace("[", "\\[")
+                 .replace("]", "\\]"))
+    slaves = [f"[f=flv:rtmp_buffer={RTMP_BUFFER_MS}:tcp_nodelay=1:flush_packets=1:onfail=ignore]{_esc(url)}"
+              for _n, url in dests]
+    if _prepare_web_live():
+        _h = _esc(WEB_LIVE_DIR)
+        slaves.append("[f=hls:hls_time=2:hls_list_size=10:hls_delete_threshold=2:"
+                      "hls_flags=delete_segments+independent_segments:"
+                      "hls_segment_type=fmp4:hls_fmp4_init_filename=init.mp4:"
+                      f"hls_segment_filename={_h}/seg_%05d.m4s:onfail=ignore]"
+                      f"{_h}/stream.m3u8")
+    cmd += ["-flush_packets", "1", "-muxdelay", "0", "-muxpreload", "0",
+            "-use_fifo", "1", "-fifo_options",
+            f"queue_size={FIFO_QUEUE_PACKETS}:drop_pkts_on_overflow=1:"
+            "attempt_recovery=1:recover_any_error=1:"
+            "max_recovery_attempts=100:recovery_wait_time=30:"
+            "restart_with_keyframe=1", "-f", "tee", "|".join(slaves)]
+    return cmd
+
+class SegmentFeeder:
+    """Tulis segmen TS dari RAM ke ffmpeg, pacing durasi segmen.
+    Pilihan segmen berikutnya dari antrean reaksi chat."""
+    def __init__(self, stream, manifest):
+        self.stream, self.m = stream, manifest
+        self.stop = False
+        self.segmen_terkirim = 0
+        self.terakhir = "idle"
+    def run(self):
+        while not self.stop:
+            try:
+                nama = PRERENDER_REAKSI.get_nowait()
+            except queue.Empty:
+                nama = "idle"
+            if nama not in self.m["segmen"]:
+                nama = "idle"
+            seg = self.m["segmen"][nama]
+            data, dur = seg["_bytes"], float(seg.get("durasi_detik", 2.0))
+            self.terakhir = nama
+            t0 = time.monotonic()
+            try:
+                # Chunked pacing: jangan burst 300KB seketika.
+                n = max(1, len(data) // 65536)
+                for i in range(n + 1):
+                    if self.stop:
+                        return
+                    self.stream.write(data[i * 65536:(i + 1) * 65536])
+                    self.stream.flush()
+                    sisa = t0 + dur * (i + 1) / (n + 1) - time.monotonic()
+                    if sisa > 0:
+                        time.sleep(min(sisa, 0.25))
+            except (BrokenPipeError, OSError):
+                return
+            self.segmen_terkirim += 1
+            sisa = t0 + dur - time.monotonic()
+            if sisa > 0:
+                time.sleep(sisa)
+
+
 def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None,
                encoder_preset="superfast"):
     # v1.0.92 pacing mulus 20fps: pacer mengirim TIAP slot absolut
@@ -10819,8 +10964,16 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
               f"{CHAT_API_POLL_MAX_DETIK:.1f} detik; total <=3 detik "
               "butuh YouTube Studio Ultra-low latency + RTMP.", flush=True)
     if adaptive: adaptive.pending_reason = ""
-    proc = subprocess.Popen(ffmpeg_cmd(live, audio.rfd, kbps, sync_start,
-                                       adaptive.preset if adaptive else "superfast"), stdin=subprocess.PIPE,
+    _prerender = prerender_manifest() if live else None
+    if _prerender:
+        print(f"pre-render segmen AKTIF: stream-copy {_prerender.get('video_kbps')}k "
+              f"preset generate {_prerender.get('preset_generate')}, reaksi chat "
+              "memilih segmen berikutnya (batas 2 detik); overlay teks bebas "
+              "tidak ada, fallback render lama bila segmen rusak.", flush=True)
+    proc = subprocess.Popen(
+        ffmpeg_cmd_prerender(audio.rfd) if _prerender else
+        ffmpeg_cmd(live, audio.rfd, kbps, sync_start,
+                   adaptive.preset if adaptive else "superfast"), stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
                             pass_fds=(audio.rfd,))
     try:
@@ -10835,7 +10988,8 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     audio.rfd = -1
     watchdog = FfmpegWatchdog()
     epoch = sync_epoch  # v1.0.92: epoch pacer = sync_start audio/video
-    pacer = FramePacer(proc.stdin, epoch) if live else None
+    pacer = FramePacer(proc.stdin, epoch) if live and not _prerender else None
+    feeder = SegmentFeeder(proc.stdin, _prerender) if _prerender else None
     _PACER_REF[0] = pacer
     if pacer:
         # Semai frame pertama SEBELUM tick pertama: sesi baru tidak
@@ -11000,6 +11154,8 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
     threading.Thread(target=_ffmpeg_log, daemon=True).start()
     if pacer:
         threading.Thread(target=pacer.run, daemon=True).start()
+    if feeder:
+        threading.Thread(target=feeder.run, daemon=True).start()
     frame = 0
     _last_status_at = [0.0]
     reason = ""
@@ -11015,6 +11171,10 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                 for i, (at, kind, name, msg) in enumerate(DEMO_SCRIPT):
                     if t >= at and i not in fired:
                         fired.add(i); push(kind, name, msg)
+            if live and adaptive and adaptive.pending_reason and feeder:
+                print(f"pre-render: abaikan adaptif ({adaptive.pending_reason}); "
+                      "bitrate segmen tetap, stream-copy tidak restart.", flush=True)
+                adaptive.pending_reason = ""
             if live and adaptive and adaptive.pending_reason:
                 reason = adaptive.pending_reason
                 adaptive.pending_reason = ""
@@ -11047,11 +11207,25 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                           "freeze, suara jalan); restart sesi ffmpeg")
                 print(f"Watchdog: {reason}.", flush=True)
                 break
-            # Maks 30 event/frame: banjir chat tidak membuat frame molor.
-            for _ in range(30):
+            # v1.0.160 maks 3 event/frame + anggaran 5ms: banjir
+            # chat/menu baru tidak memblokir frame (spike log Kas).
+            _ev_t0 = time.perf_counter()
+            for _ in range(3):
                 try:
-                    _safe_handle(scene, events.get_nowait(), t)
+                    _ev = events.get_nowait()
+                    if feeder and isinstance(_ev, dict):
+                        _k = str(_ev.get("kind", ""))
+                        _reaksi = ("order" if _k in ("order", "superchat", "gift")
+                                   else "like" if _k == "like"
+                                   else "subscribe" if _k in ("subscribe", "follow")
+                                   else None)
+                        if _reaksi:
+                            try: PRERENDER_REAKSI.put_nowait(_reaksi)
+                            except queue.Full: pass
+                    _safe_handle(scene, _ev, t)
                 except queue.Empty:
+                    break
+                if time.perf_counter() - _ev_t0 > 0.005:
                     break
             if (live and time.monotonic() - last_agg_flush >= 0.5) or \
                     (not live and t - last_agg_flush >= 0.5):
@@ -11064,6 +11238,23 @@ def _run_session(live, scene, start, fired, restart_count, adaptive=None):
                               flush=True)
             if live and frame % FPS == 0:
                 scene = _try_hot_reload(scene, t)
+            if feeder:
+                # Tanpa render per frame: CPU sandbox hanya feeder
+                # RAM + audio AAC + chat. Status/pratinjau dari
+                # poster segmen idle, diperbarui 2 detik.
+                if time.monotonic() - _last_status_at[0] >= 2:
+                    _last_status_at[0] = time.monotonic()
+                    try:
+                        _poster = Image.open(os.path.join(
+                            _prerender["_dir"],
+                            _prerender["segmen"]["idle"]["poster"])).convert("RGB")
+                    except Exception:
+                        _poster = _emergency_frame()
+                    _set_preview_frame(_poster)
+                    _write_bakso_status(_poster, watchdog.last_frame)
+                frame += 1
+                time.sleep(0.25)
+                continue
             _rd_t0 = time.perf_counter()
             _frame_img = _safe_draw(scene, t)
             _rd_ms = (time.perf_counter() - _rd_t0) * 1000
@@ -11165,12 +11356,14 @@ def main():
         # di atas WordPress/MariaDB/panel di 1,25 core sandbox;
         # frame unik terukur ~15/dtk dari target 20, sebagian
         # karena berebut CPU. nice -5 ringan, tidak mengunci panel.
-        try:
-            os.nice(-5)
-            print("optimal live: prioritas proses live dinaikkan (nice -5)",
-                  flush=True)
-        except OSError:
-            pass
+        for _n in (-10, -5):
+            try:
+                os.nice(_n)
+                print(f"optimal live: prioritas Bakso terbesar (nice {_n}), "
+                      "panel/Hujan/WP/backup mengalah", flush=True)
+                break
+            except OSError:
+                continue
     prewarm_sprites()
     scene, start, fired = Scene(), time.time(), set()
     if not live:

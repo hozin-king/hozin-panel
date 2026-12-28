@@ -778,7 +778,7 @@ async function baksoAct(a){
   const title='Warung Bakso Live';
   showRestartStatus(title,a==='restart'?'restart dimulai: menghentikan lalu memulai lagi\u2026':a==='start'?'memulai\u2026':'menghentikan\u2026','wait');
   try{await apiJ('POST','/api/bakso/action',{action:a})}
-  catch(e){showRestartStatus(title,'gagal: '+e.message,'err');pollPasang();return}
+  catch(e){if(a==='start'&&/sudah jalan/i.test(e.message)){showRestartStatus(title,'sudah jalan, tidak dobel','ok');pollPasang();return}showRestartStatus(title,'gagal: '+e.message,'err');pollPasang();return}
   await watchRestartStatus(title,async()=>{
     const bk=await apiJ('GET','/api/bakso');
     return {running:!!bk.running,extra:bk.running?'live aktif':'belum jalan'};
@@ -1021,7 +1021,7 @@ async function katalog(){
       ${id==='bakso'
         ?`<button onclick="tab('pasang')">Pengaturan</button>
           ${aktif==='bakso'
-            ?`<button class="alt" onclick="baksoAct('start')">Start</button>`
+            ?`<button class="alt" ${bk.running?'disabled':''} onclick="baksoAct('start')">${bk.running?'Jalan':'Start'}</button>`
             :`<button onclick="sceneAct('bakso','default')">Kembali ke Warung Bakso (Default)</button>`}`
         :`${jalan(id)
             ?`<button class="alt" onclick="sceneAct('${id}','stop')">Stop, balik Warung Bakso</button>`
@@ -1568,7 +1568,7 @@ async function pasang(){
       <p id="bakso-st">${baksoStatus(bk)}</p>
       <div class="row">
         <button id="btn-bakso" ${bk.state==='running'?'disabled':''} onclick="installBakso()">${bk.installed?'Pasang ulang & Start':'Pasang & Start'}</button>
-        <button class="alt" onclick="baksoAct('start')">Start</button>
+        <button class="alt" id="btn-bakso-start" ${bk.running?'disabled':''} onclick="baksoAct('start')">${bk.running?'Jalan':'Start'}</button>
         <button class="alt" onclick="baksoAct('restart')">Restart</button>
         <button class="alt" onclick="baksoAct('stop')">Stop</button>
         <button class="alt" onclick="baksoTest(this)">Tes/Coba</button>
@@ -1929,7 +1929,7 @@ async function aplikasi(){
     <p class="muted" style="font-family:monospace">${esc(a.command)}<br>di ${esc(a.cwd)}</p>
     ${a.note?`<p class="muted">${esc(a.note)}</p>`:''}${a.action_state==='running'?`<p class="warn">◐ ${esc(a.action_stage||'Aksi berjalan')} (${a.action_elapsed_secs||0} detik) — ${esc(a.action_message||'')}</p>`:a.action_state==='error'?`<p class="bad">● ${esc(a.action_message||'Aksi gagal')}</p>`:a.action_state==='done'&&a.action_message?`<p class="ok">● ${esc(a.action_message)}</p>`:''}${a.health_next_attempt_in_secs>0&&!a.running?`<p class="bad">● Crash-loop: ${esc(a.health_last_reason||'ffmpeg mati cepat')} · percobaan berikutnya ${a.health_next_attempt_in_secs} detik lagi · Restart manual mencoba segera</p>`:''}
     <div class="row">
-      <button ${a.action_state==='running'?'disabled':''} onclick="appAct(${jsArg(a.name)},'start')">Start</button>
+      <button ${(a.action_state==='running'||a.running)?'disabled':''} onclick="appAct(${jsArg(a.name)},'start')">${a.running?'Jalan':'Start'}</button>
       <button class="alt" ${a.action_state==='running'?'disabled':''} onclick="appAct(${jsArg(a.name)},'restart')">Restart</button>
       <button class="alt" ${a.action_state==='running'?'disabled':''} onclick="appAct(${jsArg(a.name)},'stop')">Stop</button>
       <button class="alt" onclick="appLog(${jsArg(a.name)})">Log</button>
@@ -1960,7 +1960,7 @@ async function delApp(n){if(await konfirmasiHapus('Hapus aplikasi?','Aplikasi in
 async function appAct(n,a){
   showRestartStatus('Aplikasi '+n,a==='restart'?'restart dimulai: menghentikan proses lalu memulai lagi\u2026':a==='start'?'memulai proses\u2026':'menghentikan proses\u2026','wait');
   try{await apiJ('POST','/api/apps/action',{name:n,action:a})}
-  catch(e){showRestartStatus('Aplikasi '+n,'gagal: '+e.message,'err');aplikasi();return}
+  catch(e){if(a==='start'&&/sudah jalan/i.test(e.message)){showRestartStatus('Aplikasi '+n,'sudah jalan, tidak dobel','ok');aplikasi();return}showRestartStatus('Aplikasi '+n,'gagal: '+e.message,'err');aplikasi();return}
   await watchRestartStatus('Aplikasi '+n,async()=>{
     const j=await apiJ('GET','/api/apps');
     const it=(j.items||[]).find(x=>x.name===n);
