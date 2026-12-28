@@ -553,7 +553,9 @@ fn cpu_metric() -> CpuMetric {
 }
 /// CPU per proses (core terpakai) dari delta utime+stime /proc.
 /// Cmdline hanya untuk klasifikasi label, TIDAK pernah dikeluarkan
-/// (bisa mengandung stream key). Sampel maks tiap 1,8 detik.
+/// (bisa mengandung stream key). v1.0.153 CPU->RAM: sampel maks
+/// tiap 5 detik, label pid+starttime di-cache RAM (cmdline tidak
+/// dibaca ulang; panel 0,13 core, kuota efektif 0,35 throttling).
 fn cpu_procs_sample() -> Vec<(String, u32, f64)> {
     use std::sync::Mutex;
     static LAST: Mutex<Option<(Instant, HashMap<u32, (u64, String)>, Vec<(String, u32, f64)>)>> =
@@ -561,7 +563,7 @@ fn cpu_procs_sample() -> Vec<(String, u32, f64)> {
     let mut last = LAST.lock().unwrap();
     let now_i = Instant::now();
     if let Some(prev) = &*last {
-        if now_i.duration_since(prev.0) < Duration::from_millis(1800) {
+        if now_i.duration_since(prev.0) < Duration::from_millis(5000) {
             return prev.2.clone();
         }
     }
@@ -576,6 +578,18 @@ fn cpu_procs_sample() -> Vec<(String, u32, f64)> {
             if f.len() < 13 { continue; }
             let ticks: u64 = f[11].parse::<u64>().unwrap_or(0)
                 + f[12].parse::<u64>().unwrap_or(0);
+            static LABELS: Mutex<Option<HashMap<u32, (u64, String)>>> = Mutex::new(None);
+            let starttime: u64 = f.get(19).and_then(|x| x.parse().ok()).unwrap_or(0);
+            let cached_label = {
+                let mut g = LABELS.lock().unwrap();
+                let m = g.get_or_insert_with(HashMap::new);
+                if m.len() > 512 { m.retain(|p, _| Path::new(&format!("/proc/{}", p)).exists()); }
+                m.get(&pid).filter(|(st, _)| *st == starttime).map(|(_, l)| l.clone())
+            };
+            if let Some(label) = cached_label {
+                if !label.is_empty() { cur.insert(pid, (ticks, label)); }
+                continue;
+            }
             let cmd = fs::read(format!("/proc/{}/cmdline", pid))
                 .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
                 .unwrap_or_default();
@@ -598,8 +612,14 @@ fn cpu_procs_sample() -> Vec<(String, u32, f64)> {
             } else if cmd.contains("tar ") || cmd.contains("gzip") || cmd.contains("curl") {
                 "Backup/unduh (tar/curl)"
             } else {
+                let mut g = LABELS.lock().unwrap();
+                if let Some(m) = g.as_mut() { m.insert(pid, (starttime, String::new())); }
                 continue;
             };
+            {
+                let mut g = LABELS.lock().unwrap();
+                if let Some(m) = g.as_mut() { m.insert(pid, (starttime, label.to_string())); }
+            }
             cur.insert(pid, (ticks, label.to_string()));
         }
     }
@@ -908,7 +928,8 @@ fn net_sample(st: &Arc<State>) -> (f64, f64, u64, u64, Vec<f64>, Vec<f64>) {
                 if n.hist_rx.len() > 240 { let ex = n.hist_rx.len() - 240; n.hist_rx.drain(..ex); }
                 if n.hist_tx.len() > 240 { let ex = n.hist_tx.len() - 240; n.hist_tx.drain(..ex); }
                 n.last_rx = cur_rx; n.last_tx = cur_tx;
-                if n.last_save.map(|t| now_i.duration_since(t) >= Duration::from_secs(1)).unwrap_or(true) {
+                // v1.0.153: simpan total jaringan maks 30 detik sekali.
+                    if n.last_save.map(|t| now_i.duration_since(t) >= Duration::from_secs(30)).unwrap_or(true) {
                     net_save(&st.home, &n);
                     n.last_save = Some(now_i);
                 }
@@ -942,7 +963,7 @@ fn stats_cached(st: &Arc<State>) -> SysStats {
     {
         let c = st.stats_cache.lock().unwrap();
         if let Some((t, ss)) = &*c {
-            if t.elapsed() < Duration::from_secs(2) { return ss.clone(); }
+            if t.elapsed() < Duration::from_secs(4) { return ss.clone(); }
         }
     }
     let mut ss = sys_stats(&st.home);
@@ -955,7 +976,8 @@ fn stats_sampler(st: Arc<State>) {
         let mut ss = sys_stats(&st.home);
         net_apply(&st, &mut ss);
         *st.stats_cache.lock().unwrap() = Some((Instant::now(), ss));
-        std::thread::sleep(Duration::from_secs(1));
+        // v1.0.153: sampler 2 detik, UI polling 2 detik dari RAM.
+        std::thread::sleep(Duration::from_secs(2));
     }
 }
 fn stats_json(s: &SysStats) -> String {
@@ -1987,12 +2009,23 @@ fn install_progress(st: &Arc<State>, id: &str, state: &str) -> (u32, String) {
     if t.contains("Reading package lists") || t.contains("Hit:") { return (20, "Memperbarui daftar paket".into()); }
     (10, "Memasang".into())
 }
-fn tail_log(st: &Arc<State>, key: &str, lines: usize) -> String {
-    let logname = key.replace(':', "-").replace('/', "_");
-    let t = fs::read_to_string(st.home.join("logs").join(format!("{}.log", logname))).unwrap_or_default();
-    let ls: Vec<&str> = t.lines().collect();
+/// v1.0.153: baca ekor berkas saja (seek 256 KiB), bukan seluruh log.
+fn tail_file(path: &Path, lines: usize) -> String {
+    let raw = (|| -> Option<String> {
+        let mut f = File::open(path).ok()?;
+        let len = f.metadata().ok()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(256 * 1024))).ok()?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    })().unwrap_or_default();
+    let ls: Vec<&str> = raw.lines().collect();
     let start = ls.len().saturating_sub(lines);
     ls[start..].join("\n")
+}
+fn tail_log(st: &Arc<State>, key: &str, lines: usize) -> String {
+    let logname = key.replace(':', "-").replace('/', "_");
+    tail_file(&st.home.join("logs").join(format!("{}.log", logname)), lines)
 }
 /// Satu baris log dibersihkan untuk ditampilkan: kode ANSI dibuang,
 /// sisa progress apt/pip yang memakai \r sudah dipisah pemanggil.
@@ -3960,13 +3993,13 @@ fn rain_normalize(src: &Path, dst: &Path, ada_audio: bool) -> Result<(), String>
     let tmp = dst.with_extension(format!("normalisasi-{}.mp4", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let cmd = if ada_audio {
-        format!("nice -n 10 ffmpeg -hide_banner -nostats -loglevel error -threads 1 -i {} -vf scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=20 -af aresample=44100:async=1:first_pts=0,apad -c:v libx264 -preset veryfast -b:v 1300k -maxrate 1300k -bufsize 2600k -pix_fmt yuv420p -bf 0 -g 40 -keyint_min 40 -sc_threshold 0 -c:a aac -b:a 128k -ar 44100 -ac 2 -shortest -movflags +faststart -y {}",
+        format!("nice -n 10 ffmpeg -hide_banner -nostats -loglevel error -threads 1 -i {} -vf scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=20 -af aresample=44100:async=1:first_pts=0,apad -c:v libx264 -preset ultrafast -b:v 1300k -maxrate 1300k -bufsize 2600k -pix_fmt yuv420p -bf 0 -g 40 -keyint_min 40 -sc_threshold 0 -c:a aac -b:a 128k -ar 44100 -ac 2 -shortest -movflags +faststart -y {}",
             sh_quote(src), sh_quote(&tmp))
     } else {
         // Tanpa audio: suara hujan buatan panel, sinkron durasi
         // video (v1.0.132), bukan lagi sunyi.
         let seed = rain_suara_seed(dst);
-        format!("nice -n 10 ffmpeg -hide_banner -nostats -loglevel error -threads 1 -i {} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed={} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed={} -filter_complex \"{}\" -map \"[v]\" -map \"[a]\" -c:v libx264 -preset veryfast -b:v 1300k -maxrate 1300k -bufsize 2600k -pix_fmt yuv420p -bf 0 -g 40 -keyint_min 40 -sc_threshold 0 -c:a aac -b:a 128k -ar 44100 -ac 2 -shortest -movflags +faststart -y {}",
+        format!("nice -n 10 ffmpeg -hide_banner -nostats -loglevel error -threads 1 -i {} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed={} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed={} -filter_complex \"{}\" -map \"[v]\" -map \"[a]\" -c:v libx264 -preset ultrafast -b:v 1300k -maxrate 1300k -bufsize 2600k -pix_fmt yuv420p -bf 0 -g 40 -keyint_min 40 -sc_threshold 0 -c:a aac -b:a 128k -ar 44100 -ac 2 -shortest -movflags +faststart -y {}",
             sh_quote(src), seed, seed + 54321,
             rain_suara_hujan_filter(rain_durasi(src)), sh_quote(&tmp))
     };
@@ -4935,7 +4968,8 @@ fn rain_supervisor(st: Arc<State>) {
     let mut planner_restart_pid: u32 = 0;
     loop {
         if pertama { pertama = false; } else {
-            std::thread::sleep(Duration::from_secs(2));
+            // v1.0.153 CPU seminim mungkin: supervisor 5 detik.
+            std::thread::sleep(Duration::from_secs(5));
         }
         rain_action_watchdog(&st);
         let b = st.bakso.lock().unwrap().clone();
@@ -6043,9 +6077,8 @@ fn autostart_supervisor(st: Arc<State>) {
     let mut fails: HashMap<String, u32> = HashMap::new();
     let backoff = |f: u32| Duration::from_secs((4u64 << f.min(4)).min(60));
     loop {
-        // v1.0.85: 2 detik cukup (backoff start min 4 detik);
-        // 500 ms hanya membuang CPU live.
-        std::thread::sleep(Duration::from_secs(2));
+        // v1.0.153: 5 detik cukup (backoff start min 4 detik).
+        std::thread::sleep(Duration::from_secs(5));
         let off = st.supervisor_off.lock().unwrap().clone();
         // WordPress
         let wp = st.wp.lock().unwrap().clone();
@@ -6362,7 +6395,7 @@ fn bakso_brutal_supervisor(st: Arc<State>) {
     let mut dest_mati_sejak: std::collections::HashMap<String, Instant> = std::collections::HashMap::new();
     let backoff = |f: u32| Duration::from_millis((500u64 << f.min(2)).min(2000));
     loop {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_secs(2)); // v1.0.153 supervisor Bakso 2 detik, deteksi mati tetap <5 detik
         flush_tick += 1;
         if flush_tick % 10 == 0 { saweria_flush_pending(&st); }
         let b = st.bakso.lock().unwrap().clone();
@@ -7752,6 +7785,18 @@ fn elog(st: &Arc<State>, msg: &str) {
     }
 }
 fn warnings(st: &Arc<State>) -> Vec<String> {
+    // v1.0.153: cache RAM 15 detik single-flight.
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+    let mut c = CACHE.lock().unwrap();
+    if let Some((t, w)) = &*c {
+        if t.elapsed() < Duration::from_secs(15) { return w.clone(); }
+    }
+    let w = warnings_uncached(st);
+    *c = Some((Instant::now(), w.clone()));
+    w
+}
+fn warnings_uncached(st: &Arc<State>) -> Vec<String> {
     let mut w = Vec::new();
     let ss = stats_cached(st);
     if ss.mem_total > 0 && ss.mem_used as f64 / ss.mem_total as f64 > 0.90 { w.push("RAM terpakai di atas 90%".into()); }
@@ -9391,10 +9436,23 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 &format!("Set-Cookie: panel_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}\r\n", secure));
         }
         ("GET", "/api/status") => {
-            let ss = stats_cached(st);
-            let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
-            let body = format!("{{\"ok\":true,{},\"host\":\"{}\",{},\"cores\":{:.2},\"autostart\":{},\"version\":\"{}\",\"keepalive\":{}}}",
-                stats_json(&ss), jesc(&host), uptime_json(&st.home), ss.cpu_cores, autostart_hook_installed(), VERSION, keepalive_json(req));
+            // v1.0.153: body status cache RAM 1,5 detik single-flight.
+            use std::sync::Mutex;
+            static BODY: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+            let body = {
+                let mut c = BODY.lock().unwrap();
+                match &*c {
+                    Some((t, b)) if t.elapsed() < Duration::from_millis(1500) => b.clone(),
+                    _ => {
+                        let ss = stats_cached(st);
+                        let host = fs::read_to_string("/etc/hostname").unwrap_or_default().trim().to_string();
+                        let b = format!("{{\"ok\":true,{},\"host\":\"{}\",{},\"cores\":{:.2},\"autostart\":{},\"version\":\"{}\",\"keepalive\":{}}}",
+                            stats_json(&ss), jesc(&host), uptime_json(&st.home), ss.cpu_cores, autostart_hook_installed(), VERSION, keepalive_json(req));
+                        *c = Some((Instant::now(), b.clone()));
+                        b
+                    }
+                }
+            };
             let extra = if sess_extended {
                 session_token(req).map(|t| session_cookie_header(req, &t)).unwrap_or_default()
             } else { String::new() };
@@ -9711,7 +9769,7 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 rain_json(st), stream_keys_json(st, &b), egress_json(st, &b)));
         }
         ("GET", "/api/bakso/preview.mjpg") => {
-            handle_bakso_preview(st, stream, 250); // panel ~4fps: MJPEG tidak merebut uplink RTMP
+            handle_bakso_preview(st, stream, 500); // v1.0.153 panel ~2fps
         }
         ("GET", "/api/bakso/preview.jpg") => {
             // v1.0.93: satu frame JPEG untuk pratinjau panel yang
@@ -10977,10 +11035,8 @@ add_action('init', function () {{
             json(stream, 200, format!("{{\"ok\":true,\"log\":\"{}\"}}", jesc(&tail_log(st, &format!("app:{}", name), 200))));
         }
         ("GET", "/api/logs") => {
-            let t = fs::read_to_string(st.home.join("panel.log")).unwrap_or_default();
-            let ls: Vec<&str> = t.lines().collect();
-            let start = ls.len().saturating_sub(200);
-            json(stream, 200, format!("{{\"ok\":true,\"log\":\"{}\"}}", jesc(&ls[start..].join("\n"))));
+            json(stream, 200, format!("{{\"ok\":true,\"log\":\"{}\"}}",
+                jesc(&tail_file(&st.home.join("panel.log"), 200))));
         }
         ("GET", "/api/warnings") => {
             let w: Vec<String> = warnings(st).iter().map(|x| format!("\"{}\"", jesc(x))).collect();
@@ -11295,7 +11351,7 @@ fn handle(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         handle_web_live_file(st, stream, req); return;
     }
     if req.method == "GET" && req.path == "/live/stream.mjpg" {
-        handle_bakso_preview(st, stream, 333); return; // publik ~3fps: uplink RTMP didahulukan
+        handle_bakso_preview(st, stream, 500); return; // v1.0.153 publik ~2fps
     }
     if req.method == "GET" && req.path == "/live/frame.jpg" {
         match bakso_preview_frame() {
@@ -11655,7 +11711,7 @@ fn main() {
         std::thread::spawn(move || loop {
             let _ = fs::write(st_hb.home.join(".panel-heartbeat"),
                 format!("{} {} {}", std::process::id(), VERSION, now()));
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(30)); // v1.0.153 heartbeat 30 detik
         });
     }
     // HTTP menjawab SEGERA sesudah bind: adopsi proses/force bakso
@@ -11699,7 +11755,7 @@ fn main() {
     // saat panel masih hidup, hook dipasang lagi sebelum restart
     // berikutnya (idempotent, hanya menulis bila berubah).
     { let st9 = st.clone(); std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(60));
+        std::thread::sleep(Duration::from_secs(300)); // v1.0.153 hook cek 5 menit
         if let Ok(true) = install_autostart_hook(&st9.home) {
             elog(&st9, "hook auto-start .sandbox/start.sh dipasang/diperbaiki lagi");
         }
@@ -11758,7 +11814,7 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 49"),
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 50"),
             "v1.0.150 kualitas gambar harus sesi 48 di atas egress v1.0.149 sesi 46");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
@@ -11775,11 +11831,11 @@ mod tests {
         // 1 detik, render tidak turun, fallback preset hanya dari
         // sinyal CPU dan papan menu diperbesar.
         for wajib in [
-            "SESSION_VERSION = 49",
-            "ENCODER_PRESETS = (\"veryfast\", \"superfast\", \"ultrafast\")",
+            "SESSION_VERSION = 50",
+            "ENCODER_PRESETS = (\"superfast\", \"ultrafast\")",
             "aq-mode=2:aq-strength=0.8:psy-rd=0.6",
             "deblock=-1,-1",
-            "encoder_preset=\"veryfast\"",
+            "encoder_preset=\"superfast\"",
             "cpu_buruk = (speed < 0.9 and slave_fails_60 == 0",
             "preset encoder turun ke {self.preset}",
             "d.rounded_rectangle([512, 600, 688, 750]",
@@ -11845,7 +11901,7 @@ mod tests {
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
         // Di pohon v1.0.150 sesi game adalah 47.
         for wajib in [
-            "SESSION_VERSION = 49",
+            "SESSION_VERSION = 50",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -11873,7 +11929,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 49",
+            "SESSION_VERSION = 50",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -11897,7 +11953,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 49",
+            "SESSION_VERSION = 50",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -12631,7 +12687,7 @@ mod tests {
         // Game: kaki sekunder gagal tidak restart sesi, retry 30dtk.
         assert!(!BAKSO_MAIN_PY.contains("kaki RTMP tujuan gagal berulang (slave tee), restart sesi"));
         assert!(BAKSO_MAIN_PY.contains("recovery_wait_time=30"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 49"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 50"));
     }
     #[test]
     fn metric_cpu_sandbox_vs_efektif_throttling_per_proses() {
@@ -12661,11 +12717,29 @@ mod tests {
         // Preset tidak diturunkan berdasar metric panel; speed
         // parah sesi sendiri boleh menurunkan preset lebih awal.
         assert!(BAKSO_MAIN_PY.contains("speed < 0.75"));
-        assert!(BAKSO_MAIN_PY.contains("ENCODER_PRESETS = (\"veryfast\", \"superfast\", \"ultrafast\")"));
+        assert!(BAKSO_MAIN_PY.contains("ENCODER_PRESETS = (\"superfast\", \"ultrafast\")"));
         // UI menampilkan kuota sandbox + throttling + per proses.
         assert!(UI.contains("cpu_quota_sandbox"));
         assert!(UI.contains("st-cpu-procs"));
         assert!(UI.contains("throttling CPU"));
+    }
+    #[test]
+    fn cpu_dialihkan_ke_ram_v153() {
+        // Kas 28 Des 13:18: kuota efektif 0,35 core 101,9%,
+        // throttling 4851ms/dtk, Panel 0,13 core, RAM 666MB/4GB.
+        let src = include_str!("main.rs");
+        assert!(UI.contains("const POLL_MS=2000"));
+        assert!(UI.contains("pollTick%15===1"));
+        assert!(UI.contains("kuota efektif cgroup"));
+        assert!(UI.contains("konsol Altare nominal 1,25 core"));
+        assert!(src.contains("Duration::from_millis(5000)"));
+        assert!(src.contains("static LABELS"));
+        assert!(src.contains("fn tail_file"));
+        assert!(src.contains("warnings_uncached"));
+        assert!(src.contains("from_millis(1500)"));
+        assert!(BAKSO_MAIN_PY.contains("CACHE_BUDGET = _cache_budget()"));
+        assert!(BAKSO_MAIN_PY.contains("trim(0.90)"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 50"));
     }
     #[test]
     fn bitrate_menghitung_total_egress_termasuk_hujan() {
@@ -12703,7 +12777,7 @@ mod tests {
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3200);
         assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
         assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 49"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 50"));
         // Egress unik/detik: delta/dt nyata, sehat tidak turun,
         // lantai 700k, masa tenang 120 dtk, watchdog veto sehat.
         assert!(BAKSO_MAIN_PY.contains("/ (_now - _decision_unique_at[0])"));
@@ -12733,7 +12807,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 49",
+            "SESSION_VERSION = 50",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",

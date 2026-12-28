@@ -507,16 +507,19 @@ function setLive(on){
 // cache sampler (<100 ms, biasanya <5 ms) jadi CPU tidak terbebani.
 // Request paralel, tidak pernah tumpuk (in-flight guard), berhenti
 // saat tab tersembunyi, log dibatasi 1 detik.
-const POLL_MS=500;
-let pollTimer=null,lastWarn='',lastUpd='',pollBusy=false,pollTick=0;
+const POLL_MS=2000; // v1.0.153: 500ms mencuri CPU kuota efektif 0,35 core
+let pollTimer=null,lastWarn='',lastUpd='',lastUpdObj=null,lastWarnObj={items:[]},pollBusy=false,pollTick=0;
 async function poll(){
   if(pollBusy||document.hidden)return;
   pollBusy=true;pollTick++;
   try{
     if($('app').style.display==='none'){await checkPanelVersion();return}
-    const jobs=[apiJ('GET','/api/status'),apiJ('GET','/api/update').catch(()=>null)];
-    if(cur==='beranda')jobs.push(apiJ('GET','/api/warnings').catch(()=>({items:[]})));
+    const slow=pollTick%15===1; // update+warnings 30 detik sekali, cache RAM browser
+    const jobs=[apiJ('GET','/api/status'),
+      slow?apiJ('GET','/api/update').catch(()=>null):Promise.resolve(lastUpdObj),
+      (slow&&cur==='beranda')?apiJ('GET','/api/warnings').catch(()=>({items:[]})):Promise.resolve(lastWarnObj)];
     const [s,u,w]=await Promise.all(jobs);
+    if(u)lastUpdObj=u; if(w)lastWarnObj=w;
     notePanelVersion(s.version);
     setLive(true);
     setText($('host'),s.host);
@@ -524,7 +527,7 @@ async function poll(){
     setUpdBadge(u);
     if(cur==='pasang')pollPasang();
     if(cur==='streamkey')pollStreamKey();
-    if(cur==='log'&&pollTick%2===0){
+    if(cur==='log'){
       const j=await apiJ('GET','/api/logs');
       const pre=$('logpre');
       if(pre&&pre.textContent!==(j.log||'(kosong)')){
@@ -556,16 +559,16 @@ function fmtUp(sec){sec=Math.max(0,Math.floor(sec||0));const d=Math.floor(sec/86
 function fillStatus(s){
   const set=(id,v)=>setText($(id),v);
   const bar=(id,p)=>{const e=$(id);if(!e)return;const w=Math.min(100,p).toFixed(1)+'%';if(e.style.width!==w)e.style.width=w};
-  const qS=s.cpu_quota_sandbox||s.cpu_cores||0,qE=s.cpu_quota_efektif||0;
-  set('st-cpu-t','CPU (kuota sandbox '+qS+' core'+(qE&&qE!==qS?' · efektif panel '+qE+' core':'')+' · '+scopeLabel(s.cpu_scope)+')');
-  set('st-cpu',s.cpu.toFixed(1)+'% dari kuota sandbox · '+(s.cpu_used_cores||0).toFixed(2)+' core terpakai');
-  bar('st-cpu-bar',s.cpu);
+  const qS=s.cpu_quota_sandbox||s.cpu_cores||0,qE=s.cpu_quota_efektif||qS;
+  set('st-cpu-t','CPU (kuota efektif cgroup '+qE+' core · konsol Altare nominal 1,25 core'+(qS&&qS!==qE?' · level sandbox terbaca '+qS+' core':'')+')');
+  set('st-cpu',(s.cpu_pct_efektif??s.cpu).toFixed(1)+'% dari kuota efektif · '+(s.cpu_used_cores_efektif||s.cpu_used_cores||0).toFixed(2)+' core terpakai');
+  bar('st-cpu-bar',s.cpu_pct_efektif??s.cpu);
   const thr=s.cpu_throttled_ms_per_s||0;
-  set('st-cpu-note',(qE&&qE!==qS?'Level cgroup panel ('+qE+' core) lebih kecil dari kuota sandbox Altare ('+qS+' core); angka utama mengikuti Altare. ':'')
+  set('st-cpu-note',('Angka utama mengikuti kuota efektif cgroup '+qE+' core yang benar-benar membatasi proses; 1,25 core nominal konsol Altare, tidak terbukti efektif dari dalam container. ')
     +(thr>1?'PERINGATAN throttling CPU '+thr.toFixed(0)+' ms/detik ('+(s.cpu_nr_throttled_per_s||0).toFixed(1)+'x/detik): batas efektif benar-benar menggigit live.'
       :'Throttling CPU: '+thr.toFixed(1)+' ms/detik (0 = batas CPU tidak menggigit).'));
   const procs=s.cpu_procs||[];
-  setHtml($('st-cpu-procs'),procs.length?procs.map(x=>esc(x.label)+' (pid '+x.pid+'): <b>'+x.cores.toFixed(2)+' core</b>'+(qS?' ('+(x.cores/qS*100).toFixed(1)+'% kuota sandbox)':'')).join('<br>')
+  setHtml($('st-cpu-procs'),procs.length?procs.map(x=>esc(x.label)+' (pid '+x.pid+'): <b>'+x.cores.toFixed(2)+' core</b>'+(qE?' ('+(x.cores/qE*100).toFixed(1)+'% kuota efektif)':'')).join('<br>')
     :'CPU per proses belum terbaca (sampel pertama).');
   set('st-ram-t','RAM ('+scopeLabel(s.mem_scope)+')');
   set('st-ram',fmt(s.mem_used)+' / '+fmt(s.mem_total));
@@ -619,7 +622,7 @@ async function beranda(){
     +`<div class="card"><div class="muted" id="st-srvup-t">Uptime VPS/sandbox</div><h2 id="st-srvup"></h2>
       <p class="muted" id="st-srvup-note"></p></div>`
     +`<div class="card"><div class="muted">Uptime panel</div><h2 id="st-up"></h2>
-      <p class="muted">Statistik diperbarui otomatis real-time (500 ms).</p></div>`
+      <p class="muted">Statistik diperbarui otomatis (2 detik, dari cache RAM panel).</p></div>`
     +`<div class="card"><div class="muted">Ping keepalive & uptime luar</div>
       <p id="st-keepalive" style="margin:6px 0">Memuat…</p></div>`
     +`</div><div class="card"><div class="muted">Jaringan (real-time)</div>
