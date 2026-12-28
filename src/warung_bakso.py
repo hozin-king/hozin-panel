@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 61  # v1.0.169 bezel kiri-kanan isi (kiri semua menu+harga bergilir teks vertikal, kanan info/fans/cara/QR; atas-bawah v168 tetap, game 576x1024 tidak crop/stretch) perilaku berubah. (60: v1.0.168 portrait isi atas-bawah 720x1280 (game mundur 576x1024 tengah, dagu atas/bawah menu/QR/info; koreksi v164 samping) perilaku berubah. (59: v1.0.164 kanvas persegi isi 960x960 untuk broadcast existing persegi (game utuh tengah, sisi menu/QR/top fans, piksel sama 720x1280); perilaku game berubah. (58: v1.0.161 prototipe pre-render segmen Bakso stream-copy + Hujan RAM; perilaku game berubah. (56: v1.0.160 parser frasa log Kas + anti spike render/TTS + Start sudah jalan bukan gagal; perilaku game berubah. (55: v1.0.158 harga bahan bertanda tangan Ed25519 dari GitHub Actions (poll ETag 30mnt, cache RAM, gagal=algoritma lokal); perilaku game berubah. (54: v1.0.157 mesin harga pasar bahan basis Jakarta internal di RAM (hitung maks 1x/10mnt, frame baca dict) + Es Teh Jumbo min Rp15rb; perilaku game berubah. (53: v1.0.156 audio Bakso 128k->96k + menu Es Teh Jumbo + alias konteks 'jumbo' (perilaku game berubah, alasan naik sesi) + status penonton untuk tunda restart sesi saat ramai; render tetap 720x1280@20fps. (52: v1.0.155 mode darurat CPU/throttling anti-lag/buffering: Uji Ramai/NPC/label/antre mengalah, YouTube+QR/menu prioritas; sesi 52 di atas v1.0.154. (51: v1.0.154 satu encode utama (HLS tee-copy, bukan encode kedua) + cache siklus latar RAM 100 fase + Hujan mengalah; sesi 51 di atas v1.0.153. (50: v1.0.153 CPU->RAM cache maks 768MB formula 70%, pangkas lembut, preview cache 0,5dtk; sesi 50 di atas v1.0.152. (49: v1.0.152 buffering: cadangan egress HLS/overhead + kaki mati tidak restart/backpressure; sesi 49 di atas v1.0.151. (48: v1.0.151 restart Hujan cepat + crash-loop/backoff/status ffmpeg asli + egress unik/detik benar (delta/dt nyata, sehat tidak diturunkan); sesi 48 di atas v1.0.150. (47: v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
+SESSION_VERSION = 62  # v1.0.170 transisi panel fade-slide 0,8 dtk dari RAM cache (halaman menu/info bezel/dagu berubah dianimasikan, steady tetap 1fps, tanpa render ulang per frame) perilaku berubah. (61: v1.0.169 bezel kiri-kanan isi (kiri semua menu+harga bergilir teks vertikal, kanan info/fans/cara/QR; atas-bawah v168 tetap, game 576x1024 tidak crop/stretch) perilaku berubah. (60: v1.0.168 portrait isi atas-bawah 720x1280 (game mundur 576x1024 tengah, dagu atas/bawah menu/QR/info; koreksi v164 samping) perilaku berubah. (59: v1.0.164 kanvas persegi isi 960x960 untuk broadcast existing persegi (game utuh tengah, sisi menu/QR/top fans, piksel sama 720x1280); perilaku game berubah. (58: v1.0.161 prototipe pre-render segmen Bakso stream-copy + Hujan RAM; perilaku game berubah. (56: v1.0.160 parser frasa log Kas + anti spike render/TTS + Start sudah jalan bukan gagal; perilaku game berubah. (55: v1.0.158 harga bahan bertanda tangan Ed25519 dari GitHub Actions (poll ETag 30mnt, cache RAM, gagal=algoritma lokal); perilaku game berubah. (54: v1.0.157 mesin harga pasar bahan basis Jakarta internal di RAM (hitung maks 1x/10mnt, frame baca dict) + Es Teh Jumbo min Rp15rb; perilaku game berubah. (53: v1.0.156 audio Bakso 128k->96k + menu Es Teh Jumbo + alias konteks 'jumbo' (perilaku game berubah, alasan naik sesi) + status penonton untuk tunda restart sesi saat ramai; render tetap 720x1280@20fps. (52: v1.0.155 mode darurat CPU/throttling anti-lag/buffering: Uji Ramai/NPC/label/antre mengalah, YouTube+QR/menu prioritas; sesi 52 di atas v1.0.154. (51: v1.0.154 satu encode utama (HLS tee-copy, bukan encode kedua) + cache siklus latar RAM 100 fase + Hujan mengalah; sesi 51 di atas v1.0.153. (50: v1.0.153 CPU->RAM cache maks 768MB formula 70%, pangkas lembut, preview cache 0,5dtk; sesi 50 di atas v1.0.152. (49: v1.0.152 buffering: cadangan egress HLS/overhead + kaki mati tidak restart/backpressure; sesi 49 di atas v1.0.151. (48: v1.0.151 restart Hujan cepat + crash-loop/backoff/status ffmpeg asli + egress unik/detik benar (delta/dt nyata, sehat tidak diturunkan); sesi 48 di atas v1.0.150. (47: v1.0.150 kualitas gambar encoder veryfast/tune animation/AQ2 pada bitrate sama (benchmark 1000k SSIM 0,8938->0,9486, QR tetap terdekode saat frame diperkecil separuh; fallback preset superfast/ultrafast bila CPU terbukti tidak kuat), papan menu diperbesar; sesi 47 di atas v1.0.149. (46: v1.0.149 egress adaptif prioritas Bakso (Hujan mengalah lebih dulu, Bakso kasus YT+Telegram+Hujan naik 700k->1000k, anggaran 2600-3400k dari bukti write/frame/reconnect); sesi 46 di atas v1.0.148. (45: v1.0.148 QR Saweria permanen rapi kanan atas (default saweria.co/hozinking bila username lama kosong, custom pemilik tidak ditimpa; kartu besar berkala dihapus); sesi 45 di atas v1.0.147. (44: v1.0.147 gabungan menu v1.0.146 (Pedas/Mercon/Beranak/Bola/Sapi/Bakar/Mie Ayam Bakso Pangsit/Urat/minuman + harga minimum) + aksi Hujan async v1.0.144 di atas v1.0.142; sesi 44 (bukan 43) supaya pohon gabungan tidak tertukar dengan staging menu sesi 43 maupun staging Hujan async sesi 41, transisi tetap handover/restart terkendali. (43: v1.0.146 menu Bakso Beranak Rp50rb resmi + Bakso Jumbo minimal Rp45rb; sesi naik dari 42 supaya katalog/parser/harga baru aktif lewat handover/restart terkendali. (42: v1.0.143 menu Bakso Pedas Rp15rb + Bakso Mercon Rp18rb resmi; sesi naik dari 41 supaya katalog/parser baru aktif lewat handover/restart terkendali. (41: v1.0.142 gabungan level/bangunan v1.0.140 + suara Hujan stereo v1.0.141 di atas delay v1.0.139; sesi 41 (bukan 40) supaya pohon gabungan tidak tertukar dengan staging level sesi 40 maupun staging Hujan sesi 39, transisi tetap satu restart cepat terkendali/handover. (40: v1.0.140 level/bangunan auto-upgrade: level 14-25 + prestise tanpa batas, asset bangunan per level, renovasi hanya mulai bila >=5 penonton platform Bakso segar stabil 120 detik; sesi naik dari 39. (39: v1.0.139 delay maks 3 detik: GOP/keyframe 1 detik + VBV 1 detik + fifo 30 paket + chat poll/backoff/deteksi lebih cepat; sesi naik supaya encoder baru benar-benar aktif lewat satu restart cepat terkendali (38: v1.0.137 gabungan dua v1.0.136: chat benar-benar pindah Hujan->Bakso + handover supervisor chat + sesi diterapkan segera sekali (penanda SESSION_APPLY_SEGERA di bawah) + kanvas setsar=1 + bitrate menghitung total egress termasuk Hujan; sesi 38 (bukan 37) supaya pohon gabungan tidak tertukar dengan salah satu staging v1.0.136 sesi 37, transisi dari aktif v34 tetap satu restart cepat terkendali; (36: v1.0.135 deteksi subscribe/like asli dari jumlah resmi YouTube (likeCountEntity + subscriberCountText), bukan hanya kata chat; restart game SEKALI sesudah update. (35: v1.0.134 deteksi chat memilih live Bakso, menolak Hujan/ASMR; restart game SEKALI sesudah update. (34: v1.0.122 live tahan putus sesaat: semua tujuan (termasuk tunggal) lewat tee+fifo recovery menyambung ulang key sama; restart game SEKALI sesudah update.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -10060,8 +10060,17 @@ class Scene:
         if spr is not None:
             qr_kecil = spr.resize((64, 64))
             img.paste(qr_kecil, (652, 1080), qr_kecil)
+        # v1.0.170 transisi panel: halaman menu/info berubah
+        # dianimasikan fade-slide oleh writer dari panel RAM
+        # lama->baru. Angka terlayani/antre saja tidak memicu
+        # animasi (berubah tiap ~2 dtk, akan animasi terus dan
+        # membakar CPU); halaman/harga/fans/level memicu.
+        animate = bool(cache) and (
+            cache[0][0] != page or cache[0][1] != side_page
+            or cache[0][2] != menu or cache[0][3] != all_menu
+            or cache[0][4] != fans or cache[0][5] != self.level)
         self._sq_cache = (key, now, img)
-        _SQ_SIDE_BYTES[0] = img.tobytes()
+        _SQ_SIDE_STATE[0] = (img, _SQ_SIDE_STATE[0][1] + 1, animate)
         return img
 
 
@@ -10716,31 +10725,77 @@ def prerender_manifest():
               flush=True)
         return None
 
-_SQ_SIDE_BYTES = [None]  # panel samping 960x960 RGBA terakhir
+# v1.0.170: state panel RAM (img, seq, animate). Writer thread
+# yang membangun frame transisi, bukan thread render, supaya
+# render game tidak kena spike saat halaman berganti.
+_SQ_SIDE_STATE = [(None, 0, False)]
+_SQ_TRANSISI_LANGKAH = (0.2, 0.4, 0.6, 0.8)  # + frame final = 0,8 dtk
+_SQ_TRANSISI_JEDA = 0.16
+def _sq_transition_frames(old, new):
+    """Frame antara fade-slide panel lama->baru dari RAM cache:
+    crossfade alpha + panel baru meluncur naik 14px->0.
+    Blend/shift PIL di C, 4 frame sekali per pergantian halaman
+    (bukan render ulang teks/menu per frame)."""
+    out = []
+    for a in _SQ_TRANSISI_LANGKAH:
+        dy = int(round(14 * (1.0 - a)))
+        shifted = Image.new("RGBA", new.size, (0, 0, 0, 0))
+        shifted.paste(new, (0, dy))
+        out.append(Image.blend(old, shifted, a).tobytes())
+    return out
 class SquareSideWriter:
-    """Kirim panel samping ke ffmpeg 1x/detik lewat pipe.
-    Overlay ffmpeg menunggu frame input kedua; menulis kontinu
-    1fps (3,7MB/dtk memcpy) menjaga framesync tanpa memblokir
-    render. Data tampil berubah maks 1x/2 detik (cache draw)."""
+    """Kirim panel ke ffmpeg lewat pipe input wallclock.
+    Steady 1x/detik (3,7MB/dtk memcpy) menjaga framesync overlay
+    tanpa membebani CPU; saat halaman menu/info berubah, 4 frame
+    transisi fade-slide dari RAM dikirim paced 0,16 dtk lalu
+    frame final (total +-0,8 dtk). Input panel memakai
+    use_wallclock_as_timestamps supaya frame transisi tampil
+    saat tiba, bukan menunggu slot 1fps berikutnya (teruji
+    lokal: langkah alpha tampil tepat, frame main utuh)."""
     def __init__(self, wfd):
         self.wfd = wfd; self.stop = False
+    def _send(self, data):
+        view = memoryview(data)
+        while view and not self.stop:
+            n = os.write(self.wfd, view)
+            view = view[n:]
     def run(self):
         blank = None
+        last_img = None; last_bytes = None; last_seq = -1
+        next_steady = 0.0
         while not self.stop:
-            data = _SQ_SIDE_BYTES[0]
-            if data is None:
-                if blank is None:
-                    blank = Image.new("RGBA", (720, 1280),
-                                      (0, 0, 0, 0)).tobytes()
-                data = blank
+            img, seq, animate = _SQ_SIDE_STATE[0]
+            now = time.monotonic()
             try:
-                view = memoryview(data)
-                while view and not self.stop:
-                    n = os.write(self.wfd, view)
-                    view = view[n:]
+                if seq != last_seq:
+                    if img is None:
+                        if blank is None:
+                            blank = Image.new(
+                                "RGBA", (720, 1280),
+                                (0, 0, 0, 0)).tobytes()
+                        self._send(blank)
+                    else:
+                        if animate and last_img is not None:
+                            for frame in _sq_transition_frames(
+                                    last_img, img):
+                                if self.stop:
+                                    return
+                                self._send(frame)
+                                time.sleep(_SQ_TRANSISI_JEDA)
+                        last_bytes = img.tobytes()
+                        self._send(last_bytes)
+                        last_img = img
+                    last_seq = seq
+                    next_steady = time.monotonic() + 1.0
+                elif now >= next_steady:
+                    self._send(last_bytes if last_bytes is not None
+                               else blank or Image.new(
+                                   "RGBA", (720, 1280),
+                                   (0, 0, 0, 0)).tobytes())
+                    next_steady = now + 1.0
             except OSError:
                 return
-            time.sleep(1.0)
+            time.sleep(0.05)
 def kanvas_persegi_filter(vpts):
     """Portrait isi atas-bawah + transisi: zoom-out halus 24 frame (1,2 dtk) game 720x1280 -> 576x1024 tengah,
     panel atas/bawah fade-in, latar selalu terisi, output
@@ -10904,10 +10959,15 @@ def ffmpeg_cmd(live, audio_fd, bitrate_kbps=1600, sync_start=None,
             "-f", "s16le", "-ar", str(SR), "-ac", "1", "-i", f"/dev/fd/{audio_fd}"]
     persegi = bool(live and KANVAS_PERSEGI and side_fd is not None)
     if persegi:
-        # Strip samping panel (menu/QR/top fans) 1fps dari writer.
+        # Panel (menu/QR/top fans) dari writer: steady 1fps,
+        # transisi fade-slide v1.0.170 burst 4 frame/0,8 dtk.
+        # Wallclock timestamps: frame transisi tampil saat tiba;
+        # framerate nominal 10 hanya cap rawvideo, writer tetap
+        # steady 1x/dtk di luar transisi (CPU tidak naik tetap).
         cmd += ["-probesize", "32768", "-analyzeduration", "0",
+                "-use_wallclock_as_timestamps", "1",
                 "-f", "rawvideo", "-pix_fmt", "rgba", "-s", "720x1280",
-                "-framerate", "1", "-i", f"/dev/fd/{side_fd}"]
+                "-framerate", "10", "-i", f"/dev/fd/{side_fd}"]
     web = live and _prepare_web_live()
     # v1.0.154 SATU encode utama: HLS web publik bukan encode
     # kedua lagi (dulu split + scale 270x480/6fps + libx264
@@ -11615,7 +11675,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} {'portrait isi atas-bawah 720x1280 (game mundur 576x1024 tengah, dagu menu/QR/info)' if KANVAS_PERSEGI else '720x1280'} 20fps audio AAC 96k (v1.0.169 bezel kiri-kanan isi, sakelar panel; bitrate mengikuti jumlah tujuan)" if live
+    print(f"Mode LIVE {tujuan} {'portrait isi atas-bawah 720x1280 (game mundur 576x1024 tengah, dagu menu/QR/info)' if KANVAS_PERSEGI else '720x1280'} 20fps audio AAC 96k (v1.0.170 transisi panel fade-slide RAM, sakelar panel; bitrate mengikuti jumlah tujuan)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
