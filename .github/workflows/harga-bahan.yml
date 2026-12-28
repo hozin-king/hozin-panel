@@ -1,0 +1,41 @@
+name: Harga Bahan Bertanda Tangan
+# Terjadwal 6 jam + manual. Publish HANYA harga.json ke branch yatim
+# data-harga (satu commit, force) - tidak menyentuh release panel,
+# tag, atau auto-update. Panel poll raw URL + ETag, verifikasi
+# Ed25519 (public key di panel), anti-rollback/kedaluwarsa.
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: harga-bahan
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write  # hanya job ini, hanya push branch data-harga
+    steps:
+      # TODO pin SHA penuh actions/checkout saat diverifikasi live;
+      # jangan mengarang SHA. Tag mayor sementara.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+      - name: Buat dan tanda tangani harga.json
+        env:
+          HARGA_ED25519_PRIVATE_KEY_PEM: ${{ secrets.HARGA_ED25519_PRIVATE_KEY_PEM }}
+        run: python3 tools/harga/buat_harga.py /tmp/harga.json
+      - name: Publish ke branch yatim data-harga
+        run: |
+          set -eu
+          git config user.name "hozin-panel harga"
+          git config user.email "harga@users.noreply.github.com"
+          git checkout --orphan data-harga-tmp
+          git rm -rf . >/dev/null 2>&1 || true
+          cp /tmp/harga.json harga.json
+          git add harga.json
+          git commit -m "harga bahan bertanda tangan $(date -u +%FT%TZ)"
+          git push --force origin HEAD:data-harga
