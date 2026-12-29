@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 71  # v1.0.180 papan target bebas label pembantu + deteksi penonton cadangan chat unik aktif bila count platform basi/hilang, stabil 120 detik tetap, log sebab upgrade. Basis v1.0.179 CTA/target/judul. Portrait full 720x1280 tetap dikunci. Riwayat sesi sebelumnya ada di gate staging lama.
+SESSION_VERSION = 72  # v1.0.181 event live interaktif: ronde kilat 3 menit, pelanggan VIP acak, menu misteri target bersama, papan peringkat sesi, hujan pesanan saat sepi. Satu event aktif, elemen existing (banner/pil CTA/papan fans), anti-spam hitung event. Basis v1.0.180.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -1618,6 +1618,8 @@ MENU = [("bakso natal", "Bakso Natal", 18000, "natal"),
         ("ayam bakar", "Ayam Bakar", 18000, "bakar"),
         ("sop buah", "Sop Buah", 12000, "escampur"),
         ("es krim", "Es Krim", 10000, "escampur"),
+        ("pop ice strawberry leci", "Pop Ice Strawberry Leci", 5000, "escampur"),
+        ("pop ice", "Pop Ice Strawberry Leci", 5000, "escampur"),
         ("bakso", "Bakso Biasa", 10000, "bakso")]
 # Harga TIAP menu terpisah dan bisa diatur sendiri-sendiri di panel
 # (Mie Ayam, Es Teh, dst. tidak ikut harga Bakso Biasa). Tersimpan di
@@ -1632,7 +1634,7 @@ def _clamp_price(v, default=10000, slug=None):
     return max(MENU_MIN_PRICES.get(slug, 500),
                min(MENU_MAX_PRICES.get(slug, 100000),
                    round(v / 500) * 500))
-MENU_ITEMS = [('bakso-biasa', 'Bakso Biasa', 10000), ('bakso-urat', 'Bakso Urat', 15000), ('bakso-halus', 'Bakso Halus', 12000), ('bakso-telur', 'Bakso Telur', 14000), ('bakso-beranak', 'Bakso Beranak', 50000), ('bakso-pedas', 'Bakso Pedas', 15000), ('bakso-mercon', 'Bakso Mercon', 18000), ('bakso-jumbo', 'Bakso Jumbo', 45000), ('bakso-keju', 'Bakso Keju', 17000), ('bakso-campur', 'Bakso Campur', 18000), ('bakso-tetelan', 'Bakso Tetelan', 18000), ('bakso-iga', 'Bakso Iga', 25000), ('bakso-bakar', 'Bakso Bakar', 10000), ('bakso-tusuk', 'Bakso Tusuk', 8000), ('bakso-goreng', 'Bakso Goreng', 10000), ('tahu-bakso', 'Tahu Bakso', 10000), ('siomay-bakso', 'Siomay Bakso', 12000), ('bakso-aci', 'Bakso Aci', 10000), ('mie-ayam', 'Mie Ayam', 12000), ('mie-ayam-bakso', 'Mie Ayam Bakso', 17000), ('mie-bakso', 'Mie Bakso', 15000), ('mie', 'Mie', 8000), ('pangsit-bakso', 'Pangsit Bakso', 14000), ('pangsit-kuah', 'Pangsit Kuah', 12000), ('es-teh', 'Es Teh', 5000), ('es-teh-jumbo', 'Es Teh Jumbo', 15000), ('es-teh-manis', 'Es Teh Manis', 5000), ('kopi', 'Kopi', 5000), ('kopi-susu', 'Kopi Susu', 7000), ('es-kopi', 'Es Kopi', 7000), ('es-kopi-susu', 'Es Kopi Susu', 8000), ('susu-hangat', 'Susu Hangat', 7000), ('es-susu', 'Es Susu', 7000), ('es-kelapa-muda', 'Es Kelapa Muda', 10000), ('es-buah', 'Es Buah', 10000), ('soda-gembira', 'Soda Gembira', 10000), ('es-jeruk', 'Es Jeruk', 10000), ('es-campur', 'Es Campur', 8000), ('teh-hangat', 'Teh Hangat', 4000), ('jeruk-hangat', 'Jeruk Hangat', 5000), ('air-mineral', 'Air Mineral', 4000), ('air-putih', 'Air Putih', 3000), ('kerupuk', 'Kerupuk', 3000), ('bakso-natal', 'Bakso Natal', 18000), ('bakso-tahun-baru', 'Bakso Tahun Baru', 20000), ('kolak-takjil', 'Kolak Takjil', 8000), ('bakso-ketupat', 'Bakso Ketupat', 20000), ('bakso-merah-putih', 'Bakso Merah Putih', 17000), ('bakso-labu', 'Bakso Labu', 16000), ('bakso-hoki', 'Bakso Hoki', 19000), ('bakso-bola', 'Bakso Bola', 500000), ('bakso-sapi', 'Bakso Sapi', 25000), ('mie-ayam-bakso-pangsit', 'Mie Ayam Bakso Pangsit', 25000), ('mie-ayam-bakso-urat', 'Mie Ayam Bakso Urat', 26000), ('es-boba', 'Es Boba', 10000), ('jus-buah-naga', 'Jus Buah Naga', 10000), ('jus-mangga', 'Jus Mangga', 10000), ('ayam-bakar', 'Ayam Bakar', 18000), ('sop-buah', 'Sop Buah', 12000), ('es-krim', 'Es Krim', 10000)]
+MENU_ITEMS = [('bakso-biasa', 'Bakso Biasa', 10000), ('bakso-urat', 'Bakso Urat', 15000), ('bakso-halus', 'Bakso Halus', 12000), ('bakso-telur', 'Bakso Telur', 14000), ('bakso-beranak', 'Bakso Beranak', 50000), ('bakso-pedas', 'Bakso Pedas', 15000), ('bakso-mercon', 'Bakso Mercon', 18000), ('bakso-jumbo', 'Bakso Jumbo', 45000), ('bakso-keju', 'Bakso Keju', 17000), ('bakso-campur', 'Bakso Campur', 18000), ('bakso-tetelan', 'Bakso Tetelan', 18000), ('bakso-iga', 'Bakso Iga', 25000), ('bakso-bakar', 'Bakso Bakar', 10000), ('bakso-tusuk', 'Bakso Tusuk', 8000), ('bakso-goreng', 'Bakso Goreng', 10000), ('tahu-bakso', 'Tahu Bakso', 10000), ('siomay-bakso', 'Siomay Bakso', 12000), ('bakso-aci', 'Bakso Aci', 10000), ('mie-ayam', 'Mie Ayam', 12000), ('mie-ayam-bakso', 'Mie Ayam Bakso', 17000), ('mie-bakso', 'Mie Bakso', 15000), ('mie', 'Mie', 8000), ('pangsit-bakso', 'Pangsit Bakso', 14000), ('pangsit-kuah', 'Pangsit Kuah', 12000), ('es-teh', 'Es Teh', 5000), ('es-teh-jumbo', 'Es Teh Jumbo', 15000), ('es-teh-manis', 'Es Teh Manis', 5000), ('kopi', 'Kopi', 5000), ('kopi-susu', 'Kopi Susu', 7000), ('es-kopi', 'Es Kopi', 7000), ('es-kopi-susu', 'Es Kopi Susu', 8000), ('susu-hangat', 'Susu Hangat', 7000), ('es-susu', 'Es Susu', 7000), ('es-kelapa-muda', 'Es Kelapa Muda', 10000), ('es-buah', 'Es Buah', 10000), ('soda-gembira', 'Soda Gembira', 10000), ('es-jeruk', 'Es Jeruk', 10000), ('es-campur', 'Es Campur', 8000), ('teh-hangat', 'Teh Hangat', 4000), ('jeruk-hangat', 'Jeruk Hangat', 5000), ('air-mineral', 'Air Mineral', 4000), ('air-putih', 'Air Putih', 3000), ('kerupuk', 'Kerupuk', 3000), ('bakso-natal', 'Bakso Natal', 18000), ('bakso-tahun-baru', 'Bakso Tahun Baru', 20000), ('kolak-takjil', 'Kolak Takjil', 8000), ('bakso-ketupat', 'Bakso Ketupat', 20000), ('bakso-merah-putih', 'Bakso Merah Putih', 17000), ('bakso-labu', 'Bakso Labu', 16000), ('bakso-hoki', 'Bakso Hoki', 19000), ('bakso-bola', 'Bakso Bola', 500000), ('bakso-sapi', 'Bakso Sapi', 25000), ('mie-ayam-bakso-pangsit', 'Mie Ayam Bakso Pangsit', 25000), ('mie-ayam-bakso-urat', 'Mie Ayam Bakso Urat', 26000), ('es-boba', 'Es Boba', 10000), ('jus-buah-naga', 'Jus Buah Naga', 10000), ('jus-mangga', 'Jus Mangga', 10000), ('ayam-bakar', 'Ayam Bakar', 18000), ('sop-buah', 'Sop Buah', 12000), ('es-krim', 'Es Krim', 10000), ('pop-ice-strawberry-leci', 'Pop Ice Strawberry Leci', 5000)]
 MENU_DEFAULT_PRICES = {slug: price for slug, _label, price in MENU_ITEMS}
 MENU_LABEL_SLUG = {label: slug for slug, label, _price in MENU_ITEMS}
 MENU_PRICES = dict(MENU_DEFAULT_PRICES)
@@ -1973,11 +1975,15 @@ def _norm_order(msg):
              "pengen": "mau", "pingin": "mau", "ingin": "mau",
              "order": "pesan", "mesan": "pesan", "pesen": "pesan",
              "gua": "aku", "gue": "aku", "gw": "aku",
-             "bg": "bang", "jum": "jumbo", "jumb": "jumbo"}
+             "bg": "bang", "jum": "jumbo", "jumb": "jumbo",
+             "popice": "pop ice", "eskrim": "es krim",
+             "strawberi": "strawberry", "stroberi": "strawberry"}
     m = " ".join(alias.get(w, w) for w in m.split())
     # v1.0.162 'bakso nya satu pake kecap' = Bakso Biasa, bukan
     # menu dinamis 'Bakso Nya'; 'nya' sesudah menu dibuang.
     m = re.sub(r"\b(bakso|mie|es teh|esteh) nya\b", r"\1", m)
+    # "pop ice rasa strawberry leci" = Pop Ice Strawberry Leci
+    m = re.sub(r"\bpop ice rasa\b", "pop ice", m)
     return m
 _QTY_WORDS = {"satu": 1, "se": 1, "dua": 2, "tiga": 3, "empat": 4,
               "lima": 5, "enam": 6, "tujuh": 7, "delapan": 8,
@@ -5226,6 +5232,15 @@ class Scene:
         self.offer_until = 0; self.offer_text = ""; self.offer_menu = None
         self.votes = {}          # vote menu penonton: viewer -> label
         self.quiz_until = 0; self.quiz_next_at = 75; self.quiz_done = False
+        # v1.0.181 event live interaktif (skill live_game_interaktif):
+        # SATU event aktif sekali waktu, bergilir kilat->VIP->misteri,
+        # hujan pesanan hanya saat chat sepi. Semua tampil di elemen
+        # existing: banner, pil CTA, papan Penggemar/Peringkat Sesi.
+        self._ev = None            # {kind, until, ...} event aktif
+        self._ev_next_at = 90      # event pertama sesudah live stabil
+        self._ev_rot = 0           # rotasi kilat/VIP/misteri
+        self._ev_last_count = {}   # anti-spam: key -> t hitung terakhir
+        self._sesi = {}            # peringkat sesi: key -> [nama, poin]
         # v1.0.104 hook penonton >=2 (lihat _hook_tick)
         self._hook_check_at = 0; self._hook_since = None
         self._hook_last_at = -999; self._hook_tts_at = -999
@@ -6987,10 +7002,12 @@ class Scene:
 
     def _update_customers(self, t):
         self._hook_tick(t)
+        self._ev_tick(t)
         self._bot_timer_tick(t)
         self._npc_adapt_tick(t)
         self._uji_tick(t)
-        if t >= getattr(self, "quiz_next_at", 75) and t >= self.banner_until:
+        if t >= getattr(self, "quiz_next_at", 75) and t >= self.banner_until \
+                and not getattr(self, "_ev", None):
             self.quiz_next_at = t + 120
             self.quiz_until = t + 30; self.quiz_done = False
             self.set_banner("level",
@@ -7240,6 +7257,176 @@ class Scene:
         pergi."""
         det = self._hook_viewers_detail()
         return det["platform"], det["yt"], det["tt"]
+
+
+    # ---------- v1.0.181 event live interaktif ----------
+    _EV_MISTERI = ("Bakso Pelangi", "Bakso Lava Keju", "Bakso Awan",
+                   "Bakso Bintang", "Bakso Naga Api", "Bakso Pelangi Susu")
+    def _sesi_add(self, key, name, pts):
+        if not key or pts <= 0:
+            return
+        rec = self._sesi.setdefault(key, [short_name(name), 0])
+        rec[0] = short_name(name); rec[1] += pts
+        if len(self._sesi) > 300:  # pangkas terbawah, RAM tetap kecil
+            for k, _v in sorted(self._sesi.items(),
+                                key=lambda kv: kv[1][1])[:50]:
+                del self._sesi[k]
+    def _sesi_top(self):
+        return [(v[0], v[1]) for _k, v in sorted(
+            self._sesi.items(), key=lambda kv: -kv[1][1])[:3] if v[1] > 0]
+    def _ev_order(self, key, name, orders, t):
+        """Pesanan asli masuk hitungan event aktif. Anti-spam:
+        per akun maks 1 hitungan/10 dtk, qty dihitung maks 3,
+        jadi spam '1' beruntun tidak memenangkan ronde/target."""
+        ev = getattr(self, "_ev", None)
+        if not ev or ev["kind"] not in ("kilat", "misteri"):
+            return
+        who = key or name
+        if t - self._ev_last_count.get(who, -999) < 10:
+            return
+        self._ev_last_count[who] = t
+        qty = max(1, min(3, sum(q for _m, q in orders)))
+        if ev["kind"] == "kilat":
+            rec = ev["skor"].setdefault(who, [short_name(name), 0])
+            rec[0] = short_name(name); rec[1] += qty
+        else:
+            ev["prog"] += qty
+            if ev["prog"] >= ev["target"] and not ev.get("terbuka"):
+                ev["terbuka"] = True
+                menu = None
+                for label in self._EV_MISTERI:
+                    if label not in DYNAMIC_MENUS:
+                        menu = register_dynamic_menu(label)
+                        break
+                menu = menu or register_dynamic_menu(self._EV_MISTERI[0])
+                self._save_state(t, force=True)
+                self.hearts_until = t + 5; self.steam_until = t + 5
+                self.set_banner("event",
+                                f"MENU MISTERI TERBUKA: {menu[0]} "
+                                f"{fmt_rb(menu[1])}! Ketik namanya!", t)
+                speak_text(f"Menu misteri terbuka: {menu[0]}. "
+                           "Silakan pesan.")
+                print(f"event misteri terbuka: {menu[0]} "
+                      f"target {ev['target']} tercapai", flush=True)
+                ev["until"] = min(ev["until"], t + 20)
+    def _ev_start(self, kind, t):
+        if kind == "kilat":
+            self._ev = {"kind": kind, "until": t + 180, "skor": {}}
+            txt = "RONDE KILAT 3 MENIT! Pesan terbanyak jadi juara, ketik 1!"
+        elif kind == "vip":
+            self._ev = {"kind": kind, "until": t + 90, "spawned": False,
+                        "nama": None, "mulai": t}
+            txt = "PELANGGAN VIP DATANG! Sambut tamu istimewa warung!"
+        elif kind == "misteri":
+            self._ev = {"kind": kind, "until": t + 300, "prog": 0,
+                        "target": 15, "terbuka": False}
+            txt = "TARGET BARENG: 15 pesanan membuka MENU MISTERI!"
+        else:  # hujan pesanan saat sepi
+            self._ev = {"kind": kind, "until": t + 60, "next_spawn": t,
+                        "spawned": 0}
+            txt = "HUJAN PESANAN! Warung ramai lagi, yuk ikut pesan, ketik 1!"
+            self.rain_until = t + 8
+        self.set_banner("event", txt, t)
+        print(f"event live mulai: {kind}", flush=True)
+    def _ev_end(self, t, alasan="selesai"):
+        ev = self._ev; self._ev = None
+        self._ev_next_at = t + 120  # jeda antar event, layar tidak ramai
+        if not ev:
+            return
+        if ev["kind"] == "kilat" and ev["skor"]:
+            who, (nama, skor) = max(ev["skor"].items(),
+                                    key=lambda kv: kv[1][1])
+            self._sesi_add(who, nama, 10)
+            self._points(who, "superchat", 10)
+            self.hearts_until = t + 5
+            self.set_banner("event",
+                            f"JUARA RONDE KILAT: {nama} ({skor} pesanan) "
+                            "+10 poin!", t)
+            speak_text(f"Juara ronde kilat {nama}. Selamat!")
+        elif ev["kind"] == "misteri" and not ev.get("terbuka"):
+            self.set_banner("event",
+                            f"Menu misteri belum terbuka "
+                            f"({ev['prog']}/{ev['target']}), coba lagi "
+                            "event berikutnya!", t)
+        print(f"event live selesai: {ev['kind']} ({alasan})", flush=True)
+    def _ev_tick(self, t):
+        """Satu event aktif; tidak mulai saat Uji Ramai/darurat CPU/
+        kuis/banner sibuk. Hujan pesanan hanya saat chat sepi
+        >=120 dtk dan penonton asli <=2."""
+        ev = getattr(self, "_ev", None)
+        if getattr(self, "uji_ramai", False):
+            if ev:
+                self._ev = None; self._ev_next_at = t + 120
+            return
+        if ev:
+            if ev["kind"] == "vip" and not ev["spawned"]:
+                nama = "Tamu VIP"
+                menu = menu_by_label(random.choice(
+                    ("Bakso Jumbo", "Bakso Beranak", "Bakso Sapi")))
+                if self._spawn(nama, t, menu, npc=True,
+                               orders=[(menu, 1)]):
+                    ev["spawned"] = True; ev["nama"] = nama
+                    c = next((c for c in self.customers
+                              if c["name"] == nama), None)
+                    if c is not None:
+                        c["vip"] = True
+                    self.lamp_until = t + 6
+            elif ev["kind"] == "vip" and ev["spawned"] and \
+                    t - ev["mulai"] > 15 and not any(
+                        c["name"] == ev["nama"] for c in self.customers):
+                self.set_banner("event",
+                                "Tamu VIP puas! Terima kasih sudah mampir!",
+                                t)
+                self._ev_end(t, "vip pulang")
+                return
+            elif ev["kind"] == "hujan" and t >= ev["next_spawn"] and \
+                    ev["spawned"] < 5 and not self._cpu_emergency(t):
+                ev["next_spawn"] = t + 8
+                menu = menu_by_label(random.choice(
+                    ("Bakso Biasa", "Bakso Urat", "Mie Ayam", "Es Teh")))
+                if self._spawn(npc_name([c["name"]
+                                         for c in self.customers]),
+                               t, menu, npc=True, orders=[(menu, 1)]):
+                    ev["spawned"] += 1
+            if t >= ev["until"]:
+                self._ev_end(t)
+            return
+        if t < getattr(self, "_ev_next_at", 90) or t < 60:
+            return
+        if self._cpu_emergency(t) or t < self.quiz_until:
+            return
+        if t < self.banner_until or self.banner_queue:
+            return  # layar sibuk: tunda, jangan antre basi
+        sepi = (t - self.last_real_at >= 120
+                and self._real_count(t) <= 2)
+        if sepi:
+            self._ev_start("hujan", t)
+            return
+        kind = ("kilat", "vip", "misteri")[self._ev_rot % 3]
+        self._ev_rot += 1
+        self._ev_start(kind, t)
+    def _ev_pill_text(self, t):
+        """Teks pil CTA saat event aktif (menggantikan hint Ketik 1
+        di zona yang sama, tidak ada kotak baru)."""
+        ev = getattr(self, "_ev", None)
+        if not ev:
+            return None
+        sisa = max(0, int(ev["until"] - t))
+        mm = f"{sisa // 60}:{sisa % 60:02d}"
+        if ev["kind"] == "kilat":
+            if ev["skor"]:
+                nama, skor = max(ev["skor"].values(), key=lambda v: v[1])
+                return (f"RONDE KILAT {mm} \u2022 pemimpin {nama} {skor}"
+                        " \u2022 ketik 1!")
+            return f"RONDE KILAT {mm} \u2022 pesan terbanyak juara \u2022 ketik 1!"
+        if ev["kind"] == "misteri":
+            if ev.get("terbuka"):
+                return "MENU MISTERI TERBUKA \u2022 ketik namanya!"
+            return (f"MENU MISTERI {ev['prog']}/{ev['target']} pesanan"
+                    f" \u2022 {mm} \u2022 ketik 1!")
+        if ev["kind"] == "vip":
+            return "PELANGGAN VIP di warung \u2022 sambut dengan pesananmu!"
+        return "HUJAN PESANAN \u2022 yuk ikut pesan \u2022 ketik 1!"
 
     def _hook_tick(self, t):
         """Hook penonton (v1.0.104, minta Kas): minimal 2 orang
@@ -7495,6 +7682,40 @@ class Scene:
             else:
                 banner("Warung lagi penuh banget, traktirnya menyusul ya")
             return True
+        # "aku mau bekerja angkat piring": interaksi pembantu,
+        # bukan pesanan. Penonton bantu -> pembantu langsung
+        # membereskan meja kotor tertua (abaikan jeda antrean),
+        # poin sesi +2. Meja bersih/pembantu sibuk tetap dibalas.
+        if re.search(r"\b(?:kerja|bekerja|bantu|angkat|bereskan|"
+                     r"bersihkan|cuci)\b[^.]{0,30}\b(?:piring|meja)\b",
+                     cmd):
+            self._points(key, "comment", 2)
+            self._sesi_add(key, name, 2)
+            dirty = getattr(self, "dirty_dishes", [])
+            if dirty and not getattr(self, "helper_task", None):
+                dd = sorted(dirty, key=lambda d: d.get("left_at", 0))[0]
+                tx, ty, ts = TABLES[dd["table"]]
+                side = -1 if dd.get("seat", 0) % 2 == 0 else 1
+                target = (tx + side * 52 * ts, ty + 66 * ts)
+                dist = math.hypot(target[0] - 462, target[1] - 756)
+                self.helper_task = {
+                    "kind": "clear", "phase": "clear_to_table",
+                    "start": t, "from": (462, 756), "to": target,
+                    "dur": max(1.2, dist / 105), "dirty": dd,
+                    "items": list(dd.get("items") or [])}
+                self.helper_active = True
+                banner(f"{short_name(name)} bantu angkat piring! "
+                       "Pembantu membereskan meja")
+            elif dirty:
+                banner(f"{short_name(name)} siap bantu angkat piring, "
+                       "pembantu sedang bekerja")
+            else:
+                self.steam_until = max(self.steam_until, t + 3)
+                banner(f"{short_name(name)} mau bantu angkat piring, "
+                       "meja sudah bersih. Terima kasih!")
+            print(f"interaksi angkat piring: {short_name(name)} "
+                  f"dirty={len(dirty)}", flush=True)
+            return True
         # Kuis tebak harga aktif: jawaban angka ribu / rupiah penuh.
         if t < self.quiz_until and not self.quiz_done:
             nums = re.findall(r"\d+", m.replace(".", ""))
@@ -7710,6 +7931,9 @@ class Scene:
             # seketika lewat set_banner order.
             self.steam_until = max(self.steam_until, t + 3)
             self._points(key, kind, 3 if menu else 1)
+            self._sesi_add(key, name, 3 if menu else 1)
+            if orders:
+                self._ev_order(key, name, orders, t)
             # Pelanggan antre dulu; uang + catatan pesanan di database
             # muncul saat gilirannya pesan. Antrean tampil penuh ->
             # daftar tunggu FIFO, bukan hilang diam-diam.
@@ -8032,7 +8256,9 @@ class Scene:
         self._refresh_leaderboard(t)
         antre_total = self._waiting_count()
         key = ("sign", self.served, antre_total, self.level,
-               fmt_uang(self.money), tuple(self._lb_top))
+               fmt_uang(self.money), tuple(self._lb_top),
+               int(t // 20) % 2, tuple(self._sesi_top())
+               if hasattr(self, "_sesi") else ())
         spr = _SPRITE_CACHE.get(key)
         if spr is None:
             with _ssaa():
@@ -8066,13 +8292,19 @@ class Scene:
         # Papan live tetap top3 apa adanya (v1.0.107 hanya
         # labelnya jadi Penggemar Teratas, bukan top5).
         self._refresh_leaderboard(t)
-        top = self._lb_top
+        # v1.0.181 papan yang sama bergilir 20 dtk: Penggemar
+        # Teratas (poin total) / Peringkat Sesi (poin live ini,
+        # reset tiap sesi). Tanpa papan baru.
+        sesi = self._sesi_top() if hasattr(self, "_sesi") else []
+        pakai_sesi = bool(sesi) and int(t // 20) % 2 == 1
+        top = sesi if pakai_sesi else self._lb_top
         if not top: return
         # Zona kiri bawah pill, kompak: tidak menimpa pill/spanduk.
         d.rounded_rectangle([40, 350, 258, 350 + 30 + 24 * len(top)], 14,
                             fill=(14, 16, 34, 200), outline=(255, 210, 70), width=2)
-        d.text((54, 365), "Penggemar Teratas",
-               font=fit_font(d, "Penggemar Teratas", 18, 190),
+        judul_papan = "Peringkat Sesi" if pakai_sesi else "Penggemar Teratas"
+        d.text((54, 365), judul_papan,
+               font=fit_font(d, judul_papan, 18, 190),
                fill=(255, 220, 130), anchor="lm")
         medals = [(255, 210, 70), (210, 215, 225), (220, 150, 90)]
         for i, (nm, pts) in enumerate(top):
@@ -10076,7 +10308,9 @@ class Scene:
         # strip dagu, tidak pernah terlihat). Sprite statis
         # di-cache; banner aktif menimpa zona yang sama.
         if t >= self.banner_until:
-            hint_key = ("cta179",)
+            hint = self._ev_pill_text(t) or \
+                "Ketik 1 = Bakso Biasa \u2022 atau nama menu!"
+            hint_key = ("cta181", hint)
             spr = _SPRITE_CACHE.get(hint_key)
             if spr is None:
                 with _ssaa():
@@ -10085,7 +10319,6 @@ class Scene:
                     hd.rounded_rectangle([80, 1114, 640, 1170], 24,
                                          fill=(14, 16, 34, 205),
                                          outline=(255, 205, 90), width=3)
-                    hint = "Ketik 1 = Bakso Biasa \u2022 atau nama menu!"
                     hd.text((360, 1142), hint, font=fit_font(hd, hint, 26, 520),
                             fill=(255, 238, 200), anchor="mm")
                 spr = _down(spr)
@@ -10165,6 +10398,7 @@ class Scene:
                   "Bakso Biasa": "Biasa", "Bakso Urat": "Urat",
                   "Bakso Pedas": "Pedas", "Bakso Jumbo": "Jumbo",
                   "Bakso Keju": "Keju", "Bakso Sapi": "Sapi",
+                  "Pop Ice Strawberry Leci": "Pop Ice",
                   "Bakso Bakar": "Bakar", "Bakso Bola": "Bola"}
         menu = tuple((pendek.get(labels.get(sg, sg), labels.get(sg, sg)),
                       tampil.get(sg, 0)) for sg in slugs)
