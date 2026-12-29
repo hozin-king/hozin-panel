@@ -29,6 +29,16 @@ button.alt{background:#243354}button.danger{background:#b3352c}button:disabled{o
 input,select,textarea{background:#0f1420;color:#e6ebf5;border:1px solid #2c3d63;border-radius:8px;padding:9px;width:100%}
 table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid #243354;text-align:left;font-size:14px}
 pre{background:#05080f;padding:12px;border-radius:8px;overflow:auto;max-height:420px;white-space:pre-wrap;word-break:break-all;font-size:13px}
+/* v1.0.189: kotak log tidak boleh meluber keluar kartu/layar,
+   termasuk saat teks diseleksi/disalin di HP. Baris sangat panjang
+   (progress unduhan, URL, hash) dibungkus di dalam kotak, scroll
+   hanya di dalam kotak log, seleksi tidak menyeret halaman. */
+html,body{overflow-x:clip}
+main,.card,.grid,.grid>*{min-width:0;max-width:100%}
+pre{max-width:100%;min-width:0;box-sizing:border-box;overflow-x:hidden;overflow-y:auto;
+ overflow-wrap:anywhere;word-break:break-word;overscroll-behavior:contain;
+ -webkit-overflow-scrolling:touch;user-select:text;-webkit-user-select:text;line-height:1.45}
+.card pre{margin:8px 0 0}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row>*{flex:0 1 auto}
 a{color:#7fb0ff;cursor:pointer}.muted{color:#8fa3c4;font-size:13px}.ok{color:#4ade80}.bad{color:#f87171}
 .warn{color:#fbbf24}
@@ -195,8 +205,24 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 // handler dan melewati konfirmasi hapus). JSON.stringify mengutip aman.
 const jsArg=s=>esc(JSON.stringify(String(s??'')));
 function toast(msg){let t=$('toast');if(!t){t=document.createElement('div');t.id='toast';t.style.cssText='position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#14532d;color:#fff;padding:10px 18px;border-radius:10px;z-index:9999;box-shadow:0 4px 16px rgba(0,0,0,.4);font-size:14px';document.body.appendChild(t)}t.textContent=msg;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',2200)}
-async function copyLog(btn){const pre=btn.closest('.card').querySelector('pre');const text=pre?pre.textContent:'';try{await navigator.clipboard.writeText(text);toast('Log tersalin')}catch(e){const ta=document.createElement('textarea');ta.value=text;ta.style.cssText='position:fixed;opacity:0';document.body.appendChild(ta);ta.select();try{document.execCommand('copy');toast('Log tersalin')}catch(_){toast('Gagal menyalin log')}ta.remove()}}
+function cleanLogText(s){return String(s??'')
+  .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g,'')
+  .replace(/\[[0-9;?]*[A-Za-z]/g,'')
+  .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g,'')
+  .replace(/\r/g,'\n')}
+async function copyLog(btn){
+  const target=btn&&btn.dataset?btn.dataset.target:'';
+  const pre=(target&&$(target))||(btn.closest('.card')?btn.closest('.card').querySelector('pre'):null);
+  const text=cleanLogText(pre?pre.textContent:'');
+  if(!text.trim()){toast('Log kosong, tidak ada yang disalin');return}
+  try{await navigator.clipboard.writeText(text);toast('Log tersalin rapi')}
+  catch(e){const ta=document.createElement('textarea');ta.value=text;
+    ta.style.cssText='position:fixed;left:0;top:0;width:1px;height:1px;opacity:0';
+    document.body.appendChild(ta);ta.focus();ta.select();
+    try{document.execCommand('copy');toast('Log tersalin rapi')}catch(_){toast('Gagal menyalin log')}
+    ta.remove()}}
 const copyBtn='<button class="alt" onclick="copyLog(this)">Salin log</button>';
+const copyBtnFor=id=>'<button class="alt" data-target="'+id+'" onclick="copyLog(this)">Salin log</button>';
 // ---- Konfirmasi hapus (v1.0.97) ----
 // Semua aksi hapus di panel wajib lewat sini dulu: dialog kustom
 // menyebut targetnya, fokus awal di Batal, tombol Ya terkunci
@@ -318,7 +344,7 @@ async function api(method,path,body,raw){
   // unggahan diberi 60 detik. Timer sengaja tidak dibersihkan saat
   // header tiba supaya badan respons yang menggantung ikut terputus
   // saat pemanggil membacanya; abort sesudah respons selesai = no-op.
-  const lama=path==='/api/term'||path.startsWith('/api/upload?')||path.startsWith('/api/telegram/restore-upload?')||path.startsWith('/api/plugins/upload');
+  const lama=path==='/api/term'||path.startsWith('/api/upload?')||path.startsWith('/api/telegram/restore-upload?')||path.startsWith('/api/plugins/upload')||path==='/api/gpu/test'||path==='/api/plugins/run';
   const ctl=new AbortController();o.signal=ctl.signal;
   // Login tidak boleh menggantung 15 detik tanpa kabar: panel yang
   // hidup menjawab /api/login jauh di bawah 8 detik.
@@ -379,10 +405,34 @@ async function loginOtp(){
 async function logout(){await api('POST','/api/logout');setLive(false);showLogin()}
 const TABS=[['beranda','Beranda'],['katalog','Katalog Live'],['streamkey','Stream Key'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['gpu','GPU Sewaan'],['plugin','Plugin'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
 let cur='';
+// v1.0.189: render tab async tidak boleh saling menimpa. Dulu
+// klik Sistem lalu GPU Sewaan: fetch Sistem selesai belakangan
+// dan menimpa isi GPU, tab GPU aktif tetapi isi Sistem. Setiap
+// pindah tab menaikkan tabSeq; fungsi tab menangkap guard-nya
+// dan hanya boleh menulis #main bila masih tab + generasi sama.
+let tabSeq=0;
+function tabGuard(name){const seq=tabSeq;return ()=>cur===name&&seq===tabSeq}
+function setMain(html,owner){
+  if(owner&&cur!==owner)return false;
+  const m=$('main');m.innerHTML=html;m.dataset.tab=owner||cur;return true;
+}
 let updAvail=false,updLatest='';
 let fxSeenTabs=new Set(),fxTabAt=0,fxFirstVisit=true;
-function tab(t){cur=t;viewKey=t;fxFirstVisit=!fxSeenTabs.has(t);fxSeenTabs.add(t);fxTabAt=performance.now();rememberTab();$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}${x[0]==='sistem'?`<span id="upd-badge" class="upd-badge${updAvail?' show':''}" title="Update panel tersedia">● baru</span>`:''}</button>`).join('');
-  ({beranda,katalog,streamkey,file,terminal,pasang,situs,aplikasi,backup,gpu,plugin,agen,sistem,log}[t])();
+function tab(t){
+  if(!TABS.some(x=>x[0]===t))t='beranda';
+  cur=t;tabSeq++;const seq=tabSeq;viewKey=t;
+  fxFirstVisit=!fxSeenTabs.has(t);fxSeenTabs.add(t);fxTabAt=performance.now();rememberTab();
+  $('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}${x[0]==='sistem'?`<span id="upd-badge" class="upd-badge${updAvail?' show':''}" title="Update panel tersedia">● baru</span>`:''}</button>`).join('');
+  const label=(TABS.find(x=>x[0]===t)||[])[1]||t;
+  const gagal=e=>{
+    if(cur!==t||seq!==tabSeq||(e&&e.auth))return;
+    setMain('<div class="card"><b>'+esc(label)+'</b><p class="bad">Gagal memuat: '
+      +esc((e&&e.message)||e)+'</p><button onclick="tab(\''+t+'\')">Coba lagi</button></div>',t);
+  };
+  try{
+    const r=({beranda,katalog,streamkey,file,terminal,pasang,situs,aplikasi,backup,gpu,plugin,agen,sistem,log}[t])();
+    if(r&&typeof r.catch==='function')r.catch(gagal);
+  }catch(e){gagal(e)}
   restoreScroll(t);restoreOpenLog(t)}
 // ---- update tanpa refresh halaman sama sekali ----
 // Polling versi tiap 2 detik (di poll()). Bila panel restart dengan versi
@@ -475,6 +525,9 @@ let viewCache={},viewKey='',skelTimer=null,skelSeq=0;
 function mainIsSkeleton(){return !!document.querySelector('#main [data-skeleton]')}
 function saveViewCache(){
   if(!viewKey||cur==='agen'||mainIsSkeleton())return;
+  // Isi #main wajib milik tab aktif; isi tab lain tidak boleh
+  // masuk cache tab ini (akar GPU menampilkan isi Sistem).
+  if($('main').dataset.tab&&$('main').dataset.tab!==cur)return;
   const main=$('main');if(!main||!main.innerHTML)return;
   const clone=main.cloneNode(true);
   // Jangan cache isi editor/log/token sekali tampil.
@@ -488,13 +541,13 @@ function saveViewCache(){
 function skeleton(cards,key){
   const k=key||cur;viewKey=k;
   const seq=++skelSeq;clearTimeout(skelTimer);
-  if(viewCache[k]){$('main').innerHTML=viewCache[k];return}
+  if(viewCache[k]){setMain(viewCache[k],cur);return}
   const c='<div class="card" data-skeleton="1"><div class="skel skel-line" style="width:35%"></div><div class="skel skel-big"></div><div class="skel skel-line"></div></div>';
-  $('main').innerHTML='<div class="grid">'+c.repeat(cards||4)+'</div>';
+  setMain('<div class="grid">'+c.repeat(cards||4)+'</div>',cur);
   skelTimer=setTimeout(()=>{
     if(seq!==skelSeq||!mainIsSkeleton())return;
     const label=(TABS.find(x=>x[0]===cur)||[])[1]||'Panel';
-    $('main').innerHTML=viewCache[k]||('<div class="card"><b>'+esc(label)+'</b><p class="muted">Memuat data terbaru\u2026</p></div>');
+    setMain(viewCache[k]||('<div class="card"><b>'+esc(label)+'</b><p class="muted">Memuat data terbaru\u2026</p></div>'),cur);
   },SKEL_MAX_MS);
 }
 // ---- akhir skeleton maksimal 100ms ----
@@ -531,9 +584,10 @@ async function poll(){
     if(cur==='log'){
       const j=await apiJ('GET','/api/logs');
       const pre=$('logpre');
-      if(pre&&pre.textContent!==(j.log||'(kosong)')){
+      const logBersih=cleanLogText(j.log||'(kosong)');
+      if(pre&&pre.textContent!==logBersih){
         const stick=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-40;
-        pre.textContent=j.log||'(kosong)';
+        pre.textContent=logBersih;
         if(stick)pre.scrollTop=pre.scrollHeight;
       }
     }
@@ -612,10 +666,11 @@ function drawNet(rx,tx){
   line(rx,'#4ade80');line(tx,'#60a5fa');
 }
 async function beranda(){
+  const _g=tabGuard('beranda');if(!_g())return;
   skeleton(5);
   const s=await apiJ('GET','/api/status');if(cur!=='beranda')return;setText($('host'),s.host);
   const card=(tid,vid,bid)=>`<div class="card"><div class="muted" id="${tid}"></div><h2 id="${vid}"></h2><div class="bar"><i id="${bid}"></i></div></div>`;
-  $('main').innerHTML='<div id="banners"></div><div class="grid">'
+  setMain('<div id="banners"></div><div class="grid">'
     +`<div class="card"><div class="muted" id="st-cpu-t"></div><h2 id="st-cpu"></h2><div class="bar"><i id="st-cpu-bar"></i></div>
       <p class="muted" id="st-cpu-note"></p><p class="muted" id="st-cpu-procs" style="margin:6px 0"></p></div>`
     +card('st-ram-t','st-ram','st-ram-bar')
@@ -630,7 +685,7 @@ async function beranda(){
       <div class="net-legend"><b class="net-rx" id="st-net-rx"></b><b class="net-tx" id="st-net-tx"></b></div>
       <canvas id="net-chart" height="120"></canvas>
       <p class="muted" id="st-net-total"></p></div>`
-    +`<div class="card"><b>Cara pakai cepat</b><p class="muted">Pasang aplikasi dari menu Pasang Aplikasi. Ganti stream key semua platform di menu Stream Key. Buat situs di menu Situs Web (statis, PHP, atau proxy ke app lokal), lalu buka lewat alamat /s/nama-situs/ atau domain yang diarahkan ke server ini. Proses lama (bot, server game) jalankan dari menu Aplikasi supaya tetap jalan dan log-nya tercatat.</p></div>`;
+    +`<div class="card"><b>Cara pakai cepat</b><p class="muted">Pasang aplikasi dari menu Pasang Aplikasi. Ganti stream key semua platform di menu Stream Key. Buat situs di menu Situs Web (statis, PHP, atau proxy ke app lokal), lalu buka lewat alamat /s/nama-situs/ atau domain yang diarahkan ke server ini. Proses lama (bot, server game) jalankan dari menu Aplikasi supaya tetap jalan dan log-nya tercatat.</p></div>`,'beranda');
   lastWarn='\u0000';
   fillStatus(s);
   poll();
@@ -639,12 +694,13 @@ async function beranda(){
 let cwd='/root';
 try{cwd=sessionStorage.getItem('panel-cwd')||cwd}catch(e){}
 async function file(path){
+  const _g=tabGuard('file');if(!_g())return;
   if(path)cwd=path;
   skeleton(2,'file:'+cwd);
   const j=await apiJ('GET','/api/files?path='+encodeURIComponent(cwd));
   window._fileNames=(j.items||[]).map(i=>i.name);
   const parent=cwd.split('/').slice(0,-1).join('/')||'/';
-  $('main').innerHTML=`<div class="card"><div class="row">
+  setMain(`<div class="card"><div class="row">
     <button class="alt" onclick="file(${jsArg(parent)})">⬆ Naik</button>
     <input id="fpath" value="${esc(cwd)}" style="flex:1" onkeydown="if(event.key=='Enter')file(this.value)">
     <button onclick="file(document.getElementById('fpath').value)">Buka</button>
@@ -660,7 +716,7 @@ async function file(path){
     ${(!i.dir&&i.name.toLowerCase().endsWith('.zip'))?`<button class="alt" onclick="unzip_(${jsArg(cwd+'/'+i.name)})">Unzip</button>`:''}
     <button class="alt" onclick="rename_(${jsArg(cwd+'/'+i.name)},${jsArg(i.name)})">Ganti nama</button>
     <button class="danger" onclick="del_(${jsArg(cwd+'/'+i.name)},${i.dir?'true':'false'})">Hapus</button></td></tr>`).join('')||'<tr><td colspan="3" class="muted">Folder kosong</td></tr>'}
-  </table></div><div id="editor"></div>`;
+  </table></div><div id="editor"></div>`,'file');
 }
 async function mkdir_(){const n=prompt('Nama folder baru:');if(!n)return;await apiJ('POST','/api/mkdir',{path:cwd+'/'+n});file()}
 async function newfile(){const n=prompt('Nama file baru:');if(!n)return;
@@ -702,11 +758,12 @@ async function save(p){await api('POST','/api/file?path='+encodeURIComponent(p),
 // ---- Terminal ----
 let termHist=[];
 function terminal(){
-  $('main').innerHTML=`<div class="card"><b>Terminal</b> ${copyBtn} <span class="muted">perintah sekali jalan, maks 60 detik. Proses lama pakai menu Aplikasi.</span>
+  const _g=tabGuard('terminal');if(!_g())return;
+  setMain(`<div class="card"><b>Terminal</b> ${copyBtn} <span class="muted">perintah sekali jalan, maks 60 detik. Proses lama pakai menu Aplikasi.</span>
   <pre id="tout">${esc(termHist.join('\n'))}</pre>
   <div class="row"><span id="tcwd" class="muted"></span>
   <input id="tcmd" placeholder="ketik perintah lalu Enter, contoh: ls -la" style="flex:1;font-family:monospace"
-   onkeydown="if(event.key=='Enter')runTerm()"><button onclick="runTerm()">Jalan</button></div></div>`;
+   onkeydown="if(event.key=='Enter')runTerm()"><button onclick="runTerm()">Jalan</button></div></div>`,'terminal');
   $('tcmd').focus();
 }
 async function runTerm(){
@@ -975,7 +1032,7 @@ async function baksoTest(btn){
 }
 async function baksoLog(){rememberOpenLog('bakso');
   const j=await apiJ('GET','/api/apps/log?name=warung-bakso').catch(e=>({log:'error: '+e.message}));
-  const box=$('ilog');if(box)box.innerHTML='<div class="card"><b>Log Warung Bakso Live</b> '+copyBtn+'<pre>'+esc(j.log||'(kosong)')+'</pre></div>';
+  const box=$('ilog');if(box)box.innerHTML='<div class="card"><b>Log Warung Bakso Live</b> '+copyBtn+'<pre>'+esc(cleanLogText(j.log||'(kosong)'))+'</pre></div>';
 }
 const KATALOG=[
  ['bakso','Warung Bakso Live','Komentar penonton jadi pelanggan warung, LIKE bikin kuah ngebul, gift hujan bakso.'],
@@ -989,6 +1046,7 @@ let katalogTimer=null,lastKatalogHtml='';
 function fmtSisa(d){d=Math.max(0,Math.round(d));const m=Math.floor(d/60),x=d%60;
   return m>=60?Math.floor(m/60)+' jam '+(m%60)+' menit':m+' menit '+String(x).padStart(2,'0')+' detik'}
 async function katalog(){
+  const _g=tabGuard('katalog');if(!_g())return;
   const bk=await apiJ('GET','/api/bakso').catch(()=>({destinations:[],active_live:'bakso',scene_running:false,running:false,scene_sisa_detik:0}));
   if(cur!=='katalog'){if(katalogTimer){clearInterval(katalogTimer);katalogTimer=null}return}
   const dests=(bk.destinations||[]).filter(d=>d.enabled&&d.has_key);
@@ -1037,7 +1095,7 @@ async function katalog(){
   // dan pengguna tidak sedang menyentuh isian di halaman ini.
   const ae=document.activeElement;
   const menyentuh=ae&&$('main').contains(ae)&&/INPUT|SELECT|TEXTAREA/.test(ae.tagName);
-  if(html!==lastKatalogHtml&&!menyentuh){lastKatalogHtml=html;$('main').innerHTML=html}
+  if(html!==lastKatalogHtml&&!menyentuh&&_g()){lastKatalogHtml=html;setMain(html,'katalog')}
   KATALOG.forEach(([id])=>{const e=$('kat-sisa-'+id);
     if(e)setText(e,jalan(id)&&id!=='bakso'?(sisa>0?'· balik ke Warung Bakso dalam '+fmtSisa(sisa):'· sampai dihentikan'):'')});
   if(!katalogTimer)katalogTimer=setInterval(()=>{if(cur==='katalog')katalog();
@@ -1288,10 +1346,11 @@ async function rainHapus(){
 function refreshKeyTab(){if(cur==='streamkey')streamkey();else if(cur==='pasang')pasang()}
 function pollKeyTab(){if(cur==='streamkey')pollStreamKey();else if(cur==='pasang')pollPasang()}
 async function streamkey(){
+  const _g=tabGuard('streamkey');if(!_g())return;
   skeleton(5);
   const bk=await apiJ('GET','/api/bakso').catch(()=>({installed:false,has_key:false,video_id:'',running:false,state:''}));
   const rain=bk.rain||{enabled:false,server:'rtmp://a.rtmp.youtube.com/live2',has_key:false,running:false};
-  $('main').innerHTML=`<div class="card"><b>Stream Key</b>
+  setMain(`<div class="card"><b>Stream Key</b>
     <p class="muted">Semua ganti stream key di menu ini, terpisah dari Pasang Aplikasi:
     <b>1</b> YouTube live utama + daftar semua key, <b>2</b> TikTok, <b>3</b> Telegram,
     <b>4</b> tujuan live lain, <b>5</b> key kedua Hujan ASMR.
@@ -1462,7 +1521,7 @@ async function streamkey(){
         ${rain.has_key?`<button class="alt" onclick="rainHapus()">Hapus stream key kedua</button>`:''}
       </div>
     </div>
-</div><div id="ilog"></div>`;
+</div><div id="ilog"></div>`,'streamkey');
 }
 // Perbarui status di menu Stream Key tanpa render ulang (isian key tidak hilang).
 async function pollStreamKey(){
@@ -1493,6 +1552,7 @@ async function pollStreamKey(){
   }catch(e){}
 }
 async function pasang(){
+  const _g=tabGuard('pasang');if(!_g())return;
   skeleton(6);
   const j=await apiJ('GET','/api/recipes');
   const bk=await apiJ('GET','/api/bakso').catch(()=>({installed:false,has_key:false,video_id:'',running:false,state:''}));
@@ -1716,11 +1776,11 @@ async function pasang(){
       <button class="alt" id="btn-rain-stop" ${(rain.running&&rain.action_state!=='running')?'':'disabled'} onclick="rainAct('stop')">Stop</button>
       <button class="alt" onclick="tab('streamkey')">Ganti stream key kedua</button>
     </div></div>`;
-  $('main').innerHTML=bkCard+rainCard+wpCard+`<div class="grid">${j.items.filter(r=>r.id!=='wordpress'&&r.id!=='bakso').map(r=>`<div class="card"><b>${esc(r.name)}</b>
+  setMain(bkCard+rainCard+wpCard+`<div class="grid">${j.items.filter(r=>r.id!=='wordpress'&&r.id!=='bakso').map(r=>`<div class="card"><b>${esc(r.name)}</b>
     <p class="muted">${esc(r.note)}</p>
     <p id="st-${r.id}">${recipeStatus(r)}</p>
     <div class="row"><button id="btn-${r.id}" ${r.state==='running'?'disabled':''} onclick="install('${r.id}')">${r.installed?'Pasang ulang':'Pasang'}</button>
-    <button class="alt" onclick="installLog('${r.id}')">Log</button></div></div>`).join('')}</div><div id="ilog"></div>`;
+    <button class="alt" onclick="installLog('${r.id}')">Log</button></div></div>`).join('')}</div><div id="ilog"></div>`,'pasang');
   startBaksoPreview();
 }
 function wpToggleForm(){const f=$('wpform');if(f)f.style.display=f.style.display==='none'?'block':'none'}
@@ -1864,7 +1924,7 @@ async function installLog(id,keep){rememberOpenLog('install',id);
     const box=$('ilog');if(!box){clearInterval(logTimer);return}
     const ikuti=logNearBottom($('ilog-pre'));
     const info=j.state==='running'?` <span class="muted">sudah ${fmtDur(j.elapsed)} · ${j.age>2?'baris terakhir '+j.age+' dtk lalu':'log jalan terus'}${j.last?' · lagi: '+esc(j.last):''}</span>`:'';
-    setHtml(box,`<div class="card"><b>Log pasang ${esc(id)}</b> ${label[j.state]||''}${info} ${copyBtn}<pre id="ilog-pre">${esc(j.log)}</pre></div>`);
+    setHtml(box,`<div class="card"><b>Log pasang ${esc(id)}</b> ${label[j.state]||''}${info} ${copyBtn}<pre id="ilog-pre">${esc(cleanLogText(j.log))}</pre></div>`);
     if(ikuti)logToBottom($('ilog-pre'));
     if(j.state!=='running'){
       clearInterval(logTimer);
@@ -1877,9 +1937,10 @@ async function installLog(id,keep){rememberOpenLog('install',id);
 }
 // ---- Situs ----
 async function situs(){
+  const _g=tabGuard('situs');if(!_g())return;
   skeleton(3);
   const j=await apiJ('GET','/api/sites');
-  $('main').innerHTML=`<div class="card"><b>Buat situs baru</b>
+  setMain(`<div class="card"><b>Buat situs baru</b>
   <div class="grid" style="margin-top:10px">
     <input id="sname" placeholder="nama situs (contoh: blog)">
     <select id="skind"><option value="static">Statis (HTML)</option><option value="php">PHP</option><option value="proxy">Proxy ke app lokal</option></select>
@@ -1900,7 +1961,7 @@ async function situs(){
       <button class="alt" onclick="siteLog(${jsArg(s.name)})">Log</button>`:''}
       ${s.primary?'':`<button class="alt" onclick="primarySite(${jsArg(s.name)})">Jadikan utama</button>`}
       <button class="danger" onclick="delSite(${jsArg(s.name)})">Hapus situs</button>
-    </div></div>`).join('')||'<div class="card muted">Belum ada situs.</div>'}<div id="slog"></div>`;
+    </div></div>`).join('')||'<div class="card muted">Belum ada situs.</div>'}<div id="slog"></div>`,'situs');
 }
 async function addSite(){
   await apiJ('POST','/api/sites',{name:$('sname').value,kind:$('skind').value,folder:$('sfolder').value,port:$('sport').value,domain:$('sdomain').value,primary:$('sprimary').checked?'1':'0'});
@@ -1920,12 +1981,13 @@ async function siteAct(n,a){
   situs();
 }
 async function siteLog(n){rememberOpenLog('site',n);const j=await apiJ('GET','/api/sites/log?name='+encodeURIComponent(n));
-  $('slog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b> ${copyBtn}<pre>${esc(j.log)||'(kosong)'}</pre></div>`}
+  $('slog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b> ${copyBtn}<pre>${esc(cleanLogText(j.log))||'(kosong)'}</pre></div>`}
 // ---- Aplikasi ----
 async function aplikasi(){
+  const _g=tabGuard('aplikasi');if(!_g())return;
   skeleton(3);
   const j=await apiJ('GET','/api/apps');window._apps=j.items;
-  $('main').innerHTML=`<div class="card"><b>Tambah aplikasi / proses</b>
+  setMain(`<div class="card"><b>Tambah aplikasi / proses</b>
   <div class="grid" style="margin-top:10px">
     <input id="aname" placeholder="nama (contoh: bot-wa)">
     <input id="acmd" placeholder="perintah (contoh: python3 bot.py)">
@@ -1956,7 +2018,7 @@ async function aplikasi(){
         <button onclick="saveApp(${idx})">Simpan edit</button>
         <button class="alt" onclick="document.getElementById('editapp-${idx}').style.display='none'">Batal</button>
       </div>
-    </div></div>`).join('')||'<div class="card muted">Belum ada aplikasi.</div>'}<div id="alog"></div>`;
+    </div></div>`).join('')||'<div class="card muted">Belum ada aplikasi.</div>'}<div id="alog"></div>`,'aplikasi');
 }
 async function addApp(){await apiJ('POST','/api/apps',{name:$('aname').value,command:$('acmd').value,cwd:$('acwd').value,autostart:$('aauto').checked?'1':'0'});aplikasi()}
 function editApp(idx){const d=$('editapp-'+idx);d.style.display=d.style.display==='none'?'block':'none';if(d.style.display==='block')$('ename-'+idx).focus()}
@@ -1981,7 +2043,7 @@ async function appAct(n,a){
   aplikasi();
 }
 async function appLog(n){rememberOpenLog('app',n);const j=await apiJ('GET','/api/apps/log?name='+encodeURIComponent(n));
-  $('alog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b> ${copyBtn}<pre>${esc(j.log)||'(kosong)'}</pre></div>`}
+  $('alog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b> ${copyBtn}<pre>${esc(cleanLogText(j.log))||'(kosong)'}</pre></div>`}
 
 // ---- Identitas bot Telegram (v1.0.187, dari getMe) ----
 function botTelegramInfo(x){
@@ -1995,9 +2057,10 @@ function botTelegramInfo(x){
 }
 // ---- Backup Telegram ----
 async function backup(){
+  const _g=tabGuard('backup');if(!_g())return;
   skeleton(1);
   const t=await apiJ('GET','/api/telegram');
-  $('main').innerHTML=`<div class="card"><b>Auto backup ke Telegram</b>
+  setMain(`<div class="card"><b>Auto backup ke Telegram</b>
   <p class="muted">Backup berisi folder situs + pengaturan situs/aplikasi + stream key/token terenkripsi password admin (secrets.enc). Kunci perangkat & password.hash tidak ikut backup, jadi arsip yang didapat orang tidak bisa didekripsi/direstore di VPS lain tanpa password admin kamu. Buat bot lewat @BotFather di Telegram, lalu isi token dan chat id kamu (bisa dicek lewat @userinfobot).</p>
   ${botTelegramInfo(t)}
   <div class="grid">
@@ -2029,7 +2092,7 @@ async function backup(){
     <input id="rotpass" type="password" autocomplete="current-password" placeholder="Password admin" style="flex:1">
     <button class="alt" onclick="rotateSecret()">Rotasi kunci perangkat</button>
     <span id="rotmsg"></span>
-  </div></div>`;
+  </div></div>`,'backup');
 }
 async function saveBackup(){
   await apiJ('POST','/api/telegram',{token:$('btoken').value,chat_id:$('bchat').value,interval_hours:$('binterval').value,enabled:$('benabled').checked?'1':'0'});
@@ -2091,13 +2154,14 @@ const GPU_MODEL_GROUPS=[
   ['llava:7b','llava:7b — 4,7 GB · muat 12 GB · cepat','Kegunaan: deskripsi gambar cepat. Kelebihan: ringan. Kekurangan: detail kalah qwen2.5vl. VRAM: muat 12 GB.']]]];
 const GPU_MODELS=GPU_MODEL_GROUPS.flatMap(g=>g[1].map(m=>m[0]));
 async function gpu(){
+  const _g=tabGuard('gpu');if(!_g())return;
   skeleton(2);
   const g=await apiJ('GET','/api/gpu');
   const opts=GPU_MODEL_GROUPS.map(gr=>`<optgroup label="${gr[0]}">`
       +gr[1].map(m=>`<option value="${m[0]}" ${m[0]===g.model?'selected':''}>${m[1]}</option>`).join('')
       +'</optgroup>').join('')
     +(GPU_MODELS.includes(g.model)?'':`<option value="${esc(g.model)}" selected>${esc(g.model)} (khusus)</option>`);
-  $('main').innerHTML=`<div class="card"><b>GPU Sewaan (SSH)</b>
+  setMain(`<div class="card"><b>GPU Sewaan (SSH)</b>
   <p class="muted">Sambungkan GPU sewaanmu (mis. AyooTech template <b>Standar</b>, atau Dahono) ke panel ini.
   Isi host, port, dan user dari halaman penyedia sesudah GPU menyala. AyooTech login SSH memakai
   <b>kunci .pem</b> (unduh berkasnya dari halaman sewa, lalu upload/tempel di sini); penyedia lain bisa
@@ -2161,12 +2225,13 @@ async function gpu(){
   <div class="card"><b>Chat model GPU</b>
   <textarea id="gpuprompt" rows="4" placeholder="Tulis pertanyaan / perintah ngoding untuk model di GPU sewaan..."></textarea>
   <div class="row" style="margin-top:10px">
-    <button onclick="gpuChat(this)">Kirim ke Model</button>
-    <span id="gpuchatmsg"></span>
+    <button id="gpuchatbtn" onclick="gpuChat(this)">Kirim ke Model</button>
+    ${copyBtnFor('gpuanswer')}
+    <span id="gpuchatmsg">${g.chat_state==='running'?'Model di GPU sedang menjawab… ('+(g.chat_elapsed_secs||0)+' detik)':g.chat_state==='error'?'Gagal: '+esc(g.chat_error||''):g.chat_state==='done'?'Dijawab ✓':''}</span>
   </div>
-  <pre id="gpuanswer" style="white-space:pre-wrap"></pre></div>
-  <div class="card"><b>Log GPU Sewaan</b>
-  <pre id="gpulog" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(g.log||'(kosong)')}</pre></div>`;
+  <pre id="gpuanswer">${esc(g.chat_answer||'')}</pre></div>
+  <div class="card"><b>Log GPU Sewaan</b> ${copyBtnFor('gpulog')}
+  <pre id="gpulog">${esc(cleanLogText(g.log||'(kosong)'))}</pre></div>`,'gpu');
   gpuModelInfo();gpuAuthInfo();gpuModeInfo();
 }
 function gpuModeInfo(){
@@ -2217,7 +2282,7 @@ async function gpuSave(){
   $('gpupass').value='';$('gpukey').value='';$('gpufile').value='';$('gpuclear').checked=false;
   $('gpuendpointkey').value='';$('gpuendpointclear').checked=false;
   $('gpumsg').textContent='Tersimpan ✓ status: '+j.status;
-  const pre=$('gpulog');if(pre)pre.textContent=j.log||'(kosong)';
+  const pre=$('gpulog');if(pre)pre.textContent=cleanLogText(j.log||'(kosong)');
   return j;
 }
 async function gpuTest(btn){
@@ -2232,34 +2297,88 @@ async function gpuInstall(btn){
   catch(e){$('gpumsg').textContent=e.message}
   btn.disabled=false;
 }
+// v1.0.189: chat model = job async di panel. Dulu POST chat
+// menunggu generate Ollama (bisa >15 detik saat model dimuat),
+// UI abort 15 detik, status "sedang menjawab" menggantung.
+// Sekarang POST langsung kembali dengan nomor job, UI polling
+// /api/gpu tiap 2 detik: elapsed tampil, jawaban/error tampil
+// begitu job selesai, pindah tab/refresh tidak membatalkan job.
+let gpuChatPolling=false;
 async function gpuChat(btn){
   const prompt=$('gpuprompt').value.trim();
   if(!prompt){$('gpuchatmsg').textContent='Tulis pertanyaan dulu';return}
-  btn.disabled=true;$('gpuchatmsg').textContent='Model di GPU sedang menjawab...';
-  try{const j=await apiJ('POST','/api/gpu/chat',{prompt});
-    $('gpuanswer').textContent=j.answer;$('gpuchatmsg').textContent='Dijawab ✓'}
-  catch(e){$('gpuchatmsg').textContent=e.message}
-  btn.disabled=false;gpuPoll();
+  btn.disabled=true;$('gpuchatmsg').textContent='Mengirim ke model GPU…';
+  try{
+    const j=await apiJ('POST','/api/gpu/chat',{prompt});
+    $('gpuanswer').textContent='';
+    $('gpuchatmsg').textContent='Model di GPU sedang menjawab… (0 detik)';
+    gpuChatTunggu(j.job);
+  }catch(e){
+    $('gpuchatmsg').textContent='Gagal: '+e.message;
+    btn.disabled=false;
+  }
+}
+async function gpuChatTunggu(job){
+  if(gpuChatPolling)return;gpuChatPolling=true;
+  const mulai=Date.now();
+  try{
+    while(Date.now()-mulai<360000){
+      await tidur(2000);
+      if(cur!=='gpu')return; // job tetap jalan di panel; balik tab status terbaca lagi
+      let g;try{g=await apiJ('GET','/api/gpu')}catch(e){continue}
+      gpuTerapkanStatus(g);
+      if(job&&g.chat_job&&g.chat_job!==job)continue;
+      if(g.chat_state==='done'){
+        if($('gpuanswer'))$('gpuanswer').textContent=g.chat_answer||'';
+        if($('gpuchatmsg'))$('gpuchatmsg').textContent='Dijawab ✓ ('+(g.chat_elapsed_secs||0)+' detik)';
+        return;
+      }
+      if(g.chat_state==='error'){
+        if($('gpuchatmsg'))$('gpuchatmsg').textContent='Gagal: '+(g.chat_error||'model tidak menjawab');
+        return;
+      }
+      if($('gpuchatmsg'))$('gpuchatmsg').textContent=
+        'Model di GPU sedang menjawab… ('+(g.chat_elapsed_secs||Math.round((Date.now()-mulai)/1000))+' detik)';
+    }
+    if($('gpuchatmsg'))$('gpuchatmsg').textContent=
+      'Model belum menjawab sesudah 6 menit; cek Log GPU Sewaan, job di panel tetap dipantau lewat status.';
+  }finally{
+    gpuChatPolling=false;
+    const b=$('gpuchatbtn');if(b)b.disabled=false;
+  }
+}
+function gpuTerapkanStatus(g){
+  const st=$('gpustatus');
+  if(st)st.textContent=g.status+(g.busy?' · install jalan':'')
+    +(g.chat_busy?' · model menjawab ('+(g.chat_elapsed_secs||0)+' detik)':'');
+  const bi=$('gpubotinfo');if(bi)bi.innerHTML=botTelegramInfo(g);
+  const pre=$('gpulog');
+  const logBersih=cleanLogText(g.log||'(kosong)');
+  if(pre&&pre.textContent!==logBersih){
+    const stick=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-40;
+    pre.textContent=logBersih;
+    if(stick)pre.scrollTop=pre.scrollHeight;
+  }
+  // Jawaban/error job terakhir tetap tampil sesudah pindah tab.
+  if(!gpuChatPolling&&g.chat_state==='done'&&$('gpuanswer')
+     &&$('gpuanswer').textContent!==(g.chat_answer||''))
+    $('gpuanswer').textContent=g.chat_answer||'';
+  if(!gpuChatPolling&&g.chat_state==='error'&&$('gpuchatmsg')
+     &&!$('gpuchatmsg').textContent.startsWith('Gagal:'))
+    $('gpuchatmsg').textContent='Gagal: '+(g.chat_error||'model tidak menjawab');
+  if(g.chat_busy&&!gpuChatPolling)gpuChatTunggu(g.chat_job);
 }
 async function gpuPoll(){
   if(cur!=='gpu')return;
-  try{const g=await apiJ('GET','/api/gpu');
-    const st=$('gpustatus');if(st)st.textContent=g.status+(g.busy?' · install jalan':'')+(g.chat_busy?' · model menjawab':'');
-    const bi=$('gpubotinfo');if(bi)bi.innerHTML=botTelegramInfo(g);
-    const pre=$('gpulog');
-    if(pre&&pre.textContent!==(g.log||'(kosong)')){
-      const stick=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-40;
-      pre.textContent=g.log||'(kosong)';
-      if(stick)pre.scrollTop=pre.scrollHeight;
-    }
-  }catch(e){}
+  try{gpuTerapkanStatus(await apiJ('GET','/api/gpu'))}catch(e){}
 }
 // ---- Sistem & update ----
 async function sistem(){
+  const _g=tabGuard('sistem');if(!_g())return;
   skeleton(1);
   const u=await apiJ('GET','/api/update');setUpdBadge(u);
   const otp=await apiJ('GET','/api/otp-settings').catch(()=>({email:'',enabled:false,devices:0}));
-  $('main').innerHTML=`<div class="card"><b>Sistem &amp; update panel</b>
+  setMain(`<div class="card"><b>Sistem &amp; update panel</b>
   <p>Versi panel sekarang: <b>v${esc(u.version)}</b></p>
   ${u.latest?`<p>Versi terbaru di GitHub: <b>v${esc(u.latest)}</b> ${u.available?'<span class="ok">— update tersedia</span>':'<span class="muted">— sudah terbaru</span>'}</p>`
     :'<p class="muted">Belum pernah cek update.</p>'}
@@ -2315,7 +2434,7 @@ async function sistem(){
   <button class="alt" onclick="testOtp()">Kirim email tes</button><span id="otpmsg2"></span></div>
   <p class="muted">Jalan darurat bila OTP tidak sampai dan perangkat dikenal hilang: lewat SSH/console server jalankan
   binary panel dengan <code>--reset-otp</code> untuk mematikan OTP, lalu restart panel.</p>
-  </div>`;
+  </div>`,'sistem');
 }
 async function saveOtp(){try{await apiJ('POST','/api/otp-settings',{email:$('otpemail').value,enabled:$('otpenabled').checked?'1':'0',smtp_host:$('smtphost').value,smtp_port:$('smtpport').value,smtp_user:$('smtpuser').value,smtp_pass:$('smtppass').value,smtp_from:$('smtpfrom').value});$('smtppass').value='';$('otpmsg2').textContent='Tersimpan ✓'}catch(e){$('otpmsg2').textContent=e.message;throw e}}
 async function testOtp(){await saveOtp();$('otpmsg2').textContent='Mengirim…';try{const j=await apiJ('POST','/api/otp-test');$('otpmsg2').textContent=j.msg}catch(e){$('otpmsg2').textContent=e.message}}
@@ -2359,18 +2478,20 @@ async function updateNow(){
 }
 // ---- Log ----
 async function log(){
+  const _g=tabGuard('log');if(!_g())return;
   skeleton(1);
   const j=await apiJ('GET','/api/logs');
-  $('main').innerHTML=`<div class="card"><b>Log panel</b> <span class="muted">diperbarui otomatis</span> ${copyBtn}
-  <pre id="logpre">${esc(j.log)||'(kosong)'}</pre></div>`;
+  setMain(`<div class="card"><b>Log panel</b> <span class="muted">diperbarui otomatis</span> ${copyBtn}
+  <pre id="logpre">${esc(cleanLogText(j.log))||'(kosong)'}</pre></div>`,'log');
   const pre=$('logpre');pre.scrollTop=pre.scrollHeight;
 }
 
 // ---- Agen Stella ----
 async function agen(){
+  const _g=tabGuard('agen');if(!_g())return;
   skeleton(1);
   const a=await apiJ('GET','/api/agent-settings');
-  $('main').innerHTML=`<div class="card"><b>Sambungkan ke Stella</b>
+  setMain(`<div class="card"><b>Sambungkan ke Stella</b>
   <p class="muted">Stella bisa mengatur server ini lewat API agen, hanya sesuai izin yang kamu berikan di sini. Default mati. Setiap aksi agen tercatat di menu Log.</p>
   <p>Saklar izin:</p>
   <div class="row">
@@ -2386,7 +2507,7 @@ async function agen(){
     ${a.has_token?'<button class="danger" onclick="agentRevoke()">Cabut token</button>':''}
   </div>
   <div id="atoken"></div>
-  <p class="muted">Token hanya ditampilkan sekali saat dibuat. Berikan token itu ke Stella lewat cara aman, jangan tempel di tempat publik.</p></div>`;
+  <p class="muted">Token hanya ditampilkan sekali saat dibuat. Berikan token itu ke Stella lewat cara aman, jangan tempel di tempat publik.</p></div>`,'agen');
 }
 async function agentMode(m){await apiJ('POST','/api/agent-settings',{mode:m});agen()}
 async function agentToken(ada){
@@ -2483,7 +2604,8 @@ if(fxFine&&!fxReduced){
 
 // ---- Plugin (v1.0.188) ----
 async function plugin(){
-  let j; try{j=await apiJ('GET','/api/plugins')}catch(e){$('main').innerHTML='<div class="card">Gagal memuat plugin: '+esc(e.message)+'</div>';return}
+  const _g=tabGuard('plugin');if(!_g())return;
+  let j; try{j=await apiJ('GET','/api/plugins')}catch(e){if(_g())setMain('<div class="card"><b>Plugin Panel</b><p class="bad">Gagal memuat plugin: '+esc(e.message)+'</p><button onclick="tab(\'plugin\')">Coba lagi</button></div>','plugin');return}
   const rows=j.plugins.map(pl=>`<div class="card"><b>${esc(pl.name)}</b> <small>v${esc(pl.version)} · ${esc(pl.id)} · ${pl.enabled?'aktif':'nonaktif'}</small>
     <p>${esc(pl.description||'')}</p>
     <button onclick="pluginToggle('${esc(pl.id)}')">${pl.enabled?'Nonaktifkan':'Aktifkan'}</button>
@@ -2492,13 +2614,13 @@ async function plugin(){
     ${pl.has_backup?`<button class="alt" onclick="pluginRollback('${esc(pl.id)}')">Rollback</button>`:''}
     <button class="alt" onclick="if(confirm('Hapus plugin ${esc(pl.name)}?'))pluginUninstall('${esc(pl.id)}')">Hapus</button>
     <div id="pl-out-${esc(pl.id)}"></div></div>`).join('');
-  $('main').innerHTML=`<div class="card"><b>Plugin Panel</b>
+  setMain(`<div class="card"><b>Plugin Panel</b>
     <p>Tambah fitur tanpa update panel: upload zip plugin berisi <code>plugin.json</code> (id, name, version, description, entry, ui) + berkas Python/HTML. Hook jalan terpisah maks 15 detik, plugin macet tidak mematikan panel/live. Update plugin menyimpan versi lama untuk rollback. Hanya pasang plugin tepercaya: kode plugin jalan sebagai user panel.</p>
     <input type="file" id="pl-file" accept=".zip">
     <button onclick="pluginUpload()">Upload &amp; Pasang Plugin</button>
     <button class="alt" onclick="pluginExample()">Pasang Plugin Contoh</button>
     <div id="pl-msg"></div></div>${rows||'<div class="card">Belum ada plugin.</div>'}
-    <div class="card"><b>Log Plugin</b><pre id="pl-log">Lihat menu Log untuk riwayat pasang/aktif/hapus/rollback plugin.</pre></div>`;
+    <div class="card"><b>Log Plugin</b> ${copyBtnFor('pl-log')}<pre id="pl-log">Lihat menu Log untuk riwayat pasang/aktif/hapus/rollback plugin.</pre></div>`,'plugin');
 }
 async function pluginUpload(){
   const f=$('pl-file').files[0]; if(!f){toast('Pilih zip plugin dulu');return}

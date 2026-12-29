@@ -322,6 +322,12 @@ struct Gpu { host: String, port: u16, user: String, password: String, auth: Stri
     private_key: String, model: String,
     mode: String, endpoint_url: String, endpoint_key: String, endpoint_model: String,
     telegram_ai: bool, status: String, busy: bool, chat_busy: bool,
+    // Job chat async (v1.0.189): POST /api/gpu/chat langsung
+    // kembali, generate jalan di thread latar, UI polling
+    // status. Dulu request menunggu generate dan UI abort
+    // 15 detik padahal model bisa memuat >15 detik.
+    chat_job: u64, chat_state: String, chat_answer: String,
+    chat_error: String, chat_started: u64, chat_took: u64,
     log: Vec<String>, tg_offset: i64,
     // Sesi chat Telegram (v1.0.187): riwayat tanya-jawab di
     // memori saja, /newchat atau /start mengosongkannya.
@@ -334,6 +340,8 @@ impl Default for Gpu {
         endpoint_key: String::new(), endpoint_model: String::new(),
         telegram_ai: false,
         status: "belum diatur".into(), busy: false, chat_busy: false,
+        chat_job: 0, chat_state: String::new(), chat_answer: String::new(),
+        chat_error: String::new(), chat_started: 0, chat_took: 0,
         log: Vec::new(), tg_offset: 0, tg_history: Vec::new() } }
 }
 impl State {
@@ -8794,11 +8802,41 @@ fn tg_bot_json_fields(st: &Arc<State>) -> String {
 // localhost di GPU; chat masuk lewat SSH lalu curl ke
 // 127.0.0.1:11434 di GPU, API model tidak terbuka ke internet.
 fn gpu_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("gpu.conf") }
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI: ESC [ ... huruf akhir; OSC: ESC ] ... BEL/ST.
+            match chars.next() {
+                Some('[') => {
+                    for x in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&x) { break; }
+                    }
+                }
+                Some(']') => {
+                    for x in chars.by_ref() {
+                        if x == '\u{7}' { break; }
+                    }
+                }
+                _ => {}
+            }
+        } else if c == '\r' {
+            out.push('\n');
+        } else if !c.is_control() || c == '\n' || c == '\t' {
+            out.push(c);
+        }
+    }
+    out
+}
 fn gpu_log(st: &Arc<State>, msg: &str) {
+    // Buang escape ANSI/control dari keluaran ollama pull/ssh
+    // supaya kotak log + hasil salin rapi, tidak bocor meluber.
+    let bersih = strip_ansi(msg);
     let mut g = st.gpu.lock().unwrap();
-    for line in msg.lines() {
+    for line in bersih.lines() {
         let line = line.trim_end();
-        if !line.is_empty() { g.log.push(line.chars().take(500).collect()); }
+        if !line.trim().is_empty() { g.log.push(line.chars().take(500).collect()); }
     }
     if g.log.len() > 200 { let n = g.log.len() - 200; g.log.drain(..n); }
 }
@@ -9166,7 +9204,7 @@ fn gpu_endpoint_chat(st: &Arc<State>, prompt: &str, max_tokens: u32)
         jesc(prompt));
     let hasil = (|| -> Result<String, String> {
         let mut child = Command::new("nice")
-            .args(["-n", "10", "curl", "-sS", "--max-time", "600",
+            .args(["-n", "10", "curl", "-sS", "--max-time", "300",
                    "--connect-timeout", "15",
                    "-K", &cfg_path.to_string_lossy(),
                    "-w", "\n%{http_code}",
@@ -9310,45 +9348,124 @@ fn gpu_json_str(body: &str, key: &str) -> Option<String> {
     }
     None
 }
-fn gpu_chat(st: &Arc<State>, prompt: &str) -> Result<String, String> {
-    let prompt = prompt.trim();
-    if prompt.is_empty() { return Err("Prompt kosong".into()); }
-    if prompt.chars().count() > 8000 { return Err("Prompt terlalu panjang (maks 8000 karakter)".into()); }
+/// Inti chat model (blocking, dipanggil thread job/Telegram).
+/// Batas generate 300 detik: cukup untuk muat model 14B +
+/// jawaban 2048 token di RTX 3060, tidak menggantung 11 menit.
+fn gpu_chat_blocking(st: &Arc<State>, prompt: &str) -> Result<String, String> {
     let (model, endpoint) = {
-        let mut g = st.gpu.lock().unwrap();
-        if g.chat_busy { return Err("Model sedang menjawab pertanyaan lain, tunggu sebentar".into()); }
-        let endpoint = g.mode == "endpoint";
-        let model = if endpoint { g.endpoint_model.clone() } else { g.model.clone() };
-        if !gpu_valid_model(&model) { return Err("Nama model tidak valid".into()); }
-        g.chat_busy = true;
-        (model, endpoint)
+        let g = st.gpu.lock().unwrap();
+        (if g.mode == "endpoint" { g.endpoint_model.clone() } else { g.model.clone() },
+         g.mode == "endpoint")
     };
-    let hasil = if endpoint {
-        gpu_endpoint_chat(st, prompt, 4096)
-    } else { (|| -> Result<String, String> {
-        let payload = format!(
-            "{{\"model\":\"{}\",\"stream\":false,\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
-            jesc(&model),
-            jesc("Kamu asisten ngoding dan teknis untuk Hozin King. Jawab bahasa Indonesia yang baik, ringkas, langsung ke inti. Beri kode lengkap bila diminta membuat sesuatu."),
-            jesc(prompt));
-        let remote = format!(
-            "printf %s {} | base64 -d | curl -s --max-time 600 http://127.0.0.1:11434/api/chat \
-             -H 'Content-Type: application/json' -d @-",
-            gpu_b64(payload.as_bytes()));
-        let body = gpu_ssh(st, &remote, 660)?;
-        if let Some(err) = gpu_json_str(&body, "error") {
-            return Err(format!("Ollama: {} (model sudah diinstall? tekan Install Ollama + Model)", err));
-        }
-        gpu_json_str(&body, "content")
-            .filter(|x| !x.trim().is_empty())
-            .ok_or_else(|| "Ollama tidak memberi jawaban; cek Ollama jalan di GPU (Tes Koneksi)".to_string())
-    })() };
-    st.gpu.lock().unwrap().chat_busy = false;
-    match &hasil {
-        Ok(_) => gpu_log(st, &format!("chat model {} dijawab ({} karakter prompt)", model, prompt.chars().count())),
-        Err(e) => gpu_log(st, &format!("chat gagal: {}", e)),
+    if endpoint {
+        return gpu_endpoint_chat(st, prompt, 2048);
     }
-    hasil
+    let payload = format!(
+        "{{\"model\":\"{}\",\"stream\":false,\"keep_alive\":\"30m\",\"options\":{{\"num_predict\":2048,\"temperature\":0.2}},\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
+        jesc(&model),
+        jesc("Kamu asisten ngoding dan teknis untuk Hozin King. Jawab bahasa Indonesia yang baik, ringkas, langsung ke inti. Beri kode lengkap bila diminta membuat sesuatu."),
+        jesc(prompt));
+    let remote = format!(
+        "if ! curl -s --max-time 5 http://127.0.0.1:11434/api/version >/dev/null 2>&1; then            if command -v ollama >/dev/null 2>&1; then              nohup ollama serve >/tmp/hozin-ollama.log 2>&1 & sleep 3;            else echo '{{\"error\":\"Ollama belum terpasang di GPU, tekan Install Ollama + Model\"}}'; exit 0; fi; fi;          printf %s {} | base64 -d | curl -sS --max-time 300 http://127.0.0.1:11434/api/chat          -H 'Content-Type: application/json' -d @-",
+        gpu_b64(payload.as_bytes()));
+    let body = gpu_ssh(st, &remote, 330)?;
+    if let Some(err) = gpu_json_str(&body, "error") {
+        return Err(format!("Ollama: {} (model sudah diinstall? tekan Install Ollama + Model)", err));
+    }
+    gpu_json_str(&body, "content")
+        .filter(|x| !x.trim().is_empty())
+        .ok_or_else(|| format!(
+            "Ollama tidak memberi jawaban; cek Ollama jalan di GPU (Tes Koneksi). Keluaran: {}",
+            strip_ansi(&body).chars().take(300).collect::<String>()))
+}
+/// Mulai job chat async; kembali seketika dengan nomor job.
+/// Satu job sekali waktu (panel + Telegram berbagi antrean ini).
+fn gpu_chat_start(st: &Arc<State>, prompt: &str) -> Result<u64, String> {
+    let prompt = prompt.trim().to_string();
+    if prompt.is_empty() { return Err("Prompt kosong".into()); }
+    if prompt.chars().count() > 8000 {
+        return Err("Prompt terlalu panjang (maks 8000 karakter)".into());
+    }
+    let (job, model) = {
+        let mut g = st.gpu.lock().unwrap();
+        if g.chat_busy {
+            return Err(format!(
+                "Model sedang menjawab pertanyaan lain ({} detik), tunggu sebentar",
+                now().saturating_sub(g.chat_started)));
+        }
+        let model = if g.mode == "endpoint" { g.endpoint_model.clone() } else { g.model.clone() };
+        if !gpu_valid_model(&model) { return Err("Nama model tidak valid".into()); }
+        g.chat_job += 1;
+        g.chat_busy = true;
+        g.chat_state = "running".into();
+        g.chat_answer.clear();
+        g.chat_error.clear();
+        g.chat_started = now();
+        g.chat_took = 0;
+        (g.chat_job, model)
+    };
+    gpu_log(st, &format!("chat model {} mulai (job {}, {} karakter prompt)",
+        model, job, prompt.chars().count()));
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        let mulai = Instant::now();
+        let hasil = gpu_chat_blocking(&st2, &prompt);
+        let took = mulai.elapsed().as_secs();
+        {
+            let mut g = st2.gpu.lock().unwrap();
+            if g.chat_job == job {
+                g.chat_busy = false;
+                g.chat_took = took;
+                match &hasil {
+                    Ok(jawaban) => {
+                        g.chat_state = "done".into();
+                        g.chat_answer = jawaban.clone();
+                        g.chat_error.clear();
+                    }
+                    Err(e) => {
+                        g.chat_state = "error".into();
+                        g.chat_error = e.clone();
+                    }
+                }
+            }
+        }
+        match &hasil {
+            Ok(j) => gpu_log(&st2, &format!(
+                "chat model {} dijawab dalam {} detik ({} karakter jawaban)",
+                model, took, j.chars().count())),
+            Err(e) => gpu_log(&st2, &format!(
+                "chat gagal sesudah {} detik: {}", took, e)),
+        }
+    });
+    Ok(job)
+}
+/// Tunggu job selesai (jalur Telegram); polling status job.
+fn gpu_chat_wait(st: &Arc<State>, job: u64, timeout_secs: u64)
+    -> Result<String, String> {
+    let mulai = Instant::now();
+    loop {
+        {
+            let g = st.gpu.lock().unwrap();
+            if g.chat_job == job && !g.chat_busy {
+                return if g.chat_state == "done" {
+                    Ok(g.chat_answer.clone())
+                } else {
+                    Err(if g.chat_error.is_empty() {
+                        "model tidak menjawab".into()
+                    } else { g.chat_error.clone() })
+                };
+            }
+            if g.chat_job != job && !g.chat_busy && g.chat_state == "done" {
+                return Ok(g.chat_answer.clone());
+            }
+        }
+        if mulai.elapsed() > Duration::from_secs(timeout_secs) {
+            return Err(format!(
+                "model belum menjawab sesudah {} detik, cek Log GPU Sewaan di panel",
+                timeout_secs));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 /// Owner Telegram Kas (diberikan Kas 29 Des 2026): ID tetap ini
 /// selalu diakui owner walau chat_id panel kosong/berbeda.
@@ -9396,7 +9513,10 @@ fn gpu_tg_prompt_sesi(history: &[(String, String)], prompt: &str) -> String {
     out.push_str(&format!("\nPertanyaan baru Kas: {}", prompt));
     out
 }
-fn gpu_tg_reply(st: &Arc<State>, text: &str) {
+/// Balas ke chat pribadi owner yang mengirim pesan (bukan
+/// chat_id konfigurasi backup yang bisa berupa grup). Retry
+/// di tg_send_text_to; hasil akhir dicatat di Log GPU.
+fn gpu_tg_reply(st: &Arc<State>, chat_id: i64, text: &str) {
     let mut sisa = text;
     loop {
         let (potong, habis) = if sisa.chars().count() <= 3800 {
@@ -9404,10 +9524,16 @@ fn gpu_tg_reply(st: &Arc<State>, text: &str) {
         } else {
             (sisa.chars().take(3800).collect::<String>(), false)
         };
-        if let Err(e) = tg_send_text_private(st, &potong) {
-            gpu_log(st, &format!(
-                "Telegram AI balasan gagal terkirim: {} (cek token/chat id di Backup Telegram)", e));
-            return;
+        match tg_send_text_to(st, chat_id, &potong, false) {
+            Ok(mid) => gpu_log(st, &format!(
+                "Telegram balasan terkirim ke owner chat {} (message_id {})",
+                chat_id, mid)),
+            Err(e) => {
+                gpu_log(st, &format!(
+                    "Telegram AI balasan gagal terkirim ke chat {}: {}",
+                    chat_id, e));
+                return;
+            }
         }
         if habis { break; }
         sisa = &sisa[potong.len()..];
@@ -9526,13 +9652,13 @@ fn gpu_telegram_poller(st: Arc<State>) {
                     let bot = if username.is_empty() { "bot ini".to_string() }
                         else { format!("@{}", username) };
                     gpu_log(&st, "Telegram owner memulai sesi chat baru (/newchat)");
-                    gpu_tg_reply(&st, &format!(
+                    gpu_tg_reply(&st, chat_id, &format!(
                         "Sesi baru dimulai di {}. Sekarang chat biasa saja tanpa slash, langsung kutanya ke model GPU. Perintah lain: /ai <pertanyaan>, /gpu status, /model, /newchat untuk reset sesi.",
                         bot));
                 }
                 "status" => {
                     let g = st.gpu.lock().unwrap().clone();
-                    gpu_tg_reply(&st, &format!(
+                    gpu_tg_reply(&st, chat_id, &format!(
                         "GPU Sewaan: {}\nMode: {}\nHost: {}:{}\nLogin SSH: {}\nModel: {}\nInstall jalan: {}\nChat jalan: {}",
                         g.status,
                         if g.mode == "endpoint" { "Endpoint AI" } else { "SSH" },
@@ -9548,26 +9674,26 @@ fn gpu_telegram_poller(st: Arc<State>) {
                     // Plugin lewat Telegram: hanya owner (sudah
                     // lolos gpu_tg_owner_ok di atas).
                     if arg.is_empty() {
-                        gpu_tg_reply(&st, &format!("Plugin terpasang:\n{}\nJalankan: /plugin <id> [aksi]", plugin_list_json(&st)));
+                        gpu_tg_reply(&st, chat_id, &format!("Plugin terpasang:\n{}\nJalankan: /plugin <id> [aksi]", plugin_list_json(&st)));
                     } else {
                         let mut it = arg.split_whitespace();
                         let pid = it.next().unwrap_or("");
                         let act = it.next().unwrap_or("run");
                         match plugin_run(&st, pid, act, "") {
-                            Ok(out) => gpu_tg_reply(&st, &out),
-                            Err(e) => gpu_tg_reply(&st, &format!("Plugin gagal: {}", e)),
+                            Ok(out) => gpu_tg_reply(&st, chat_id, &out),
+                            Err(e) => gpu_tg_reply(&st, chat_id, &format!("Plugin gagal: {}", e)),
                         }
                     }
                 }
                 "model" => {
                     let g = st.gpu.lock().unwrap().clone();
-                    gpu_tg_reply(&st, &format!("Model aktif: {}\nGanti model di panel menu GPU Sewaan{}.",
+                    gpu_tg_reply(&st, chat_id, &format!("Model aktif: {}\nGanti model di panel menu GPU Sewaan{}.",
                         if g.mode == "endpoint" { &g.endpoint_model } else { &g.model },
                         if g.mode == "endpoint" { "" } else { ", lalu Install Ollama + Model" }));
                 }
                 _ => {
                     if arg.is_empty() {
-                        gpu_tg_reply(&st, "Tulis pertanyaanmu langsung tanpa slash, atau /ai <pertanyaan>. /newchat reset sesi, /gpu status, /model model aktif.");
+                        gpu_tg_reply(&st, chat_id, "Tulis pertanyaanmu langsung tanpa slash, atau /ai <pertanyaan>. /newchat reset sesi, /gpu status, /model model aktif.");
                         continue;
                     }
                     gpu_log(&st, "Telegram owner bertanya ke model GPU...");
@@ -9575,21 +9701,38 @@ fn gpu_telegram_poller(st: Arc<State>) {
                         let g = st.gpu.lock().unwrap();
                         gpu_tg_prompt_sesi(&g.tg_history, &arg)
                     };
-                    match gpu_chat(&st, &prompt) {
-                        Ok(jawaban) => {
-                            {
-                                let mut g = st.gpu.lock().unwrap();
-                                g.tg_history.push((arg.clone(), jawaban.clone()));
-                                if g.tg_history.len() > 10 {
-                                    let n = g.tg_history.len() - 10;
-                                    g.tg_history.drain(..n);
+                    match gpu_chat_start(&st, &prompt) {
+                        Ok(job) => {
+                            gpu_tg_reply(&st, chat_id,
+                                "Model GPU sedang menjawab, tunggu sebentar…");
+                            let st2 = st.clone();
+                            let arg2 = arg.clone();
+                            std::thread::spawn(move || {
+                                match gpu_chat_wait(&st2, job, 360) {
+                                    Ok(jawaban) => {
+                                        {
+                                            let mut g = st2.gpu.lock().unwrap();
+                                            g.tg_history.push((arg2, jawaban.clone()));
+                                            if g.tg_history.len() > 10 {
+                                                let n = g.tg_history.len() - 10;
+                                                g.tg_history.drain(..n);
+                                            }
+                                        }
+                                        gpu_tg_reply(&st2, chat_id, &jawaban);
+                                    }
+                                    Err(e) => {
+                                        gpu_log(&st2, &format!(
+                                            "Telegram AI chat gagal: {}", e));
+                                        gpu_tg_reply(&st2, chat_id, &format!(
+                                            "Model GPU belum bisa menjawab: {}", e));
+                                    }
                                 }
-                            }
-                            gpu_tg_reply(&st, &jawaban);
+                            });
                         }
                         Err(e) => {
-                            gpu_log(&st, &format!("Telegram AI chat gagal: {}", e));
-                            gpu_tg_reply(&st, &format!("Model GPU belum bisa menjawab: {}", e));
+                            gpu_log(&st, &format!("Telegram AI chat gagal mulai: {}", e));
+                            gpu_tg_reply(&st, chat_id, &format!(
+                                "Model GPU belum bisa menjawab: {}", e));
                         }
                     }
                 }
@@ -9602,7 +9745,7 @@ fn gpu_telegram_poller(st: Arc<State>) {
 fn gpu_json(st: &Arc<State>) -> String {
     let g = st.gpu.lock().unwrap().clone();
     let tg = st.telegram.lock().unwrap().clone();
-    format!("{{\"ok\":true,\"host\":\"{}\",\"port\":{},\"user\":\"{}\",\"has_password\":{},\"auth\":\"{}\",\"has_private_key\":{},\"model\":\"{}\",\"mode\":\"{}\",\"endpoint_url\":\"{}\",\"has_endpoint_key\":{},\"endpoint_model\":\"{}\",\"telegram_ai\":{},\"telegram_ready\":{},\"status\":\"{}\",\"busy\":{},\"chat_busy\":{},{},\"log\":\"{}\"}}",
+    format!("{{\"ok\":true,\"host\":\"{}\",\"port\":{},\"user\":\"{}\",\"has_password\":{},\"auth\":\"{}\",\"has_private_key\":{},\"model\":\"{}\",\"mode\":\"{}\",\"endpoint_url\":\"{}\",\"has_endpoint_key\":{},\"endpoint_model\":\"{}\",\"telegram_ai\":{},\"telegram_ready\":{},\"status\":\"{}\",\"busy\":{},\"chat_busy\":{},\"chat_job\":{},\"chat_state\":\"{}\",\"chat_answer\":\"{}\",\"chat_error\":\"{}\",\"chat_elapsed_secs\":{},{},\"log\":\"{}\"}}",
         jesc(&g.host), g.port, jesc(&g.user), !g.password.is_empty(),
         if g.auth == "key" { "key" } else { "password" }, !g.private_key.is_empty(),
         jesc(&g.model),
@@ -9610,7 +9753,10 @@ fn gpu_json(st: &Arc<State>) -> String {
         jesc(&g.endpoint_url), !g.endpoint_key.is_empty(),
         jesc(&g.endpoint_model), g.telegram_ai,
         !tg.token.is_empty(),
-        jesc(&g.status), g.busy, g.chat_busy, tg_bot_json_fields(st),
+        jesc(&g.status), g.busy, g.chat_busy, g.chat_job,
+        jesc(&g.chat_state), jesc(&g.chat_answer), jesc(&g.chat_error),
+        if g.chat_busy { now().saturating_sub(g.chat_started) } else { g.chat_took },
+        tg_bot_json_fields(st),
         jesc(&g.log.join("\n")))
 }
 
@@ -11356,28 +11502,80 @@ fn login_alert_boleh(ip: &str) -> Option<u32> {
     global.push(Instant::now());
     Some(0)
 }
-/// Kirim teks ke chat Telegram owner yang sudah terkonfigurasi
-/// (bot backup). Teks lewat stdin curl: tidak masuk argv/ps.
-fn tg_send_text_private(st: &Arc<State>, text: &str) -> Result<(), String> {
+/// Kirim teks ke satu chat Telegram. Token hanya di URL path
+/// (tidak masuk argv selain URL curl seperti sebelumnya, tidak
+/// dilog), teks lewat stdin --data-urlencode (encoding aman),
+/// chat_id eksplisit. Balasan interaktif tidak di-nice +19
+/// (dulu di sandbox jenuh curl bisa lewat max-time 15 detik
+/// lalu gagal senyap); alert latar tetap nice +19.
+/// Retry 3x untuk gagal jaringan/429/5xx, hasil HTTP +
+/// description Telegram dikembalikan untuk dilog pemanggil.
+fn tg_send_text_to(st: &Arc<State>, chat_id: i64, text: &str, latar: bool)
+    -> Result<i64, String> {
     let tg = st.telegram.lock().unwrap().clone();
-    if tg.token.is_empty() {
+    if tg.token.trim().is_empty() {
         return Err("bot token Telegram belum diisi".into());
     }
-    let owner_chat = tg_owner_chat_id(&tg.chat_id);
+    if chat_id == 0 { return Err("chat id Telegram kosong".into()); }
     if !which("curl") { return Err("curl belum terpasang".into()); }
-    let url = format!("https://api.telegram.org/bot{}/sendMessage", tg.token);
-    let mut child = Command::new("nice")
-        .args(["-n", "19", "curl", "-s", "--max-time", "15", &url,
-               "--data-urlencode", &format!("chat_id={}", owner_chat),
-               "--data-urlencode", "text@-"])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().map_err(|e| e.to_string())?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
+    let url = format!("https://api.telegram.org/bot{}/sendMessage",
+        tg.token.trim());
+    let mut terakhir = String::new();
+    for percobaan in 1..=3 {
+        let mut cmd = Command::new("nice");
+        cmd.args(["-n", if latar { "19" } else { "5" }, "curl", "-sS",
+                  "--max-time", "30", "--connect-timeout", "10",
+                  "-w", "\n%{http_code}", &url,
+                  "--data-urlencode", &format!("chat_id={}", chat_id),
+                  "--data-urlencode", "text@-"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let hasil = (|| -> Result<(String, String, String), String> {
+            let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            let out = child.wait_with_output().map_err(|e| e.to_string())?;
+            Ok((String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                out.status.to_string()))
+        })();
+        match hasil {
+            Ok((body, stderr, status)) => {
+                let (body, kode) = match body.rsplit_once('\n') {
+                    Some((b, k)) if !k.trim().is_empty()
+                        && k.trim().chars().all(|c| c.is_ascii_digit()) =>
+                        (b.to_string(), k.trim().to_string()),
+                    _ => (body, String::new()),
+                };
+                if body.contains("\"ok\":true") {
+                    let mid = body.split("\"message_id\":").nth(1)
+                        .map(|r| r.trim_start().chars()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect::<String>())
+                        .and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+                    return Ok(mid);
+                }
+                let desc = gpu_json_str(&body, "description")
+                    .unwrap_or_else(|| if stderr.is_empty() {
+                        body.chars().take(200).collect()
+                    } else { stderr.clone() });
+                terakhir = format!("HTTP {} {} ({})",
+                    if kode.is_empty() { "?" } else { &kode }, desc, status);
+                // 4xx selain 429 tidak akan sembuh dengan retry.
+                if kode.starts_with('4') && kode != "429" { break; }
+            }
+            Err(e) => terakhir = format!("curl gagal: {}", e),
+        }
+        if percobaan < 3 {
+            std::thread::sleep(Duration::from_secs(percobaan * 2));
+        }
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let body = String::from_utf8_lossy(&out.stdout).into_owned();
-    if body.contains("\"ok\":true") { Ok(()) } else { Err("Telegram menolak pesan alert".into()) }
+    Err(format!("sendMessage gagal sesudah retry: {}", terakhir))
+}
+fn tg_send_text_private(st: &Arc<State>, text: &str) -> Result<(), String> {
+    let tg = st.telegram.lock().unwrap().clone();
+    tg_send_text_to(st, tg_owner_chat_id(&tg.chat_id), text, true).map(|_| ())
 }
 fn login_alert_pesan(berhasil: bool, ip: &str, geo: &str, ua: &str,
                      sandi_percobaan: Option<&str>, ke: u32, tertahan: u32,
@@ -13560,9 +13758,11 @@ add_action('init', function () {{
             }
         }
         ("POST", "/api/gpu/chat") => {
+            // Job async: langsung kembali, UI polling /api/gpu.
             let prompt = f.get("prompt").cloned().unwrap_or_default();
-            match gpu_chat(st, &prompt) {
-                Ok(jawaban) => json(stream, 200, format!("{{\"ok\":true,\"answer\":\"{}\"}}", jesc(&jawaban))),
+            match gpu_chat_start(st, &prompt) {
+                Ok(job) => json(stream, 200, format!(
+                    "{{\"ok\":true,\"job\":{},\"state\":\"running\"}}", job)),
                 Err(e) => err(stream, 400, &e),
             }
         }
@@ -16161,6 +16361,51 @@ mod tests {
             assert!(src.contains(wajib), "main.rs v186 kehilangan {}", wajib);
         }
     }
+    #[test]
+    fn v189_navigasi_log_chat_telegram() {
+        let ui = include_str!("ui.html");
+        // Navigasi: guard generasi + setMain owner semua tab.
+        for wajib in ["tabSeq", "function tabGuard", "function setMain",
+                      "dataset.tab", "setMain(html,'katalog')",
+                      "setMain(`<div class=\"card\"><b>GPU Sewaan",
+                      ",'gpu');", ",'plugin');", ",'sistem');",
+                      "Gagal memuat:"] {
+            assert!(ui.contains(wajib), "UI v189 kehilangan {}", wajib);
+        }
+        assert!(!ui.contains("$('main').innerHTML"),
+            "masih ada penulisan #main tanpa owner");
+        for tab in ["beranda","katalog","streamkey","file","terminal",
+                    "pasang","situs","aplikasi","backup","gpu","plugin",
+                    "agen","sistem","log"] {
+            assert!(ui.contains(&format!("tabGuard('{}')", tab)),
+                "tab {} tanpa guard", tab);
+        }
+        // Log rapi + salin semua section.
+        for wajib in ["overflow-x:clip", "overflow-wrap:anywhere",
+                      "overscroll-behavior:contain", "function cleanLogText",
+                      "copyBtnFor('gpulog')", "copyBtnFor('pl-log')",
+                      "copyBtnFor('gpuanswer')", "Log tersalin rapi"] {
+            assert!(ui.contains(wajib), "log v189 kehilangan {}", wajib);
+        }
+        // Chat async job + polling, bukan menunggu POST.
+        for wajib in ["gpuChatTunggu", "gpuTerapkanStatus",
+                      "chat_state", "chat_elapsed_secs",
+                      "Model di GPU sedang menjawab"] {
+            assert!(ui.contains(wajib), "chat async v189 kehilangan {}", wajib);
+        }
+        let src = include_str!("main.rs");
+        for wajib in ["gpu_chat_start", "gpu_chat_wait", "chat_job",
+                      "tg_send_text_to", "sendMessage gagal sesudah retry",
+                      "Telegram balasan terkirim ke owner chat",
+                      "strip_ansi", "keep_alive", "num_predict"] {
+            assert!(src.contains(wajib), "main.rs v189 kehilangan {}", wajib);
+        }
+        assert_eq!(strip_ansi("\u{1b}[?2026hpulling\r100%\u{1b}[K"),
+                   "pulling\n100%");
+        assert_eq!(gpu_tg_command("/newchat").0, "newchat");
+        assert!(gpu_tg_owner_ok("-100999", TG_OWNER_ID, TG_OWNER_ID, "private"));
+    }
+
     #[test]
     fn v188_plugin_sistem() {
         let s = include_str!("main.rs");
