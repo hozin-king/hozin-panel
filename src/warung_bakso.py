@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 72  # v1.0.181 event live interaktif: ronde kilat 3 menit, pelanggan VIP acak, menu misteri target bersama, papan peringkat sesi, hujan pesanan saat sepi. Satu event aktif, elemen existing (banner/pil CTA/papan fans), anti-spam hitung event. Basis v1.0.180.
+SESSION_VERSION = 73  # v1.0.182 TTS nama tidak berhenti: antre prioritas nama/donasi, cache RAM+disk dicek walau edge cooldown, retry bertahap + suara alternatif, fallback lokal espeak khusus nama/donasi, sapaan gagal antre tidak hangus. Basis v1.0.181.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -1298,16 +1298,53 @@ def _espeak_indonesian():
                 _ESPEAK_ID = False
     return _ESPEAK_ID
 _TTS_CACHE = ByteLRU(TTS_BUDGET)
+# v1.0.182 cache disk frasa/nama (s16, maks 200 berkas): restart
+# container/sesi tidak menghanguskan sapaan nama yang sudah pernah
+# berhasil disintesis. Kunci hash, tanpa nama mentah di nama berkas.
+def _tts_disk_dir():
+    return os.environ.get("BAKSO_TTS_CACHE_DIR", "").strip() or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), ".tts-cache")
+def _tts_disk_path(kunci):
+    return os.path.join(_tts_disk_dir(),
+                        hashlib.sha256(kunci.encode()).hexdigest()[:32] + ".s16")
+def _tts_disk_get(kunci):
+    try:
+        with open(_tts_disk_path(kunci), "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    if len(raw) < SR or len(raw) % 2 or len(raw) > SR * 2 * 30:
+        return None
+    vals = array.array("h"); vals.frombytes(raw)
+    return array.array("f", [v / 32768 for v in vals])
+def _tts_disk_put(kunci, samples):
+    try:
+        d = _tts_disk_dir(); os.makedirs(d, exist_ok=True)
+        path = _tts_disk_path(kunci); tmp = path + f".tmp-{os.getpid()}"
+        with open(tmp, "wb") as f:
+            f.write(_to_pcm(samples))
+        os.replace(tmp, path)
+        berkas = sorted((os.path.join(d, n) for n in os.listdir(d)
+                         if n.endswith(".s16")),
+                        key=lambda x: os.path.getmtime(x))
+        for lama in berkas[:-200]:
+            try: os.remove(lama)
+            except OSError: pass
+    except Exception:
+        pass
 _EDGE_FAIL_UNTIL = [0.0]  # circuit breaker edge-tts (monotonic)
 _EDGE_FAIL_STREAK = [0]
 _EDGE_LOG_AT = [0.0]
 _EDGE_UPGRADE_TRIED = [False]
-def tts_available():
+def tts_available(kind="umum"):
     if _TTS_MODE == "off":
         return False
+    # v1.0.182 espeak lokal hanya cadangan nama/donasi supaya
+    # penyebutan nama tidak berhenti; TTS umum tetap natural saja.
     return bool(_edge_available() or _piper_indonesian()
-                or (_TTS_MODE == "espeak" and _espeak_indonesian()))
-def _edge_tts_samples(text):
+                or ((_TTS_MODE == "espeak" or kind in ("nama", "donasi"))
+                    and _espeak_indonesian()))
+def _edge_tts_samples(text, voice=None, rate=None, pitch=None):
     """Suara neural Indonesia via edge-tts -> PCM. Timeout 10 detik;
     gagal (internet/endpoint) -> None, fallback yang bicara."""
     import asyncio
@@ -1315,8 +1352,8 @@ def _edge_tts_samples(text):
     async def ambil():
         data = b""
         async for chunk in edge_tts.Communicate(
-                text, _TTS_VOICE, rate=_TTS_RATE,
-                pitch=_TTS_PITCH).stream():
+                text, voice or _TTS_VOICE, rate=rate or _TTS_RATE,
+                pitch=pitch or _TTS_PITCH).stream():
             if chunk.get("type") == "audio":
                 data += chunk["data"]
         return data
@@ -1362,60 +1399,76 @@ def short_name(name):
     return " ".join(words[:2]) or "penonton"
 def welcome_text(name):
     return f"Selamat datang {short_name(name)}"
-def _tts_text_samples(text):
-    """Sintesis/cache TTS. Kunci cache memuat suara+rate+pitch+mesin:
-    suara robot fallback yang ter-cache TIDAK boleh terus dipakai
-    sesudah narator natural tersedia / suara diganti di panel."""
+def _tts_text_samples(text, kind="umum", attempt=0):
+    """Sintesis/cache TTS. v1.0.182 audit jalur nama: frasa umum
+    yang ter-cache bisa tetap bunyi, sedangkan nama channel unik
+    belum ada di cache dan langsung hilang saat edge gagal/
+    cooldown + antrean penuh. Sekarang cache RAM+disk dicek
+    SEBELUM cooldown, cooldown pendek 20/60/180 dtk, retry nama
+    memakai suara alternatif, dan espeak lokal jadi cadangan
+    terakhir khusus nama/donasi (bukan TTS umum)."""
+    cooldown_aktif = time.monotonic() < _EDGE_FAIL_UNTIL[0]
+    alt = _TTS_PRESETS["gadis" if _TTS_PRESET.startswith("ardi") else "ardi"]
     mesin = []
-    if (_TTS_MODE in ("auto", "edge") and _edge_available()
-            and time.monotonic() >= _EDGE_FAIL_UNTIL[0]):
-        mesin.append(("edge-tts", _edge_tts_samples,
+    if _TTS_MODE in ("auto", "edge") and _edge_available():
+        mesin.append(("edge-tts",
+                      _edge_tts_samples if attempt == 0 and not cooldown_aktif else None,
                       f"edge|{_TTS_VOICE}|{_TTS_RATE}|{_TTS_PITCH}|{text}"))
+        mesin.append(("edge-tts-alt",
+                      (lambda t: _edge_tts_samples(t, alt[0], alt[1], alt[2]))
+                      if attempt >= 1 and not cooldown_aktif else None,
+                      f"edge|{alt[0]}|{alt[1]}|{alt[2]}|{text}"))
     if _TTS_MODE in ("auto", "piper") and _piper_indonesian():
         mesin.append(("piper", _piper_samples, f"piper|{text}"))
-    # v1.0.95: espeak robot TIDAK lagi fallback otomatis. Kas
-    # dengar suara aneh bukan Indonesia saat edge-tts gagal
-    # diam-diam; lebih baik klunting saja daripada robot.
-    # espeak hanya bila BAKSO_TTS=espeak dipilih eksplisit.
-    if _TTS_MODE == "espeak" and _espeak_indonesian():
-        mesin.append(("espeak", _espeak_samples, f"espeak|{text}"))
-    for nama, fn, kunci in mesin:
+    if _espeak_indonesian() and (_TTS_MODE == "espeak" or
+            (kind in ("nama", "donasi") and (attempt >= 1 or cooldown_aktif))):
+        mesin.append(("espeak-lokal", _espeak_samples, f"espeak|{text}"))
+    for nama, _fn, kunci in mesin:
         hit = _TTS_CACHE.get(kunci)
+        if hit is None:
+            hit = _tts_disk_get(kunci)
+            if hit is not None:
+                _TTS_CACHE.put(kunci, hit, len(hit) * 4)
         if hit is not None:
+            print(f"TTS cache {nama} kind={kind}: {text[:60]}", flush=True)
             return hit
+    for nama, fn, kunci in mesin:
+        if fn is None:
+            continue
         try:
             samples = fn(text)
         except Exception as e:
             samples = None
-            if nama == "edge-tts":
-                # v1.0.160 cooldown bertingkat 5/15/30 menit, log
-                # maks 1x/5 menit, TANPA pip upgrade saat live.
+            if nama.startswith("edge-tts"):
                 _EDGE_FAIL_STREAK[0] += 1
-                jeda = (300, 900, 1800)[min(_EDGE_FAIL_STREAK[0] - 1, 2)]
+                jeda = (20, 60, 180)[min(_EDGE_FAIL_STREAK[0] - 1, 2)]
                 _EDGE_FAIL_UNTIL[0] = time.monotonic() + jeda
-                if time.monotonic() - _EDGE_LOG_AT[0] >= 300:
-                    _EDGE_LOG_AT[0] = time.monotonic()
-                    print(f"TTS edge-tts gagal ({e}); cooldown {jeda//60} menit, klunting saja.", flush=True)
+                print(f"TTS edge-tts gagal kind={kind} attempt={attempt} "
+                      f"({e}); cooldown {jeda} detik, retry/fallback lokal "
+                      f"khusus nama tetap jalan.", flush=True)
             else:
-                print(f"TTS {nama} gagal ({e}); coba fallback berikutnya.", flush=True)
+                print(f"TTS {nama} gagal kind={kind} ({e}); "
+                      f"coba fallback berikutnya.", flush=True)
         if samples is not None and len(samples) > SR // 4:
-            if nama == "edge-tts": _EDGE_FAIL_STREAK[0] = 0
-            print(f"TTS bicara via {nama}"
+            if nama.startswith("edge-tts"): _EDGE_FAIL_STREAK[0] = 0
+            print(f"TTS bicara via {nama} kind={kind} attempt={attempt}"
                   + (f" {_TTS_VOICE} rate {_TTS_RATE}" if nama == "edge-tts" else "")
                   + f": {text[:60]}", flush=True)
             _TTS_CACHE.put(kunci, samples, len(samples) * 4)
+            _tts_disk_put(kunci, samples)
             return samples
     return None
 def _piper_samples(text):
-    raw = subprocess.run([_PIPER, "--model", _PIPER_MODEL, "--output-raw"],
+    raw = subprocess.run(["nice", "-n", "10", _PIPER, "--model",
+                          _PIPER_MODEL, "--output-raw"],
                          input=text.encode(), capture_output=True,
-                         timeout=20).stdout
+                         timeout=10).stdout
     pcm = array.array("h"); pcm.frombytes(raw[:len(raw) // 2 * 2])
     return _resample(array.array("f", [v / 32768 for v in pcm]), 22050)
 def _espeak_samples(text):
-    raw = subprocess.run([_TTS_BIN, "-v", "id", "-s", "145", "-p", "40",
-                          "--stdout", text],
-                         capture_output=True, timeout=20).stdout
+    raw = subprocess.run(["nice", "-n", "10", _TTS_BIN, "-v", "id",
+                          "-s", "145", "-p", "40", "--stdout", text],
+                         capture_output=True, timeout=8).stdout
     with wave.open(io.BytesIO(raw)) as wf:
         frames, ch, sw, rate = (wf.readframes(wf.getnframes()),
                                 wf.getnchannels(), wf.getsampwidth(),
@@ -1434,16 +1487,22 @@ def _tts_samples(name, greeting="new"):
 # speak_text diterima, tidak menunggu sintesis edge-tts selesai --
 # penonton dengar respons audible <1 dtk, nama menyusul. Maks 3
 # menunggu; banjir digabung jadi "Selamat datang semuanya".
-_TTS_QUEUE = queue.Queue(maxsize=3)
-_TTS_READY = queue.Queue(maxsize=2)
+# v1.0.182 antre prioritas: nama/donasi tidak lagi kalah oleh TTS
+# umum/event dan tidak hilang karena antrean lama hanya 3.
+_TTS_QUEUE = queue.PriorityQueue(maxsize=16)
+_TTS_READY = queue.PriorityQueue(maxsize=16)
 _TTS_PENDING = set()
+_TTS_PENDING_KIND = {}
+_TTS_SEQ = [0]
 _TTS_LOCK = threading.Lock()
 _TTS_WORKER_STARTED = False
 _TTS_OVERFLOW = [0]
 _TTS_BELL_AT = [0.0]
-def _voice_pcm(text):
+_TTS_PRIO = {"nama": 0, "donasi": 1, "pesanan": 2, "umum": 3}
+def _voice_pcm(text, kind="umum", attempt=0):
     """PCM TTS saja (klunting sudah bunyi di speak_text)."""
-    samples = _tts_text_samples(text) if tts_available() else None
+    samples = (_tts_text_samples(text, kind, attempt)
+               if tts_available(kind) else None)
     if samples is None:
         return None
     gap = array.array("f", bytes(4 * int(SR * .12)))
@@ -1457,25 +1516,41 @@ def _play_ducked(pcm):
         audio.play_pcm(pcm)
 def _tts_synth_worker():
     while True:
-        text = _TTS_QUEUE.get()
+        prio, _seq, text, kind, attempt = _TTS_QUEUE.get()
         try:
-            pcm = _voice_pcm(text)
+            pcm = _voice_pcm(text, kind, attempt)
         except Exception as e:
-            print(f"sintesis TTS error ({e}); lanjut.", flush=True)
+            print(f"sintesis TTS error kind={kind} ({e}); lanjut.", flush=True)
             pcm = None
-        _TTS_READY.put((text, pcm))
+        if pcm is None and kind in ("nama", "donasi") and attempt < 2:
+            jeda = 25 if attempt == 0 else 75
+            print(f"TTS {kind} retry {attempt + 1}/2 dalam {jeda} detik: "
+                  f"{text[:60]}", flush=True)
+            threading.Timer(jeda, speak_text,
+                            args=(text,), kwargs={"kind": kind,
+                            "attempt": attempt + 1, "_retry": True}).start()
+            _TTS_QUEUE.task_done()
+            continue
+        _TTS_READY.put((prio, _seq, text, kind, pcm))
         _TTS_QUEUE.task_done()
 def _tts_play_worker():
     while True:
-        text, pcm = _TTS_READY.get()
+        _prio, _seq, text, kind, pcm = _TTS_READY.get()
         try:
             if pcm and audio:
                 _play_ducked(pcm)
                 time.sleep(len(pcm) / 2 / SR)
+            elif kind in ("nama", "donasi"):
+                print(f"TTS {kind} tetap gagal sesudah retry/fallback; "
+                      f"klunting+banner tetap: {text[:60]}", flush=True)
             with _TTS_LOCK:
-                overflow = _TTS_OVERFLOW[0]; _TTS_OVERFLOW[0] = 0
+                # Sapaan gabungan tidak mendahului nama asli antre.
+                overflow = 0
+                if not any(k in ("nama", "donasi")
+                           for k in _TTS_PENDING_KIND.values()):
+                    overflow = _TTS_OVERFLOW[0]; _TTS_OVERFLOW[0] = 0
             if overflow:
-                pcm = _voice_pcm("Selamat datang semuanya")
+                pcm = _voice_pcm("Selamat datang semuanya", "nama", 2)
                 if pcm and audio:
                     _play_ducked(pcm)
                     time.sleep(len(pcm) / 2 / SR)
@@ -1484,27 +1559,37 @@ def _tts_play_worker():
         finally:
             with _TTS_LOCK:
                 _TTS_PENDING.discard(text)
+                _TTS_PENDING_KIND.pop(text, None)
             _TTS_READY.task_done()
-def speak_text(text):
-    """Masukkan kalimat ke antrean TTS; klunting bunyi SEKARANG
-    (throttle 0,4 dtk) sebagai respons audible seketika. True bila
-    masuk; duplikat menunggu dan kelebihan banjir digabung."""
+def speak_text(text, kind="umum", attempt=0, _retry=False):
+    """Antre prioritas nama>donasi>pesanan>umum; klunting sekarang.
+    True=masuk, 'duplikat'=sudah antre, False=penuh/digabung.
+    Slot nama/donasi dicadangkan: umum maks 4 pending, pesanan
+    maks 8, total maks 16; satu worker sintesis membatasi CPU."""
     global _TTS_WORKER_STARTED
     with _TTS_LOCK:
         if not _TTS_WORKER_STARTED:
             _TTS_WORKER_STARTED = True
             threading.Thread(target=_tts_synth_worker, daemon=True).start()
             threading.Thread(target=_tts_play_worker, daemon=True).start()
-        if text in _TTS_PENDING:
+        if text in _TTS_PENDING and not _retry:
+            return "duplikat"
+        batas = {"umum": 4, "pesanan": 8}.get(kind, 16)
+        if not _retry and len(_TTS_PENDING) >= batas:
+            _TTS_OVERFLOW[0] += 1
+            print(f"TTS antre penuh kind={kind} pending={len(_TTS_PENDING)}; "
+                  f"digabung: {text[:60]}", flush=True)
             return False
+        _TTS_SEQ[0] += 1
         try:
-            _TTS_QUEUE.put_nowait(text)
-            _TTS_PENDING.add(text)
+            _TTS_QUEUE.put_nowait((_TTS_PRIO.get(kind, 3), _TTS_SEQ[0],
+                                   text, kind, attempt))
         except queue.Full:
             _TTS_OVERFLOW[0] += 1
             return False
+        _TTS_PENDING.add(text); _TTS_PENDING_KIND[text] = kind
     now = time.monotonic()
-    if audio and now - _TTS_BELL_AT[0] >= 0.4:
+    if audio and now - _TTS_BELL_AT[0] >= 0.4 and not _retry:
         _TTS_BELL_AT[0] = now
         try:
             audio.trigger("klunting")
@@ -1512,11 +1597,11 @@ def speak_text(text):
             pass
     return True
 def tts_idle():
-    """True bila tidak ada TTS menunggu/diproses (ack chat boleh masuk)."""
+    """True bila tidak ada TTS menunggu/diproses."""
     with _TTS_LOCK:
         return not _TTS_PENDING
 def speak_welcome(name, greeting="new"):
-    return speak_text(welcome_text(name))
+    return speak_text(welcome_text(name), kind="nama")
 def terbilang(n):
     """Angka -> kata Indonesia supaya TTS membaca nominal dengan jelas,
     bukan digit yang bisa ambigu ("25000" -> "dua puluh lima ribu")."""
@@ -1551,7 +1636,7 @@ def donation_text(name, amount):
             f"Jumlahnya {terbilang(amount)} rupiah. "
             f"Terima kasih banyak, {siapa}!")
 def speak_donation(name, amount):
-    return speak_text(donation_text(name, amount))
+    return speak_text(donation_text(name, amount), kind="donasi")
 
 # ---------- menu pesanan lewat chat ----------
 # (kata kunci, label, harga rupiah, jenis gambar)
@@ -4883,6 +4968,10 @@ class ViewerStore:
                                   (key,)).fetchone()
         return key, dict(row), greeting
 
+    def ungreet(self, key):
+        """v1.0.182 sapaan yang gagal masuk antre/throttle join
+        tidak hangus: komentar berikutnya boleh menyapa lagi."""
+        self._greeted.discard(key)
     def record_event(self, key, kind, pts=0, count=1):
         col = {"comment": "comments", "order": "comments", "like": "likes",
                "subscribe": "subscribes", "follow": "subscribes",
@@ -7852,7 +7941,13 @@ class Scene:
                     t - getattr(self, "_join_speak_at", -999) >= 8:
                 if kind == "join":
                     self._join_speak_at = t
-                speak_welcome(name, greeting)
+                hasil_sapa = speak_welcome(name, greeting)
+                if hasil_sapa is False:
+                    self.viewers.ungreet(key)
+                    print(f"TTS nama gagal antre, sapaan tidak hangus: "
+                          f"{short_name(name)}", flush=True)
+            elif kind == "join":
+                self.viewers.ungreet(key)
         elif kind not in ("saweria", "gift") and audio and t - self._last_audio >= 0.4:
             self._last_audio = t
             audio.trigger(kind if kind != "comment" else "comment")
@@ -7968,16 +8063,17 @@ class Scene:
             # tidak ada antrean suara basi saat ramai. Banner di atas
             # selalu respons visual seketika; sapaan pertama sudah
             # dibacakan lewat greeting, tidak dobel.
-            if not greeting and tts_idle() and \
+            if not greeting and \
                     t - getattr(self, "_ack_tts_at", -999) >= 8:
                 teks = " ".join(str(ev["text"]).split())[:60]
                 if teks and "http" not in teks.lower():
                     self._ack_tts_at = t
                     if orders:
                         speak_text(f"Pesanan {short_name(name)}: "
-                                   f"{label} siap dibuat.")
+                                   f"{label} siap dibuat.", kind="pesanan")
                     else:
-                        speak_text(f"{short_name(name)}: {teks}")
+                        speak_text(f"{short_name(name)}: {teks}",
+                                   kind="pesanan")
         elif kind == "like":
             self._points(key, kind, 1); self.likes += 1
             self.steam_until = t + 5; self.hearts_until = t + 4
