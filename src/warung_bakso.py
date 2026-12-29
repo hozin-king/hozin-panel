@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 73  # v1.0.182 TTS nama tidak berhenti: antre prioritas nama/donasi, cache RAM+disk dicek walau edge cooldown, retry bertahap + suara alternatif, fallback lokal espeak khusus nama/donasi, sapaan gagal antre tidak hangus. Basis v1.0.181.
+SESSION_VERSION = 74  # v1.0.183 papan stok/ruko di belakang karakter: gambar-ulang papan paling akhir v180 dihapus, orang lewat menutupi papan (bukan sebaliknya); label pembantu/pelanggan digeser bila menabrak papan/LED. Basis v1.0.182.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -9459,6 +9459,17 @@ class Scene:
         half = spr.width / (2 * S)
         lx = max(half + 6, min(W - half - 6, x))
         ly = max(24, min(H - 24, y))
+        # v1.0.183 label pelanggan tidak menimpa papan
+        # stok/ruko (y768-852) atau LED (y858-888): geser ke
+        # y904 di bawah LED, sama seperti label pembantu.
+        # Badan karakter tetap di depan papan secara alami.
+        for bx0, by0, bx1, by1 in ((92, 768, 330, 852),
+                                   (390, 768, 628, 852),
+                                   (390, 858, 628, 888)):
+            if (lx - half < bx1 and lx + half > bx0
+                    and ly - 18 < by1 and ly + 18 > by0):
+                ly = 904
+                break
         img.paste(spr, (int(lx * S - spr.width / 2),
                         int(ly * S - spr.height / 2)), spr)
 
@@ -10377,12 +10388,14 @@ class Scene:
             self.customer(img, d, c, t)
         if getattr(self, "helper_task", None):
             self.helper_draw(d, t)  # pembantu mengantar: di depan meja
-        # v1.0.180 papan stok/target digambar ulang paling akhir
-        # (sprite cache, paste murah): label/badan pembantu dan
-        # pelanggan yang melintas di depan fasad tidak menimpa
-        # papan target; label pembantu sendiri digeser ke y904
-        # bila menabrak papan, jadi tetap terlihat di bawah LED.
-        self.stock_property_hud(img, d, t)
+        # v1.0.183 papan stok/ruko TIDAK digambar ulang di
+        # akhir (gambar-ulang v1.0.180 dihapus): papan sudah
+        # digambar sebelum pelanggan/pembantu di atas, jadi
+        # orang yang lewat di depannya yang menutupi papan --
+        # bukan papan menutupi karakter (screenshot Kas
+        # 29 Des: papan Ruko Neon menutupi karakter). Label
+        # pembantu/pelanggan digeser ke y904 bila menabrak
+        # papan/LED, jadi label tetap tidak menimpa papan.
         if not emergency:
             self.snow_foreground(d, t)
         if t < self.levelup_until:  # bintang level up
