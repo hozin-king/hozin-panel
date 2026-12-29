@@ -2061,7 +2061,7 @@ async function backup(){
   skeleton(1);
   const t=await apiJ('GET','/api/telegram');
   setMain(`<div class="card"><b>Auto backup ke Telegram</b>
-  <p class="muted">Backup berisi folder situs + pengaturan situs/aplikasi + stream key/token terenkripsi password admin (secrets.enc). Kunci perangkat & password.hash tidak ikut backup, jadi arsip yang didapat orang tidak bisa didekripsi/direstore di VPS lain tanpa password admin kamu. Buat bot lewat @BotFather di Telegram, lalu isi token dan chat id kamu (bisa dicek lewat @userinfobot).</p>
+  <p class="muted">Backup berisi folder situs + pengaturan situs/aplikasi + stream key/token terenkripsi password admin (secrets.enc). Kunci perangkat & password.hash tidak ikut backup, jadi arsip yang didapat orang tidak bisa didekripsi/direstore di VPS lain tanpa password admin kamu. Buat bot lewat @BotFather di Telegram, lalu isi token dan chat id kamu (bisa dicek lewat @userinfobot). Bot yang sama otomatis mengirim alert keamanan ke chat pribadi owner untuk login/password/OTP/token/stream key/backup/restore/update/plugin/GPU/hapus/config, lengkap email tersensor, IP, attempt, waktu, dan UA.</p>
   ${botTelegramInfo(t)}
   <div class="grid">
     <input id="btoken" placeholder="Bot token ${t.token_masked?'('+esc(t.token_masked)+', kosongkan kalau tidak diganti)':''}">

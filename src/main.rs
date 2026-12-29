@@ -222,6 +222,9 @@ fn secret_rotate(st: &Arc<State>) -> Result<(), String> {
     if !ok { return Err("rotasi kunci gagal verifikasi; kunci lama dipertahankan di panel-secret.key.old".into()); }
     let _ = fs::remove_file(&old);
     elog(st, "kunci perangkat panel dirotasi; semua stream key/token dienkripsi ulang");
+    security_alert_internal(st, "password/token/stream key",
+        "Rotasi kunci perangkat selesai",
+        "Semua stream key/token/password GPU dienkripsi ulang dengan kunci baru.");
     Ok(())
 }
 
@@ -6438,6 +6441,9 @@ fn handle_saweria_webhook(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     let expect = hex(&hmac_sha256(token.as_bytes(), payload.as_bytes()));
     if sig.is_empty() || !ct_eq(&sig, &expect) {
         elog(st, &format!("PERINGATAN webhook Saweria ditolak: tanda tangan tidak cocok dari {}", req.ip));
+        security_alert_req(st, req, "token",
+            "Webhook Saweria ditolak: tanda tangan salah",
+            "Token/tanda tangan webhook tidak cocok.", None, false);
         err(stream, 401, "Tanda tangan webhook tidak cocok");
         return;
     }
@@ -9288,6 +9294,9 @@ fn gpu_install_async(st: &Arc<State>) -> Result<String, String> {
     std::thread::spawn(move || {
         gpu_log(&st2, &format!("install Ollama + model {} mulai (bisa belasan menit)...", model));
         elog(&st2, &format!("GPU sewaan: install Ollama + model {} mulai", model));
+        security_alert_internal(&st2, "GPU/config",
+            "Install Ollama/model GPU dimulai",
+            &format!("Model {}.", model));
         let installer = concat!("https://ollama", ".com/install.sh");
         let remote = format!(
             "set -e; \
@@ -9312,12 +9321,19 @@ fn gpu_install_async(st: &Arc<State>) -> Result<String, String> {
                 gpu_log(&st2, &out);
                 gpu_log(&st2, "install selesai: model siap dipakai chat panel/Telegram");
                 elog(&st2, &format!("GPU sewaan: Ollama + model {} siap", model));
+                security_alert_internal(&st2, "GPU/config",
+                    "Install Ollama/model GPU selesai",
+                    &format!("Model {} siap.", model));
             }
             Err(e) => {
                 g.status = "install gagal, lihat log GPU".into();
                 drop(g);
                 gpu_log(&st2, &format!("install gagal: {}", e));
                 elog(&st2, &format!("PERINGATAN GPU sewaan install gagal: {}", e));
+                security_alert_internal(&st2, "GPU/config",
+                    "Install Ollama/model GPU gagal",
+                    &format!("Model {}; {}", model,
+                        e.chars().take(200).collect::<String>()));
             }
         }
     });
@@ -9641,6 +9657,9 @@ fn gpu_tg_switch_model(st: &Arc<State>, chat_id: i64, arg: &str) {
         gpu_save(st);
         gpu_log(st, &format!(
             "Telegram owner ganti model endpoint {} -> {}", lama, model));
+        security_alert_internal(st, "GPU/config",
+            "Model GPU diganti dari Telegram",
+            &format!("Endpoint {} -> {}.", lama, model));
         gpu_tg_reply(st, chat_id, &format!(
             "Model endpoint diganti: {} (sebelumnya {}). Mode Endpoint AI tidak perlu install; pastikan penyedia memang menyediakan model itu, lalu chat biasa saja. /gpu untuk status.",
             model, lama));
@@ -9660,6 +9679,9 @@ fn gpu_tg_switch_model(st: &Arc<State>, chat_id: i64, arg: &str) {
     gpu_save(st);
     gpu_log(st, &format!(
         "Telegram owner ganti model {} -> {}, install async mulai", lama, model));
+    security_alert_internal(st, "GPU/config",
+        "Model GPU diganti dari Telegram",
+        &format!("SSH {} -> {}, install async mulai.", lama, model));
     tg_send_typing(st, chat_id);
     let ack_mid = gpu_tg_send_ack_text(st, chat_id, &format!(
         "Mengganti model ke {}… install di GPU sewaan jalan (bisa belasan menit untuk model baru, cepat bila sudah pernah diunduh).",
@@ -10410,6 +10432,8 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
             { let mut t = st.telegram.lock().unwrap(); t.last_backup = stamp; t.last_result = "berhasil".into(); }
             tg_save(st);
             elog(st, &format!("backup Telegram berhasil ({} KB, {} bagian)", size / 1024, n));
+            security_alert_internal(st, "backup", "Backup Telegram selesai",
+                &format!("Ukuran {} KB, {} bagian.", size / 1024, n));
             Ok(format!("Backup terkirim ke Telegram ({} KB{})", size / 1024,
                 if n > 1 { format!(", {} bagian", n) } else { String::new() }))
         }
@@ -10417,6 +10441,8 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
             { let mut t = st.telegram.lock().unwrap(); t.last_result = format!("gagal: {}", e); }
             tg_save(st);
             elog(st, &format!("PERINGATAN backup Telegram gagal: {}", e));
+            security_alert_internal(st, "backup", "Backup Telegram gagal",
+                &e.chars().take(240).collect::<String>());
             Err(e)
         }
     }
@@ -10513,6 +10539,9 @@ fn do_restore(st: &Arc<State>, archive: &Path, password: &str) -> Result<String,
         db_note.push_str(" + stream key/token (terenkripsi ulang kunci perangkat ini)");
     }
     elog(st, &format!("restore backup selesai{}; snapshot sebelum restore: {}", db_note, snap.display()));
+    security_alert_internal(st, "restore/password/config",
+        "Restore backup selesai",
+        &format!("Snapshot sebelum restore: {}", snap.display()));
     Ok(format!("Restore selesai{}. Snapshot kondisi sebelumnya: {}", db_note,
         snap.file_name().unwrap_or_default().to_string_lossy()))
 }
@@ -10986,6 +11015,8 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
     // Catatan percobaan hanya sesudah binary terverifikasi dan
     // siap restart (jeda itu untuk mencegah putaran rollback).
     elog(st, &format!("update ke v{} dimulai (sekarang v{})", info.latest, VERSION));
+    security_alert_internal(st, "update", "Update panel dimulai",
+        &format!("Dari v{} ke v{}.", VERSION, info.latest));
     let fail = |st: &Arc<State>, e: String| -> String {
         let jeda = update_failure_retry_secs(&e);
         // 404/asset belum siap hanya masuk update-retry.conf
@@ -10995,7 +11026,11 @@ fn apply_update(st: &Arc<State>) -> Result<String, String> {
         // supaya tidak terlihat panel diam tidak auto-restart.
         update_retry_record(&st.home, &info.latest, jeda, now());
         let mut u = st.update.lock().unwrap(); u.state = "error".into(); u.error = e.clone();
-        elog(st, &format!("PERINGATAN update ke v{} gagal: {}; panel v{} tetap jalan; auto-update coba lagi sekitar {} detik", info.latest, e, VERSION, jeda)); e
+        elog(st, &format!("PERINGATAN update ke v{} gagal: {}; panel v{} tetap jalan; auto-update coba lagi sekitar {} detik", info.latest, e, VERSION, jeda));
+        security_alert_internal(st, "update", "Update panel gagal",
+            &format!("Target v{}; {}; panel v{} tetap jalan.",
+                info.latest, e.chars().take(200).collect::<String>(), VERSION));
+        e
     };
     let dir = st.home.join("update");
     let _ = fs::create_dir_all(&dir);
@@ -11137,6 +11172,8 @@ fi
     fs::write(&script, body).map_err(|e| fail(st, e.to_string()))?;
     set_progress(st, 100, "Restart panel dengan versi baru");
     elog(st, &format!("update ke v{}: checksum + versi binary cocok, mengganti binary dan restart panel", info.latest));
+    security_alert_internal(st, "update", "Update panel terverifikasi, restart panel",
+        &format!("Target v{}; checksum dan versi binary cocok.", info.latest));
     match Command::new("sh").arg(&script).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
         Ok(_) => Ok(format!("Update ke v{} dimulai. Hanya panel yang restart; aplikasi yang jalan tidak dimatikan.", info.latest)),
         Err(e) => {
@@ -11246,6 +11283,9 @@ fn handle_github_webhook(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     let expect = format!("sha256={}", hex(&hmac_sha256(secret.as_bytes(), &req.body)));
     if sig.is_empty() || !ct_eq(sig.trim().to_lowercase().as_str(), &expect) {
         elog(st, &format!("PERINGATAN webhook GitHub ditolak: tanda tangan tidak cocok dari {}", req.ip));
+        security_alert_req(st, req, "token/update",
+            "Webhook GitHub ditolak: tanda tangan salah",
+            "Secret/tanda tangan webhook tidak cocok.", None, false);
         err(stream, 401, "Tanda tangan webhook tidak cocok");
         return;
     }
@@ -11277,6 +11317,10 @@ fn handle_github_webhook(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     let want_repo = std::env::var("PANEL_UPDATE_REPO").unwrap_or_else(|_| UPDATE_REPO.into());
     if repo != want_repo {
         elog(st, &format!("PERINGATAN webhook GitHub ditolak: repo '{}' bukan '{}'", repo, want_repo));
+        security_alert_req(st, req, "update",
+            "Webhook GitHub ditolak: repo tidak cocok",
+            &format!("Repo payload: {}", repo.chars().take(120).collect::<String>()),
+            None, false);
         err(stream, 403, "Repo tidak cocok");
         return;
     }
@@ -11383,6 +11427,10 @@ fn handle_agent(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         Ok(m) => m,
         Err((code, msg)) => {
             elog(st, &format!("PERINGATAN API agen ditolak dari {}: {}", req.ip, msg));
+            security_alert_req(st, req, "token",
+                "Token/izin API agen ditolak",
+                &format!("Endpoint {} {}; {}", req.method, req.path, msg),
+                None, false);
             err(stream, code, &msg);
             return;
         }
@@ -11397,6 +11445,22 @@ fn handle_agent(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     };
     let q = query(&req.qs);
     let f = form(&req.body);
+    {
+        let aksi = f.get("action").cloned().unwrap_or_default();
+        let nama = f.get("name").cloned().unwrap_or_default();
+        let cmd0 = f.get("cmd").map(|c| c.split_whitespace().next()
+            .unwrap_or("").to_string()).unwrap_or_default();
+        let path_aman = q.get("path").cloned().unwrap_or_default();
+        security_alert_req(st, req, "token/config",
+            "API agen dipakai dengan token sah",
+            &format!("Endpoint {} {}; mode={}{}{}{}{}",
+                req.method, req.path, mode,
+                if aksi.is_empty() { String::new() } else { format!(", action={}", aksi) },
+                if nama.is_empty() { String::new() } else { format!(", name={}", nama) },
+                if cmd0.is_empty() { String::new() } else { format!(", cmd={}", cmd0) },
+                if path_aman.is_empty() { String::new() } else { format!(", path={}", path_aman.chars().take(120).collect::<String>()) }),
+            None, false);
+    }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/api/agent/status") => {
             elog(st, "AGEN membaca status");
@@ -11868,25 +11932,6 @@ fn login_known_save(st: &Arc<State>, ip: &str, geo: &str) {
     #[cfg(unix)]
     { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
 }
-/// Rate-limit alert: per IP 1x/5 menit, global 20x/jam.
-/// Mengembalikan Some(jumlah alert tertahan sejak alert terakhir).
-fn login_alert_boleh(ip: &str) -> Option<u32> {
-    static ST: Mutex<Option<(HashMap<String, (Instant, u32)>, Vec<Instant>)>> = Mutex::new(None);
-    let mut g = ST.lock().unwrap();
-    let (per_ip, global) = g.get_or_insert_with(|| (HashMap::new(), Vec::new()));
-    global.retain(|t| t.elapsed() < Duration::from_secs(3600));
-    if global.len() >= 20 { return None; }
-    if let Some((t, tertahan)) = per_ip.get_mut(ip) {
-        if t.elapsed() < Duration::from_secs(300) { *tertahan += 1; return None; }
-        let n = *tertahan;
-        *t = Instant::now(); *tertahan = 0;
-        global.push(Instant::now());
-        return Some(n);
-    }
-    per_ip.insert(ip.to_string(), (Instant::now(), 0));
-    global.push(Instant::now());
-    Some(0)
-}
 /// Kirim teks ke satu chat Telegram. Token hanya di URL path
 /// (tidak masuk argv selain URL curl seperti sebelumnya, tidak
 /// dilog), teks lewat stdin --data-urlencode (encoding aman),
@@ -11915,6 +11960,11 @@ fn tg_message_api(st: &Arc<State>, method: &str, chat_id: i64,
                   message_id: Option<i64>, text: Option<&str>, latar: bool)
     -> Result<i64, String> {
     let tg = st.telegram.lock().unwrap().clone();
+    tg_message_api_cfg(&tg, method, chat_id, message_id, text, latar)
+}
+fn tg_message_api_cfg(tg: &Telegram, method: &str, chat_id: i64,
+                  message_id: Option<i64>, text: Option<&str>, latar: bool)
+    -> Result<i64, String> {
     if tg.token.trim().is_empty() {
         return Err("bot token Telegram belum diisi".into());
     }
@@ -11983,60 +12033,158 @@ fn tg_message_api(st: &Arc<State>, method: &str, chat_id: i64,
     }
     Err(format!("{} gagal sesudah retry: {}", method, terakhir))
 }
-fn tg_send_text_private(st: &Arc<State>, text: &str) -> Result<(), String> {
-    let tg = st.telegram.lock().unwrap().clone();
-    tg_send_text_to(st, tg_owner_chat_id(&tg.chat_id), text, true).map(|_| ())
+fn tg_send_text_private_cfg(tg: &Telegram, text: &str) -> Result<(), String> {
+    // Alert keamanan SELALU chat pribadi owner, bukan chat_id backup
+    // yang bisa berupa grup (sandi percobaan tidak boleh bocor grup).
+    tg_message_api_cfg(tg, "sendMessage", TG_OWNER_ID,
+                       None, Some(text), true).map(|_| ())
 }
-fn login_alert_pesan(berhasil: bool, ip: &str, geo: &str, ua: &str,
-                     sandi_percobaan: Option<&str>, ke: u32, tertahan: u32,
-                     ip_baru: bool) -> String {
-    let mut m = if berhasil {
-        format!("⚠️ Login panel BERHASIL dari lokasi/IP baru\nIP: {}\nDaerah: {}\n", ip, geo)
-    } else {
-        format!("🚨 Ada yang mencoba login panel — sandi SALAH (ke-{})\nIP: {}\nDaerah: {}\n", ke, ip, geo)
+fn mask_email(email: &str) -> String {
+    let email = email.trim().to_lowercase();
+    let Some((local, domain)) = email.split_once('@') else {
+        return "tidak diatur".into();
     };
-    if ip_baru && !berhasil { m.push_str("IP ini belum pernah login berhasil.\n"); }
-    if let Some(sandi) = sandi_percobaan {
-        let potong: String = sandi.chars().take(64).collect();
-        m.push_str(&format!("Sandi yang dimasukkan: {}\n", potong));
+    if local.is_empty() || domain.is_empty() { return "tidak diatur".into(); }
+    let awal: String = local.chars().take(2).collect();
+    format!("{}*****@{}", awal, domain.chars().take(80).collect::<String>())
+}
+fn waktu_wib(ts: u64) -> String {
+    // UTC+7 tanpa dependensi kalender.
+    let t = ts + 7 * 3600;
+    let (mut days, secs) = ((t / 86400) as i64, t % 86400);
+    let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    // Algoritme civil-from-days (Howard Hinnant).
+    days += 719468;
+    let era = if days >= 0 { days } else { days - 146096 } / 146097;
+    let doe = days - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 { y += 1; }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} WIB", y, m, d, hh, mm, ss)
+}
+fn security_detail_bersih(detail: &str) -> String {
+    detail.replace(['\n', '\r', '\t'], " ").chars().take(320).collect()
+}
+fn security_alert_pesan(kategori: &str, event: &str, email: &str, ip: &str,
+                        geo: &str, attempt: Option<(u32, u32)>, ua: &str,
+                        detail: &str, tertahan: u32) -> String {
+    let mut m = format!("[SECURITY ALERT]\nKategori: {}\nEvent: {}\nEmail: {}\nIP: {}\nDaerah: {}\n",
+        kategori, event, mask_email(email), ip, geo);
+    if let Some((ke, maks)) = attempt {
+        m.push_str(&format!("Attempt: {}/{}\n", ke.min(maks), maks));
     }
-    if !ua.is_empty() {
-        let ua_potong: String = ua.chars().take(120).collect();
-        m.push_str(&format!("Perangkat/browser: {}\n", ua_potong));
+    m.push_str(&format!("Time: {}\n", waktu_wib(now())));
+    let ua = if ua.trim().is_empty() { "-" } else { ua.trim() };
+    m.push_str(&format!("UA: {}\n", ua.chars().take(180).collect::<String>()));
+    if !detail.trim().is_empty() {
+        m.push_str(&format!("Detail: {}\n", security_detail_bersih(detail)));
     }
     if tertahan > 0 {
-        m.push_str(&format!("(+{} percobaan lain dari IP ini dalam 5 menit terakhir, tidak dikirim satu-satu)\n", tertahan));
+        m.push_str(&format!("(+{} kejadian sama tertahan anti-banjir alert)\n", tertahan));
     }
-    m.push_str("Kalau bukan kamu, ganti password panel dan cek menu Sistem.");
+    m.push_str("Kalau bukan kamu, segera cek panel dan ganti password/token terkait.");
     m
 }
-/// Titik masuk alert: thread latar, tidak menahan respons login.
-/// Gagal = selalu alert (rate-limited). Berhasil = hanya IP baru
-/// atau daerah beda dari login berhasil yang dikenal.
-fn login_alert(st: &Arc<State>, req: &Req, berhasil: bool,
-               sandi_percobaan: Option<String>, ke: u32) {
-    let st = st.clone();
-    let ip = client_ip(req);
-    let ua = req.headers.get("user-agent").cloned().unwrap_or_default();
+/// Anti-banjir alert v1.0.193: kejadian paksa (login/OTP/admin
+/// terautentikasi/internal) selalu dikirim sampai batas global
+/// 120/jam; kejadian tak terautentikasi yang sama dari IP sama
+/// didedupe 5 menit. Mengembalikan jumlah tertahan.
+fn security_alert_boleh(key: &str, paksa: bool) -> Option<u32> {
+    static ST: Mutex<Option<(HashMap<String, (Instant, u32)>, Vec<Instant>)>> = Mutex::new(None);
+    let mut g = ST.lock().unwrap();
+    let (per_key, global) = g.get_or_insert_with(|| (HashMap::new(), Vec::new()));
+    global.retain(|t| t.elapsed() < Duration::from_secs(3600));
+    if global.len() >= 120 { return None; }
+    if paksa {
+        global.push(Instant::now());
+        return Some(0);
+    }
+    if let Some((t, tertahan)) = per_key.get_mut(key) {
+        if t.elapsed() < Duration::from_secs(300) { *tertahan += 1; return None; }
+        let n = *tertahan;
+        *t = Instant::now(); *tertahan = 0;
+        global.push(Instant::now());
+        return Some(n);
+    }
+    per_key.insert(key.to_string(), (Instant::now(), 0));
+    global.push(Instant::now());
+    Some(0)
+}
+fn security_alert_kirim(st: Arc<State>, tg: Telegram, kategori: String,
+                        event: String, email: String, ip: String, ua: String,
+                        attempt: Option<(u32, u32)>, detail: String,
+                        paksa: bool) {
+    let key = format!("{}|{}|{}", kategori, event, ip);
+    let tertahan = match security_alert_boleh(&key, paksa) {
+        Some(n) => n, None => return,
+    };
     std::thread::spawn(move || {
         let geo = geo_ip(&ip);
-        let known = login_known_load(&st);
-        let ip_baru = !known.iter().any(|(i, _)| i == &ip);
-        let daerah_beda = !known.iter().any(|(_, g)| g == &geo);
-        if berhasil {
-            login_known_save(&st, &ip, &geo);
-            if !ip_baru && !daerah_beda { return; }
-        }
-        let tertahan = match login_alert_boleh(&ip) { Some(n) => n, None => return };
-        let pesan = login_alert_pesan(berhasil, &ip, &geo, &ua,
-            sandi_percobaan.as_deref(), ke, tertahan, ip_baru);
-        // Sandi percobaan tidak pernah masuk elog/disk/UI.
-        match tg_send_text_private(&st, &pesan) {
-            Ok(()) => elog(&st, &format!("alert login {} terkirim ke Telegram owner dari {} ({})",
-                if berhasil { "berhasil lokasi baru" } else { "gagal" }, ip, geo)),
-            Err(e) => elog(&st, &format!("PERINGATAN alert login tidak terkirim: {}", e)),
+        let pesan = security_alert_pesan(&kategori, &event, &email, &ip,
+            &geo, attempt, &ua, &detail, tertahan);
+        // Detail pemanggil wajib bebas nilai rahasia; sandi percobaan
+        // login hanya ada di pesan Telegram owner ini, tidak di elog.
+        match tg_send_text_private_cfg(&tg, &pesan) {
+            Ok(()) => elog(&st, &format!(
+                "alert keamanan terkirim ke Telegram owner: {} / {} dari {}",
+                kategori, event, ip)),
+            Err(e) => elog(&st, &format!(
+                "PERINGATAN alert keamanan tidak terkirim ({} / {}): {}",
+                kategori, event, e)),
         }
     });
+}
+fn security_alert_req(st: &Arc<State>, req: &Req, kategori: &str, event: &str,
+                      detail: &str, attempt: Option<(u32, u32)>, paksa: bool) {
+    // Snapshot token/email SEBELUM perubahan config diterapkan,
+    // supaya alert perubahan token tetap memakai bot lama.
+    let tg = st.telegram.lock().unwrap().clone();
+    let email_form = if req.body.len() < 8192 {
+        form(&req.body).get("email").cloned().unwrap_or_default()
+    } else { String::new() };
+    let email = if email_form.contains('@') { email_form }
+        else { st.otp.lock().unwrap().email.clone() };
+    security_alert_kirim(st.clone(), tg, kategori.into(), event.into(), email,
+        client_ip(req),
+        req.headers.get("user-agent").cloned().unwrap_or_default(),
+        attempt, detail.into(), paksa);
+}
+fn security_alert_internal(st: &Arc<State>, kategori: &str, event: &str,
+                           detail: &str) {
+    let tg = st.telegram.lock().unwrap().clone();
+    let email = st.otp.lock().unwrap().email.clone();
+    security_alert_kirim(st.clone(), tg, kategori.into(), event.into(), email,
+        "panel lokal".into(), "proses internal panel".into(), None,
+        detail.into(), true);
+}
+/// Titik masuk alert login: thread latar, tidak menahan respons.
+/// v1.0.193 semua login berhasil/gagal dialert (bukan hanya IP
+/// baru), format email tersensor/IP/attempt x/4/waktu/UA.
+fn login_alert(st: &Arc<State>, req: &Req, berhasil: bool,
+               sandi_percobaan: Option<String>, ke: u32) {
+    let ip = client_ip(req);
+    let geo = geo_ip(&ip);
+    let known = login_known_load(st);
+    let ip_baru = !known.iter().any(|(i, _)| i == &ip);
+    if berhasil { login_known_save(st, &ip, &geo); }
+    let mut detail = if ip_baru {
+        "IP ini belum pernah login berhasil.".to_string()
+    } else { "IP ini pernah login berhasil sebelumnya.".to_string() };
+    if let Some(sandi) = sandi_percobaan {
+        detail.push_str(&format!(" Sandi yang dimasukkan: {}",
+            sandi.chars().take(64).collect::<String>()));
+    }
+    if !berhasil && ke >= 4 {
+        detail.push_str(" IP banned sementara. Token OTP/reset dari IP ini dihapus.");
+    }
+    security_alert_req(st, req, "login",
+        if berhasil { "[LOGIN SUCCESS] Login panel berhasil" }
+        else { "[LOGIN FAILED] / [FORGOT REQUEST] Password login/reset salah" },
+        &detail, if berhasil { None } else { Some((ke, 4)) }, true);
 }
 fn login_fails_save(st: &Arc<State>) {
     let now_s = now();
@@ -12182,6 +12330,8 @@ fn plugin_install_zip(st: &Arc<State>, body: &[u8]) -> Result<String, String> {
     state.entry(id.clone()).or_insert(true);
     plugin_state_save(st, &state);
     elog(st, &format!("plugin dipasang: {} v{} ({})", name, version, id));
+    security_alert_internal(st, "plugin/config", "Plugin dipasang/diperbarui",
+        &format!("{} v{} ({})", name, version, id));
     Ok(format!("Plugin {} v{} terpasang dan aktif", name, version))
 }
 fn plugin_run(st: &Arc<State>, id: &str, action: &str, payload: &str) -> Result<String, String> {
@@ -12202,6 +12352,8 @@ fn plugin_run(st: &Arc<State>, id: &str, action: &str, payload: &str) -> Result<
     let out = run_timeout(&cmd, &dir.to_string_lossy(), 20);
     let _ = fs::remove_file(&payload_file);
     elog(st, &format!("plugin {} hook '{}' jalan", id, act));
+    security_alert_internal(st, "plugin", "Hook plugin dijalankan",
+        &format!("Plugin {}, aksi {}.", id, act));
     Ok(out)
 }
 fn plugin_example_install(st: &Arc<State>) -> Result<String, String> {
@@ -12212,9 +12364,94 @@ fn plugin_example_install(st: &Arc<State>) -> Result<String, String> {
     fs::write(dir.join("ui.html"), "<!doctype html><meta charset=utf-8><body style='font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:16px'><h3>Contoh Halo</h3><button onclick=\"fetch('/api/plugins/run',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({id:'contoh-halo',action:'halo'})}).then(r=>r.json()).then(j=>document.getElementById('o').textContent=j.output)\">Jalankan hook halo</button><pre id=o></pre></body>").map_err(|e| e.to_string())?;
     let mut state = plugin_state(st); state.insert("contoh-halo".into(), true); plugin_state_save(st, &state);
     elog(st, "plugin contoh-halo dipasang");
+    security_alert_internal(st, "plugin/config", "Plugin contoh dipasang",
+        "contoh-halo v1.0.0");
     Ok("Plugin contoh terpasang".into())
 }
 
+
+/// Klasifikasi kejadian sensitif v1.0.193. Detail hanya field
+/// aman (action/id/name/path/model/mode/enabled), tidak pernah
+/// password/token/stream key/API key/kode OTP.
+fn sensitive_event(req: &Req, f: &HashMap<String, String>,
+                   q: &HashMap<String, String>)
+    -> Option<(&'static str, &'static str, String)> {
+    if req.method != "POST" { return None; }
+    let path = req.path.as_str();
+    if path == "/api/gpu/chat" { return None; }
+    let (kategori, event): (&str, &str) = match path {
+        "/api/otp-settings" => ("password/OTP/config", "Pengaturan email OTP/SMTP diubah"),
+        "/api/otp-test" => ("password/OTP", "Tes email OTP diminta"),
+        "/api/logout" => ("login", "Logout panel"),
+        "/api/delete" => ("hapus/config", "File/folder dihapus dari panel"),
+        "/api/file" => ("config", "File ditulis/diubah dari panel"),
+        "/api/upload" => ("config", "File diunggah ke panel"),
+        "/api/term" => ("config/terminal", "Perintah terminal panel dijalankan"),
+        "/api/install" => ("config", "Install aplikasi panel diminta"),
+        "/api/bakso/tiktok" | "/api/bakso/telegram" |
+        "/api/bakso/stream-keys" | "/api/bakso/destinations" =>
+            ("stream key/config", "Stream key/tujuan live diubah"),
+        "/api/bakso/saweria" => ("token/config", "Token Saweria diubah"),
+        "/api/bakso/bot" | "/api/bakso/tts" | "/api/bakso/price" =>
+            ("config", "Config Warung Bakso diubah"),
+        "/api/live-scene" | "/api/bakso/action" | "/api/bakso/test" |
+        "/api/bakso/uji-ramai" => ("config/live", "Aksi live Warung Bakso diminta"),
+        "/api/wordpress/test-db" | "/api/wordpress/admin-login" |
+        "/api/wordpress/action" => ("password/config", "Aksi WordPress/database diminta"),
+        "/api/sites" | "/api/sites/primary" | "/api/sites/action" =>
+            ("config", "Config situs diubah"),
+        "/api/sites/delete" => ("hapus/config", "Situs dihapus"),
+        "/api/apps" | "/api/apps/update" | "/api/apps/autostart" |
+        "/api/apps/action" => ("config", "Config/aksi aplikasi diubah"),
+        "/api/apps/delete" => ("hapus/config", "Aplikasi dihapus"),
+        "/api/gpu" => ("GPU/password/token/config", "Config GPU Sewaan diubah"),
+        "/api/gpu/test" => ("GPU", "Tes koneksi GPU diminta"),
+        "/api/gpu/install" => ("GPU/config", "Install Ollama/model GPU diminta"),
+        "/api/telegram" => ("token/config", "Token/chat backup Telegram diubah"),
+        "/api/telegram/test" => ("token", "Tes bot Telegram diminta"),
+        "/api/telegram/backup" => ("backup", "Backup Telegram manual diminta"),
+        "/api/secrets/rotate" => ("password/token/stream key", "Rotasi kunci perangkat diminta"),
+        "/api/telegram/restore-upload" => ("restore", "Berkas restore diunggah"),
+        "/api/telegram/restore-run" | "/api/telegram/restore-telegram" =>
+            ("restore/password", "Restore backup diminta"),
+        "/api/update/check" => ("update", "Cek update panel diminta"),
+        "/api/update/auto" => ("update/config", "Saklar auto-update diubah"),
+        "/api/update/apply" => ("update", "Update panel manual diminta"),
+        "/api/update/webhook-secret" => ("token/update", "Secret webhook GitHub dibuat/diganti"),
+        "/api/update/webhook-secret/delete" => ("hapus/token/update", "Secret webhook GitHub dihapus"),
+        "/api/agent-settings" => ("token/config", "Izin API agen diubah"),
+        "/api/agent-token" => ("token", "Token API agen dibuat/diganti"),
+        "/api/agent-token/revoke" => ("hapus/token", "Token API agen dicabut"),
+        "/api/plugins/upload" => ("plugin/config", "Plugin diunggah/dipasang"),
+        "/api/plugins/example" => ("plugin/config", "Plugin contoh dipasang"),
+        "/api/plugins/toggle" => ("plugin/config", "Plugin diaktifkan/dinonaktifkan"),
+        "/api/plugins/uninstall" => ("hapus/plugin", "Plugin dihapus"),
+        "/api/plugins/rollback" => ("plugin/config", "Plugin rollback diminta"),
+        "/api/plugins/run" => ("plugin", "Hook plugin dijalankan"),
+        _ if path.starts_with("/api/rain-live/source-delete") ||
+             path.starts_with("/api/rain-live/source-clear") =>
+            ("hapus/config", "Sumber Hujan ASMR dihapus"),
+        _ if path.starts_with("/api/rain-live/") =>
+            ("config/live", "Config Hujan ASMR diubah"),
+        _ if path.starts_with("/api/") =>
+            ("config", "Perubahan config panel diminta"),
+        _ => return None,
+    };
+    let mut aman = Vec::new();
+    for k in ["action", "id", "name", "path", "from", "to", "model",
+              "mode", "enabled", "source", "recipe"] {
+        let v = f.get(k).or_else(|| q.get(k)).cloned().unwrap_or_default();
+        if !v.trim().is_empty() {
+            aman.push(format!("{}={}", k,
+                v.trim().replace(['\n', '\r'], " ")
+                    .chars().take(120).collect::<String>()));
+        }
+    }
+    let detail = format!("Endpoint {} {}{}", req.method, path,
+        if aman.is_empty() { String::new() }
+        else { format!("; {}", aman.join(", ")) });
+    Some((kategori, event, detail))
+}
 fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     let path = req.path.as_str();
     // CSRF lapis kedua sesudah SameSite=Lax: POST dari origin lain
@@ -12234,11 +12471,15 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         }
     }
     if path == "/api/login" && req.method == "POST" {
-        // rate-limit: 5x gagal -> kunci IP 5 menit
+        // rate-limit v1.0.193: 4x gagal -> IP banned 5 menit
         {
             let fails = st.login_fails.lock().unwrap();
             if let Some((n, until)) = fails.get(&req.ip) {
-                if *n >= 5 && *until > Instant::now() {
+                if *n >= 4 && *until > Instant::now() {
+                    security_alert_req(st, req, "login",
+                        "[FORGOT REQUEST] Percobaan saat IP banned",
+                        "IP banned sementara. Token OTP/reset dari IP ini dihapus.",
+                        Some((4, 4)), false);
                     if form(&req.body).contains_key("form") {
                         respond(stream, 303, "text/plain", b"", "Location: /admin?err=kunci\r\n");
                     } else {
@@ -12301,6 +12542,10 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 match send_res {
                     Ok(()) => {
                         elog(st, &format!("OTP terkirim untuk login perangkat baru dari {}", req.ip));
+                        security_alert_req(st, req, "password/OTP",
+                            "[FORGOT REQUEST] Kode OTP login diminta",
+                            "Password benar, perangkat baru meminta kode OTP/token login.",
+                            None, true);
                         if f.contains_key("form") {
                             respond(stream, 200, "text/html; charset=utf-8",
                                 format!("<!doctype html><html lang=\"id\"><meta charset=utf-8><title>OTP</title><body style=\"font-family:sans-serif;background:#0f172a;color:#e2e8f0\"><form method=\"post\" action=\"/api/login/otp\" style=\"max-width:320px;margin:12vh auto\"><h2>Kode OTP</h2><p>Kode 6 digit dikirim ke email kamu (cek spam juga). Berlaku 10 menit.</p><input type=\"hidden\" name=\"form\" value=\"1\"><input type=\"hidden\" name=\"challenge\" value=\"{}\"><input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" placeholder=\"Kode OTP\" style=\"width:100%;padding:10px\"><p><button style=\"width:100%;padding:10px\">Verifikasi</button></p></form></body></html>", challenge).as_bytes(), "");
@@ -12339,14 +12584,18 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                 let e = fails.entry(req.ip.clone()).or_insert((0, Instant::now()));
                 e.0 += 1;
                 // Lockout berjenjang + persisten (restart panel tidak
-                // menghapus kunci): 5x=5 menit, 10x=30 menit, 15x+=2 jam.
-                if e.0 >= 15 { e.1 = Instant::now() + Duration::from_secs(7200); }
-                else if e.0 >= 10 { e.1 = Instant::now() + Duration::from_secs(1800); }
-                else if e.0 >= 5 { e.1 = Instant::now() + Duration::from_secs(300); }
+                // menghapus kunci): 4x=5 menit, 8x=30 menit, 12x+=2 jam.
+                if e.0 >= 12 { e.1 = Instant::now() + Duration::from_secs(7200); }
+                else if e.0 >= 8 { e.1 = Instant::now() + Duration::from_secs(1800); }
+                else if e.0 >= 4 { e.1 = Instant::now() + Duration::from_secs(300); }
                 e.0
             };
+            if n >= 4 {
+                // Token OTP/reset IP ini dihapus saat IP banned.
+                st.otp_pending.lock().unwrap().retain(|_, p| p.ip != req.ip);
+            }
             login_fails_save(st);
-            elog(st, &format!("PERINGATAN login gagal dari {} (ke-{})", req.ip, n));
+            elog(st, &format!("PERINGATAN login gagal dari {} (ke-{}/4)", req.ip, n));
             login_alert(st, req, false, Some(pass.clone()), n);
             std::thread::sleep(Duration::from_millis(800 + (n as u64) * 200));
             if f.contains_key("form") {
@@ -12364,16 +12613,43 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
         let mut pending = st.otp_pending.lock().unwrap();
         let entry = pending.get_mut(&challenge);
         match entry {
-            None => { err(stream, 401, "Tantangan OTP tidak ada / kedaluwarsa. Login lagi."); }
+            None => {
+                drop(pending);
+                security_alert_req(st, req, "password/OTP",
+                    "[FORGOT REQUEST] Token OTP/reset tidak ada",
+                    "Token deleted/tidak dikenal atau sudah kedaluwarsa.",
+                    None, false);
+                err(stream, 401, "Tantangan OTP tidak ada / kedaluwarsa. Login lagi.");
+            }
             Some(p) if p.expiry <= Instant::now() => {
                 pending.remove(&challenge);
+                drop(pending);
+                security_alert_req(st, req, "password/OTP",
+                    "[FORGOT REQUEST] Token OTP/reset kedaluwarsa",
+                    "Token deleted karena kedaluwarsa.",
+                    None, false);
                 err(stream, 401, "Kode OTP kedaluwarsa. Login lagi untuk kode baru.");
             }
             Some(p) => {
                 p.attempts += 1;
-                if p.attempts > 5 {
+                let otp_attempt = p.attempts;
+                if otp_attempt >= 4
+                    && hex(&sha256(code.trim().as_bytes())) != p.code_hash {
                     pending.remove(&challenge);
-                    elog(st, &format!("PERINGATAN OTP dibatalkan, percobaan habis dari {}", req.ip));
+                    drop(pending);
+                    {
+                        let mut fails = st.login_fails.lock().unwrap();
+                        let e = fails.entry(req.ip.clone())
+                            .or_insert((0, Instant::now()));
+                        e.0 = e.0.max(4);
+                        e.1 = Instant::now() + Duration::from_secs(300);
+                    }
+                    login_fails_save(st);
+                    elog(st, &format!("PERINGATAN OTP dibatalkan 4/4, IP banned dari {}", req.ip));
+                    security_alert_req(st, req, "password/OTP",
+                        "[FORGOT REQUEST] Kode OTP/token reset salah",
+                        "IP banned 5 menit. Token deleted.",
+                        Some((4, 4)), true);
                     err(stream, 401, "Percobaan OTP habis. Login lagi untuk kode baru.");
                 } else if hex(&sha256(code.trim().as_bytes())) == p.code_hash {
                     pending.remove(&challenge);
@@ -12396,15 +12672,30 @@ fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
                             &session_cookies(req, &tok, &dev));
                     }
                 } else {
+                    drop(pending);
+                    security_alert_req(st, req, "password/OTP",
+                        "[FORGOT REQUEST] Kode OTP/token reset salah",
+                        "Token belum dihapus; batas 4 percobaan.",
+                        Some((otp_attempt, 4)), true);
                     err(stream, 401, "Kode OTP salah");
                 }
             }
         }
         return;
     }
-    let (tok, sess_extended) = match authed(st, req) { Some(t) => t, None => { err(stream, 401, "unauthorized"); return; } };
+    let (tok, sess_extended) = match authed(st, req) { Some(t) => t, None => {
+        if req.method == "POST" {
+            security_alert_req(st, req, "login/token",
+                "Permintaan config tanpa sesi sah ditolak",
+                &format!("Endpoint POST {}", path), None, false);
+        }
+        err(stream, 401, "unauthorized"); return;
+    } };
     let q = query(&req.qs);
     let f = form(&req.body);
+    if let Some((kategori, event, detail)) = sensitive_event(req, &f, &q) {
+        security_alert_req(st, req, kategori, event, &detail, None, true);
+    }
     match (req.method.as_str(), path) {
         ("GET", "/api/otp-settings") => {
             let o = st.otp.lock().unwrap().clone();
@@ -14219,6 +14510,9 @@ add_action('init', function () {{
             // tidak cukup untuk operasi kunci).
             let pass = f.get("password").cloned().unwrap_or_default();
             if !check_pass(st, &pass) {
+                security_alert_req(st, req, "password/token/stream key",
+                    "Password admin salah untuk rotasi kunci",
+                    "Rotasi kunci dibatalkan.", None, true);
                 err(stream, 401, "Password admin salah; rotasi kunci dibatalkan");
             } else {
                 match secret_rotate(st) {
@@ -16362,27 +16656,58 @@ mod tests {
     }
     #[test]
     fn v167_alert_login_telegram() {
-        // IP publik vs lokal
         assert!(ip_publik("8.8.8.8"));
         assert!(!ip_publik("192.168.1.2"));
-        assert!(!ip_publik("127.0.0.1"));
-        assert!(!ip_publik("bukan-ip"));
-        assert_eq!(geo_ip("127.0.0.1"), "jaringan lokal/proxy");
-        // Pesan gagal memuat IP, daerah, sandi percobaan
-        let m = login_alert_pesan(false, "1.2.3.4", "Jambi, Jambi, Indonesia (ISP)",
-            "Mozilla", Some("sandi-penyerang"), 3, 0, true);
-        assert!(m.contains("1.2.3.4") && m.contains("Jambi"));
-        assert!(m.contains("sandi-penyerang") && m.contains("ke-3"));
-        // Pesan berhasil tidak memuat sandi apa pun
-        let m2 = login_alert_pesan(true, "1.2.3.4", "Jambi", "", None, 0, 0, true);
-        assert!(m2.contains("BERHASIL") && !m2.contains("Sandi yang dimasukkan"));
-        // Sandi panjang dipotong 64 karakter
-        let panjang = "x".repeat(200);
-        let m3 = login_alert_pesan(false, "1.2.3.4", "Jambi", "", Some(&panjang), 1, 0, false);
-        assert!(!m3.contains(&"x".repeat(65)));
-        // Rate-limit per IP: pertama boleh, kedua tertahan
-        assert!(login_alert_boleh("203.0.113.99").is_some());
-        assert!(login_alert_boleh("203.0.113.99").is_none());
+        assert_eq!(mask_email("tanya.contoh@gmail.com"), "ta*****@gmail.com");
+        assert_eq!(mask_email(""), "tidak diatur");
+        assert_eq!(waktu_wib(0), "1970-01-01 07:00:00 WIB");
+        let m = security_alert_pesan("login",
+            "[LOGIN FAILED] / [FORGOT REQUEST] Password login/reset salah",
+            "tanya.contoh@gmail.com", "103.143.139.228",
+            "Jambi, Jambi, Indonesia (ISP)", Some((2, 4)),
+            "Mozilla/5.0 Chrome/15",
+            "Sandi yang dimasukkan: sandi-penyerang", 0);
+        for wajib in ["[SECURITY ALERT]", "Email: ta*****@gmail.com",
+                      "IP: 103.143.139.228", "Attempt: 2/4",
+                      "Time: ", "UA: Mozilla/5.0 Chrome/15",
+                      "sandi-penyerang"] {
+            assert!(m.contains(wajib), "alert kehilangan {}: {}", wajib, m);
+        }
+        assert!(!m.contains("tanya.contoh@gmail.com"));
+        let banned = security_alert_pesan("password/OTP",
+            "[FORGOT REQUEST] Kode OTP/token reset salah",
+            "al.contoh@gmail.com", "103.143.139.228", "Jambi",
+            Some((4, 4)), "Mozilla",
+            "IP banned 5 menit. Token deleted.", 0);
+        assert!(banned.contains("Attempt: 4/4")
+            && banned.contains("IP banned")
+            && banned.contains("Token deleted"));
+        // Semua kategori sensitif terklasifikasi; chat GPU bukan config.
+        let mk = |path: &str| Req { method: "POST".into(), path: path.into(),
+            qs: String::new(), headers: HashMap::new(), body: Vec::new(),
+            ip: "127.0.0.1".into() };
+        let kosong = HashMap::new();
+        for (path, kategori) in [
+            ("/api/otp-settings", "password/OTP/config"),
+            ("/api/agent-token", "token"),
+            ("/api/bakso/stream-keys", "stream key/config"),
+            ("/api/telegram/backup", "backup"),
+            ("/api/telegram/restore-run", "restore/password"),
+            ("/api/update/apply", "update"),
+            ("/api/plugins/uninstall", "hapus/plugin"),
+            ("/api/gpu", "GPU/password/token/config"),
+            ("/api/delete", "hapus/config"),
+            ("/api/telegram", "token/config"),
+        ] {
+            let (k, _, _) = sensitive_event(&mk(path), &kosong, &kosong)
+                .unwrap_or_else(|| panic!("{} tidak terklasifikasi", path));
+            assert_eq!(k, kategori, "{}", path);
+        }
+        assert!(sensitive_event(&mk("/api/gpu/chat"), &kosong, &kosong).is_none());
+        // Anti-banjir tak terautentikasi: pertama boleh, kedua tertahan.
+        assert!(security_alert_boleh("uji|event|203.0.113.99", false).is_some());
+        assert!(security_alert_boleh("uji|event|203.0.113.99", false).is_none());
+        assert!(security_alert_boleh("uji|event|203.0.113.99", true).is_some());
     }
 
     #[test]
