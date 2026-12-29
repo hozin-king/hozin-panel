@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 70  # v1.0.179 saran Claude live interaktif: CTA permanen Ketik 1/nama menu di atas dagu, parser '1'=Bakso Biasa, target bareng pesanan di HUD, saran judul di panel. Basis v1.0.178 banner di atas dagu bawah. Portrait full 720x1280 tetap dikunci. Riwayat sesi sebelumnya ada di gate staging lama.
+SESSION_VERSION = 71  # v1.0.180 papan target bebas label pembantu + deteksi penonton cadangan chat unik aktif bila count platform basi/hilang, stabil 120 detik tetap, log sebab upgrade. Basis v1.0.179 CTA/target/judul. Portrait full 720x1280 tetap dikunci. Riwayat sesi sebelumnya ada di gate staging lama.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -4536,7 +4536,9 @@ UPGRADE_PROGRESS = {14: 30, 15: 50, 16: 75, 17: 110, 18: 160,
                     19: 230, 20: 330, 21: 470, 22: 670, 23: 950,
                     24: 1350, 25: 1900}
 UPGRADE_MIN_VIEWERS = 5       # penonton platform Bakso bersamaan
-UPGRADE_STABLE_S = 120        # harus stabil terus-menerus
+UPGRADE_STABLE_S = 120        # harus stabil terakumulasi 120 detik
+UPGRADE_DIP_GRACE_S = 20      # turun sesaat <=20 dtk: timer ditahan, bukan reset
+UPGRADE_CHAT_WINDOW_S = 120   # jendela chat unik aktif untuk cadangan
 UPGRADE_COOLDOWN_S = 900      # jeda 15 menit antar-upgrade
 UPGRADE_RENOVASI_S = 12.0
 
@@ -5183,6 +5185,7 @@ class Scene:
         self.next_npc_at = 14    # sepi: NPC datang sesekali
         self.npc_enabled = True  # v1.0.85: mati saat penonton asli ramai
         self._real_active = {}   # viewer_key -> t aktivitas asli terakhir
+        self._comment_active = {}  # kunci akun -> t komentar/order terakhir (cadangan upgrade)
         self._bot_last_at = -999      # jawaban bot terakhir (global)
         self._bot_user_at = {}        # viewer -> jawaban bot terakhir
         self._bot_spam_hist = {}      # viewer -> [(t, teks ternormalisasi)]
@@ -5206,6 +5209,15 @@ class Scene:
         self.upgrade_last_completed_at = 0
         self._upgrade_viewers = 0
         self._upgrade_stable_since = None
+        self._upgrade_stable_accum = 0.0
+        self._upgrade_dip_since = None
+        self._upgrade_last_check_t = None
+        self._upgrade_source = "platform"
+        self._upgrade_chat_unique = 0
+        self._upgrade_platform_viewers = 0
+        self._upgrade_platform_fresh = False
+        self._upgrade_yt_age = -1
+        self._upgrade_tt_age = -1
         self._upgrade_check_at = 0
         self._upgrade_status_text = ""
         self._upgrade_status_key = None
@@ -5905,6 +5917,15 @@ class Scene:
             self.upgrade_last_completed_at = 0
         for attr, default in (("_upgrade_viewers", 0),
                               ("_upgrade_stable_since", None),
+                              ("_upgrade_stable_accum", 0.0),
+                              ("_upgrade_dip_since", None),
+                              ("_upgrade_last_check_t", None),
+                              ("_upgrade_source", "platform"),
+                              ("_upgrade_chat_unique", 0),
+                              ("_upgrade_platform_viewers", 0),
+                              ("_upgrade_platform_fresh", False),
+                              ("_upgrade_yt_age", -1),
+                              ("_upgrade_tt_age", -1),
                               ("_upgrade_check_at", 0),
                               ("_upgrade_status_text", ""),
                               ("_upgrade_status_key", None)):
@@ -5958,9 +5979,7 @@ class Scene:
         if not nxt:
             return f"{property_name(self.property_stage)} • Lv{self.level}"
         viewers = int(getattr(self, "_upgrade_viewers", 0) or 0)
-        stable = 0
-        if self._upgrade_stable_since is not None:
-            stable = max(0, int(t - self._upgrade_stable_since))
+        stable = int(getattr(self, "_upgrade_stable_accum", 0.0) or 0.0)
         if nxt["target_level"] is None:
             if self.level < nxt["level_need"]:
                 return (f"Berikutnya {nxt['name']}: Lv{self.level}/"
@@ -6040,6 +6059,8 @@ class Scene:
             self._renov_cache = None
             self.upgrade_last_completed_at = int(time.time())
             self._upgrade_stable_since = None
+            self._upgrade_stable_accum = 0.0
+            self._upgrade_dip_since = None
             name = property_name(self.property_stage)
             self.bg = None; self._static_img = None; self._static_key = None
             self.levelup_until = t + 6
@@ -6053,31 +6074,83 @@ class Scene:
             self._upgrade_status_key = None
             self._save_state(t, force=True)
             return
-        # Cek penonton platform Bakso 2x/detik cukup; _hook_viewers
-        # sudah menganggap data YouTube >45d/TikTok >90d basi = 0.
-        # NPC, pelanggan uji, dan penonton Hujan tidak masuk angka ini.
+        # Cek penonton Bakso 2x/detik cukup. Sumber utama count
+        # platform segar (YouTube <=45d/TikTok <=90d). Bila count
+        # platform basi/hilang (polling gagal/parse kosong), metode
+        # cadangan = penonton chat unik aktif 120 detik terakhir
+        # (_real_count: pelanggan asli + aktivitas chat asli per
+        # orang; NPC/pelanggan uji/penonton Hujan tidak masuk).
+        # Cadangan TIDAK melonggarkan syarat: tetap >=5 dan timer
+        # stabil terakumulasi 120 detik; turun sesaat <=20 detik
+        # timer ditahan (anti kedip polling), lebih lama reset.
+        # Uji Ramai tetap memblokir dan mereset timer.
         if t >= self._upgrade_check_at:
             self._upgrade_check_at = t + 0.5
-            viewers, _yt, _tt = self._hook_viewers()
+            det = self._hook_viewers_detail()
+            chat_unique = self._chat_unique_active(t)
+            if det["fresh"]:
+                viewers, source = det["platform"], "platform"
+            else:
+                viewers, source = chat_unique, "cadangan-chat"
             self._upgrade_viewers = int(viewers)
+            self._upgrade_source = source
+            self._upgrade_chat_unique = int(chat_unique)
+            self._upgrade_platform_viewers = int(det["platform"])
+            self._upgrade_platform_fresh = bool(det["fresh"])
+            self._upgrade_yt_age = int(det["yt_age"])
+            self._upgrade_tt_age = int(det["tt_age"])
+            last = self._upgrade_last_check_t
+            dt = 0.0 if last is None else max(0.0, min(1.0, t - last))
+            self._upgrade_last_check_t = t
             if viewers >= UPGRADE_MIN_VIEWERS and not getattr(self, "uji_ramai", False):
                 if self._upgrade_stable_since is None:
                     self._upgrade_stable_since = t
+                self._upgrade_stable_accum = min(
+                    float(UPGRADE_STABLE_S),
+                    float(self._upgrade_stable_accum or 0.0) + dt)
+                self._upgrade_dip_since = None
+            elif (not getattr(self, "uji_ramai", False)
+                  and float(self._upgrade_stable_accum or 0.0) > 0):
+                if self._upgrade_dip_since is None:
+                    self._upgrade_dip_since = t
+                elif t - self._upgrade_dip_since > UPGRADE_DIP_GRACE_S:
+                    self._upgrade_stable_since = None
+                    self._upgrade_stable_accum = 0.0
+                    self._upgrade_dip_since = None
             else:
                 self._upgrade_stable_since = None
+                self._upgrade_stable_accum = 0.0
+                self._upgrade_dip_since = None
         nxt = self._next_upgrade()
         status = self._upgrade_status(t)
         self._upgrade_status_text = status
         # Log hanya saat keadaan berubah, bukan tiap detik timer.
-        stable_bucket = 0
-        if self._upgrade_stable_since is not None:
-            stable_bucket = min(UPGRADE_STABLE_S,
-                                int(t - self._upgrade_stable_since) // 30)
+        stable_bucket = min(UPGRADE_STABLE_S,
+                            int(self._upgrade_stable_accum or 0.0) // 30)
         status_key = (status.split(" stabil ")[0], self._upgrade_viewers,
-                      stable_bucket, bool(getattr(self, "uji_ramai", False)))
+                      stable_bucket, bool(getattr(self, "uji_ramai", False)),
+                      self._upgrade_source, self._upgrade_chat_unique,
+                      self._upgrade_platform_viewers,
+                      self._upgrade_platform_fresh)
         if nxt and status_key != self._upgrade_status_key:
             self._upgrade_status_key = status_key
-            print(f"auto-upgrade bangunan: {status}", flush=True)
+            cooldown = max(0, int(self.upgrade_last_completed_at
+                                  + UPGRADE_COOLDOWN_S - time.time()))
+            print(f"auto-upgrade bangunan: {status} | sebab: "
+                  f"sumber={self._upgrade_source} "
+                  f"efektif={self._upgrade_viewers}/{UPGRADE_MIN_VIEWERS} "
+                  f"platform={self._upgrade_platform_viewers} "
+                  f"segar={self._upgrade_platform_fresh} "
+                  f"umur_yt={self._upgrade_yt_age}s "
+                  f"umur_tt={self._upgrade_tt_age}s "
+                  f"chat_unik_aktif={self._upgrade_chat_unique} "
+                  f"stabil={int(self._upgrade_stable_accum or 0.0)}/"
+                  f"{UPGRADE_STABLE_S}s "
+                  f"uji_ramai={bool(getattr(self, 'uji_ramai', False))} "
+                  f"progres={self.upgrade_progress_real}/"
+                  f"{nxt['progress_need']} kredit={nxt['credit']} "
+                  f"uang={self.money}/{nxt['money_need']} "
+                  f"cooldown={cooldown}s", flush=True)
         if not nxt:
             return
         if nxt["target_level"] is None:
@@ -6094,8 +6167,7 @@ class Scene:
             return
         if self._upgrade_viewers < UPGRADE_MIN_VIEWERS:
             return
-        if self._upgrade_stable_since is None or \
-                t - self._upgrade_stable_since < UPGRADE_STABLE_S:
+        if float(self._upgrade_stable_accum or 0.0) < UPGRADE_STABLE_S:
             return
         # Konsumsi syarat tepat saat renovasi mulai dan simpan bersama
         # transisi: restart tengah renovasi tidak mengulang/dobel.
@@ -6111,12 +6183,15 @@ class Scene:
             "dur": UPGRADE_RENOVASI_S, "frac0": 0.0}
         self._renov_cache = None
         self._upgrade_stable_since = None
+        self._upgrade_stable_accum = 0.0
+        self._upgrade_dip_since = None
         name = nxt["name"]
         self.set_banner("level", f"RENOVASI DIMULAI: Lv{nxt['target_level'] or self.level} {name}", t)
         speak_text(f"Renovasi dimulai. Warung akan naik menjadi {name}.")
         print(f"renovasi warung dimulai: "
               f"{property_name(self.property_stage)} -> {name} "
-              f"(penonton platform {self._upgrade_viewers}, "
+              f"(penonton efektif {self._upgrade_viewers} "
+              f"sumber {self._upgrade_source}, "
               f"{int(UPGRADE_RENOVASI_S)} detik bertahap)", flush=True)
         self._upgrade_status_text = self._upgrade_status(t)
         self._upgrade_status_key = None
@@ -6629,6 +6704,45 @@ class Scene:
                 del aktif[k]  # pangkas supaya tidak membengkak
         return len(keys)
 
+    def _catat_komentar_aktif(self, key, name, identity, t):
+        """Catat komentar/order per AKUN untuk cadangan upgrade.
+        Kunci = channel_id (yt:<id>/tiktok:<id>) bila ada, else
+        name:<username ternormalisasi>. Satu akun komentar 5x
+        tetap satu kunci; akun yang dulu tercatat nama lalu
+        channel_id-nya terbaca digabung (kunci nama dibuang)
+        supaya tidak dobel. Bot chat tidak dicatat."""
+        n = str(name or "").lower()
+        if "nightbot" in n or n in ("bot", "streamelements",
+                                    "streamlabs"):
+            return
+        if not hasattr(self, "_comment_active"):
+            self._comment_active = {}
+        identity = identity or {}
+        name_key = _identity_key(
+            name, {"username": identity.get("username") or name})
+        if key and key != name_key:
+            self._comment_active.pop(name_key, None)
+        self._comment_active[key or name_key] = t
+
+    def _chat_unique_active(self, t):
+        """Jumlah AKUN BERBEDA yang komentar/order dalam jendela
+        UPGRADE_CHAT_WINDOW_S. Dedupe per channel/akun: 1 akun
+        komentar 5 kali = 1, bukan 5. Hanya komentar/order asli
+        (bukan like/join/NPC/uji) yang masuk _comment_active."""
+        keys = set()
+        for k, at in list(getattr(self, "_comment_active", {}).items()):
+            if t - at > UPGRADE_CHAT_WINDOW_S:
+                continue
+            n = str(k).lower()
+            if "nightbot" in n or n in ("bot", "streamelements",
+                                        "streamlabs",
+                                        "name:nightbot",
+                                        "name:streamelements",
+                                        "name:streamlabs"):
+                continue
+            keys.add(k)
+        return len(keys)
+
     def _send_home(self, c, t):
         """Satu pelanggan contoh/NPC pulang jalan keluar (tidak lenyap
         mendadak, kursi/antrean dilepas untuk penonton asli)."""
@@ -7097,21 +7211,35 @@ class Scene:
         "retensi": ("Jangan ke mana-mana, warung lagi jalan terus",
                     "Tetap di sini ya, kuis poin sebentar lagi dimulai"),
     }
-    def _hook_viewers(self):
-        """(total segar, youtube_segar, tiktok_segar). Data basi
-        (>45 dtk YouTube / >90 dtk TikTok) dianggap 0: angka lama
-        yang dipertahankan saat polling gagal tidak boleh memicu
-        hook untuk penonton yang sudah pergi."""
+    def _hook_viewers_detail(self):
+        """Detail count platform untuk log sebab upgrade: angka
+        segar per platform, umur data, dan apakah ada sumber
+        segar sama sekali. Data basi (>45 dtk YouTube / >90 dtk
+        TikTok) dianggap 0; fresh=False berarti count platform
+        basi/hilang sehingga cadangan chat boleh dipakai."""
         now = time.time()
         with _chat_status_lock:
             st = dict(CHAT_STATUS)
-        yt = st.get("viewers_youtube")
-        yt = yt if (isinstance(yt, int)
-                    and now - (st.get("viewers_youtube_at") or 0) <= 45) else 0
-        tt = st.get("viewers_tiktok")
-        tt = tt if (isinstance(tt, int)
-                    and now - (st.get("viewers_tiktok_at") or 0) <= 90) else 0
-        return yt + tt, yt, tt
+        yt_raw, tt_raw = st.get("viewers_youtube"), st.get("viewers_tiktok")
+        yt_age = int(now - (st.get("viewers_youtube_at") or 0)) \
+            if st.get("viewers_youtube_at") else -1
+        tt_age = int(now - (st.get("viewers_tiktok_at") or 0)) \
+            if st.get("viewers_tiktok_at") else -1
+        yt_fresh = isinstance(yt_raw, int) and 0 <= yt_age <= 45
+        tt_fresh = isinstance(tt_raw, int) and 0 <= tt_age <= 90
+        yt = yt_raw if yt_fresh else 0
+        tt = tt_raw if tt_fresh else 0
+        return {"platform": yt + tt, "yt": yt, "tt": tt,
+                "yt_age": yt_age, "tt_age": tt_age,
+                "fresh": bool(yt_fresh or tt_fresh)}
+
+    def _hook_viewers(self):
+        """(total segar, youtube_segar, tiktok_segar). Data basi
+        dianggap 0: angka lama yang dipertahankan saat polling
+        gagal tidak boleh memicu hook untuk penonton yang sudah
+        pergi."""
+        det = self._hook_viewers_detail()
+        return det["platform"], det["yt"], det["tt"]
 
     def _hook_tick(self, t):
         """Hook penonton (v1.0.104, minta Kas): minimal 2 orang
@@ -7490,6 +7618,9 @@ class Scene:
             if not hasattr(self, "_real_active"):
                 self._real_active = {}
             self._real_active[key or name] = t
+            if kind in ("comment", "order"):
+                self._catat_komentar_aktif(key, name,
+                                            ev.get("identity"), t)
         regular = greeting == "regular" or rec["visits"] >= 5 or rec["orders"] >= 5
         if greeting and kind not in ("saweria", "gift"):
             # Tiap penonton masuk/komentar pertama: klunting + TTS
@@ -8957,11 +9088,25 @@ class Scene:
         if label:
             tw = text_w(d, label, F_MENU)
             lx = max(tw / 2 + 12, min(W - tw / 2 - 12, x))
-            d.rounded_rectangle([lx - tw / 2 - 9, y - 108 + bob,
-                                 lx + tw / 2 + 9, y - 82 + bob], 12,
+            ly = y - 95 + bob
+            # v1.0.180 papan target tidak boleh tertimpa label
+            # pembantu (screenshot Kas: "Bawa piring kotor" di
+            # atas papan Ruko Sendiri). Bila kotak label menabrak
+            # papan stok/ruko (y768-852) atau LED (y858-888),
+            # label digeser ke bawah LED y904, tetap dekat
+            # pembantu, papan terbaca utuh. Tanpa kotak baru.
+            for bx0, by0, bx1, by1 in ((92, 768, 330, 852),
+                                       (390, 768, 628, 852),
+                                       (390, 858, 628, 888)):
+                if (lx - tw / 2 - 9 < bx1 and lx + tw / 2 + 9 > bx0
+                        and ly - 13 < by1 and ly + 13 > by0):
+                    ly = 904
+                    break
+            d.rounded_rectangle([lx - tw / 2 - 9, ly - 13,
+                                 lx + tw / 2 + 9, ly + 13], 12,
                                 fill=(14, 16, 34, 205),
                                 outline=(255, 176, 65), width=2)
-            d.text((lx, y - 95 + bob), label, font=F_MENU,
+            d.text((lx, ly), label, font=F_MENU,
                    fill=(255, 235, 200), anchor="mm")
 
     def _text_label(self, img, d, text, color, x, y):
@@ -9904,6 +10049,12 @@ class Scene:
             self.customer(img, d, c, t)
         if getattr(self, "helper_task", None):
             self.helper_draw(d, t)  # pembantu mengantar: di depan meja
+        # v1.0.180 papan stok/target digambar ulang paling akhir
+        # (sprite cache, paste murah): label/badan pembantu dan
+        # pelanggan yang melintas di depan fasad tidak menimpa
+        # papan target; label pembantu sendiri digeser ke y904
+        # bila menabrak papan, jadi tetap terlihat di bawah LED.
+        self.stock_property_hud(img, d, t)
         if not emergency:
             self.snow_foreground(d, t)
         if t < self.levelup_until:  # bintang level up
@@ -11611,7 +11762,7 @@ def main():
     _ensure_edge_tts()
     _resolve_saweria_qr()
     tujuan = "+".join(n for n, _u in dests)
-    print(f"Mode LIVE {tujuan} portrait full terkunci 720x1280 game full lebar + dagu overlay (menu/QR/cara/fans/info) 20fps audio AAC 96k (v1.0.179 CTA Ketik 1 + target bareng; dagu komposit RAM; bitrate mengikuti jumlah tujuan)" if live
+    print(f"Mode LIVE {tujuan} portrait full terkunci 720x1280 game full lebar + dagu overlay (menu/QR/cara/fans/info) 20fps audio AAC 96k (v1.0.180 target bebas label + penonton cadangan akun unik; dagu komposit RAM; bitrate mengikuti jumlah tujuan)" if live
           else f"Mode DEMO anti-buffering -> pratinjau.mp4 ({DEMO_SECONDS} dtk)", flush=True)
     if live:
         if not acquire_single_instance():
