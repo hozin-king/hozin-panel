@@ -327,7 +327,7 @@ from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 W, H, FPS = 720, 1280, 20  # v1.0.91: render tidak diturunkan (Kas 27 Des); pacing disinkronkan ke jam dinding, bukan fps dipotong
-SESSION_VERSION = 74  # v1.0.183 papan stok/ruko di belakang karakter: gambar-ulang papan paling akhir v180 dihapus, orang lewat menutupi papan (bukan sebaliknya); label pembantu/pelanggan digeser bila menabrak papan/LED. Basis v1.0.182.
+SESSION_VERSION = 75  # v1.0.192 live tajam/stabil: bitrate Bakso naik dari realokasi Hujan/cadangan, VBV/fifo lebih pendek, preset veryfast dengan fallback CPU. Basis v1.0.191.
 # SESSION_APPLY_SEGERA = 1  # v1.0.150 encoder kualitas gambar harus aktif segera; v1.0.149 egress adaptif harus aktif segera; v1.0.148 QR Saweria harus aktif segera; v1.0.147 gabungan menu + aksi Hujan async harus aktif segera; v1.0.146 menu Bakso Beranak + batas harga Jumbo harus aktif segera; v1.0.143 menu Bakso Pedas/Mercon harus aktif segera; v1.0.142 gabungan level/bangunan + suara Hujan harus aktif segera lewat handover/restart terkendali v1.0.139; v1.0.139 encoder delay baru harus aktif segera, bukan ditunda; v1.0.137 gabungan: panel menerapkan sesi ini SEKALI walau denyut segar (restart cepat terkendali), karena supervisor chat lama tidak ikut hot-reload dan penundaan tanpa batas membuat perbaikan chat v1.0.134/135 tidak pernah aktif di live yang sehat. Hapus penanda ini di versi berikutnya bila tidak ada perbaikan thread-lama yang mendesak.
 # v1.0.87: popup subscriber/follower baru TOTAL 3,0 detik
 # termasuk animasi masuk+keluar (minta Kas: "3 detik itu semua
@@ -349,9 +349,9 @@ PORTRAIT_FULL = True
 # bergantung Ultra-low latency YouTube Studio + jaringan.
 DELAY_TARGET_DETIK = 3.0
 KEYFRAME_DETIK = 1
-VBV_DETIK = 1.0
-FIFO_QUEUE_PACKETS = 30
-RTMP_BUFFER_MS = 100
+VBV_DETIK = 0.6  # v192 antrean rate-control lebih pendek, delay/buffer turun
+FIFO_QUEUE_PACKETS = 18  # v192 maks ~0,29 dtk media
+RTMP_BUFFER_MS = 50
 # v1.0.150 kualitas gambar pada bitrate/egress yang sama.
 # Benchmark frame game 720x1280/20fps 8 detik, 1000k, GOP/VBV
 # 1 detik: ultrafast/AQ0 PSNR 28,62 SSIM 0,8938; veryfast/
@@ -359,7 +359,7 @@ RTMP_BUFFER_MS = 100
 # sesudah frame diperkecil separuh (ultrafast gagal). CPU encode
 # lokal 0,20 -> 0,27 core; fallback adaptif di bawah menurunkan
 # preset bila speed/write/frame membuktikan CPU sandbox tidak kuat.
-ENCODER_PRESETS = ("superfast", "ultrafast")  # v1.0.153 CPU seminim mungkin: superfast SSIM 0,9344 terukur (veryfast 0,9486 CPU 0,27 core), fallback ultrafast
+ENCODER_PRESETS = ("veryfast", "superfast", "ultrafast")  # v192 tajam dulu, fallback adaptif bila CPU terbukti tidak kuat
 ENCODER_X264_PARAMS = ("aq-mode=2:aq-strength=0.8:psy-rd=0.6:"
                        "deblock=-1,-1")
 CHAT_API_POLL_MAX_DETIK = 0.3
@@ -11130,7 +11130,7 @@ class AdaptiveBitrate:
                      and write_max_ms > 250
                      and unik_per_detik is not None
                      and unik_per_detik < 10
-                     and (self.idx <= self.MIN_IDX or speed < 0.75))
+                      ) # v192 veryfast fallback segera bila CPU terbukti
         self.cpu_bad_streak = self.cpu_bad_streak + 1 if cpu_buruk else 0
         # v1.0.177 streak 5 (~10 dtk) bukan 3: restart preset
         # adalah celah ingest, hanya untuk CPU terbukti menetap.
@@ -11168,13 +11168,13 @@ class AdaptiveBitrate:
         # maks alokasi planner awal. Restart sesi oleh pemanggil
         # lewat pending_reason yang sama.
         if (self.idx < self.cap_idx and self.healthy_since is not None
-                and now - self.healthy_since >= 300
-                and now - self.last_change >= 300):
+                and now - self.healthy_since >= 180
+                and now - self.last_change >= 180):
             self.idx += 1
             self.last_change = now; self.healthy_since = now
             self.pending_reason = (
                 f"egress adaptif naik ke {self.kbps}k "
-                f"(sehat 5 menit: speed {speed:.2f}x "
+                f"(sehat 3 menit: speed {speed:.2f}x "
                 f"write_max {write_max_ms:.0f}ms)")
             return self.kbps
         return None

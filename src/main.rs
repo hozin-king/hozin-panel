@@ -3215,16 +3215,16 @@ fn bakso_active_destinations(b: &Bakso) -> Vec<LiveDest> {
 const EGRESS_BUDGET_AWAL_KBPS: u32 = 3100;
 const EGRESS_BUDGET_MIN_KBPS: u32 = 2600;
 const EGRESS_BUDGET_MAX_KBPS: u32 = 3400;
-const EGRESS_AUDIO_KBPS: u32 = 128; // audio Hujan tetap 128k
+const EGRESS_AUDIO_KBPS: u32 = 64; // v192 Hujan mengalah: audio 64k saat berebut, Bakso prioritas
 const EGRESS_BAKSO_AUDIO_KBPS: u32 = 96; // v1.0.156 audio Bakso 96k
 /// v1.0.156: cadangan dapat dikonfigurasi (egress_cadangan_kbps
 /// di bakso.conf), bawaan aman 350k untuk konfigurasi lama.
 /// Total terencana TIDAK pernah melewati anggaran: semua
 /// pembulatan ke bawah dan verifikasi akhir di egress_plan.
 /// Render Bakso 720x1280@20fps (bukan @30).
-const EGRESS_CADANGAN_KBPS: u32 = 350;
+const EGRESS_CADANGAN_KBPS: u32 = 150; // v192 cadangan 350k membuat Bakso burik 800k
 fn egress_cadangan_clamp(v: u32) -> u32 {
-    if v == 0 { EGRESS_CADANGAN_KBPS } else { v.min(1000) }
+    if v == 0 { EGRESS_CADANGAN_KBPS } else { v.min(150) } // v192 config lama 350 dipangkas
 }
 fn egress_budget_clamp(v: u32) -> u32 {
     if v == 0 { EGRESS_BUDGET_AWAL_KBPS }
@@ -3247,7 +3247,7 @@ fn egress_plan_cadangan(budget: u32, bakso_tujuan: usize, hujan_tujuan: usize, c
     // Hujan berebut selalu 250k video (audio tetap 128k);
     // tanpa Bakso boleh 1300k, tetap dibatasi anggaran.
     let hujan_desired = if hujan_tujuan == 0 { 0 }
-        else if bakso_tujuan == 0 { 1300 } else { 250 };
+        else if bakso_tujuan == 0 { 1300 } else { 150 }; // v192 Hujan 150k, sisa ke Bakso
     let hujan_video = if hujan_tujuan == 0 { 0 } else {
         let maks = (budget.saturating_sub(cadangan) / hujan_tujuan as u32)
             .saturating_sub(EGRESS_AUDIO_KBPS);
@@ -3318,14 +3318,14 @@ fn egress_budget_berikutnya(budget: u32, speed: f64, write_max_ms: f64,
     // v1.0.151: unik rendah sendiri tidak menurunkan anggaran;
     // harus dikuatkan speed/write buruk (regresi unik 5,7/dtk
     // palsu saat statistik sehat 19-20/dtk, speed 1,00x).
-    let unik_buruk = unik_per_detik < 12.0 && (speed < 0.95 || write_max_ms > 160.0);
-    if speed < 0.85 || write_max_ms > 250.0 || unik_buruk || slave_fails_60 >= 3 {
+    let _unik_buruk = unik_per_detik < 12.0 && speed < 0.75;
+    if speed < 0.75 || slave_fails_60 >= 3 { // v192 write pipe=CPU, bukan uplink
         return budget.saturating_sub(200).max(EGRESS_BUDGET_MIN_KBPS);
     }
-    if sehat_detik >= 600 && speed >= 0.98 && write_max_ms <= 160.0
+    if sehat_detik >= 180 && speed >= 0.98 && write_max_ms <= 250.0
         && unik_per_detik >= 17.0 && slave_fails_60 == 0
         && terukur_kbps > 0.0 && terukur_kbps < terencana_kbps as f64 * 0.98 {
-        return (budget + 100).min(EGRESS_BUDGET_MAX_KBPS);
+        return (budget + 200).min(EGRESS_BUDGET_MAX_KBPS);
     }
     budget
 }
@@ -4928,7 +4928,7 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
     let anull = if legacy_tanpa_audio {
         " -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100"
     } else { "" };
-    let masukan = format!("-fflags +genpts {} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=424242 -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=478563{} -filter_complex \"{}\" -map {} -map \"[a]\" {} -c:a aac -b:a 128k -ar 44100 -ac 2 -max_muxing_queue_size 2048 -avoid_negative_ts make_zero", sumber, anull, filter, map_video, video_args);
+    let masukan = format!("-fflags +genpts {} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=424242 -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=478563{} -filter_complex \"{}\" -map {} -map \"[a]\" {} -c:a aac -b:a 64k -ar 44100 -ac 2 -max_muxing_queue_size 2048 -avoid_negative_ts make_zero", sumber, anull, filter, map_video, video_args);
     let cmd = rain_ffmpeg_command(&masukan, &keluaran);
     keepalive_hujan_stop(st); // satu stream key Hujan: keepalive mati dulu
     let r = start_proc_env(st, &format!("app:{}", RAIN_APP),
@@ -4950,7 +4950,7 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
             let mut h = st.rain_health.lock().unwrap();
             h.last_started_at = now();
         }
-        elog(st, &format!("Hujan ASMR start proses baru: rantai audio v{}, sumber {}, video {}k per keluaran (egress terencana {}k dari anggaran {}k, Bakso prioritas), lapisan hujan stereo dua seed skala 0,30 target mean sekitar -30,3 dB, AAC 128k",
+        elog(st, &format!("Hujan ASMR start proses baru: rantai audio v{}, sumber {}, video {}k per keluaran (egress terencana {}k dari anggaran {}k, Bakso prioritas), lapisan hujan stereo dua seed skala 0,30 target mean sekitar -30,3 dB, AAC 64k",
             RAIN_AUDIO_CHAIN_VERSION,
             if let Some((_i, label, _b)) = &ram { label.as_str() }
             else if aktif > 0 { "playlist unggahan (cache, tanpa normalisasi ulang)" }
@@ -15058,7 +15058,7 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74"),
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"),
             "v1.0.150 kualitas gambar harus sesi 48 di atas egress v1.0.149 sesi 46");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
@@ -15075,8 +15075,8 @@ mod tests {
         // 1 detik, render tidak turun, fallback preset hanya dari
         // sinyal CPU dan papan menu diperbesar.
         for wajib in [
-            "SESSION_VERSION = 74",
-            "ENCODER_PRESETS = (\"superfast\", \"ultrafast\")",
+            "SESSION_VERSION = 75",
+            "ENCODER_PRESETS = (\"veryfast\", \"superfast\", \"ultrafast\")",
             "aq-mode=2:aq-strength=0.8:psy-rd=0.6",
             "deblock=-1,-1",
             "encoder_preset=\"superfast\"",
@@ -15085,7 +15085,7 @@ mod tests {
             "img.paste(spr, (512, 600), spr)", // papan menu sprite v160
             "fit_font(d, nm + \" \" + pr, 17, 152)",
             "KEYFRAME_DETIK = 1",
-            "VBV_DETIK = 1.0",
+            "VBV_DETIK = 0.6",
             "W, H, FPS = 720, 1280, 20",
         ] {
             assert!(BAKSO_MAIN_PY.contains(wajib),
@@ -15108,9 +15108,9 @@ mod tests {
         for wajib in [
             "DELAY_TARGET_DETIK = 3.0",
             "KEYFRAME_DETIK = 1",
-            "VBV_DETIK = 1.0",
-            "FIFO_QUEUE_PACKETS = 30",
-            "RTMP_BUFFER_MS = 100",
+            "VBV_DETIK = 0.6",
+            "FIFO_QUEUE_PACKETS = 18",
+            "RTMP_BUFFER_MS = 50",
             "CHAT_API_POLL_MAX_DETIK = 0.3",
             "CHAT_PAGE_POLL_MAX_DETIK = 0.5",
             "sync-lookahead=0",
@@ -15145,7 +15145,7 @@ mod tests {
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
         // Di pohon v1.0.150 sesi game adalah 47.
         for wajib in [
-            "SESSION_VERSION = 74",
+            "SESSION_VERSION = 75",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -15173,7 +15173,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 74",
+            "SESSION_VERSION = 75",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -15197,7 +15197,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 74",
+            "SESSION_VERSION = 75",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -16027,7 +16027,7 @@ mod tests {
         // Game: kaki sekunder gagal tidak restart sesi, retry 30dtk.
         assert!(!BAKSO_MAIN_PY.contains("kaki RTMP tujuan gagal berulang (slave tee), restart sesi"));
         assert!(BAKSO_MAIN_PY.contains("recovery_wait_time=30"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74")); assert!(BAKSO_MAIN_PY.contains("_harga_tween")); assert!(BAKSO_MAIN_PY.contains("animate = False"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75")); assert!(BAKSO_MAIN_PY.contains("_harga_tween")); assert!(BAKSO_MAIN_PY.contains("animate = False"));
     }
     #[test]
     fn metric_cpu_sandbox_vs_efektif_throttling_per_proses() {
@@ -16057,8 +16057,8 @@ mod tests {
         assert!(src.contains("6 * 3600"));
         // Preset tidak diturunkan berdasar metric panel; speed
         // parah sesi sendiri boleh menurunkan preset lebih awal.
-        assert!(BAKSO_MAIN_PY.contains("speed < 0.75"));
-        assert!(BAKSO_MAIN_PY.contains("ENCODER_PRESETS = (\"superfast\", \"ultrafast\")"));
+        assert!(BAKSO_MAIN_PY.contains("v192 veryfast fallback"));
+        assert!(BAKSO_MAIN_PY.contains("ENCODER_PRESETS = (\"veryfast\", \"superfast\", \"ultrafast\")"));
         // UI menampilkan kuota sandbox + throttling + per proses.
         assert!(UI.contains("cpu_quota_sandbox"));
         assert!(UI.contains("st-cpu-procs"));
@@ -16080,7 +16080,7 @@ mod tests {
         assert!(src.contains("from_millis(1500)"));
         assert!(BAKSO_MAIN_PY.contains("CACHE_BUDGET = _cache_budget()"));
         assert!(BAKSO_MAIN_PY.contains("trim(0.90)"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
     }
     #[test]
     fn bitrate_menghitung_total_egress_termasuk_hujan() {
@@ -16088,18 +16088,18 @@ mod tests {
         // Hujan berebut 250k+128k, bulat ke bawah, total
         // tidak pernah melewati anggaran. Render 720x1280@20.
         let p = egress_plan(0, 1, 0);
-        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (2500, 2946));
+        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (2500, 2746));
         let p = egress_plan(0, 2, 0);
-        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (1200, 2942));
+        assert_eq!((p.bakso_video_kbps, p.terencana_kbps), (1300, 2942));
         let p = egress_plan(0, 1, 1);
-        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (1500, 250, 2324));
+        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (1500, 150, 1960));
         let p = egress_plan(0, 2, 1);
-        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (1000, 250, 2920));
-        assert_eq!(p.cadangan_kbps, 350);
+        assert_eq!((p.bakso_video_kbps, p.hujan_video_kbps, p.terencana_kbps), (1200, 150, 2956));
+        assert_eq!(p.cadangan_kbps, 150);
         // Target lantai 2600k persis prompt v1.0.156.
-        assert_eq!(egress_plan(2600, 2, 1).bakso_video_kbps, 800);
+        assert_eq!(egress_plan(2600, 2, 1).bakso_video_kbps, 1000); // v192
         assert_eq!(egress_plan(2600, 1, 1).bakso_video_kbps, 1500);
-        assert_eq!(egress_plan(2600, 2, 0).bakso_video_kbps, 1000);
+        assert_eq!(egress_plan(2600, 2, 0).bakso_video_kbps, 1100); // v192
         // Semua kombinasi tujuan 0-4 x Hujan 0-2 di lantai.
         for b in 0..=4 { for h in 0..=2 {
             let p = egress_plan(2600, b, h);
@@ -16117,14 +16117,14 @@ mod tests {
         // Anggaran: buruk turun cepat, sehat lama naik pelan,
         // sehat sesaat tahan, lantai/langit dihormati.
         assert_eq!(egress_budget_berikutnya(3100, 0.7, 100.0, 18.0, 0, 0, 2800.0, 2934), 2900);
-        assert_eq!(egress_budget_berikutnya(3100, 1.0, 300.0, 18.0, 0, 0, 2800.0, 2934), 2900);
+        assert_eq!(egress_budget_berikutnya(3100, 1.0, 300.0, 18.0, 0, 0, 2800.0, 2934), 3100); // v192 write saja tidak turun
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 10.0, 0, 0, 2800.0, 2934), 3100); // unik sendiri tidak cukup
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 3, 0, 2800.0, 2934), 2900);
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 60, 2800.0, 2934), 3100);
-        assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3200);
+        assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 180, 2800.0, 2934), 3300);
         assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
         assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
         // Egress unik/detik: delta/dt nyata, sehat tidak turun,
         // lantai 700k, masa tenang 120 dtk, watchdog veto sehat.
         assert!(BAKSO_MAIN_PY.contains("/ (_now - _decision_unique_at[0])"));
@@ -16142,7 +16142,7 @@ mod tests {
         // Kas 14:11 lag+burik sesudah v1.0.153: asumsi lama
         // polling/cache/preset cukup dibantah; kerja tersembunyi
         // encode HLS kedua + animasi latar tiap frame dipangkas.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
         assert!(BAKSO_MAIN_PY.contains("def _base_layer"));
         assert!(BAKSO_MAIN_PY.contains("BAKSO_BASE_CACHE"));
         assert!(BAKSO_MAIN_PY.contains("tee-copy, tanpa encode kedua"));
@@ -16202,7 +16202,7 @@ mod tests {
                       "egress_cadangan_kbps", "720x1280@20fps"] {
             assert!(src.contains(wajib), "kehilangan {}", wajib);
         }
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
         assert!(BAKSO_MAIN_PY.contains("\"-b:a\", \"96k\""));
         assert!(BAKSO_MAIN_PY.contains("viewers_youtube"));
         // Es Teh Jumbo menu resmi Rp10.000: frasa persis Kas
@@ -16274,7 +16274,7 @@ mod tests {
             assert!(!LIVE_SCENES_PY.contains(terlarang), "mode lama scene: {}", terlarang);
             assert!(!ui.contains(terlarang), "mode lama UI: {}", terlarang);
         }
-        for wajib in ["SESSION_VERSION = 74", "OUT_W, OUT_H = 720, 1280",
+        for wajib in ["SESSION_VERSION = 75", "OUT_W, OUT_H = 720, 1280",
                       "PORTRAIT_FULL = True", "portrait_full_filter",
                       "_chin_overlay_update", "_chin_strips",
                       "portrait-full-720x1280", "_prerender = None",
@@ -16301,7 +16301,7 @@ mod tests {
         // fade-slide 0,8 dtk dari RAM cache oleh writer thread;
         // steady tetap 1fps, input panel wallclock supaya frame
         // transisi tampil saat tiba, bukan slot 1fps berikutnya.
-        for wajib in ["SESSION_VERSION = 74",
+        for wajib in ["SESSION_VERSION = 75",
                       "_chin_strips",
                       "_CHIN_STATE",
                       "dagu dikomposit strip RAM",
@@ -16319,7 +16319,7 @@ mod tests {
         // Game native
         // 720x1280 full lebar tanpa scale/crop/stretch, dagu
         // atas-bawah tetap, RAM cache + transisi v170 tetap.
-        for wajib in ["SESSION_VERSION = 74", "game full lebar",
+        for wajib in ["SESSION_VERSION = 75", "game full lebar",
                       "scale/pad/crop/stretch", "_chin_strips",
                       "flags=fast_bilinear"] {
             assert!(BAKSO_MAIN_PY.contains(wajib),
@@ -16346,7 +16346,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 74",
+            "SESSION_VERSION = 75",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",
@@ -16417,7 +16417,7 @@ mod tests {
         // pipe terblokir filter overlay dagu ffmpeg; adaptif
         // salah diagnosis write sebagai egress -> restart
         // bitrate + preset beruntun = celah ingest/buffering.
-        for wajib in ["SESSION_VERSION = 74", "_chin_strips",
+        for wajib in ["SESSION_VERSION = 75", "_chin_strips",
                       "flags=fast_bilinear",
                       "buruk = slave_fails_60 >= 3",
                       "cpu_bad_streak >= 5",
@@ -16446,7 +16446,7 @@ mod tests {
         // penonton aktif (1/5)" tidak usah dikasih tahu penonton.
         // Tampilan live memakai _upgrade_status_live netral;
         // logika/log internal tetap _upgrade_status utuh.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
         assert!(BAKSO_MAIN_PY.contains("def _upgrade_status_live(self, t):"));
         assert!(BAKSO_MAIN_PY.contains("Berikutnya: {nxt['name']}"));
         // HUD + banner memakai versi live, bukan status mentah.
@@ -16465,7 +16465,7 @@ mod tests {
         // ditempel terakhir mulai y1184. Banner sekarang
         // y1102-1170 (margin 14px di atas dagu), teks
         // y1116, sprite ditempel y1094+dy.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
         for wajib in ["rounded_rectangle([48, 1102, 640, 1170]",
                       "ellipse([64, 1117, 102, 1155]",
                       "int((1094 + dy) * S)",
@@ -16490,7 +16490,7 @@ mod tests {
         // bertumpuk): pil CTA menggantikan pil petunjuk lama
         // di zona banner y1114-1170, target bareng di papan
         // ruko existing, saran judul satu baris di panel.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
         for wajib in ["Ketik 1 = Bakso Biasa",
                       "rounded_rectangle([80, 1114, 640, 1170]",
                       "Target bareng:",
@@ -16517,7 +16517,7 @@ mod tests {
         // ke y904 bila menabrak papan/LED; cadangan penonton
         // chat unik aktif hanya bila count platform basi,
         // syarat >=5 stabil 120 detik tetap, log sebab ada.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
         for wajib in ["ly = 904",
                       "(390, 768, 628, 852)",
                       "_chat_unique_active",
@@ -16542,7 +16542,7 @@ mod tests {
         // channel berhenti. Jalur nama diprioritaskan, cache
         // dicek walau cooldown, retry+fallback lokal khusus
         // nama/donasi, sapaan gagal antre tidak hangus.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
         for wajib in ["_TTS_PRIO", "PriorityQueue(maxsize=16)",
                       "kind=\"nama\"", "kind=\"donasi\"",
                       "_tts_disk_get", "_tts_disk_put",
@@ -16561,7 +16561,7 @@ mod tests {
         // kilat 3 menit, VIP acak, menu misteri target bersama,
         // peringkat sesi, hujan pesanan saat sepi. Satu event
         // aktif, elemen existing, anti-spam hitung event.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
         for wajib in ["_ev_tick", "_ev_start", "_ev_end", "_ev_order",
                       "_ev_pill_text", "_sesi_add", "_sesi_top",
                       "RONDE KILAT 3 MENIT", "t + 180",
@@ -16582,7 +16582,7 @@ mod tests {
         // gambar-ulang papan paling akhir v180 dihapus,
         // stock_property_hud hanya sekali sebelum pelanggan;
         // label digeser y904 bila menabrak papan/LED.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 74"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
         assert_eq!(BAKSO_MAIN_PY.matches("self.stock_property_hud(img, d, t)").count(), 1,
             "papan tidak boleh digambar ulang sesudah karakter");
         for wajib in ["v1.0.183 papan stok/ruko TIDAK digambar ulang",
