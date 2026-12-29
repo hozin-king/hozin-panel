@@ -2220,7 +2220,7 @@ async function gpu(){
   </div>
   <p>Status: <b id="gpustatus">${esc(g.status)}</b>${g.busy?' · install sedang jalan':''}${g.chat_busy?' · model sedang menjawab':''}</p>
   <p class="muted">Urutan pakai: sewa GPU → isi SSH di sini → Simpan → Tes Koneksi → Install Ollama + Model
-  (unduh model bisa belasan menit, jalan di latar) → chat di bawah atau lewat Telegram.
+  (unduh model bisa belasan menit, jalan di latar) → chat di bawah atau lewat Telegram (di Telegram: /models lalu /model &lt;nomor&gt; untuk ganti model langsung).
   RTX 3060 12 GB: pilih label muat 12 GB (ngoding terbaik qwen2.5-coder:14b, abli ngoding huihui_ai/qwen2.5-coder-abliterate:14b). Label perlu 24 GB hanya untuk GPU 24 GB ke atas. Model vision membaca gambar, tetapi chat panel/Telegram saat ini teks saja. Model khusus bisa nama Ollama apa pun atau GGUF Hugging Face format hf.co/pemilik/repo-GGUF:Q4_K_M.</p></div>
   <div class="card"><b>Chat model GPU</b>
   <textarea id="gpuprompt" rows="4" placeholder="Tulis pertanyaan / perintah ngoding untuk model di GPU sewaan..."></textarea>

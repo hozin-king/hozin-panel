@@ -9492,6 +9492,244 @@ fn gpu_tg_owner_ok(cfg_chat_id: &str, chat_id: i64, from_id: i64, chat_type: &st
     chat_type == "private" && chat_id == from_id
         && (chat_id == TG_OWNER_ID || (cfg != 0 && chat_id == cfg))
 }
+
+/// Katalog model GPU per kategori (v1.0.191): sama dengan
+/// daftar dropdown panel v1.0.185, dibawa ke Rust supaya Kas
+/// bisa ganti model langsung dari Telegram (/models daftar
+/// bernomor, /model <nomor/nama> pilih + install async).
+/// (kategori, [(model, info ukuran/VRAM singkat)])
+const GPU_MODEL_CATALOG: &[(&str, &[(&str, &str)])] = &[
+    ("Coding (ngoding)", &[
+        ("qwen2.5-coder:14b", "9,0 GB · muat 12 GB · REKOMENDASI ngoding"),
+        ("qwen2.5-coder:7b", "4,7 GB · muat 12 GB · cepat"),
+        ("deepseek-coder-v2:16b", "8,9 GB · muat 12 GB · MoE cepat"),
+        ("devstral:24b", "14 GB · perlu 16-24 GB · agen ngoding"),
+        ("qwen3-coder:30b", "19 GB · perlu 24 GB · agen ngoding besar"),
+        ("qwen2.5-coder:32b", "20 GB · perlu 24 GB"),
+    ]),
+    ("Abliterated (tanpa penolakan)", &[
+        ("huihui_ai/qwen2.5-coder-abliterate:14b", "9,0 GB · muat 12 GB · REKOMENDASI abli ngoding"),
+        ("huihui_ai/qwen2.5-coder-abliterate:7b", "4,7 GB · muat 12 GB · abli ngoding cepat"),
+        ("huihui_ai/qwen3-abliterated:8b", "5,0 GB · muat 12 GB · abli chat+berpikir"),
+        ("huihui_ai/qwen3-abliterated:14b", "9,0 GB · muat 12 GB · abli lebih pintar"),
+        ("huihui_ai/qwen2.5-abliterate:14b", "9,0 GB · muat 12 GB · abli chat umum"),
+        ("huihui_ai/deepseek-r1-abliterated:14b", "9,0 GB · muat 12 GB · abli reasoning"),
+    ]),
+    ("Uncensored (tanpa sensor)", &[
+        ("dolphin3:8b", "4,9 GB · muat 12 GB · REKOMENDASI uncensored"),
+        ("dolphin-mistral", "4,1 GB · muat 12 GB · uncensored klasik"),
+        ("llama2-uncensored:7b", "3,8 GB · muat 12 GB · lama, tidak disarankan"),
+    ]),
+    ("Reasoning (berpikir)", &[
+        ("deepseek-r1:14b", "9,0 GB · muat 12 GB · REKOMENDASI reasoning"),
+        ("qwen3:14b", "9,3 GB · muat 12 GB · berpikir + chat"),
+        ("deepseek-r1:8b", "5,2 GB · muat 12 GB · reasoning cepat"),
+        ("qwen3:8b", "5,2 GB · muat 12 GB"),
+    ]),
+    ("Chat umum", &[
+        ("qwen2.5:14b", "9,0 GB · muat 12 GB · chat umum pintar"),
+        ("llama3.1:8b", "4,9 GB · muat 12 GB"),
+        ("qwen2.5:7b", "4,7 GB · muat 12 GB · cepat"),
+    ]),
+    ("Vision (baca gambar)", &[
+        ("qwen2.5vl:7b", "6,0 GB · muat 12 GB · REKOMENDASI baca gambar"),
+        ("llama3.2-vision:11b", "7,8 GB · muat 12 GB"),
+        ("llava:13b", "8,0 GB · muat 12 GB · klasik"),
+        ("llava:7b", "4,7 GB · muat 12 GB · cepat"),
+    ]),
+];
+fn gpu_model_flat() -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut out = Vec::new();
+    for (kat, models) in GPU_MODEL_CATALOG {
+        for (model, info) in *models { out.push((*kat, *model, *info)); }
+    }
+    out
+}
+/// /model <nomor|nama>: nomor daftar /models, nama persis,
+/// potongan nama unik, atau nama model khusus Ollama/GGUF HF
+/// yang valid (mis. hf.co/pemilik/repo-GGUF:Q4_K_M).
+fn gpu_model_resolve(arg: &str) -> Result<String, String> {
+    let a = arg.trim();
+    let flat = gpu_model_flat();
+    if a.is_empty() {
+        return Err("tulis nomor dari /models atau nama model".into());
+    }
+    if let Ok(n) = a.parse::<usize>() {
+        if (1..=flat.len()).contains(&n) {
+            return Ok(flat[n - 1].1.to_string());
+        }
+        return Err(format!("nomor {} di luar daftar 1-{}", n, flat.len()));
+    }
+    let rendah = a.to_lowercase();
+    for (_, model, _) in &flat {
+        if model.to_lowercase() == rendah { return Ok(model.to_string()); }
+    }
+    let cocok: Vec<&str> = flat.iter().map(|x| x.1)
+        .filter(|m| m.to_lowercase().contains(&rendah)).collect();
+    match cocok.len() {
+        1 => return Ok(cocok[0].to_string()),
+        n if n > 1 => return Err(format!(
+            "\"{}\" cocok ke {} model ({}), tulis lebih lengkap atau pakai nomor /models",
+            a, n, cocok.join(", "))),
+        _ => {}
+    }
+    if gpu_valid_model(a) { return Ok(a.to_string()); }
+    Err(format!("nama model \"{}\" tidak valid; lihat /models", a))
+}
+/// Daftar /models: bernomor global per kategori, model aktif
+/// ditandai. Filter kategori opsional (/models abliterated),
+/// nomor tetap nomor global supaya /model <nomor> konsisten.
+fn gpu_models_text(active: &str, filter: &str) -> String {
+    let f = filter.trim().to_lowercase();
+    let mut out = format!("Model aktif: {}\nGanti: /model <nomor> atau /model <nama>\n",
+        if active.is_empty() { "-" } else { active });
+    let mut nomor = 0usize;
+    let mut tampil = 0usize;
+    for (kat, models) in GPU_MODEL_CATALOG {
+        let baris: Vec<String> = models.iter().map(|(model, info)| {
+            nomor += 1;
+            format!("{}. {}{} — {}", nomor, model,
+                if *model == active { " ✓ AKTIF" } else { "" }, info)
+        }).collect();
+        if f.is_empty() || kat.to_lowercase().contains(&f) {
+            tampil += baris.len();
+            out.push_str(&format!("\n{}\n{}\n", kat, baris.join("\n")));
+        }
+    }
+    if tampil == 0 {
+        out.push_str(&format!(
+            "\nKategori \"{}\" tidak ada. Kategori: coding, abliterated, uncensored, reasoning, chat, vision. /models untuk semua.",
+            filter.trim()));
+    } else {
+        out.push_str("\nContoh: /model 7 · /model dolphin3:8b · /models abliterated");
+    }
+    out
+}
+/// Ganti model langsung dari Telegram (owner saja, sudah
+/// lolos gpu_tg_owner_ok di poller). SSH: model disimpan,
+/// install async jalan, ack diedit berisi progres lalu hasil
+/// akhir (typing dijaga); install gagal model dikembalikan
+/// ke model lama supaya chat tidak rusak. Endpoint AI: nama
+/// model endpoint diganti + disimpan, tanpa install.
+fn gpu_tg_switch_model(st: &Arc<State>, chat_id: i64, arg: &str) {
+    let model = match gpu_model_resolve(arg) {
+        Ok(m) => m,
+        Err(e) => {
+            gpu_tg_reply(st, chat_id, &format!(
+                "Ganti model gagal: {}. Kirim /models untuk daftar bernomor.", e));
+            return;
+        }
+    };
+    let (endpoint, lama, busy, chat_busy) = {
+        let g = st.gpu.lock().unwrap();
+        (g.mode == "endpoint",
+         if g.mode == "endpoint" { g.endpoint_model.clone() } else { g.model.clone() },
+         g.busy, g.chat_busy)
+    };
+    if chat_busy {
+        gpu_tg_reply(st, chat_id,
+            "Model sedang menjawab pertanyaan lain, tunggu selesai dulu baru ganti model.");
+        return;
+    }
+    if endpoint {
+        {
+            let mut g = st.gpu.lock().unwrap();
+            g.endpoint_model = model.clone();
+            g.tg_history.clear();
+            g.status = "endpoint tersimpan, belum dites".into();
+        }
+        gpu_save(st);
+        gpu_log(st, &format!(
+            "Telegram owner ganti model endpoint {} -> {}", lama, model));
+        gpu_tg_reply(st, chat_id, &format!(
+            "Model endpoint diganti: {} (sebelumnya {}). Mode Endpoint AI tidak perlu install; pastikan penyedia memang menyediakan model itu, lalu chat biasa saja. /gpu untuk status.",
+            model, lama));
+        return;
+    }
+    if busy {
+        gpu_tg_reply(st, chat_id, &format!(
+            "Install model sedang jalan ({}), tunggu selesai. /gpu untuk status.",
+            st.gpu.lock().unwrap().status));
+        return;
+    }
+    {
+        let mut g = st.gpu.lock().unwrap();
+        g.model = model.clone();
+        g.tg_history.clear();
+    }
+    gpu_save(st);
+    gpu_log(st, &format!(
+        "Telegram owner ganti model {} -> {}, install async mulai", lama, model));
+    tg_send_typing(st, chat_id);
+    let ack_mid = gpu_tg_send_ack_text(st, chat_id, &format!(
+        "Mengganti model ke {}… install di GPU sewaan jalan (bisa belasan menit untuk model baru, cepat bila sudah pernah diunduh).",
+        model));
+    if let Err(e) = gpu_install_async(st) {
+        // Install tidak jadi mulai: kembalikan model lama.
+        st.gpu.lock().unwrap().model = lama.clone();
+        gpu_save(st);
+        gpu_log(st, &format!("Telegram ganti model {} gagal mulai: {}", model, e));
+        gpu_tg_finish_ack(st, chat_id, ack_mid, &format!(
+            "Ganti model ke {} gagal mulai: {}. Model tetap {}.",
+            model, e, lama));
+        return;
+    }
+    let st2 = st.clone();
+    std::thread::spawn(move || {
+        let mulai = Instant::now();
+        let mut typing_terakhir = Instant::now() - Duration::from_secs(10);
+        let mut edit_terakhir = Instant::now();
+        loop {
+            let (busy, status, aktif) = {
+                let g = st2.gpu.lock().unwrap();
+                (g.busy, g.status.clone(), g.model.clone())
+            };
+            if !busy {
+                let detik = mulai.elapsed().as_secs();
+                if aktif == model && status.contains("siap") {
+                    gpu_log(&st2, &format!(
+                        "Telegram ganti model {} selesai dalam {} detik",
+                        model, detik));
+                    gpu_tg_finish_ack(&st2, chat_id, ack_mid, &format!(
+                        "Model aktif sekarang: {} (install selesai {} detik, sudah dimuat ke VRAM). Chat biasa saja tanpa slash. /models untuk ganti lagi.",
+                        model, detik));
+                } else {
+                    // Gagal: kembali ke model lama yang terbukti jalan.
+                    if aktif == model {
+                        st2.gpu.lock().unwrap().model = lama.clone();
+                        gpu_save(&st2);
+                    }
+                    gpu_log(&st2, &format!(
+                        "Telegram ganti model {} gagal ({}), kembali ke {}",
+                        model, status, lama));
+                    gpu_tg_finish_ack(&st2, chat_id, ack_mid, &format!(
+                        "Install model {} gagal: {}. Model dikembalikan ke {}. Cek Log GPU Sewaan di panel, lalu coba /model lagi.",
+                        model, status, lama));
+                }
+                return;
+            }
+            if mulai.elapsed() > Duration::from_secs(3700) {
+                gpu_tg_finish_ack(&st2, chat_id, ack_mid, &format!(
+                    "Install model {} masih jalan sesudah {} detik. Pantau /gpu dan Log GPU Sewaan di panel.",
+                    model, mulai.elapsed().as_secs()));
+                return;
+            }
+            if typing_terakhir.elapsed() >= Duration::from_secs(4) {
+                tg_send_typing(&st2, chat_id);
+                typing_terakhir = Instant::now();
+            }
+            if let Some(mid) = ack_mid.filter(|m| *m > 0) {
+                if edit_terakhir.elapsed() >= Duration::from_secs(10) {
+                    let _ = tg_edit_text_to(&st2, chat_id, mid, &format!(
+                        "Mengganti model ke {}… ({} detik, {})",
+                        model, mulai.elapsed().as_secs(), status));
+                    edit_terakhir = Instant::now();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
 fn gpu_tg_command(text: &str) -> (&'static str, String) {
     // Perintah boleh berbentuk /ai, /ai@namabot, /ai pertanyaan.
     // Chat biasa tanpa slash tetap dijawab model (v1.0.187:
@@ -9507,7 +9745,8 @@ fn gpu_tg_command(text: &str) -> (&'static str, String) {
         "/start" | "/newchat" | "/reset" | "/baru" => ("newchat", String::new()),
         "/help" | "/bantuan" => ("help", String::new()),
         "/gpu" | "/status" => ("status", String::new()),
-        "/model" => ("model", String::new()),
+        "/models" | "/daftar-model" => ("models", sisa.to_string()),
+        "/model" => ("model", sisa.to_string()),
         "/plugin" => ("plugin", sisa.to_string()),
         "/ai" => ("chat", sisa.to_string()),
         _ => ("chat", t.to_string()),
@@ -9555,8 +9794,12 @@ fn gpu_tg_reply(st: &Arc<State>, chat_id: i64, text: &str) {
 /// supaya ack yang sama diedit jadi jawaban (v1.0.190:
 /// tidak ada sisa pesan ack di chat Kas).
 fn gpu_tg_send_ack(st: &Arc<State>, chat_id: i64) -> Option<i64> {
-    match tg_send_text_to(st, chat_id,
-        "Model GPU sedang menjawab, tunggu sebentar…", false) {
+    gpu_tg_send_ack_text(st, chat_id,
+        "Model GPU sedang menjawab, tunggu sebentar…")
+}
+fn gpu_tg_send_ack_text(st: &Arc<State>, chat_id: i64, text: &str)
+    -> Option<i64> {
+    match tg_send_text_to(st, chat_id, text, false) {
         Ok(mid) if mid > 0 => Some(mid),
         Ok(_) => None,
         Err(e) => {
@@ -9783,7 +10026,7 @@ fn gpu_telegram_poller(st: Arc<State>) {
                         else { format!("@{}", username) };
                     gpu_log(&st, "Telegram owner memulai sesi chat baru (/newchat)");
                     gpu_tg_reply(&st, chat_id, &format!(
-                        "Sesi baru dimulai di {}. Sekarang chat biasa saja tanpa slash, langsung kutanya ke model GPU. Perintah lain: /ai <pertanyaan>, /gpu status, /model, /newchat untuk reset sesi.",
+                        "Sesi baru dimulai di {}. Sekarang chat biasa saja tanpa slash, langsung kutanya ke model GPU. Perintah lain: /ai <pertanyaan>, /gpu status, /models daftar model, /model <nomor/nama> ganti model, /newchat untuk reset sesi.",
                         bot));
                 }
                 "status" => {
@@ -9815,15 +10058,27 @@ fn gpu_telegram_poller(st: Arc<State>) {
                         }
                     }
                 }
-                "model" => {
+                "models" => {
                     let g = st.gpu.lock().unwrap().clone();
-                    gpu_tg_reply(&st, chat_id, &format!("Model aktif: {}\nGanti model di panel menu GPU Sewaan{}.",
-                        if g.mode == "endpoint" { &g.endpoint_model } else { &g.model },
-                        if g.mode == "endpoint" { "" } else { ", lalu Install Ollama + Model" }));
+                    let aktif = if g.mode == "endpoint" {
+                        g.endpoint_model.clone()
+                    } else { g.model.clone() };
+                    gpu_tg_reply(&st, chat_id, &gpu_models_text(&aktif, &arg));
+                }
+                "model" => {
+                    if arg.is_empty() {
+                        let g = st.gpu.lock().unwrap().clone();
+                        gpu_tg_reply(&st, chat_id, &format!(
+                            "Model aktif: {}\nStatus: {}\nGanti langsung di sini: /models lalu /model <nomor>, atau /model <nama>.",
+                            if g.mode == "endpoint" { &g.endpoint_model } else { &g.model },
+                            g.status));
+                    } else {
+                        gpu_tg_switch_model(&st, chat_id, &arg);
+                    }
                 }
                 _ => {
                     if arg.is_empty() {
-                        gpu_tg_reply(&st, chat_id, "Tulis pertanyaanmu langsung tanpa slash, atau /ai <pertanyaan>. /newchat reset sesi, /gpu status, /model model aktif.");
+                        gpu_tg_reply(&st, chat_id, "Tulis pertanyaanmu langsung tanpa slash, atau /ai <pertanyaan>. /newchat reset sesi, /gpu status, /models daftar model, /model <nomor/nama> ganti model.");
                         continue;
                     }
                     gpu_log(&st, "Telegram owner bertanya ke model GPU...");
@@ -16579,6 +16834,69 @@ mod tests {
         assert!(!src.contains(
             "gpu_tg_reply(&st, chat_id,\n                                \"Model GPU sedang menjawab"),
             "ack masih dikirim lepas tanpa message_id");
+    }
+
+
+    #[test]
+    fn v191_telegram_ganti_model() {
+        // Parser: /models dan /model <arg> (termasuk @namabot).
+        assert_eq!(gpu_tg_command("/models"), ("models", String::new()));
+        assert_eq!(gpu_tg_command("/models abliterated"),
+            ("models", "abliterated".to_string()));
+        assert_eq!(gpu_tg_command("/model"), ("model", String::new()));
+        assert_eq!(gpu_tg_command("/model 7"), ("model", "7".to_string()));
+        assert_eq!(gpu_tg_command("/model@bitvideo_00bot dolphin3:8b"),
+            ("model", "dolphin3:8b".to_string()));
+        // Katalog 26 model unik, 6 kategori, semua nama valid.
+        let flat = gpu_model_flat();
+        assert_eq!(flat.len(), 26);
+        assert_eq!(GPU_MODEL_CATALOG.len(), 6);
+        let mut nama: Vec<&str> = flat.iter().map(|x| x.1).collect();
+        nama.sort(); nama.dedup();
+        assert_eq!(nama.len(), 26);
+        for (_, model, _) in &flat { assert!(gpu_valid_model(model)); }
+        // Resolve nomor/nama/potongan unik/khusus + tolak buruk.
+        assert_eq!(gpu_model_resolve("1").unwrap(), "qwen2.5-coder:14b");
+        assert_eq!(gpu_model_resolve("7").unwrap(),
+            "huihui_ai/qwen2.5-coder-abliterate:14b");
+        assert_eq!(gpu_model_resolve("26").unwrap(), "llava:7b");
+        assert!(gpu_model_resolve("0").is_err());
+        assert!(gpu_model_resolve("27").is_err());
+        assert_eq!(gpu_model_resolve("Dolphin3:8B").unwrap(), "dolphin3:8b");
+        assert_eq!(gpu_model_resolve("dolphin3").unwrap(), "dolphin3:8b");
+        assert!(gpu_model_resolve("qwen").is_err(), "potongan ambigu harus ditolak");
+        assert_eq!(gpu_model_resolve(
+            "hf.co/pemilik/repo-GGUF:Q4_K_M").unwrap(),
+            "hf.co/pemilik/repo-GGUF:Q4_K_M");
+        assert!(gpu_model_resolve("x; rm -rf /").is_err());
+        assert!(gpu_model_resolve("").is_err());
+        // Daftar: kategori + nomor + tanda aktif + filter.
+        let daftar = gpu_models_text("huihui_ai/qwen2.5-coder-abliterate:14b", "");
+        for wajib in ["Coding (ngoding)", "Abliterated (tanpa penolakan)",
+                      "Uncensored (tanpa sensor)", "Reasoning (berpikir)",
+                      "Chat umum", "Vision (baca gambar)",
+                      "1. qwen2.5-coder:14b", "26. llava:7b",
+                      "✓ AKTIF", "/model <nomor>"] {
+            assert!(daftar.contains(wajib), "daftar /models kehilangan {}", wajib);
+        }
+        let abli = gpu_models_text("qwen2.5-coder:14b", "abliterated");
+        assert!(abli.contains("7. huihui_ai/qwen2.5-coder-abliterate:14b"));
+        assert!(!abli.contains("13. dolphin3:8b"));
+        assert!(gpu_models_text("x", "kategori-ngawur")
+            .contains("tidak ada"));
+        // Jalur ganti: install async + ack edit + owner-only tetap.
+        let src = include_str!("main.rs");
+        for wajib in ["gpu_tg_switch_model", "gpu_models_text",
+                      "gpu_model_resolve", "GPU_MODEL_CATALOG",
+                      "gpu_install_async(st)", "gpu_tg_send_ack_text",
+                      "Model aktif sekarang", "dikembalikan ke",
+                      "/models daftar model"] {
+            assert!(src.contains(wajib), "main.rs v191 kehilangan {}", wajib);
+        }
+        assert!(gpu_tg_owner_ok("-100999", TG_OWNER_ID, TG_OWNER_ID, "private"));
+        assert!(!gpu_tg_owner_ok("-100999", 99999, 99999, "private"));
+        let ui = include_str!("ui.html");
+        assert!(ui.contains("/models"), "UI kehilangan petunjuk /models");
     }
 
     #[test]
