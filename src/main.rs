@@ -313,13 +313,19 @@ struct OtpPending { code_hash: String, expiry: Instant, attempts: u32, ip: Strin
 struct Agent { mode: String, token_hash: String } // mode: off|read|write
 impl Default for Agent { fn default() -> Self { Agent { mode: "off".into(), token_hash: String::new() } } }
 #[derive(Clone, Default)]
-struct Telegram { token: String, chat_id: String, interval_hours: u64, enabled: bool, last_backup: u64, last_result: String }
+struct Telegram { token: String, chat_id: String, interval_hours: u64, enabled: bool, last_backup: u64, last_result: String,
+    // Identitas bot dari getMe (v1.0.187): cache memori saja,
+    // tidak disimpan ke conf, token tidak pernah ditampilkan.
+    bot_username: String, bot_name: String, bot_checked_at: u64 }
 #[derive(Clone)]
 struct Gpu { host: String, port: u16, user: String, password: String, auth: String,
     private_key: String, model: String,
     mode: String, endpoint_url: String, endpoint_key: String, endpoint_model: String,
     telegram_ai: bool, status: String, busy: bool, chat_busy: bool,
-    log: Vec<String>, tg_offset: i64 }
+    log: Vec<String>, tg_offset: i64,
+    // Sesi chat Telegram (v1.0.187): riwayat tanya-jawab di
+    // memori saja, /newchat atau /start mengosongkannya.
+    tg_history: Vec<(String, String)> }
 impl Default for Gpu {
     fn default() -> Self { Gpu { host: String::new(), port: 22, user: "root".into(),
         password: String::new(), auth: String::new(), private_key: String::new(),
@@ -328,7 +334,7 @@ impl Default for Gpu {
         endpoint_key: String::new(), endpoint_model: String::new(),
         telegram_ai: false,
         status: "belum diatur".into(), busy: false, chat_busy: false,
-        log: Vec::new(), tg_offset: 0 } }
+        log: Vec::new(), tg_offset: 0, tg_history: Vec::new() } }
 }
 impl State {
     fn conf(&self, name: &str) -> PathBuf { self.home.join(name) }
@@ -8715,6 +8721,67 @@ fn tg_api(tg: &Telegram, method: &str, args: &[String]) -> Result<String, String
     }
 }
 
+// ---------- Identitas bot Telegram dari getMe (v1.0.187) ----------
+// Kas bertanya username bot panelnya. Panel memanggil getMe
+// dengan token existing, menampilkan @username + nama + link
+// t.me di menu GPU Sewaan dan Backup Telegram. Token tidak
+// pernah masuk respons API/UI/log; hasil di-cache di memori
+// (segar 1 jam, gagal dicoba lagi sesudah 5 menit).
+fn tg_valid_username(u: &str) -> bool {
+    (5..=32).contains(&u.len())
+        && u.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+fn tg_parse_get_me(body: &str) -> Option<(String, String)> {
+    if !body.contains("\"ok\":true") { return None; }
+    let username = gpu_json_str(body, "username")?;
+    if !tg_valid_username(&username) { return None; }
+    let name = gpu_json_str(body, "first_name").unwrap_or_default();
+    let name: String = name.chars().take(64).collect();
+    Some((username, name))
+}
+fn tg_bot_identity(st: &Arc<State>) -> (String, String) {
+    let (token, username, name, checked) = {
+        let tg = st.telegram.lock().unwrap();
+        (tg.token.clone(), tg.bot_username.clone(),
+         tg.bot_name.clone(), tg.bot_checked_at)
+    };
+    if token.is_empty() { return (String::new(), String::new()); }
+    let now = now();
+    let segar = if username.is_empty() { 300 } else { 3600 };
+    if checked > 0 && now.saturating_sub(checked) < segar {
+        return (username, name);
+    }
+    // Tandai dulu supaya GET beruntun tidak memanggil getMe
+    // berulang; curl pendek 10 detik, nice +19.
+    {
+        let mut tg = st.telegram.lock().unwrap();
+        if tg.token == token { tg.bot_checked_at = now; }
+    }
+    let url = format!("https://api.telegram.org/bot{}/getMe", token);
+    let out = Command::new("nice")
+        .args(["-n", "19", "curl", "-s", "--max-time", "10", &url])
+        .output();
+    if let Ok(out) = out {
+        let body = String::from_utf8_lossy(&out.stdout);
+        if let Some((u, n)) = tg_parse_get_me(&body) {
+            let mut tg = st.telegram.lock().unwrap();
+            if tg.token == token {
+                tg.bot_username = u.clone();
+                tg.bot_name = n.clone();
+            }
+            return (u, n);
+        }
+    }
+    (username, name)
+}
+fn tg_bot_json_fields(st: &Arc<State>) -> String {
+    let (username, name) = tg_bot_identity(st);
+    let link = if username.is_empty() { String::new() }
+        else { format!("https://t.me/{}", username) };
+    format!("\"bot_username\":\"{}\",\"bot_name\":\"{}\",\"bot_link\":\"{}\"",
+        jesc(&username), jesc(&name), jesc(&link))
+}
+
 // ---------- GPU sewaan + Ollama + Telegram AI (v1.0.184) ----------
 // Panel (sandbox Altare, tanpa GPU) menyambung SSH ke GPU sewaan
 // (mis. AyooTech template Standar / Dahono). Login SSH dua cara
@@ -9288,40 +9355,79 @@ fn gpu_tg_owner_ok(cfg_chat_id: &str, chat_id: i64, from_id: i64, chat_type: &st
     cfg != 0 && chat_type == "private" && chat_id == cfg && from_id == cfg
 }
 fn gpu_tg_command(text: &str) -> (&'static str, String) {
+    // Perintah boleh berbentuk /ai, /ai@namabot, /ai pertanyaan.
+    // Chat biasa tanpa slash tetap dijawab model (v1.0.187:
+    // /start dan /newchat memulai sesi baru, sesudah itu Kas
+    // chat biasa saja tanpa slash).
     let t = text.trim();
-    if t == "/gpu" || t.starts_with("/gpu ") || t.starts_with("/gpu@") {
-        ("status", String::new())
-    } else if t == "/model" || t.starts_with("/model@") {
-        ("model", String::new())
-    } else if let Some(rest) = t.strip_prefix("/ai ") {
-        ("chat", rest.trim().to_string())
-    } else if t == "/ai" {
-        ("chat", String::new())
-    } else {
-        ("chat", t.to_string())
+    let (kata, sisa) = match t.split_once(char::is_whitespace) {
+        Some((k, r)) => (k, r.trim()),
+        None => (t, ""),
+    };
+    let perintah = kata.split('@').next().unwrap_or(kata).to_lowercase();
+    match perintah.as_str() {
+        "/start" | "/newchat" | "/reset" | "/baru" => ("newchat", String::new()),
+        "/help" | "/bantuan" => ("help", String::new()),
+        "/gpu" | "/status" => ("status", String::new()),
+        "/model" => ("model", String::new()),
+        "/ai" => ("chat", sisa.to_string()),
+        _ => ("chat", t.to_string()),
     }
+}
+fn gpu_tg_prompt_sesi(history: &[(String, String)], prompt: &str) -> String {
+    if history.is_empty() { return prompt.to_string(); }
+    let mut out = String::from(
+        "Ini lanjutan sesi chat Telegram yang sama. Konteks sebelumnya:\n");
+    for (tanya, jawab) in history.iter().rev().take(10).rev() {
+        out.push_str(&format!("Kas: {}\nAsisten: {}\n",
+            tanya.chars().take(1000).collect::<String>(),
+            jawab.chars().take(2000).collect::<String>()));
+    }
+    out.push_str(&format!("\nPertanyaan baru Kas: {}", prompt));
+    out
 }
 fn gpu_tg_reply(st: &Arc<State>, text: &str) {
     let mut sisa = text;
     loop {
-        if sisa.chars().count() <= 3800 {
-            let _ = tg_send_text_private(st, sisa);
-            break;
+        let (potong, habis) = if sisa.chars().count() <= 3800 {
+            (sisa.to_string(), true)
+        } else {
+            (sisa.chars().take(3800).collect::<String>(), false)
+        };
+        if let Err(e) = tg_send_text_private(st, &potong) {
+            gpu_log(st, &format!(
+                "Telegram AI balasan gagal terkirim: {} (cek token/chat id di Backup Telegram)", e));
+            return;
         }
-        let potong: String = sisa.chars().take(3800).collect();
-        let _ = tg_send_text_private(st, &potong);
+        if habis { break; }
         sisa = &sisa[potong.len()..];
     }
 }
 fn gpu_telegram_poller(st: Arc<State>) {
     let mut log_gagal_at = 0u64;
+    let mut sebab_terakhir = String::new();
+    let mut log_abaikan_at = 0u64;
     loop {
         let aktif = st.gpu.lock().unwrap().telegram_ai;
         let tg = st.telegram.lock().unwrap().clone();
         if !aktif || tg.token.is_empty() || tg.chat_id.is_empty() {
+            // Log sebab chat Telegram tidak dijawab (sekali per
+            // perubahan keadaan, tidak spam).
+            let sebab = if !aktif {
+                "centang Chat Telegram di menu GPU Sewaan belum aktif"
+            } else if tg.token.is_empty() {
+                "token bot Telegram belum diisi di menu Backup Telegram"
+            } else {
+                "chat id Telegram belum diisi di menu Backup Telegram"
+            };
+            if sebab != sebab_terakhir {
+                sebab_terakhir = sebab.to_string();
+                gpu_log(&st, &format!("Telegram AI tidak menjawab: {}", sebab));
+            }
             std::thread::sleep(Duration::from_secs(10));
             continue;
         }
+        sebab_terakhir.clear();
         let offset = st.gpu.lock().unwrap().tg_offset;
         let args = vec!["-d".into(), format!("offset={}", offset),
                         "-d".into(), "limit=20".into(), "-d".into(), "timeout=0".into()];
@@ -9390,6 +9496,12 @@ fn gpu_telegram_poller(st: Arc<State>) {
             let from_id = ambil_id("\"from\":{");
             let chat_type = gpu_json_str(&chunk, "type").unwrap_or_default();
             if !gpu_tg_owner_ok(&tg.chat_id, chat_id, from_id, &chat_type) {
+                if now() >= log_abaikan_at {
+                    log_abaikan_at = now() + 600;
+                    gpu_log(&st, &format!(
+                        "Telegram AI pesan diabaikan: bukan owner (chat_id {}, from_id {}, tipe {}, chat id panel {})",
+                        chat_id, from_id, chat_type, tg.chat_id));
+                }
                 continue;
             }
             let text = match gpu_json_str(&chunk, "text") {
@@ -9398,6 +9510,16 @@ fn gpu_telegram_poller(st: Arc<State>) {
             };
             let (cmd, arg) = gpu_tg_command(&text);
             match cmd {
+                "newchat" | "help" => {
+                    st.gpu.lock().unwrap().tg_history.clear();
+                    let (username, _) = tg_bot_identity(&st);
+                    let bot = if username.is_empty() { "bot ini".to_string() }
+                        else { format!("@{}", username) };
+                    gpu_log(&st, "Telegram owner memulai sesi chat baru (/newchat)");
+                    gpu_tg_reply(&st, &format!(
+                        "Sesi baru dimulai di {}. Sekarang chat biasa saja tanpa slash, langsung kutanya ke model GPU. Perintah lain: /ai <pertanyaan>, /gpu status, /model, /newchat untuk reset sesi.",
+                        bot));
+                }
                 "status" => {
                     let g = st.gpu.lock().unwrap().clone();
                     gpu_tg_reply(&st, &format!(
@@ -9420,13 +9542,30 @@ fn gpu_telegram_poller(st: Arc<State>) {
                 }
                 _ => {
                     if arg.is_empty() {
-                        gpu_tg_reply(&st, "Tulis pertanyaanmu langsung, atau /ai <pertanyaan>. /gpu untuk status, /model untuk model aktif.");
+                        gpu_tg_reply(&st, "Tulis pertanyaanmu langsung tanpa slash, atau /ai <pertanyaan>. /newchat reset sesi, /gpu status, /model model aktif.");
                         continue;
                     }
                     gpu_log(&st, "Telegram owner bertanya ke model GPU...");
-                    match gpu_chat(&st, &arg) {
-                        Ok(jawaban) => gpu_tg_reply(&st, &jawaban),
-                        Err(e) => gpu_tg_reply(&st, &format!("Model GPU belum bisa menjawab: {}", e)),
+                    let prompt = {
+                        let g = st.gpu.lock().unwrap();
+                        gpu_tg_prompt_sesi(&g.tg_history, &arg)
+                    };
+                    match gpu_chat(&st, &prompt) {
+                        Ok(jawaban) => {
+                            {
+                                let mut g = st.gpu.lock().unwrap();
+                                g.tg_history.push((arg.clone(), jawaban.clone()));
+                                if g.tg_history.len() > 10 {
+                                    let n = g.tg_history.len() - 10;
+                                    g.tg_history.drain(..n);
+                                }
+                            }
+                            gpu_tg_reply(&st, &jawaban);
+                        }
+                        Err(e) => {
+                            gpu_log(&st, &format!("Telegram AI chat gagal: {}", e));
+                            gpu_tg_reply(&st, &format!("Model GPU belum bisa menjawab: {}", e));
+                        }
                     }
                 }
             }
@@ -9438,7 +9577,7 @@ fn gpu_telegram_poller(st: Arc<State>) {
 fn gpu_json(st: &Arc<State>) -> String {
     let g = st.gpu.lock().unwrap().clone();
     let tg = st.telegram.lock().unwrap().clone();
-    format!("{{\"ok\":true,\"host\":\"{}\",\"port\":{},\"user\":\"{}\",\"has_password\":{},\"auth\":\"{}\",\"has_private_key\":{},\"model\":\"{}\",\"mode\":\"{}\",\"endpoint_url\":\"{}\",\"has_endpoint_key\":{},\"endpoint_model\":\"{}\",\"telegram_ai\":{},\"telegram_ready\":{},\"status\":\"{}\",\"busy\":{},\"chat_busy\":{},\"log\":\"{}\"}}",
+    format!("{{\"ok\":true,\"host\":\"{}\",\"port\":{},\"user\":\"{}\",\"has_password\":{},\"auth\":\"{}\",\"has_private_key\":{},\"model\":\"{}\",\"mode\":\"{}\",\"endpoint_url\":\"{}\",\"has_endpoint_key\":{},\"endpoint_model\":\"{}\",\"telegram_ai\":{},\"telegram_ready\":{},\"status\":\"{}\",\"busy\":{},\"chat_busy\":{},{},\"log\":\"{}\"}}",
         jesc(&g.host), g.port, jesc(&g.user), !g.password.is_empty(),
         if g.auth == "key" { "key" } else { "password" }, !g.private_key.is_empty(),
         jesc(&g.model),
@@ -9446,7 +9585,8 @@ fn gpu_json(st: &Arc<State>) -> String {
         jesc(&g.endpoint_url), !g.endpoint_key.is_empty(),
         jesc(&g.endpoint_model), g.telegram_ai,
         !tg.token.is_empty() && !tg.chat_id.is_empty(),
-        jesc(&g.status), g.busy, g.chat_busy, jesc(&g.log.join("\n")))
+        jesc(&g.status), g.busy, g.chat_busy, tg_bot_json_fields(st),
+        jesc(&g.log.join("\n")))
 }
 
 // ---------- Backup rahasia terikat password admin (v1.0.165) ----------
@@ -13254,14 +13394,17 @@ add_action('init', function () {{
         ("GET", "/api/telegram") => {
             let tg = st.telegram.lock().unwrap().clone();
             let masked = mask_token(&tg.token);
-            json(stream, 200, format!("{{\"ok\":true,\"token_masked\":\"{}\",\"chat_id\":\"{}\",\"interval_hours\":{},\"enabled\":{},\"last_backup\":{},\"last_result\":\"{}\"}}",
-                jesc(&masked), jesc(&tg.chat_id), tg.interval_hours, tg.enabled, tg.last_backup, jesc(&tg.last_result)));
+            json(stream, 200, format!("{{\"ok\":true,\"token_masked\":\"{}\",\"chat_id\":\"{}\",\"interval_hours\":{},\"enabled\":{},\"last_backup\":{},\"last_result\":\"{}\",{}}}",
+                jesc(&masked), jesc(&tg.chat_id), tg.interval_hours, tg.enabled, tg.last_backup, jesc(&tg.last_result), tg_bot_json_fields(st)));
         }
         ("POST", "/api/telegram") => {
             {
                 let mut tg = st.telegram.lock().unwrap();
                 let token = f.get("token").cloned().unwrap_or_default();
-                if !token.trim().is_empty() && !token.contains('…') { tg.token = token.trim().into(); }
+                if !token.trim().is_empty() && !token.contains('…') && tg.token != token.trim() {
+                    tg.token = token.trim().into();
+                    tg.bot_username.clear(); tg.bot_name.clear(); tg.bot_checked_at = 0;
+                }
                 tg.chat_id = f.get("chat_id").cloned().unwrap_or_default().trim().into();
                 tg.interval_hours = f.get("interval_hours").and_then(|v| v.parse().ok()).unwrap_or(6).max(1);
                 tg.enabled = f.get("enabled").map(|v| v == "1" || v == "true").unwrap_or(false);
@@ -15661,6 +15804,42 @@ mod tests {
         assert!(gpu_valid_model("huihui_ai/qwen2.5-coder-abliterate:14b"));
         assert!(gpu_valid_model("hf.co/bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M"));
         assert_eq!(Gpu::default().model, "qwen2.5-coder:14b");
+    }
+
+    #[test]
+    fn v187_username_bot_telegram() {
+        let body = "{\"ok\":true,\"result\":{\"id\":123,\"is_bot\":true,\"first_name\":\"Hozin Panel Bot\",\"username\":\"hozin_panel_bot\"}}";
+        assert_eq!(tg_parse_get_me(body),
+            Some(("hozin_panel_bot".to_string(), "Hozin Panel Bot".to_string())));
+        assert!(tg_parse_get_me("{\"ok\":false,\"description\":\"Unauthorized\"}").is_none());
+        assert!(tg_parse_get_me("{\"ok\":true,\"result\":{\"first_name\":\"Tanpa Username\"}}").is_none());
+        assert!(tg_valid_username("hozin_panel_bot"));
+        assert!(!tg_valid_username("a b"));
+        assert!(!tg_valid_username("x\";evil"));
+        assert!(!tg_valid_username("ab"));
+        assert_eq!(gpu_tg_command("/newchat").0, "newchat");
+        assert_eq!(gpu_tg_command("/start").0, "newchat");
+        assert_eq!(gpu_tg_command("/start@bitvideo_00bot").0, "newchat");
+        assert_eq!(gpu_tg_command("/ai halo"), ("chat", "halo".to_string()));
+        assert_eq!(gpu_tg_command("/ai@bitvideo_00bot halo"),
+            ("chat", "halo".to_string()));
+        assert_eq!(gpu_tg_command("halo tanpa slash"),
+            ("chat", "halo tanpa slash".to_string()));
+        let sesi = gpu_tg_prompt_sesi(
+            &[("halo".into(), "hai Kas".into())], "lanjut");
+        assert!(sesi.contains("Kas: halo") && sesi.contains("Pertanyaan baru Kas: lanjut"));
+        assert_eq!(gpu_tg_prompt_sesi(&[], "halo"), "halo");
+        for wajib in ["bot_username", "bot_name", "bot_link", "t.me/",
+                      "botTelegramInfo", "Chat ke bot ini", "/newchat"] {
+            assert!(UI.contains(wajib), "UI v187 kehilangan {}", wajib);
+        }
+        let src = include_str!("main.rs");
+        for wajib in ["tg_bot_identity", "getMe", "tg_parse_get_me",
+                      "bot_username", "https://t.me/", "tg_history",
+                      "Telegram AI tidak menjawab", "pesan diabaikan: bukan owner",
+                      "balasan gagal terkirim"] {
+            assert!(src.contains(wajib), "main.rs v187 kehilangan {}", wajib);
+        }
     }
 
     #[test]

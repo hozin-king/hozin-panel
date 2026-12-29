@@ -1983,12 +1983,23 @@ async function appAct(n,a){
 async function appLog(n){rememberOpenLog('app',n);const j=await apiJ('GET','/api/apps/log?name='+encodeURIComponent(n));
   $('alog').innerHTML=`<div class="card"><b>Log ${esc(n)}</b> ${copyBtn}<pre>${esc(j.log)||'(kosong)'}</pre></div>`}
 
+// ---- Identitas bot Telegram (v1.0.187, dari getMe) ----
+function botTelegramInfo(x){
+  if(x&&x.bot_username){
+    const link=x.bot_link||('https://t.me/'+x.bot_username);
+    return `<p>Bot Telegram kamu: <b>${esc(x.bot_name||x.bot_username)}</b> `
+      +`<a href="${esc(link)}" target="_blank" rel="noopener">@${esc(x.bot_username)}</a>`
+      +` (${esc(link)}) — Chat ke bot ini di Telegram.</p>`;
+  }
+  return `<p class="muted">Username bot Telegram belum terbaca: pastikan token bot di menu Backup Telegram benar, lalu buka lagi menu ini.</p>`;
+}
 // ---- Backup Telegram ----
 async function backup(){
   skeleton(1);
   const t=await apiJ('GET','/api/telegram');
   $('main').innerHTML=`<div class="card"><b>Auto backup ke Telegram</b>
   <p class="muted">Backup berisi folder situs + pengaturan situs/aplikasi + stream key/token terenkripsi password admin (secrets.enc). Kunci perangkat & password.hash tidak ikut backup, jadi arsip yang didapat orang tidak bisa didekripsi/direstore di VPS lain tanpa password admin kamu. Buat bot lewat @BotFather di Telegram, lalu isi token dan chat id kamu (bisa dicek lewat @userinfobot).</p>
+  ${botTelegramInfo(t)}
   <div class="grid">
     <input id="btoken" placeholder="Bot token ${t.token_masked?'('+esc(t.token_masked)+', kosongkan kalau tidak diganti)':''}">
     <input id="bchat" placeholder="Chat ID" value="${esc(t.chat_id)}">
@@ -2022,6 +2033,7 @@ async function backup(){
 }
 async function saveBackup(){
   await apiJ('POST','/api/telegram',{token:$('btoken').value,chat_id:$('bchat').value,interval_hours:$('binterval').value,enabled:$('benabled').checked?'1':'0'});
+  await backup();
   $('bmsg').textContent='Tersimpan ✓';
 }
 async function testBackup(){await saveBackup();try{const j=await apiJ('POST','/api/telegram/test');$('bmsg').textContent=j.msg}catch(e){$('bmsg').textContent=e.message}}
@@ -2131,8 +2143,9 @@ async function gpu(){
     <label class="row"><input id="gputelegram" type="checkbox" style="width:auto" ${g.telegram_ai?'checked':''}>
       Chat Telegram ke model GPU (token bot existing, hanya kamu/owner)</label>
   </div>
+  <div id="gpubotinfo">${botTelegramInfo(g)}</div>
   <p class="muted">${g.telegram_ready
-    ? 'Bot Telegram existing siap: sesudah dicentang + Simpan, chat pribadi ke botmu langsung dijawab model. Perintah: teks biasa, /ai &lt;pertanyaan&gt;, /gpu status, /model.'
+    ? 'Bot Telegram existing siap: sesudah dicentang + Simpan, kirim /newchat ke bot di atas untuk mulai sesi baru, lalu chat biasa tanpa slash langsung dijawab model. Perintah lain: /ai &lt;pertanyaan&gt;, /gpu status, /model, /newchat reset sesi.'
     : 'Bot Telegram belum diisi: isi token + chat id dulu di menu Backup Telegram, lalu centang di sini.'}
   Orang lain/grup tidak pernah dijawab.</p>
   <div class="row" style="margin-top:10px">
@@ -2232,6 +2245,7 @@ async function gpuPoll(){
   if(cur!=='gpu')return;
   try{const g=await apiJ('GET','/api/gpu');
     const st=$('gpustatus');if(st)st.textContent=g.status+(g.busy?' · install jalan':'')+(g.chat_busy?' · model menjawab':'');
+    const bi=$('gpubotinfo');if(bi)bi.innerHTML=botTelegramInfo(g);
     const pre=$('gpulog');
     if(pre&&pre.textContent!==(g.log||'(kosong)')){
       const stick=pre.scrollTop+pre.clientHeight>=pre.scrollHeight-40;
