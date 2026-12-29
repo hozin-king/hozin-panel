@@ -315,12 +315,18 @@ impl Default for Agent { fn default() -> Self { Agent { mode: "off".into(), toke
 #[derive(Clone, Default)]
 struct Telegram { token: String, chat_id: String, interval_hours: u64, enabled: bool, last_backup: u64, last_result: String }
 #[derive(Clone)]
-struct Gpu { host: String, port: u16, user: String, password: String, model: String,
+struct Gpu { host: String, port: u16, user: String, password: String, auth: String,
+    private_key: String, model: String,
+    mode: String, endpoint_url: String, endpoint_key: String, endpoint_model: String,
     telegram_ai: bool, status: String, busy: bool, chat_busy: bool,
     log: Vec<String>, tg_offset: i64 }
 impl Default for Gpu {
     fn default() -> Self { Gpu { host: String::new(), port: 22, user: "root".into(),
-        password: String::new(), model: "qwen2.5-coder:14b".into(), telegram_ai: false,
+        password: String::new(), auth: String::new(), private_key: String::new(),
+        model: "qwen2.5-coder:14b".into(),
+        mode: String::new(), endpoint_url: String::new(),
+        endpoint_key: String::new(), endpoint_model: String::new(),
+        telegram_ai: false,
         status: "belum diatur".into(), busy: false, chat_busy: false,
         log: Vec::new(), tg_offset: 0 } }
 }
@@ -8711,10 +8717,13 @@ fn tg_api(tg: &Telegram, method: &str, args: &[String]) -> Result<String, String
 
 // ---------- GPU sewaan + Ollama + Telegram AI (v1.0.184) ----------
 // Panel (sandbox Altare, tanpa GPU) menyambung SSH ke GPU sewaan
-// (mis. AyooTech template Standar / Dahono). Password SSH
-// terenkripsi at-rest seperti stream key, tidak pernah masuk
-// argv/log/UI. SSH password lewat SSH_ASKPASS: skrip askpass
-// membaca env, password tidak ada di ps. Ollama hanya dengar
+// (mis. AyooTech template Standar / Dahono). Login SSH dua cara
+// (v1.0.186): password, atau kunci private .pem (AyooTech memberi
+// kunci .pem, bukan password). Keduanya terenkripsi at-rest
+// seperti stream key, tidak pernah masuk argv/log/UI sesudah
+// disimpan. SSH password lewat SSH_ASKPASS (env, tidak ada di
+// ps); kunci .pem ditulis ke berkas temp unik mode 600 hanya
+// selama satu panggilan ssh lalu dihapus. Ollama hanya dengar
 // localhost di GPU; chat masuk lewat SSH lalu curl ke
 // 127.0.0.1:11434 di GPU, API model tidak terbuka ke internet.
 fn gpu_conf_path(st: &Arc<State>) -> PathBuf { st.home.join("gpu.conf") }
@@ -8727,8 +8736,18 @@ fn gpu_log(st: &Arc<State>, msg: &str) {
     if g.log.len() > 200 { let n = g.log.len() - 200; g.log.drain(..n); }
 }
 fn gpu_conf_text(g: &Gpu, enc: &dyn Fn(&str, &str) -> Result<String, String>) -> Result<String, String> {
-    Ok(format!("host={}\nport={}\nuser={}\npassword={}\nmodel={}\ntelegram_ai={}\ntg_offset={}\n",
-        g.host, g.port, g.user, enc("gpu_ssh_password", &g.password)?, g.model,
+    // private_key disimpan sebagai base64(PEM) di dalam enkripsi:
+    // PEM multiline tidak bisa jadi satu baris conf, dan jalur
+    // restore backup (dekripsi -> teks conf polos) tetap satu baris.
+    let key_b64 = if g.private_key.is_empty() { String::new() }
+        else { gpu_b64(g.private_key.as_bytes()) };
+    Ok(format!("host={}\nport={}\nuser={}\npassword={}\nauth={}\nprivate_key={}\nmodel={}\nmode={}\nendpoint_url={}\nendpoint_key={}\nendpoint_model={}\ntelegram_ai={}\ntg_offset={}\n",
+        g.host, g.port, g.user, enc("gpu_ssh_password", &g.password)?,
+        if g.auth == "key" { "key" } else { "password" },
+        enc("gpu_ssh_private_key", &key_b64)?, g.model,
+        if g.mode == "endpoint" { "endpoint" } else { "ssh" },
+        g.endpoint_url, enc("gpu_endpoint_key", &g.endpoint_key)?,
+        g.endpoint_model,
         if g.telegram_ai {1} else {0}, g.tg_offset))
 }
 fn gpu_save(st: &Arc<State>) {
@@ -8761,7 +8780,28 @@ fn gpu_load_text(st: &Arc<State>, t: &str, decrypt: bool) {
                         Err(_) => { elog(st, "PERINGATAN password SSH GPU tidak bisa didekripsi (kunci perangkat berubah/hilang); isi ulang di menu GPU Sewaan"); String::new() }
                     }
                 } else { v.into() },
+                "auth" => g.auth = if v == "key" { "key".into() } else { "password".into() },
+                "private_key" => {
+                    let b64 = if decrypt && !v.is_empty() {
+                        match secret_decrypt(st, "gpu_ssh_private_key", v) {
+                            Ok((plain, terenkripsi)) => { if !terenkripsi { plaintext_lama = true; } plain }
+                            Err(_) => { elog(st, "PERINGATAN kunci .pem GPU tidak bisa didekripsi (kunci perangkat berubah/hilang); upload ulang di menu GPU Sewaan"); String::new() }
+                        }
+                    } else { v.into() };
+                    g.private_key = gpu_unb64(&b64)
+                        .map(|b| String::from_utf8_lossy(&b).into_owned())
+                        .unwrap_or_default();
+                }
                 "model" => if !v.is_empty() { g.model = v.into() },
+                "mode" => g.mode = if v == "endpoint" { "endpoint".into() } else { "ssh".into() },
+                "endpoint_url" => g.endpoint_url = v.into(),
+                "endpoint_key" => g.endpoint_key = if decrypt && !v.is_empty() {
+                    match secret_decrypt(st, "gpu_endpoint_key", v) {
+                        Ok((plain, terenkripsi)) => { if !terenkripsi { plaintext_lama = true; } plain }
+                        Err(_) => { elog(st, "PERINGATAN API key endpoint AI tidak bisa didekripsi (kunci perangkat berubah/hilang); isi ulang di menu GPU Sewaan"); String::new() }
+                    }
+                } else { v.into() },
+                "endpoint_model" => g.endpoint_model = v.into(),
                 "telegram_ai" => g.telegram_ai = v == "1",
                 "tg_offset" => g.tg_offset = v.parse().unwrap_or(0),
                 _ => {}
@@ -8769,10 +8809,18 @@ fn gpu_load_text(st: &Arc<State>, t: &str, decrypt: bool) {
         }
     }
     if g.port == 0 { g.port = 22; }
+    // Conf lama (sebelum v1.0.186) tidak punya auth: kunci .pem
+    // yang ada berarti login kunci, selain itu password.
+    if g.auth.is_empty() {
+        g.auth = if g.private_key.is_empty() { "password".into() } else { "key".into() };
+    }
     if g.user.is_empty() { g.user = "root".into(); }
-    g.status = if g.host.is_empty() { "belum diatur".into() } else { "tersimpan, belum dites".into() };
+    if g.mode.is_empty() { g.mode = "ssh".into(); }
+    g.status = if g.mode == "endpoint" {
+        if g.endpoint_url.is_empty() { "belum diatur".into() } else { "endpoint tersimpan, belum dites".into() }
+    } else if g.host.is_empty() { "belum diatur".into() } else { "tersimpan, belum dites".into() };
     *st.gpu.lock().unwrap() = g;
-    if plaintext_lama { gpu_save(st); elog(st, "password SSH GPU lama dimigrasi ke enkripsi at-rest"); }
+    if plaintext_lama { gpu_save(st); elog(st, "rahasia SSH GPU lama dimigrasi ke enkripsi at-rest"); }
 }
 fn gpu_valid_host(v: &str) -> bool {
     !v.is_empty() && v.len() <= 253
@@ -8801,79 +8849,306 @@ fn gpu_b64(data: &[u8]) -> String {
     }
     out
 }
+fn gpu_unb64(s: &str) -> Option<Vec<u8>> {
+    let s: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if s.is_empty() { return Some(Vec::new()); }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62), b'/' => Some(63), b'=' => Some(0),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    for chunk in s.chunks(4) {
+        if chunk.len() < 2 { return None; }
+        let mut n: u32 = 0;
+        for i in 0..4 {
+            n = (n << 6) | val(*chunk.get(i).unwrap_or(&b'='))?;
+        }
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 && chunk[2] != b'=' { out.push((n >> 8) as u8); }
+        if chunk.len() > 3 && chunk[3] != b'=' { out.push(n as u8); }
+    }
+    Some(out)
+}
+/// Normalisasi + validasi kunci private PEM (upload/tempel dari
+/// penyedia, mis. ayootech-gpu.pem). Tolak kunci berpassphrase
+/// (panel tidak bisa menjawab prompt passphrase) dan isi bukan PEM.
+fn gpu_normalize_pem(raw: &str) -> Result<String, String> {
+    let t = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let t = t.trim();
+    if t.is_empty() { return Err("Kunci .pem kosong".into()); }
+    if t.len() > 16384 { return Err("Kunci .pem terlalu besar (maks 16 KB)".into()); }
+    if t.contains('\0') { return Err("Kunci .pem tidak valid".into()); }
+    let mut lines = t.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("");
+    let last = t.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).last().unwrap_or("");
+    let jenis = if first == "-----BEGIN PRIVATE KEY-----" { Some("") }
+        else { first.strip_prefix("-----BEGIN ")
+            .and_then(|r| r.strip_suffix(" PRIVATE KEY-----")) };
+    let jenis = match jenis {
+        Some(j) if ["", "OPENSSH", "RSA", "EC", "DSA"].contains(&j.trim()) => j.trim(),
+        _ => return Err("Isi bukan kunci private PEM (harus diawali -----BEGIN ... PRIVATE KEY-----). Unduh berkas .pem dari halaman sewa GPU lalu upload/tempel isinya".into()),
+    };
+    if first.contains("ENCRYPTED") {
+        return Err("Kunci .pem berpassphrase tidak didukung; pakai kunci tanpa passphrase dari penyedia".into());
+    }
+    let akhir = if jenis.is_empty() { "-----END PRIVATE KEY-----".to_string() }
+        else { format!("-----END {} PRIVATE KEY-----", jenis) };
+    if last != akhir {
+        return Err("Kunci .pem terpotong (baris akhir -----END ... PRIVATE KEY----- tidak ada)".into());
+    }
+    // Badan PEM: base64 (header lama Proc-Type/DEK-Info ditolak
+    // karena itu kunci terenkripsi passphrase).
+    let mut badan = String::new();
+    for line in t.lines().map(|l| l.trim()).filter(|l| !l.is_empty()) {
+        if line.starts_with("-----") { continue; }
+        if line.contains(':') {
+            return Err("Kunci .pem berpassphrase tidak didukung; pakai kunci tanpa passphrase dari penyedia".into());
+        }
+        if !line.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) {
+            return Err("Kunci .pem tidak valid (badan bukan base64)".into());
+        }
+        badan.push_str(line);
+    }
+    if badan.len() < 100 || gpu_unb64(&badan).map(|b| b.len()).unwrap_or(0) < 64 {
+        return Err("Kunci .pem tidak valid (terlalu pendek/rusak)".into());
+    }
+    Ok(format!("{}\n", t.lines().map(|l| l.trim())
+        .filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n")))
+}
 fn gpu_ssh(st: &Arc<State>, remote: &str, timeout_secs: u64) -> Result<String, String> {
     let g = st.gpu.lock().unwrap().clone();
-    if g.host.is_empty() || g.password.is_empty() {
-        return Err("Host/password SSH GPU belum diisi di menu GPU Sewaan".into());
+    let pakai_kunci = g.auth == "key"
+        || (g.auth.is_empty() && !g.private_key.is_empty());
+    if g.host.is_empty() {
+        return Err("Host SSH GPU belum diisi di menu GPU Sewaan".into());
+    }
+    if pakai_kunci && g.private_key.is_empty() {
+        return Err("Kunci .pem GPU belum diupload/ditempel di menu GPU Sewaan (unduh dari halaman sewa penyedia, mis. ayootech-gpu.pem)".into());
+    }
+    if !pakai_kunci && g.password.is_empty() {
+        return Err("Password SSH GPU belum diisi di menu GPU Sewaan (atau ganti login ke kunci .pem)".into());
     }
     if !gpu_valid_host(&g.host) || !gpu_valid_user(&g.user) {
         return Err("Host/user SSH GPU tidak valid".into());
     }
     if !which("ssh") { return Err("ssh belum terpasang di sandbox (apt install openssh-client)".into()); }
-    let askpass = st.home.join(".gpu-askpass.sh");
-    let _ = fs::write(&askpass, "#!/bin/sh\nprintf %s \"$HOZIN_GPU_SSH_PASS\"\n");
-    #[cfg(unix)]
-    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700)); }
     let known = st.home.join("gpu-known-hosts");
-    let mut child = Command::new("nice")
-        .args(["-n", "10", "ssh",
-               "-p", &g.port.to_string(),
-               "-o", "StrictHostKeyChecking=accept-new",
-               "-o", &format!("UserKnownHostsFile={}", known.display()),
-               "-o", "ConnectTimeout=15",
-               "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
-               "-o", "PreferredAuthentications=password,keyboard-interactive",
-               "-o", "PubkeyAuthentication=no",
-               "-o", "NumberOfPasswordPrompts=1",
-               &format!("{}@{}", g.user, g.host), remote])
-        .env("SSH_ASKPASS", &askpass)
-        .env("SSH_ASKPASS_REQUIRE", "force")
-        .env("DISPLAY", ":0")
-        .env("HOZIN_GPU_SSH_PASS", &g.password)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().map_err(|e| format!("ssh gagal jalan: {}", e))?;
-    let mut readers = Vec::new();
-    for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
-                 child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)] {
-        if let Some(mut p) = pipe {
-            readers.push(std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = p.read_to_end(&mut buf);
-                buf
-            }));
-        }
+    let mut cmd = Command::new("nice");
+    cmd.args(["-n", "10", "ssh",
+           "-p", &g.port.to_string(),
+           "-o", "StrictHostKeyChecking=accept-new",
+           "-o", &format!("UserKnownHostsFile={}", known.display()),
+           "-o", "ConnectTimeout=15",
+           "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4"]);
+    // Kunci .pem: berkas temp unik per panggilan (chat/install/
+    // Telegram bisa bersamaan), mode 600, dihapus sesudah ssh
+    // selesai/timeout/gagal jalan. Isi kunci tidak masuk argv.
+    let mut key_path: Option<PathBuf> = None;
+    if pakai_kunci {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static URUT: AtomicU64 = AtomicU64::new(0);
+        let n = URUT.fetch_add(1, Ordering::Relaxed);
+        let path = st.home.join(format!(".gpu-ssh-key-{}-{}", std::process::id(), n));
+        let pem = if g.private_key.ends_with('\n') { g.private_key.clone() }
+            else { format!("{}\n", g.private_key) };
+        fs::write(&path, pem).map_err(|e| format!("kunci .pem temp gagal ditulis: {}", e))?;
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)); }
+        cmd.args(["-i", &path.to_string_lossy(),
+                  "-o", "IdentitiesOnly=yes",
+                  "-o", "BatchMode=yes",
+                  "-o", "PreferredAuthentications=publickey",
+                  "-o", "PubkeyAuthentication=yes",
+                  "-o", "PasswordAuthentication=no"]);
+        key_path = Some(path);
+    } else {
+        let askpass = st.home.join(".gpu-askpass.sh");
+        let _ = fs::write(&askpass, "#!/bin/sh\nprintf %s \"$HOZIN_GPU_SSH_PASS\"\n");
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700)); }
+        cmd.args(["-o", "PreferredAuthentications=password,keyboard-interactive",
+                  "-o", "PubkeyAuthentication=no",
+                  "-o", "NumberOfPasswordPrompts=1"])
+            .env("SSH_ASKPASS", &askpass)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", ":0")
+            .env("HOZIN_GPU_SSH_PASS", &g.password);
     }
-    let mulai = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => {
-                if mulai.elapsed() > Duration::from_secs(timeout_secs) {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("SSH GPU timeout {} detik", timeout_secs));
-                }
-                std::thread::sleep(Duration::from_millis(200));
+    let hasil = (|| -> Result<String, String> {
+        let mut child = cmd
+            .arg(format!("{}@{}", g.user, g.host)).arg(remote)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().map_err(|e| format!("ssh gagal jalan: {}", e))?;
+        let mut readers = Vec::new();
+        for pipe in [child.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+                     child.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read + Send>)] {
+            if let Some(mut p) = pipe {
+                readers.push(std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = p.read_to_end(&mut buf);
+                    buf
+                }));
             }
-            Err(e) => return Err(e.to_string()),
         }
+        let mulai = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break s,
+                Ok(None) => {
+                    if mulai.elapsed() > Duration::from_secs(timeout_secs) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(format!("SSH GPU timeout {} detik", timeout_secs));
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        let mut gabung = String::new();
+        for r in readers {
+            if let Ok(buf) = r.join() { gabung.push_str(&String::from_utf8_lossy(&buf)); }
+        }
+        if !g.password.is_empty() { gabung = gabung.replace(&g.password, "***"); }
+        if !g.private_key.is_empty() { gabung = gabung.replace(g.private_key.trim(), "***"); }
+        let potong: String = gabung.chars().rev().take(20000).collect::<String>()
+            .chars().rev().collect();
+        if status.success() { Ok(potong) }
+        else {
+            let ringkas: String = potong.lines().rev().take(5).collect::<Vec<_>>()
+                .into_iter().rev().collect::<Vec<_>>().join(" | ");
+            Err(format!("SSH GPU gagal ({}): {}", status,
+                if ringkas.is_empty() {
+                    if pakai_kunci { "tanpa keluaran; cek host/port/kunci .pem dan GPU masih menyala" }
+                    else { "tanpa keluaran; cek host/port/password dan GPU masih menyala" }
+                } else { &ringkas }))
+        }
+    })();
+    if let Some(path) = key_path { let _ = fs::remove_file(path); }
+    hasil
+}
+/// Normalisasi base URL endpoint OpenAI-compatible (mis.
+/// https://mcp.ayootech.com/v1). Hanya https, tanpa userinfo/
+/// query/fragment/spasi; akhiran /chat/completions dibuang
+/// supaya chat URL selalu base + /chat/completions.
+fn gpu_normalize_endpoint_url(raw: &str) -> Result<String, String> {
+    let t = raw.trim().trim_end_matches('/');
+    let rest = t.strip_prefix("https://")
+        .ok_or("Base URL endpoint harus diawali https:// (mis. https://mcp.ayootech.com/v1)")?;
+    if rest.is_empty() || rest.len() > 500
+        || rest.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '@' | '?' | '#' | '<' | '>')) {
+        return Err("Base URL endpoint tidak valid".into());
+    }
+    let (hostport, _path) = match rest.split_once('/') {
+        Some((h, p)) => (h, p),
+        None => (rest, ""),
     };
-    let mut gabung = String::new();
-    for r in readers {
-        if let Ok(buf) = r.join() { gabung.push_str(&String::from_utf8_lossy(&buf)); }
+    let host = hostport.rsplit(':').next().unwrap_or("");
+    let host = if hostport.contains(':') {
+        let (h, port) = hostport.rsplit_once(':').unwrap();
+        if port.parse::<u16>().map(|p| p == 0).unwrap_or(true) {
+            return Err("Port base URL endpoint tidak valid".into());
+        }
+        h
+    } else { host };
+    if !gpu_valid_host(host) {
+        return Err("Host base URL endpoint tidak valid".into());
     }
-    if !g.password.is_empty() { gabung = gabung.replace(&g.password, "***"); }
-    let potong: String = gabung.chars().rev().take(20000).collect::<String>()
-        .chars().rev().collect();
-    if status.success() { Ok(potong) }
-    else {
-        let ringkas: String = potong.lines().rev().take(5).collect::<Vec<_>>()
-            .into_iter().rev().collect::<Vec<_>>().join(" | ");
-        Err(format!("SSH GPU gagal ({}): {}", status,
-            if ringkas.is_empty() { "tanpa keluaran; cek host/port/password dan GPU masih menyala" } else { &ringkas }))
+    let base = t.strip_suffix("/chat/completions").unwrap_or(t)
+        .trim_end_matches('/');
+    Ok(base.to_string())
+}
+fn gpu_endpoint_chat_url(base: &str) -> String {
+    format!("{}/chat/completions", base.trim_end_matches('/'))
+}
+/// Chat langsung ke endpoint OpenAI-compatible dari panel.
+/// API key tidak masuk argv/log: ditulis ke berkas config curl
+/// temp unik mode 600, dihapus sesudahnya (seperti kunci .pem).
+fn gpu_endpoint_chat(st: &Arc<State>, prompt: &str, max_tokens: u32)
+    -> Result<String, String> {
+    let g = st.gpu.lock().unwrap().clone();
+    if g.endpoint_url.is_empty() || g.endpoint_key.is_empty()
+        || g.endpoint_model.is_empty() {
+        return Err("Endpoint AI belum lengkap: isi base URL, API key, dan model di menu GPU Sewaan".into());
     }
+    let base = gpu_normalize_endpoint_url(&g.endpoint_url)?;
+    if !gpu_valid_model(&g.endpoint_model) {
+        return Err("Nama model endpoint tidak valid".into());
+    }
+    if !which("curl") { return Err("curl belum terpasang di sandbox".into()); }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static URUT: AtomicU64 = AtomicU64::new(0);
+    let n = URUT.fetch_add(1, Ordering::Relaxed);
+    let cfg_path = st.home.join(format!(".gpu-endpoint-curl-{}-{}", std::process::id(), n));
+    // Escape untuk config curl: backslash dan kutip ganda.
+    let key_esc = g.endpoint_key.replace('\\', "\\\\").replace('"', "\\\"");
+    let cfg = format!("header = \"Authorization: Bearer {}\"\nheader = \"Content-Type: application/json\"\n", key_esc);
+    fs::write(&cfg_path, cfg)
+        .map_err(|e| format!("config curl endpoint gagal ditulis: {}", e))?;
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)); }
+    let payload = format!(
+        "{{\"model\":\"{}\",\"stream\":false,\"max_tokens\":{},\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
+        jesc(&g.endpoint_model), max_tokens,
+        jesc("Kamu asisten ngoding dan teknis untuk Hozin King. Jawab bahasa Indonesia yang baik, ringkas, langsung ke inti. Beri kode lengkap bila diminta membuat sesuatu."),
+        jesc(prompt));
+    let hasil = (|| -> Result<String, String> {
+        let mut child = Command::new("nice")
+            .args(["-n", "10", "curl", "-sS", "--max-time", "600",
+                   "--connect-timeout", "15",
+                   "-K", &cfg_path.to_string_lossy(),
+                   "-w", "\n%{http_code}",
+                   "--data-binary", "@-",
+                   &gpu_endpoint_chat_url(&base)])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+            .spawn().map_err(|e| format!("curl endpoint gagal jalan: {}", e))?;
+        if let Some(mut sin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = sin.write_all(payload.as_bytes());
+        }
+        let out = child.wait_with_output()
+            .map_err(|e| format!("curl endpoint gagal: {}", e))?;
+        let body = String::from_utf8_lossy(&out.stdout).into_owned();
+        let (body, kode) = match body.rsplit_once('\n') {
+            Some((b, k)) if k.trim().chars().all(|c| c.is_ascii_digit()) && !k.trim().is_empty() =>
+                (b.to_string(), k.trim().to_string()),
+            _ => (body, String::new()),
+        };
+        let body = if g.endpoint_key.is_empty() { body }
+            else { body.replace(&g.endpoint_key, "***") };
+        if kode != "200" {
+            let pesan = gpu_json_str(&body, "message")
+                .or_else(|| gpu_json_str(&body, "error"))
+                .unwrap_or_else(|| {
+                    let e = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    if e.is_empty() { body.chars().take(300).collect() } else { e }
+                });
+            return Err(format!("Endpoint AI gagal (HTTP {}): {}",
+                if kode.is_empty() { "?" } else { &kode }, pesan));
+        }
+        gpu_json_str(&body, "content")
+            .filter(|x| !x.trim().is_empty())
+            .ok_or_else(|| "Endpoint AI tidak memberi jawaban (cek nama model di menu GPU Sewaan)".to_string())
+    })();
+    let _ = fs::remove_file(&cfg_path);
+    hasil
 }
 fn gpu_test(st: &Arc<State>) -> Result<String, String> {
+    if st.gpu.lock().unwrap().mode == "endpoint" {
+        gpu_log(st, "tes endpoint AI (chat ping)...");
+        let jawab = gpu_endpoint_chat(st, "Balas persis: ok", 16)?;
+        let model = st.gpu.lock().unwrap().endpoint_model.clone();
+        st.gpu.lock().unwrap().status = "endpoint AI tersambung".into();
+        let out = format!("Endpoint AI tersambung, model {} menjawab: {}", model,
+            jawab.trim().chars().take(120).collect::<String>());
+        gpu_log(st, &out);
+        return Ok(out);
+    }
     gpu_log(st, "tes koneksi SSH GPU...");
     let out = gpu_ssh(st,
         "echo HOST:$(hostname); nvidia-smi -L 2>/dev/null || echo 'GPU: tidak terbaca nvidia-smi'; \
@@ -8885,6 +9160,9 @@ fn gpu_test(st: &Arc<State>) -> Result<String, String> {
     Ok(out)
 }
 fn gpu_install_async(st: &Arc<State>) -> Result<String, String> {
+    if st.gpu.lock().unwrap().mode == "endpoint" {
+        return Err("Mode Endpoint AI tidak perlu install: model sudah jalan di penyedia, langsung Tes Koneksi lalu chat".into());
+    }
     let model = {
         let mut g = st.gpu.lock().unwrap();
         if g.busy { return Err("Install GPU sedang jalan, tunggu selesai".into()); }
@@ -8969,14 +9247,18 @@ fn gpu_chat(st: &Arc<State>, prompt: &str) -> Result<String, String> {
     let prompt = prompt.trim();
     if prompt.is_empty() { return Err("Prompt kosong".into()); }
     if prompt.chars().count() > 8000 { return Err("Prompt terlalu panjang (maks 8000 karakter)".into()); }
-    let model = {
+    let (model, endpoint) = {
         let mut g = st.gpu.lock().unwrap();
         if g.chat_busy { return Err("Model sedang menjawab pertanyaan lain, tunggu sebentar".into()); }
-        if !gpu_valid_model(&g.model) { return Err("Nama model tidak valid".into()); }
+        let endpoint = g.mode == "endpoint";
+        let model = if endpoint { g.endpoint_model.clone() } else { g.model.clone() };
+        if !gpu_valid_model(&model) { return Err("Nama model tidak valid".into()); }
         g.chat_busy = true;
-        g.model.clone()
+        (model, endpoint)
     };
-    let hasil = (|| -> Result<String, String> {
+    let hasil = if endpoint {
+        gpu_endpoint_chat(st, prompt, 4096)
+    } else { (|| -> Result<String, String> {
         let payload = format!(
             "{{\"model\":\"{}\",\"stream\":false,\"messages\":[{{\"role\":\"system\",\"content\":\"{}\"}},{{\"role\":\"user\",\"content\":\"{}\"}}]}}",
             jesc(&model),
@@ -8993,7 +9275,7 @@ fn gpu_chat(st: &Arc<State>, prompt: &str) -> Result<String, String> {
         gpu_json_str(&body, "content")
             .filter(|x| !x.trim().is_empty())
             .ok_or_else(|| "Ollama tidak memberi jawaban; cek Ollama jalan di GPU (Tes Koneksi)".to_string())
-    })();
+    })() };
     st.gpu.lock().unwrap().chat_busy = false;
     match &hasil {
         Ok(_) => gpu_log(st, &format!("chat model {} dijawab ({} karakter prompt)", model, prompt.chars().count())),
@@ -9119,14 +9401,22 @@ fn gpu_telegram_poller(st: Arc<State>) {
                 "status" => {
                     let g = st.gpu.lock().unwrap().clone();
                     gpu_tg_reply(&st, &format!(
-                        "GPU Sewaan: {}\nHost: {}:{}\nModel: {}\nInstall jalan: {}\nChat jalan: {}",
-                        g.status, if g.host.is_empty() {"-"} else {&g.host}, g.port,
-                        g.model, if g.busy {"ya"} else {"tidak"},
+                        "GPU Sewaan: {}\nMode: {}\nHost: {}:{}\nLogin SSH: {}\nModel: {}\nInstall jalan: {}\nChat jalan: {}",
+                        g.status,
+                        if g.mode == "endpoint" { "Endpoint AI" } else { "SSH" },
+                        if g.mode == "endpoint" { &g.endpoint_url }
+                            else if g.host.is_empty() {"-"} else {&g.host}, g.port,
+                        if g.mode == "endpoint" { "API key" }
+                            else if g.auth == "key" { "kunci .pem" } else { "password" },
+                        if g.mode == "endpoint" { &g.endpoint_model } else { &g.model },
+                        if g.busy {"ya"} else {"tidak"},
                         if g.chat_busy {"ya"} else {"tidak"}));
                 }
                 "model" => {
                     let g = st.gpu.lock().unwrap().clone();
-                    gpu_tg_reply(&st, &format!("Model aktif: {}\nGanti model di panel menu GPU Sewaan, lalu Install Ollama + Model.", g.model));
+                    gpu_tg_reply(&st, &format!("Model aktif: {}\nGanti model di panel menu GPU Sewaan{}.",
+                        if g.mode == "endpoint" { &g.endpoint_model } else { &g.model },
+                        if g.mode == "endpoint" { "" } else { ", lalu Install Ollama + Model" }));
                 }
                 _ => {
                     if arg.is_empty() {
@@ -9148,9 +9438,13 @@ fn gpu_telegram_poller(st: Arc<State>) {
 fn gpu_json(st: &Arc<State>) -> String {
     let g = st.gpu.lock().unwrap().clone();
     let tg = st.telegram.lock().unwrap().clone();
-    format!("{{\"ok\":true,\"host\":\"{}\",\"port\":{},\"user\":\"{}\",\"has_password\":{},\"model\":\"{}\",\"telegram_ai\":{},\"telegram_ready\":{},\"status\":\"{}\",\"busy\":{},\"chat_busy\":{},\"log\":\"{}\"}}",
+    format!("{{\"ok\":true,\"host\":\"{}\",\"port\":{},\"user\":\"{}\",\"has_password\":{},\"auth\":\"{}\",\"has_private_key\":{},\"model\":\"{}\",\"mode\":\"{}\",\"endpoint_url\":\"{}\",\"has_endpoint_key\":{},\"endpoint_model\":\"{}\",\"telegram_ai\":{},\"telegram_ready\":{},\"status\":\"{}\",\"busy\":{},\"chat_busy\":{},\"log\":\"{}\"}}",
         jesc(&g.host), g.port, jesc(&g.user), !g.password.is_empty(),
-        jesc(&g.model), g.telegram_ai,
+        if g.auth == "key" { "key" } else { "password" }, !g.private_key.is_empty(),
+        jesc(&g.model),
+        if g.mode == "endpoint" { "endpoint" } else { "ssh" },
+        jesc(&g.endpoint_url), !g.endpoint_key.is_empty(),
+        jesc(&g.endpoint_model), g.telegram_ai,
         !tg.token.is_empty() && !tg.chat_id.is_empty(),
         jesc(&g.status), g.busy, g.chat_busy, jesc(&g.log.join("\n")))
 }
@@ -9297,11 +9591,19 @@ fn secrets_import_text(text: &str, password: &str) -> Result<(String, String, St
     let gpu_plain = if gpu_txt.is_empty() { String::new() } else {
         let mut out = String::new();
         for line in gpu_txt.lines() {
-            if let Some(v) = line.strip_prefix("password=") {
+            // password dan private_key (base64 PEM) sama-sama
+            // terenkripsi KEK; hasil dekripsi tetap satu baris.
+            let rahasia = line.strip_prefix("password=")
+                .map(|v| ("password", "gpu_ssh_password", v))
+                .or_else(|| line.strip_prefix("private_key=")
+                    .map(|v| ("private_key", "gpu_ssh_private_key", v)))
+                .or_else(|| line.strip_prefix("endpoint_key=")
+                    .map(|v| ("endpoint_key", "gpu_endpoint_key", v)));
+            if let Some((nama, field, v)) = rahasia {
                 if v.starts_with("enc:") {
-                    let (plain, _) = secret_decrypt_with(&kek, "gpu_ssh_password", v)
+                    let (plain, _) = secret_decrypt_with(&kek, field, v)
                         .map_err(|_| "password admin salah atau backup diubah".to_string())?;
-                    out.push_str(&format!("password={}\n", plain));
+                    out.push_str(&format!("{}={}\n", nama, plain));
                     continue;
                 }
             }
@@ -12864,7 +13166,28 @@ add_action('init', function () {{
             let user = f.get("user").cloned().unwrap_or_default().trim().to_string();
             let model = f.get("model").cloned().unwrap_or_default().trim().to_string();
             let port: u16 = f.get("port").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
-            if !host.is_empty() && !gpu_valid_host(&host) {
+            let auth = f.get("auth").cloned().unwrap_or_default();
+            let mode = f.get("mode").cloned().unwrap_or_else(|| "ssh".into());
+            let ep_url_raw = f.get("endpoint_url").cloned().unwrap_or_default();
+            let ep_model = f.get("endpoint_model").cloned().unwrap_or_default().trim().to_string();
+            let ep_url = if ep_url_raw.trim().is_empty() { Ok(String::new()) }
+                else { gpu_normalize_endpoint_url(&ep_url_raw) };
+            let key_raw = f.get("private_key").cloned().unwrap_or_default();
+            let key_baru = if key_raw.trim().is_empty() { Ok(String::new()) }
+                else { gpu_normalize_pem(&key_raw) };
+            if mode != "ssh" && mode != "endpoint" {
+                err(stream, 400, "Mode GPU tidak valid (SSH atau Endpoint AI)");
+            } else if auth != "key" && auth != "password" {
+                err(stream, 400, "Cara login SSH tidak valid (kunci .pem atau password)");
+            } else if let Err(e) = &key_baru {
+                err(stream, 400, e);
+            } else if let Err(e) = &ep_url {
+                err(stream, 400, e);
+            } else if mode == "endpoint" && ep_url.as_ref().map(|u| u.is_empty()).unwrap_or(true) {
+                err(stream, 400, "Base URL endpoint belum diisi (mis. https://mcp.ayootech.com/v1)");
+            } else if mode == "endpoint" && !gpu_valid_model(&ep_model) {
+                err(stream, 400, "Nama model endpoint tidak valid (mis. gpu:<id-sewa>)");
+            } else if !host.is_empty() && !gpu_valid_host(&host) {
                 err(stream, 400, "Host SSH tidak valid (isi IP/hostname GPU sewaan, tanpa spasi)");
             } else if !gpu_valid_user(&user) {
                 err(stream, 400, "User SSH tidak valid");
@@ -12876,18 +13199,35 @@ add_action('init', function () {{
                 {
                     let mut g = st.gpu.lock().unwrap();
                     g.host = host; g.port = port; g.user = user; g.model = model;
+                    g.auth = auth;
                     let pass = f.get("password").cloned().unwrap_or_default();
                     if !pass.is_empty() { g.password = pass; }
                     if f.get("clear_password").map(|v| v == "1").unwrap_or(false) {
                         g.password.clear();
                     }
+                    if let Ok(k) = &key_baru {
+                        if !k.is_empty() { g.private_key = k.clone(); }
+                    }
+                    if f.get("clear_private_key").map(|v| v == "1").unwrap_or(false) {
+                        g.private_key.clear();
+                    }
+                    g.mode = mode;
+                    if let Ok(u) = &ep_url { g.endpoint_url = u.clone(); }
+                    g.endpoint_model = ep_model;
+                    let ep_key = f.get("endpoint_key").cloned().unwrap_or_default();
+                    if !ep_key.trim().is_empty() { g.endpoint_key = ep_key.trim().into(); }
+                    if f.get("clear_endpoint_key").map(|v| v == "1").unwrap_or(false) {
+                        g.endpoint_key.clear();
+                    }
                     g.telegram_ai = f.get("telegram_ai").map(|v| v == "1" || v == "true").unwrap_or(false);
-                    if g.status == "belum diatur" && !g.host.is_empty() {
+                    if g.status == "belum diatur"
+                        && ((g.mode == "endpoint" && !g.endpoint_url.is_empty())
+                            || (g.mode != "endpoint" && !g.host.is_empty())) {
                         g.status = "tersimpan, belum dites".into();
                     }
                 }
                 gpu_save(st);
-                gpu_log(st, "pengaturan GPU Sewaan disimpan (password terenkripsi)");
+                gpu_log(st, "pengaturan GPU Sewaan disimpan (password/kunci .pem/API key terenkripsi)");
                 elog(st, "pengaturan GPU Sewaan disimpan");
                 json(stream, 200, gpu_json(st));
             }
@@ -15293,7 +15633,7 @@ mod tests {
         g.host = "203.0.113.7".into(); g.port = 22022; g.password = "rahasia-uji".into();
         g.telegram_ai = true;
         let txt = gpu_conf_text(&g, &|field, plain| {
-            assert_eq!(field, "gpu_ssh_password");
+            assert!(["gpu_ssh_password", "gpu_ssh_private_key", "gpu_endpoint_key"].contains(&field));
             Ok(format!("enc:{}", plain.chars().rev().collect::<String>()))
         }).unwrap();
         assert!(txt.contains("host=203.0.113.7"));
@@ -15321,5 +15661,83 @@ mod tests {
         assert!(gpu_valid_model("huihui_ai/qwen2.5-coder-abliterate:14b"));
         assert!(gpu_valid_model("hf.co/bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M"));
         assert_eq!(Gpu::default().model, "qwen2.5-coder:14b");
+    }
+
+    #[test]
+    fn v186_gpu_kunci_pem() {
+        // PEM OPENSSH valid (badan base64 dummy cukup panjang).
+        let badan = gpu_b64(&vec![7u8; 200]);
+        let pem = format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n", badan);
+        let norm = gpu_normalize_pem(&pem.replace('\n', "\r\n")).unwrap();
+        assert!(norm.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----"));
+        assert!(norm.ends_with("-----END OPENSSH PRIVATE KEY-----\n"));
+        // PKCS8 tanpa jenis.
+        let pem8 = format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----", badan);
+        assert!(gpu_normalize_pem(&pem8).is_ok());
+        // Tolak: bukan PEM, terpotong, berpassphrase, kosong.
+        assert!(gpu_normalize_pem("halo dunia").is_err());
+        assert!(gpu_normalize_pem("-----BEGIN OPENSSH PRIVATE KEY-----\nabc").is_err());
+        assert!(gpu_normalize_pem(&format!(
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\n{}\n-----END ENCRYPTED PRIVATE KEY-----", badan)).is_err());
+        assert!(gpu_normalize_pem("").is_err());
+        // Conf: auth=key, private_key terenkripsi satu baris,
+        // badan PEM tidak bocor plaintext.
+        let mut g = Gpu::default();
+        g.host = "203.0.113.7".into(); g.port = 42504; g.auth = "key".into();
+        g.private_key = norm.clone();
+        let txt = gpu_conf_text(&g, &|field, plain| {
+            assert!(["gpu_ssh_password", "gpu_ssh_private_key", "gpu_endpoint_key"].contains(&field));
+            Ok(format!("enc:{}", plain.chars().rev().collect::<String>()))
+        }).unwrap();
+        assert!(txt.contains("auth=key"));
+        assert!(txt.contains("private_key=enc:"));
+        assert!(!txt.contains(&badan), "badan PEM bocor plaintext ke gpu.conf");
+        assert!(!txt.contains("BEGIN OPENSSH"), "PEM bocor plaintext ke gpu.conf");
+        // base64 bolak-balik untuk jalur restore backup.
+        assert_eq!(gpu_unb64(&gpu_b64(norm.as_bytes())).unwrap(), norm.as_bytes());
+        // UI: pilihan login, upload, tempel, hapus kunci.
+        for wajib in ["gpuauth", "Kunci .pem (AyooTech)", "gpufile", "gpukey",
+                      "gpuKeyFile", "gpuAuthInfo", "clear_private_key",
+                      "has_private_key", "Hapus kunci .pem tersimpan"] {
+            assert!(UI.contains(wajib), "UI v186 kehilangan {}", wajib);
+        }
+        // Endpoint AI OpenAI-compatible.
+        assert_eq!(gpu_normalize_endpoint_url("https://mcp.ayootech.com/v1/").unwrap(),
+                   "https://mcp.ayootech.com/v1");
+        assert_eq!(gpu_normalize_endpoint_url(
+            "https://mcp.ayootech.com/v1/chat/completions").unwrap(),
+            "https://mcp.ayootech.com/v1");
+        assert!(gpu_normalize_endpoint_url("http://mcp.ayootech.com/v1").is_err());
+        assert!(gpu_normalize_endpoint_url("https://user:pass@contoh.com/v1").is_err());
+        assert!(gpu_normalize_endpoint_url("https://contoh.com/v1?x=1").is_err());
+        assert_eq!(gpu_endpoint_chat_url("https://mcp.ayootech.com/v1"),
+                   "https://mcp.ayootech.com/v1/chat/completions");
+        assert!(gpu_valid_model("gpu:GPU-261229-XXXX"));
+        let mut ge = Gpu::default();
+        ge.mode = "endpoint".into();
+        ge.endpoint_url = "https://mcp.ayootech.com/v1".into();
+        ge.endpoint_key = "kunci-api-rahasia-uji".into();
+        ge.endpoint_model = "gpu:GPU-UJI".into();
+        let txte = gpu_conf_text(&ge, &|field, plain| {
+            assert!(["gpu_ssh_password", "gpu_ssh_private_key", "gpu_endpoint_key"]
+                .contains(&field));
+            Ok(format!("enc:{}", plain.chars().rev().collect::<String>()))
+        }).unwrap();
+        assert!(txte.contains("mode=endpoint"));
+        assert!(txte.contains("endpoint_key=enc:"));
+        assert!(!txte.contains("kunci-api-rahasia-uji"),
+                "API key endpoint bocor plaintext ke gpu.conf");
+        for wajib in ["gpumode", "Endpoint AI (OpenAI", "gpuendpointurl",
+                      "gpuendpointkey", "gpuendpointmodel", "gpuModeInfo",
+                      "has_endpoint_key", "clear_endpoint_key"] {
+            assert!(UI.contains(wajib), "UI endpoint v186 kehilangan {}", wajib);
+        }
+        // SSH kunci: -i temp 600 + IdentitiesOnly + dihapus.
+        let src = include_str!("main.rs");
+        for wajib in ["IdentitiesOnly=yes", "BatchMode=yes", ".gpu-ssh-key-",
+                      "gpu_ssh_private_key", "gpu_normalize_pem",
+                      "gpu_endpoint_key", "gpu_endpoint_chat", ".gpu-endpoint-curl-"] {
+            assert!(src.contains(wajib), "main.rs v186 kehilangan {}", wajib);
+        }
     }
 }

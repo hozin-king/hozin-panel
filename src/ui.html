@@ -437,7 +437,7 @@ function refreshUiInPlace(newVersion){
   const keepScroll=scrollY||0;
   const keepVals={};
   document.querySelectorAll('#main input[id],#main textarea[id],#main select[id]').forEach(e=>{
-    if(e.type==='password'||e.type==='file')return;
+    if(e.type==='password'||e.type==='file'||e.id==='gpukey')return;
     keepVals[e.id]=(e.type==='checkbox'||e.type==='radio')?{checked:e.checked}:{value:e.value};
   });
   viewCache={};lastWarn=' '; // data lama jangan ditampilkan lagi
@@ -2087,14 +2087,44 @@ async function gpu(){
     +(GPU_MODELS.includes(g.model)?'':`<option value="${esc(g.model)}" selected>${esc(g.model)} (khusus)</option>`);
   $('main').innerHTML=`<div class="card"><b>GPU Sewaan (SSH)</b>
   <p class="muted">Sambungkan GPU sewaanmu (mis. AyooTech template <b>Standar</b>, atau Dahono) ke panel ini.
-  Isi host, port, user, dan password SSH dari halaman penyedia sesudah GPU menyala. Password tersimpan
-  terenkripsi di panel, tidak ditampilkan lagi. Render/model AI jalan di GPU sewaan; sandbox hanya mengirim perintah.</p>
+  Isi host, port, dan user dari halaman penyedia sesudah GPU menyala. AyooTech login SSH memakai
+  <b>kunci .pem</b> (unduh berkasnya dari halaman sewa, lalu upload/tempel di sini); penyedia lain bisa
+  password. Kunci/password tersimpan terenkripsi di panel, tidak ditampilkan lagi.
+  Render/model AI jalan di GPU sewaan; sandbox hanya mengirim perintah.</p>
   <div class="grid">
+    <label style="grid-column:1/-1">Mode sambungan
+      <select id="gpumode" onchange="gpuModeInfo()">
+        <option value="endpoint" ${g.mode==='endpoint'?'selected':''}>Endpoint AI (OpenAI, mis. AyooTech)</option>
+        <option value="ssh" ${g.mode!=='endpoint'?'selected':''}>SSH ke GPU sewaan (Ollama)</option>
+      </select></label>
+    <div id="gpuendpointbox" style="grid-column:1/-1">
+      <div class="grid">
+        <input id="gpuendpointurl" placeholder="Base URL endpoint, mis. https://mcp.ayootech.com/v1" value="${esc(g.endpoint_url||'')}">
+        <input id="gpuendpointkey" type="password" autocomplete="new-password" placeholder="API key endpoint ${g.has_endpoint_key?'(tersimpan terenkripsi, kosongkan kalau tidak diganti)':''}">
+        <input id="gpuendpointmodel" placeholder="Model endpoint, mis. gpu:<id-sewa>" value="${esc(g.endpoint_model||'')}">
+        <label class="row"><input id="gpuendpointclear" type="checkbox" style="width:auto">
+          Hapus API key tersimpan saat Simpan</label>
+      </div>
+      <p class="muted">Mode Endpoint AI: chat panel/Telegram langsung ke endpoint penyedia, tanpa SSH dan tanpa install Ollama. Isi base URL + API key + model dari halaman sewa, Simpan, lalu Tes Koneksi.</p>
+    </div>
     <input id="gpuhost" placeholder="Host / IP GPU" value="${esc(g.host)}">
     <input id="gpuport" type="number" min="1" max="65535" placeholder="Port SSH" value="${g.port}">
     <input id="gpuuser" placeholder="User SSH" value="${esc(g.user)}">
+    <label id="gpuauthlabel">Login SSH
+      <select id="gpuauth" onchange="gpuAuthInfo()">
+        <option value="key" ${g.auth==='key'?'selected':''}>Kunci .pem (AyooTech)</option>
+        <option value="password" ${g.auth!=='key'?'selected':''}>Password SSH</option>
+      </select></label>
+    <div id="gpukeybox" style="grid-column:1/-1">
+      <label>Upload kunci .pem dari penyedia
+        <input id="gpufile" type="file" accept=".pem,.key,text/plain" onchange="gpuKeyFile(this)"></label>
+      <textarea id="gpukey" rows="4" autocomplete="off" spellcheck="false"
+        placeholder="...atau tempel isi kunci .pem di sini (-----BEGIN OPENSSH PRIVATE KEY-----) ${g.has_private_key?'· kunci tersimpan terenkripsi, kosongkan kalau tidak diganti':''}"></textarea>
+      <label class="row"><input id="gpuclear" type="checkbox" style="width:auto">
+        Hapus kunci .pem tersimpan saat Simpan</label>
+    </div>
     <input id="gpupass" type="password" autocomplete="new-password" placeholder="Password SSH ${g.has_password?'(tersimpan terenkripsi, kosongkan kalau tidak diganti)':''}">
-    <label>Model AI (Ollama)
+    <label id="gpumodellabel">Model AI (Ollama)
       <select id="gpumodel" onchange="gpuModelInfo()">${opts}</select></label>
     <p class="muted" id="gpumodelinfo" style="grid-column:1/-1"></p>
     <input id="gpumodelcustom" placeholder="Model khusus Ollama/Hugging Face, mis. hf.co/bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M">
@@ -2108,7 +2138,7 @@ async function gpu(){
   <div class="row" style="margin-top:10px">
     <button onclick="gpuSave()">Simpan</button>
     <button class="alt" onclick="gpuTest(this)">Tes Koneksi</button>
-    <button class="alt" onclick="gpuInstall(this)">Install Ollama + Model</button>
+    <button class="alt" id="gpuinstallbtn" onclick="gpuInstall(this)">Install Ollama + Model</button>
     <span id="gpumsg"></span>
   </div>
   <p>Status: <b id="gpustatus">${esc(g.status)}</b>${g.busy?' · install sedang jalan':''}${g.chat_busy?' · model sedang menjawab':''}</p>
@@ -2124,7 +2154,29 @@ async function gpu(){
   <pre id="gpuanswer" style="white-space:pre-wrap"></pre></div>
   <div class="card"><b>Log GPU Sewaan</b>
   <pre id="gpulog" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(g.log||'(kosong)')}</pre></div>`;
-  gpuModelInfo();
+  gpuModelInfo();gpuAuthInfo();gpuModeInfo();
+}
+function gpuModeInfo(){
+  const ep=$('gpumode').value==='endpoint';
+  $('gpuendpointbox').style.display=ep?'':'none';
+  for(const id of ['gpuhost','gpuport','gpuuser','gpuauthlabel','gpukeybox','gpupass','gpumodellabel','gpumodelinfo','gpumodelcustom','gpuinstallbtn']){
+    const e=$(id);if(e)e.style.display=ep?'none':'';
+  }
+  if(!ep)gpuAuthInfo();
+}
+function gpuAuthInfo(){
+  const key=$('gpuauth').value==='key';
+  $('gpukeybox').style.display=key?'':'none';
+  $('gpupass').style.display=key?'none':'';
+}
+function gpuKeyFile(input){
+  const f=input.files&&input.files[0];if(!f)return;
+  if(f.size>16384){$('gpumsg').textContent='Berkas kunci terlalu besar (maks 16 KB)';input.value='';return}
+  const r=new FileReader();
+  r.onload=()=>{$('gpukey').value=String(r.result||'');
+    $('gpumsg').textContent='Kunci '+f.name+' terbaca, tekan Simpan/Tes Koneksi';};
+  r.onerror=()=>{$('gpumsg').textContent='Berkas kunci gagal dibaca'};
+  r.readAsText(f);
 }
 function gpuModelInfo(){
   const v=$('gpumodel').value;
@@ -2134,14 +2186,23 @@ function gpuModelInfo(){
 }
 function gpuForm(){
   const custom=$('gpumodelcustom').value.trim();
-  return {host:$('gpuhost').value.trim(),port:$('gpuport').value.trim(),
-    user:$('gpuuser').value.trim(),password:$('gpupass').value,
+  return {mode:$('gpumode').value,
+    endpoint_url:$('gpuendpointurl').value.trim(),
+    endpoint_key:$('gpuendpointkey').value,
+    clear_endpoint_key:$('gpuendpointclear').checked?'1':'0',
+    endpoint_model:$('gpuendpointmodel').value.trim(),
+    host:$('gpuhost').value.trim(),port:$('gpuport').value.trim(),
+    user:$('gpuuser').value.trim(),auth:$('gpuauth').value,
+    private_key:$('gpukey').value,
+    clear_private_key:$('gpuclear').checked?'1':'0',
+    password:$('gpupass').value,
     model:custom||$('gpumodel').value,
     telegram_ai:$('gputelegram').checked?'1':'0'};
 }
 async function gpuSave(){
   const j=await apiJ('POST','/api/gpu',gpuForm());
-  $('gpupass').value='';
+  $('gpupass').value='';$('gpukey').value='';$('gpufile').value='';$('gpuclear').checked=false;
+  $('gpuendpointkey').value='';$('gpuendpointclear').checked=false;
   $('gpumsg').textContent='Tersimpan ✓ status: '+j.status;
   const pre=$('gpulog');if(pre)pre.textContent=j.log||'(kosong)';
   return j;
