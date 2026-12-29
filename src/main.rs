@@ -8778,8 +8778,8 @@ fn tg_bot_json_fields(st: &Arc<State>) -> String {
     let (username, name) = tg_bot_identity(st);
     let link = if username.is_empty() { String::new() }
         else { format!("https://t.me/{}", username) };
-    format!("\"bot_username\":\"{}\",\"bot_name\":\"{}\",\"bot_link\":\"{}\"",
-        jesc(&username), jesc(&name), jesc(&link))
+    format!("\"bot_username\":\"{}\",\"bot_name\":\"{}\",\"bot_link\":\"{}\",\"owner_id\":{},\"owner_username\":\"{}\"",
+        jesc(&username), jesc(&name), jesc(&link), TG_OWNER_ID, TG_OWNER_USERNAME)
 }
 
 // ---------- GPU sewaan + Ollama + Telegram AI (v1.0.184) ----------
@@ -9350,9 +9350,18 @@ fn gpu_chat(st: &Arc<State>, prompt: &str) -> Result<String, String> {
     }
     hasil
 }
+/// Owner Telegram Kas (diberikan Kas 29 Des 2026): ID tetap ini
+/// selalu diakui owner walau chat_id panel kosong/berbeda.
+const TG_OWNER_ID: i64 = 2043313429;
+const TG_OWNER_USERNAME: &str = "libownengine_so";
+fn tg_owner_chat_id(cfg_chat_id: &str) -> i64 {
+    let cfg: i64 = cfg_chat_id.trim().parse().unwrap_or(0);
+    if cfg != 0 { cfg } else { TG_OWNER_ID }
+}
 fn gpu_tg_owner_ok(cfg_chat_id: &str, chat_id: i64, from_id: i64, chat_type: &str) -> bool {
     let cfg: i64 = cfg_chat_id.trim().parse().unwrap_or(0);
-    cfg != 0 && chat_type == "private" && chat_id == cfg && from_id == cfg
+    chat_type == "private" && chat_id == from_id
+        && (chat_id == TG_OWNER_ID || (cfg != 0 && chat_id == cfg))
 }
 fn gpu_tg_command(text: &str) -> (&'static str, String) {
     // Perintah boleh berbentuk /ai, /ai@namabot, /ai pertanyaan.
@@ -9370,6 +9379,7 @@ fn gpu_tg_command(text: &str) -> (&'static str, String) {
         "/help" | "/bantuan" => ("help", String::new()),
         "/gpu" | "/status" => ("status", String::new()),
         "/model" => ("model", String::new()),
+        "/plugin" => ("plugin", sisa.to_string()),
         "/ai" => ("chat", sisa.to_string()),
         _ => ("chat", t.to_string()),
     }
@@ -9410,7 +9420,7 @@ fn gpu_telegram_poller(st: Arc<State>) {
     loop {
         let aktif = st.gpu.lock().unwrap().telegram_ai;
         let tg = st.telegram.lock().unwrap().clone();
-        if !aktif || tg.token.is_empty() || tg.chat_id.is_empty() {
+        if !aktif || tg.token.is_empty() {
             // Log sebab chat Telegram tidak dijawab (sekali per
             // perubahan keadaan, tidak spam).
             let sebab = if !aktif {
@@ -9418,7 +9428,7 @@ fn gpu_telegram_poller(st: Arc<State>) {
             } else if tg.token.is_empty() {
                 "token bot Telegram belum diisi di menu Backup Telegram"
             } else {
-                "chat id Telegram belum diisi di menu Backup Telegram"
+                "token bot Telegram belum diisi di menu Backup Telegram"
             };
             if sebab != sebab_terakhir {
                 sebab_terakhir = sebab.to_string();
@@ -9534,6 +9544,21 @@ fn gpu_telegram_poller(st: Arc<State>) {
                         if g.busy {"ya"} else {"tidak"},
                         if g.chat_busy {"ya"} else {"tidak"}));
                 }
+                "plugin" => {
+                    // Plugin lewat Telegram: hanya owner (sudah
+                    // lolos gpu_tg_owner_ok di atas).
+                    if arg.is_empty() {
+                        gpu_tg_reply(&st, &format!("Plugin terpasang:\n{}\nJalankan: /plugin <id> [aksi]", plugin_list_json(&st)));
+                    } else {
+                        let mut it = arg.split_whitespace();
+                        let pid = it.next().unwrap_or("");
+                        let act = it.next().unwrap_or("run");
+                        match plugin_run(&st, pid, act, "") {
+                            Ok(out) => gpu_tg_reply(&st, &out),
+                            Err(e) => gpu_tg_reply(&st, &format!("Plugin gagal: {}", e)),
+                        }
+                    }
+                }
                 "model" => {
                     let g = st.gpu.lock().unwrap().clone();
                     gpu_tg_reply(&st, &format!("Model aktif: {}\nGanti model di panel menu GPU Sewaan{}.",
@@ -9584,7 +9609,7 @@ fn gpu_json(st: &Arc<State>) -> String {
         if g.mode == "endpoint" { "endpoint" } else { "ssh" },
         jesc(&g.endpoint_url), !g.endpoint_key.is_empty(),
         jesc(&g.endpoint_model), g.telegram_ai,
-        !tg.token.is_empty() && !tg.chat_id.is_empty(),
+        !tg.token.is_empty(),
         jesc(&g.status), g.busy, g.chat_busy, tg_bot_json_fields(st),
         jesc(&g.log.join("\n")))
 }
@@ -11335,14 +11360,15 @@ fn login_alert_boleh(ip: &str) -> Option<u32> {
 /// (bot backup). Teks lewat stdin curl: tidak masuk argv/ps.
 fn tg_send_text_private(st: &Arc<State>, text: &str) -> Result<(), String> {
     let tg = st.telegram.lock().unwrap().clone();
-    if tg.token.is_empty() || tg.chat_id.is_empty() {
-        return Err("bot token / chat id Telegram belum diisi".into());
+    if tg.token.is_empty() {
+        return Err("bot token Telegram belum diisi".into());
     }
+    let owner_chat = tg_owner_chat_id(&tg.chat_id);
     if !which("curl") { return Err("curl belum terpasang".into()); }
     let url = format!("https://api.telegram.org/bot{}/sendMessage", tg.token);
     let mut child = Command::new("nice")
         .args(["-n", "19", "curl", "-s", "--max-time", "15", &url,
-               "--data-urlencode", &format!("chat_id={}", tg.chat_id),
+               "--data-urlencode", &format!("chat_id={}", owner_chat),
                "--data-urlencode", "text@-"])
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
         .spawn().map_err(|e| e.to_string())?;
@@ -11432,6 +11458,155 @@ fn login_fails_load(st: &Arc<State>) {
         }
     }
 }
+// ---------- Plugin (v1.0.188) ----------
+// Plugin = folder di panel-data/plugins/<id>/ berisi plugin.json
+// (id, name, version, description, entry, ui) + berkas Python/HTML.
+// Hook jalan sebagai proses TERPISAH (python3 entry) dengan timeout
+// 15 detik: plugin macet/crash tidak mematikan panel/live. Plugin
+// hanya bisa dipasang admin login; kode plugin jalan sebagai user
+// panel, jadi hanya pasang plugin tepercaya. Update plugin menyimpan
+// versi lama ke plugins/.backup/<id>-<unix> untuk rollback.
+fn plugins_dir(st: &Arc<State>) -> PathBuf { let d = st.home.join("plugins"); let _ = fs::create_dir_all(&d); d }
+fn plugin_id_ok(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 48 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        && !id.starts_with('.') && !id.starts_with('-')
+}
+fn plugin_state_path(st: &Arc<State>) -> PathBuf { plugins_dir(st).join("state.tsv") }
+fn plugin_state(st: &Arc<State>) -> HashMap<String, bool> {
+    let mut m = HashMap::new();
+    if let Ok(t) = fs::read_to_string(plugin_state_path(st)) {
+        for l in t.lines() { let mut p = l.split('\t'); if let (Some(id), Some(en)) = (p.next(), p.next()) { m.insert(id.to_string(), en == "1"); } }
+    }
+    m
+}
+fn plugin_state_save(st: &Arc<State>, m: &HashMap<String, bool>) {
+    let mut lines: Vec<String> = m.iter().map(|(k, v)| format!("{}\t{}", k, if *v { 1 } else { 0 })).collect();
+    lines.sort();
+    let _ = fs::write(plugin_state_path(st), lines.join("\n"));
+}
+fn plugin_manifest(dir: &Path) -> Option<(String, String, String, String, String, String)> {
+    let t = fs::read_to_string(dir.join("plugin.json")).ok()?;
+    if t.len() > 65536 { return None; }
+    let id = json_str(&t, "id"); let name = json_str(&t, "name");
+    let version = json_str(&t, "version"); let desc = json_str(&t, "description");
+    let entry = json_str(&t, "entry"); let ui = json_str(&t, "ui");
+    if !plugin_id_ok(&id) || name.is_empty() || version.is_empty() { return None; }
+    Some((id, name, version, desc, entry, ui))
+}
+fn plugin_list_json(st: &Arc<State>) -> String {
+    let state = plugin_state(st);
+    let mut items = Vec::new();
+    if let Ok(rd) = fs::read_dir(plugins_dir(st)) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() { continue; }
+            let folder = e.file_name().to_string_lossy().into_owned();
+            if folder.starts_with('.') { continue; }
+            if let Some((id, name, version, desc, entry, ui)) = plugin_manifest(&p) {
+                let has_backup = plugin_latest_backup(st, &id).is_some();
+                items.push(format!("{{\"id\":\"{}\",\"name\":\"{}\",\"version\":\"{}\",\"description\":\"{}\",\"entry\":\"{}\",\"ui\":\"{}\",\"enabled\":{},\"has_backup\":{}}}",
+                    jesc(&id), jesc(&name), jesc(&version), jesc(&desc), jesc(&entry), jesc(&ui),
+                    state.get(&id).copied().unwrap_or(false), has_backup));
+            }
+        }
+    }
+    items.sort();
+    format!("{{\"ok\":true,\"plugins\":[{}]}}", items.join(","))
+}
+fn plugin_latest_backup(st: &Arc<State>, id: &str) -> Option<PathBuf> {
+    let bd = plugins_dir(st).join(".backup");
+    let mut best: Option<(u64, PathBuf)> = None;
+    if let Ok(rd) = fs::read_dir(&bd) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(ts) = name.strip_prefix(&format!("{}-", id)).and_then(|s| s.parse::<u64>().ok()) {
+                if best.as_ref().map(|(b, _)| ts > *b).unwrap_or(true) { best = Some((ts, e.path())); }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+fn plugin_install_zip(st: &Arc<State>, body: &[u8]) -> Result<String, String> {
+    if body.len() > 20 * 1024 * 1024 { return Err("Zip plugin terlalu besar (maks 20 MB)".into()); }
+    if body.len() < 4 || &body[..2] != b"PK" { return Err("Berkas bukan zip plugin".into()); }
+    let base = plugins_dir(st);
+    let tmp = base.join(format!(".tmp-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let zip_path = tmp.join("plugin.zip");
+    fs::write(&zip_path, body).map_err(|e| e.to_string())?;
+    // Ekstrak aman: tolak path traversal, symlink, zip bomb.
+    let script = "import zipfile,sys,os\nz=zipfile.ZipFile(sys.argv[1]);dst=sys.argv[2];total=0\nfor i in z.infolist():\n n=i.filename\n if n.startswith('/') or '..' in n.split('/') or '\\\\' in n: sys.exit('path tidak aman: '+n)\n if (i.external_attr>>16)&0o170000==0o120000: sys.exit('symlink ditolak: '+n)\n total+=i.file_size\n if total>50*1024*1024 or len(z.infolist())>500: sys.exit('isi zip terlalu besar')\nz.extractall(dst)\n";
+    let out = Command::new("python3").arg("-c").arg(script).arg(&zip_path).arg(&tmp).output()
+        .map_err(|e| format!("python3 tidak jalan: {}", e))?;
+    if !out.status.success() {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(format!("Zip plugin ditolak: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let _ = fs::remove_file(&zip_path);
+    // Manifest di root zip atau satu folder di dalamnya.
+    let mut src = tmp.clone();
+    if !tmp.join("plugin.json").exists() {
+        if let Ok(rd) = fs::read_dir(&tmp) {
+            for e in rd.flatten() { if e.path().join("plugin.json").exists() { src = e.path(); break; } }
+        }
+    }
+    let (id, name, version, _, entry, ui) = match plugin_manifest(&src) {
+        Some(m) => m,
+        None => { let _ = fs::remove_dir_all(&tmp); return Err("plugin.json tidak ada/tidak valid (wajib id, name, version)".into()); }
+    };
+    for f in [&entry, &ui] {
+        if !f.is_empty() && (f.contains("..") || f.starts_with('/') || !src.join(f).exists()) {
+            let _ = fs::remove_dir_all(&tmp);
+            return Err(format!("Berkas plugin tidak ada: {}", f));
+        }
+    }
+    let dest = base.join(&id);
+    if dest.exists() {
+        // Update: versi lama disimpan untuk rollback.
+        let bd = base.join(".backup"); let _ = fs::create_dir_all(&bd);
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = fs::rename(&dest, bd.join(format!("{}-{}", id, ts)));
+    }
+    fs::rename(&src, &dest).map_err(|e| e.to_string())?;
+    let _ = fs::remove_dir_all(&tmp);
+    let mut state = plugin_state(st);
+    state.entry(id.clone()).or_insert(true);
+    plugin_state_save(st, &state);
+    elog(st, &format!("plugin dipasang: {} v{} ({})", name, version, id));
+    Ok(format!("Plugin {} v{} terpasang dan aktif", name, version))
+}
+fn plugin_run(st: &Arc<State>, id: &str, action: &str, payload: &str) -> Result<String, String> {
+    if !plugin_id_ok(id) { return Err("id plugin tidak valid".into()); }
+    if !plugin_state(st).get(id).copied().unwrap_or(false) { return Err("Plugin nonaktif/belum terpasang".into()); }
+    let dir = plugins_dir(st).join(id);
+    let (_, _, _, _, entry, _) = plugin_manifest(&dir).ok_or("Manifest plugin tidak valid")?;
+    if entry.is_empty() { return Err("Plugin ini tidak punya hook entry".into()); }
+    let entry_path = dir.join(&entry);
+    let canon = fs::canonicalize(&entry_path).map_err(|_| "Berkas entry plugin tidak ada".to_string())?;
+    let dir_canon = fs::canonicalize(&dir).map_err(|e| e.to_string())?;
+    if !canon.starts_with(&dir_canon) { return Err("Entry plugin di luar folder plugin".into()); }
+    let act: String = action.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(48).collect();
+    let payload_file = dir.join(".payload.tmp");
+    let _ = fs::write(&payload_file, payload);
+    let cmd = format!("PLUGIN_ACTION={} PLUGIN_PAYLOAD_FILE={} timeout 15 python3 {}",
+        act, payload_file.display(), canon.display());
+    let out = run_timeout(&cmd, &dir.to_string_lossy(), 20);
+    let _ = fs::remove_file(&payload_file);
+    elog(st, &format!("plugin {} hook '{}' jalan", id, act));
+    Ok(out)
+}
+fn plugin_example_install(st: &Arc<State>) -> Result<String, String> {
+    let dir = plugins_dir(st).join("contoh-halo");
+    let _ = fs::create_dir_all(&dir);
+    fs::write(dir.join("plugin.json"), "{\"id\":\"contoh-halo\",\"name\":\"Contoh Halo\",\"version\":\"1.0.0\",\"description\":\"Contoh plugin: hook halo + halaman UI sederhana.\",\"entry\":\"main.py\",\"ui\":\"ui.html\"}").map_err(|e| e.to_string())?;
+    fs::write(dir.join("main.py"), "import os,json,datetime\nact=os.environ.get('PLUGIN_ACTION','')\nprint(json.dumps({'ok':True,'action':act,'msg':'Halo dari plugin contoh!','waktu':datetime.datetime.now().isoformat()}))\n").map_err(|e| e.to_string())?;
+    fs::write(dir.join("ui.html"), "<!doctype html><meta charset=utf-8><body style='font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:16px'><h3>Contoh Halo</h3><button onclick=\"fetch('/api/plugins/run',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({id:'contoh-halo',action:'halo'})}).then(r=>r.json()).then(j=>document.getElementById('o').textContent=j.output)\">Jalankan hook halo</button><pre id=o></pre></body>").map_err(|e| e.to_string())?;
+    let mut state = plugin_state(st); state.insert("contoh-halo".into(), true); plugin_state_save(st, &state);
+    elog(st, "plugin contoh-halo dipasang");
+    Ok("Plugin contoh terpasang".into())
+}
+
 fn handle_api(st: &Arc<State>, stream: &mut TcpStream, req: &Req) {
     let path = req.path.as_str();
     // CSRF lapis kedua sesudah SameSite=Lax: POST dari origin lain
@@ -13536,6 +13711,73 @@ add_action('init', function () {{
             agent_save(st);
             elog(st, "token agen dicabut");
             json(stream, 200, "{\"ok\":true}".into());
+        }
+        ("GET", "/api/plugins") => { json(stream, 200, plugin_list_json(st)); }
+        ("POST", "/api/plugins/upload") => {
+            match plugin_install_zip(st, &req.body) {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("POST", "/api/plugins/example") => {
+            match plugin_example_install(st) {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("POST", "/api/plugins/toggle") => {
+            let id = f.get("id").cloned().unwrap_or_default();
+            if !plugin_id_ok(&id) { err(stream, 400, "id plugin tidak valid"); return; }
+            let mut state = plugin_state(st);
+            let now = !state.get(&id).copied().unwrap_or(false);
+            state.insert(id.clone(), now); plugin_state_save(st, &state);
+            elog(st, &format!("plugin {} {}", id, if now { "diaktifkan" } else { "dinonaktifkan" }));
+            json(stream, 200, format!("{{\"ok\":true,\"enabled\":{}}}", now));
+        }
+        ("POST", "/api/plugins/uninstall") => {
+            let id = f.get("id").cloned().unwrap_or_default();
+            if !plugin_id_ok(&id) { err(stream, 400, "id plugin tidak valid"); return; }
+            let _ = fs::remove_dir_all(plugins_dir(st).join(&id));
+            let mut state = plugin_state(st); state.remove(&id); plugin_state_save(st, &state);
+            elog(st, &format!("plugin {} dihapus", id));
+            json(stream, 200, "{\"ok\":true}".into());
+        }
+        ("POST", "/api/plugins/rollback") => {
+            let id = f.get("id").cloned().unwrap_or_default();
+            if !plugin_id_ok(&id) { err(stream, 400, "id plugin tidak valid"); return; }
+            match plugin_latest_backup(st, &id) {
+                Some(bak) => {
+                    let dest = plugins_dir(st).join(&id);
+                    let _ = fs::remove_dir_all(&dest);
+                    match fs::rename(&bak, &dest) {
+                        Ok(()) => { elog(st, &format!("plugin {} rollback ke versi sebelumnya", id)); json(stream, 200, "{\"ok\":true,\"msg\":\"Rollback selesai\"}".into()); }
+                        Err(e) => err(stream, 400, &e.to_string()),
+                    }
+                }
+                None => err(stream, 400, "Tidak ada cadangan versi sebelumnya"),
+            }
+        }
+        ("POST", "/api/plugins/run") => {
+            let id = f.get("id").cloned().unwrap_or_default();
+            let action = f.get("action").cloned().unwrap_or_else(|| "run".into());
+            let payload = f.get("payload").cloned().unwrap_or_default();
+            match plugin_run(st, &id, &action, &payload) {
+                Ok(out) => json(stream, 200, format!("{{\"ok\":true,\"output\":\"{}\"}}", jesc(&out))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("GET", "/api/plugins/ui") => {
+            let id = q.get("id").cloned().unwrap_or_default();
+            if !plugin_id_ok(&id) || !plugin_state(st).get(&id).copied().unwrap_or(false) {
+                err(stream, 404, "Plugin nonaktif/tidak ada"); return;
+            }
+            let dir = plugins_dir(st).join(&id);
+            let ui = plugin_manifest(&dir).map(|m| m.5).unwrap_or_default();
+            if ui.is_empty() || ui.contains("..") { err(stream, 404, "Plugin tidak punya UI"); return; }
+            match fs::read(dir.join(&ui)) {
+                Ok(b) => respond(stream, 200, "text/html; charset=utf-8", &b, "Content-Security-Policy: sandbox allow-scripts allow-same-origin\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\n"),
+                Err(_) => err(stream, 404, "UI plugin tidak ada"),
+            }
         }
         _ => err(stream, 404, "Endpoint tidak dikenal"),
     }
@@ -15919,4 +16161,19 @@ mod tests {
             assert!(src.contains(wajib), "main.rs v186 kehilangan {}", wajib);
         }
     }
+    #[test]
+    fn v188_plugin_sistem() {
+        let s = include_str!("main.rs");
+        for k in ["/api/plugins/upload", "/api/plugins/toggle", "/api/plugins/uninstall",
+                  "/api/plugins/rollback", "/api/plugins/run", "/api/plugins/ui",
+                  "plugin_install_zip", "plugin_example_install", "timeout 15 python3"] {
+            assert!(s.contains(k), "plugin hilang: {}", k);
+        }
+        let ui = include_str!("ui.html");
+        assert!(ui.contains("['plugin','Plugin']") && ui.contains("async function plugin()"));
+        assert!(gpu_tg_owner_ok("", 2043313429, 2043313429, "private"));
+        assert!(!gpu_tg_owner_ok("", 99999, 99999, "private"));
+        assert_eq!(TG_OWNER_USERNAME, "libownengine_so");
+    }
+
 }

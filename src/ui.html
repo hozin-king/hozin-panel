@@ -318,7 +318,7 @@ async function api(method,path,body,raw){
   // unggahan diberi 60 detik. Timer sengaja tidak dibersihkan saat
   // header tiba supaya badan respons yang menggantung ikut terputus
   // saat pemanggil membacanya; abort sesudah respons selesai = no-op.
-  const lama=path==='/api/term'||path.startsWith('/api/upload?')||path.startsWith('/api/telegram/restore-upload?');
+  const lama=path==='/api/term'||path.startsWith('/api/upload?')||path.startsWith('/api/telegram/restore-upload?')||path.startsWith('/api/plugins/upload');
   const ctl=new AbortController();o.signal=ctl.signal;
   // Login tidak boleh menggantung 15 detik tanpa kabar: panel yang
   // hidup menjawab /api/login jauh di bawah 8 detik.
@@ -377,12 +377,12 @@ async function loginOtp(){
   catch(e){$('lerr').textContent=e.message}
 }
 async function logout(){await api('POST','/api/logout');setLive(false);showLogin()}
-const TABS=[['beranda','Beranda'],['katalog','Katalog Live'],['streamkey','Stream Key'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['gpu','GPU Sewaan'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
+const TABS=[['beranda','Beranda'],['katalog','Katalog Live'],['streamkey','Stream Key'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['gpu','GPU Sewaan'],['plugin','Plugin'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
 let cur='';
 let updAvail=false,updLatest='';
 let fxSeenTabs=new Set(),fxTabAt=0,fxFirstVisit=true;
 function tab(t){cur=t;viewKey=t;fxFirstVisit=!fxSeenTabs.has(t);fxSeenTabs.add(t);fxTabAt=performance.now();rememberTab();$('nav').innerHTML=TABS.map(x=>`<button class="${x[0]==t?'on':''}" onclick="tab('${x[0]}')">${x[1]}${x[0]==='sistem'?`<span id="upd-badge" class="upd-badge${updAvail?' show':''}" title="Update panel tersedia">● baru</span>`:''}</button>`).join('');
-  ({beranda,katalog,streamkey,file,terminal,pasang,situs,aplikasi,backup,gpu,agen,sistem,log}[t])();
+  ({beranda,katalog,streamkey,file,terminal,pasang,situs,aplikasi,backup,gpu,plugin,agen,sistem,log}[t])();
   restoreScroll(t);restoreOpenLog(t)}
 // ---- update tanpa refresh halaman sama sekali ----
 // Polling versi tiap 2 detik (di poll()). Bila panel restart dengan versi
@@ -2480,4 +2480,44 @@ if(fxFine&&!fxReduced){
     tab(restoredTab());startPoll();
   }else showLogin();
 })();
+
+// ---- Plugin (v1.0.188) ----
+async function plugin(){
+  let j; try{j=await apiJ('GET','/api/plugins')}catch(e){$('main').innerHTML='<div class="card">Gagal memuat plugin: '+esc(e.message)+'</div>';return}
+  const rows=j.plugins.map(pl=>`<div class="card"><b>${esc(pl.name)}</b> <small>v${esc(pl.version)} · ${esc(pl.id)} · ${pl.enabled?'aktif':'nonaktif'}</small>
+    <p>${esc(pl.description||'')}</p>
+    <button onclick="pluginToggle('${esc(pl.id)}')">${pl.enabled?'Nonaktifkan':'Aktifkan'}</button>
+    ${pl.ui&&pl.enabled?`<button class="alt" onclick="pluginUi('${esc(pl.id)}')">Buka UI</button>`:''}
+    ${pl.entry&&pl.enabled?`<button class="alt" onclick="pluginRun('${esc(pl.id)}')">Jalankan hook</button>`:''}
+    ${pl.has_backup?`<button class="alt" onclick="pluginRollback('${esc(pl.id)}')">Rollback</button>`:''}
+    <button class="alt" onclick="if(confirm('Hapus plugin ${esc(pl.name)}?'))pluginUninstall('${esc(pl.id)}')">Hapus</button>
+    <div id="pl-out-${esc(pl.id)}"></div></div>`).join('');
+  $('main').innerHTML=`<div class="card"><b>Plugin Panel</b>
+    <p>Tambah fitur tanpa update panel: upload zip plugin berisi <code>plugin.json</code> (id, name, version, description, entry, ui) + berkas Python/HTML. Hook jalan terpisah maks 15 detik, plugin macet tidak mematikan panel/live. Update plugin menyimpan versi lama untuk rollback. Hanya pasang plugin tepercaya: kode plugin jalan sebagai user panel.</p>
+    <input type="file" id="pl-file" accept=".zip">
+    <button onclick="pluginUpload()">Upload &amp; Pasang Plugin</button>
+    <button class="alt" onclick="pluginExample()">Pasang Plugin Contoh</button>
+    <div id="pl-msg"></div></div>${rows||'<div class="card">Belum ada plugin.</div>'}
+    <div class="card"><b>Log Plugin</b><pre id="pl-log">Lihat menu Log untuk riwayat pasang/aktif/hapus/rollback plugin.</pre></div>`;
+}
+async function pluginUpload(){
+  const f=$('pl-file').files[0]; if(!f){toast('Pilih zip plugin dulu');return}
+  $('pl-msg').textContent='Mengunggah '+f.name+'…';
+  try{const r=await api('POST','/api/plugins/upload',f,true);const j=await parseJ(r);
+    if(!j.ok)throw new Error(j.error||'gagal'); toast(j.msg); plugin();
+  }catch(e){$('pl-msg').textContent='Gagal: '+e.message}
+}
+async function pluginExample(){try{const j=await apiJ('POST','/api/plugins/example',{});toast(j.msg);plugin()}catch(e){toast(e.message)}}
+async function pluginToggle(id){try{await apiJ('POST','/api/plugins/toggle',{id});plugin()}catch(e){toast(e.message)}}
+async function pluginUninstall(id){try{await apiJ('POST','/api/plugins/uninstall',{id});plugin()}catch(e){toast(e.message)}}
+async function pluginRollback(id){try{const j=await apiJ('POST','/api/plugins/rollback',{id});toast(j.msg);plugin()}catch(e){toast(e.message)}}
+async function pluginRun(id){
+  const o=$('pl-out-'+id); o.innerHTML='Menjalankan hook…';
+  try{const j=await apiJ('POST','/api/plugins/run',{id,action:'run'});o.innerHTML='<pre>'+esc(j.output)+'</pre>'}
+  catch(e){o.innerHTML='Gagal: '+esc(e.message)}
+}
+function pluginUi(id){
+  const o=$('pl-out-'+id);
+  o.innerHTML=`<iframe sandbox="allow-scripts allow-same-origin" src="/api/plugins/ui?id=${encodeURIComponent(id)}" style="width:100%;height:320px;border:1px solid #2c3d63;border-radius:10px;background:#0f172a"></iframe>`;
+}
 </script></body></html>
