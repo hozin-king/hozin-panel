@@ -2042,12 +2042,48 @@ async function restoreUpload(){const fs=[...$('rfile').files];if(!fs.length){$('
   if(!await konfirmasiHapus('Unggah & restore?','Kondisi sekarang (situs, aplikasi, database WordPress) akan ditimpa isi berkas backup ini. Kondisi sekarang dicadangkan dulu sebelum ditimpa.',fs.map(f=>f.name).join(', '),'Ya, restore',jalan,'Memulihkan\u2026'))return;
   $('rmsg').textContent=(hasil&&hasil.msg)||'Restore selesai.';
 }
-// ---- GPU Sewaan + Ollama + Telegram AI (v1.0.184) ----
-const GPU_MODELS=['qwen2.5-coder:7b','qwen2.5-coder:14b','qwen2.5-coder:32b','qwen2.5:7b','qwen2.5:14b','llama3.1:8b','deepseek-coder-v2:16b'];
+// ---- GPU Sewaan + Ollama + Telegram AI (v1.0.184, daftar model v1.0.185) ----
+// [model, label] per kategori; ukuran = unduhan Q4 Ollama, VRAM perlu kira-kira ukuran + konteks.
+const GPU_MODEL_GROUPS=[
+ ['Coding (ngoding)',[
+  ['qwen2.5-coder:14b','qwen2.5-coder:14b — 9,0 GB · muat 12 GB · REKOMENDASI ngoding RTX 3060','Kegunaan: ngoding utama, debug, buat aplikasi. Kelebihan: paling pintar yang muat 12 GB, Bahasa Indonesia cukup. Kekurangan: unduh 9 GB, konteks panjang melambat. VRAM: muat 12 GB.'],
+  ['qwen2.5-coder:7b','qwen2.5-coder:7b — 4,7 GB · muat 12 GB · cepat, ngoding ringan','Kegunaan: ngoding ringan dan tanya cepat. Kelebihan: cepat, hemat VRAM. Kekurangan: logika rumit sering kalah 14b. VRAM: muat 12 GB, sisa banyak.'],
+  ['deepseek-coder-v2:16b','deepseek-coder-v2:16b — 8,9 GB · muat 12 GB · MoE cepat','Kegunaan: ngoding + chat. Kelebihan: MoE, cepat untuk ukurannya. Kekurangan: kadang kurang rapi mengikuti format. VRAM: muat 12 GB.'],
+  ['devstral:24b','devstral:24b — 14 GB · perlu 16-24 GB · agen ngoding','Kegunaan: agen ngoding multi-file. Kelebihan: tool-calling kuat. Kekurangan: tidak muat penuh 12 GB, sebagian CPU = lambat. VRAM: perlu 16-24 GB.'],
+  ['qwen3-coder:30b','qwen3-coder:30b — 19 GB · perlu 24 GB · agen ngoding terbaik kelas ini','Kegunaan: agen ngoding besar, konteks 256K. Kelebihan: terkuat di daftar ini. Kekurangan: 19 GB, di 3060 12 GB sangat lambat/offload. VRAM: perlu 24 GB.'],
+  ['qwen2.5-coder:32b','qwen2.5-coder:32b — 20 GB · perlu 24 GB','Kegunaan: ngoding berat. Kelebihan: dense pintar. Kekurangan: 20 GB tidak muat 12 GB. VRAM: perlu 24 GB.']]],
+ ['Abliterated (tanpa penolakan)',[
+  ['huihui_ai/qwen2.5-coder-abliterate:14b','huihui_ai/qwen2.5-coder-abliterate:14b — 9,0 GB · muat 12 GB · REKOMENDASI abli ngoding','Kegunaan: ngoding abliterated tanpa penolakan. Kelebihan: sepintar Qwen Coder 14b, muat 12 GB. Kekurangan: model komunitas pihak ketiga, kualitas bisa sedikit turun dari aslinya. VRAM: muat 12 GB.'],
+  ['huihui_ai/qwen2.5-coder-abliterate:7b','huihui_ai/qwen2.5-coder-abliterate:7b — 4,7 GB · muat 12 GB · abli ngoding cepat','Kegunaan: ngoding abliterated cepat. Kelebihan: ringan dan cepat. Kekurangan: kalah pintar dari 14b. VRAM: muat 12 GB.'],
+  ['huihui_ai/qwen3-abliterated:8b','huihui_ai/qwen3-abliterated:8b — 5,0 GB · muat 12 GB · abli chat+berpikir','Kegunaan: chat + berpikir abliterated. Kelebihan: ringan, reasoning cukup. Kekurangan: bukan spesialis coding. VRAM: muat 12 GB.'],
+  ['huihui_ai/qwen3-abliterated:14b','huihui_ai/qwen3-abliterated:14b — 9,0 GB · muat 12 GB · abli lebih pintar','Kegunaan: chat/berpikir abliterated lebih pintar. Kelebihan: multibahasa bagus. Kekurangan: unduh 9 GB. VRAM: muat 12 GB.'],
+  ['huihui_ai/qwen2.5-abliterate:14b','huihui_ai/qwen2.5-abliterate:14b — 9,0 GB · muat 12 GB · abli chat umum','Kegunaan: chat umum abliterated. Kelebihan: pintar dan nurut. Kekurangan: coding di bawah versi Coder. VRAM: muat 12 GB.'],
+  ['huihui_ai/deepseek-r1-abliterated:14b','huihui_ai/deepseek-r1-abliterated:14b — 9,0 GB · muat 12 GB · abli reasoning','Kegunaan: reasoning abliterated. Kelebihan: berpikir langkah demi langkah tanpa penolakan. Kekurangan: jawaban lambat, banyak token berpikir. VRAM: muat 12 GB.']]],
+ ['Uncensored (tanpa sensor)',[
+  ['dolphin3:8b','dolphin3:8b — 4,9 GB · muat 12 GB · REKOMENDASI uncensored (Dolphin 3, Llama 3.1)','Kegunaan: uncensored chat/coding ringan. Kelebihan: Dolphin 3 basis Llama 3.1, konteks 128K, nurut. Kekurangan: 8b kalah pintar dari 14b. VRAM: muat 12 GB.'],
+  ['dolphin-mistral','dolphin-mistral (7b) — 4,1 GB · muat 12 GB · uncensored klasik','Kegunaan: uncensored klasik. Kelebihan: ringan cepat. Kekurangan: generasi lama, konteks 32K. VRAM: muat 12 GB.'],
+  ['llama2-uncensored:7b','llama2-uncensored:7b — 3,8 GB · muat 12 GB · lama, kualitas di bawah Dolphin','Kegunaan: uncensored lama. Kelebihan: sangat ringan. Kekurangan: kualitas lama, konteks 2K, tidak disarankan. VRAM: muat 12 GB.']]],
+ ['Reasoning (berpikir)',[
+  ['deepseek-r1:14b','deepseek-r1:14b — 9,0 GB · muat 12 GB · REKOMENDASI reasoning','Kegunaan: reasoning/matematika/logika. Kelebihan: berpikir mendalam. Kekurangan: lambat, boros token, coding bukan yang tercepat. VRAM: muat 12 GB.'],
+  ['qwen3:14b','qwen3:14b — 9,3 GB · muat 12 GB · berpikir + chat','Kegunaan: reasoning + chat umum. Kelebihan: seimbang, multibahasa. Kekurangan: mode berpikir bisa panjang. VRAM: muat 12 GB.'],
+  ['deepseek-r1:8b','deepseek-r1:8b — 5,2 GB · muat 12 GB · reasoning cepat','Kegunaan: reasoning cepat. Kelebihan: ringan. Kekurangan: kalah dalam dari 14b. VRAM: muat 12 GB.'],
+  ['qwen3:8b','qwen3:8b — 5,2 GB · muat 12 GB','Kegunaan: chat + berpikir ringan. Kelebihan: cepat. Kekurangan: kalah pintar dari 14b. VRAM: muat 12 GB.']]],
+ ['Chat umum',[
+  ['qwen2.5:14b','qwen2.5:14b — 9,0 GB · muat 12 GB · chat umum pintar','Kegunaan: chat umum pintar. Kelebihan: Bahasa Indonesia bagus. Kekurangan: coding di bawah Qwen Coder. VRAM: muat 12 GB.'],
+  ['llama3.1:8b','llama3.1:8b — 4,9 GB · muat 12 GB','Kegunaan: chat umum. Kelebihan: ekosistem besar. Kekurangan: Indonesia/coding di bawah Qwen 14b. VRAM: muat 12 GB.'],
+  ['qwen2.5:7b','qwen2.5:7b — 4,7 GB · muat 12 GB · cepat','Kegunaan: chat cepat. Kelebihan: ringan. Kekurangan: jawaban dangkal untuk tugas rumit. VRAM: muat 12 GB.']]],
+ ['Vision (baca gambar)',[
+  ['qwen2.5vl:7b','qwen2.5vl:7b — 6,0 GB · muat 12 GB · REKOMENDASI baca gambar/screenshot','Kegunaan: baca gambar, screenshot, tabel, OCR. Kelebihan: terbaik kecil untuk teks di gambar. Kekurangan: chat panel/Telegram belum kirim gambar. VRAM: muat 12 GB.'],
+  ['llama3.2-vision:11b','llama3.2-vision:11b — 7,8 GB · muat 12 GB','Kegunaan: baca gambar/diagram. Kelebihan: visual kuat. Kekurangan: gambar Inggris saja, chat gambar belum di panel. VRAM: muat 12 GB.'],
+  ['llava:13b','llava:13b — 8,0 GB · muat 12 GB · klasik','Kegunaan: deskripsi gambar klasik. Kelebihan: stabil. Kekurangan: lama, konteks 4K. VRAM: muat 12 GB.'],
+  ['llava:7b','llava:7b — 4,7 GB · muat 12 GB · cepat','Kegunaan: deskripsi gambar cepat. Kelebihan: ringan. Kekurangan: detail kalah qwen2.5vl. VRAM: muat 12 GB.']]]];
+const GPU_MODELS=GPU_MODEL_GROUPS.flatMap(g=>g[1].map(m=>m[0]));
 async function gpu(){
   skeleton(2);
   const g=await apiJ('GET','/api/gpu');
-  const opts=GPU_MODELS.map(m=>`<option value="${m}" ${m===g.model?'selected':''}>${m}</option>`).join('')
+  const opts=GPU_MODEL_GROUPS.map(gr=>`<optgroup label="${gr[0]}">`
+      +gr[1].map(m=>`<option value="${m[0]}" ${m[0]===g.model?'selected':''}>${m[1]}</option>`).join('')
+      +'</optgroup>').join('')
     +(GPU_MODELS.includes(g.model)?'':`<option value="${esc(g.model)}" selected>${esc(g.model)} (khusus)</option>`);
   $('main').innerHTML=`<div class="card"><b>GPU Sewaan (SSH)</b>
   <p class="muted">Sambungkan GPU sewaanmu (mis. AyooTech template <b>Standar</b>, atau Dahono) ke panel ini.
@@ -2059,8 +2095,9 @@ async function gpu(){
     <input id="gpuuser" placeholder="User SSH" value="${esc(g.user)}">
     <input id="gpupass" type="password" autocomplete="new-password" placeholder="Password SSH ${g.has_password?'(tersimpan terenkripsi, kosongkan kalau tidak diganti)':''}">
     <label>Model AI (Ollama)
-      <select id="gpumodel">${opts}</select></label>
-    <input id="gpumodelcustom" placeholder="Model khusus (opsional, menimpa pilihan di atas)">
+      <select id="gpumodel" onchange="gpuModelInfo()">${opts}</select></label>
+    <p class="muted" id="gpumodelinfo" style="grid-column:1/-1"></p>
+    <input id="gpumodelcustom" placeholder="Model khusus Ollama/Hugging Face, mis. hf.co/bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M">
     <label class="row"><input id="gputelegram" type="checkbox" style="width:auto" ${g.telegram_ai?'checked':''}>
       Chat Telegram ke model GPU (token bot existing, hanya kamu/owner)</label>
   </div>
@@ -2077,7 +2114,7 @@ async function gpu(){
   <p>Status: <b id="gpustatus">${esc(g.status)}</b>${g.busy?' · install sedang jalan':''}${g.chat_busy?' · model sedang menjawab':''}</p>
   <p class="muted">Urutan pakai: sewa GPU → isi SSH di sini → Simpan → Tes Koneksi → Install Ollama + Model
   (unduh model bisa belasan menit, jalan di latar) → chat di bawah atau lewat Telegram.
-  RTX 3060 12 GB cocok qwen2.5-coder:7b; 24 GB ke atas bisa 14b/32b.</p></div>
+  RTX 3060 12 GB: pilih label muat 12 GB (ngoding terbaik qwen2.5-coder:14b, abli ngoding huihui_ai/qwen2.5-coder-abliterate:14b). Label perlu 24 GB hanya untuk GPU 24 GB ke atas. Model vision membaca gambar, tetapi chat panel/Telegram saat ini teks saja. Model khusus bisa nama Ollama apa pun atau GGUF Hugging Face format hf.co/pemilik/repo-GGUF:Q4_K_M.</p></div>
   <div class="card"><b>Chat model GPU</b>
   <textarea id="gpuprompt" rows="4" placeholder="Tulis pertanyaan / perintah ngoding untuk model di GPU sewaan..."></textarea>
   <div class="row" style="margin-top:10px">
@@ -2087,6 +2124,13 @@ async function gpu(){
   <pre id="gpuanswer" style="white-space:pre-wrap"></pre></div>
   <div class="card"><b>Log GPU Sewaan</b>
   <pre id="gpulog" style="white-space:pre-wrap;max-height:320px;overflow:auto">${esc(g.log||'(kosong)')}</pre></div>`;
+  gpuModelInfo();
+}
+function gpuModelInfo(){
+  const v=$('gpumodel').value;
+  for(const gr of GPU_MODEL_GROUPS)for(const m of gr[1])
+    if(m[0]===v){$('gpumodelinfo').textContent=gr[0]+' · '+m[2];return}
+  $('gpumodelinfo').textContent='Model khusus: cek ukuran/VRAM di halaman Ollama/Hugging Face model itu; RTX 3060 12 GB aman untuk unduhan Q4 sampai sekitar 9 GB.';
 }
 function gpuForm(){
   const custom=$('gpumodelcustom').value.trim();

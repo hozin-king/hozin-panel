@@ -320,7 +320,7 @@ struct Gpu { host: String, port: u16, user: String, password: String, model: Str
     log: Vec<String>, tg_offset: i64 }
 impl Default for Gpu {
     fn default() -> Self { Gpu { host: String::new(), port: 22, user: "root".into(),
-        password: String::new(), model: "qwen2.5-coder:7b".into(), telegram_ai: false,
+        password: String::new(), model: "qwen2.5-coder:14b".into(), telegram_ai: false,
         status: "belum diatur".into(), busy: false, chat_busy: false,
         log: Vec::new(), tg_offset: 0 } }
 }
@@ -15303,5 +15303,23 @@ mod tests {
                       "gpulog", "telegram_ai", "qwen2.5-coder:7b"] {
             assert!(UI.contains(wajib), "UI v184 kehilangan {}", wajib);
         }
+        // v1.0.185: kategori model nyata + label VRAM.
+        for wajib in ["Coding (ngoding)", "Abliterated (tanpa penolakan)",
+                      "Uncensored (tanpa sensor)", "Reasoning (berpikir)",
+                      "Chat umum", "Vision (baca gambar)",
+                      "huihui_ai/qwen2.5-coder-abliterate:14b",
+                      "huihui_ai/qwen2.5-coder-abliterate:7b",
+                      "huihui_ai/qwen3-abliterated:8b",
+                      "huihui_ai/deepseek-r1-abliterated:14b",
+                      "dolphin3:8b", "llama2-uncensored:7b",
+                      "deepseek-r1:14b", "qwen3:14b", "qwen2.5vl:7b",
+                      "llama3.2-vision:11b", "qwen3-coder:30b",
+                      "devstral:24b", "muat 12 GB", "perlu 24 GB",
+                      "hf.co/", "gpuModelInfo", "Kegunaan:", "Kelebihan:", "Kekurangan:", "gpumodelinfo"] {
+            assert!(UI.contains(wajib), "UI v185 kehilangan {}", wajib);
+        }
+        assert!(gpu_valid_model("huihui_ai/qwen2.5-coder-abliterate:14b"));
+        assert!(gpu_valid_model("hf.co/bartowski/Qwen2.5-Coder-14B-Instruct-abliterated-GGUF:Q4_K_M"));
+        assert_eq!(Gpu::default().model, "qwen2.5-coder:14b");
     }
 }
