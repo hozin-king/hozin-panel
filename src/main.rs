@@ -2942,6 +2942,7 @@ fn serve_site(st: &Arc<State>, stream: &mut TcpStream, req: &Req, site: &Site, r
 // tidak masuk apps.tsv, UI, atau log.
 const BAKSO_MAIN_PY: &str = include_str!("warung_bakso.py");
 const LIVE_SCENES_PY: &str = include_str!("live_scenes.py");
+const HUJAN_SAPA_PY: &str = include_str!("hujan_sapa.py");
 const LIVE_SCENE_IDS: &[&str] = &["toko", "akuarium", "klinik", "gerbang", "avatar", "kutipan"];
 const LIVE_SCENE_APP: &str = "live-scenes";
 // v1.0.86: satu-satunya backsound Warung Bakso adalah lagu buatan
@@ -2958,6 +2959,7 @@ const SAWERIA_QR_DEFAULT: &str = "hozinking";
 // Penanda prosesnya nama berkas hujan-loop.mp4 di cmdline ffmpeg;
 // semua pembersih ffmpeg ekstra wajib mengecualikannya.
 const RAIN_APP: &str = "hujan-asmr";
+const RAIN_SAPA_APP: &str = "hujan-sapa";
 const RAIN_LOOP: &[u8] = include_bytes!("hujan-loop.mp4");
 /// v1.0.163 segmen idle anti-black-screen TERTANAM di binary
 /// panel (720x1280/20fps, 2 detik, H.264 ~405kbps, ~101KB):
@@ -4592,7 +4594,7 @@ fn rain_keluaran_map(ada_hujan: bool, ada_telegram: bool, map_perlu: bool) -> St
 /// adopsi ffmpeg lama tidak pernah menandainya, jadi supervisor
 /// tahu proses adopsi warisan update masih rantai lama dan
 /// merestart Hujan sekali dengan key yang sama.
-const RAIN_AUDIO_CHAIN_VERSION: u64 = 2;
+const RAIN_AUDIO_CHAIN_VERSION: u64 = 3;
 /// Filter lapisan hujan tambahan stereo (dua seed, seperti
 /// filter baked v1.0.132) skala 0,30 dicampur ke audio sumber.
 /// Input: 0=sumber, 1=derau kiri, 2=derau kanan.
@@ -4604,8 +4606,101 @@ fn rain_audio_chain_filter_input(input: &str) -> String {
 /// Penanda: seed kedua + join stereo + skala 0,30. Rantai lama
 /// mono volume=0.08 tidak lolos.
 fn rain_cmdline_audio_chain_current(cmd: &str) -> bool {
+    // v3 (v1.0.194): rantai v2 + TTS FIFO sidechain ducking +
+    // popup drawtext. Cmdline lama tanpa sidechain direstart sekali.
     cmd.contains("seed=478563") && cmd.contains("join=inputs=2:channel_layout=stereo")
         && cmd.contains("volume=0.30")
+        && cmd.contains("sidechaincompress") && cmd.contains("tts-hujan.pcm")
+}
+/// Filter ducking v1.0.194: keluaran rantai hujan [rainmix]
+/// diturunkan sidechaincompress oleh TTS (attack 120ms, release
+/// 900ms, seperti mixer Warung Bakso), lalu TTS dicampur di atas.
+/// Input TTS = FIFO PCM dari pendamping hujan_sapa.py.
+fn rain_ducking_filter(tts_idx: usize) -> String {
+    format!(";[{}:a]aresample=44100:async=1,apad,asplit=2[tts][sc];[rainmix][sc]sidechaincompress=threshold=0.05:ratio=6:attack=120:release=900:makeup=1[ducked];[ducked][tts]amix=inputs=2:normalize=0,alimiter=limit=0.89[a]", tts_idx)
+}
+/// Popup sapaan/like/subscribe 3,0 detik: drawtext membaca
+/// berkas popup tiap frame (reload=1); berkas kosong = tidak ada
+/// kotak/teks. Font tidak ada = popup visual dilewati, TTS tetap.
+fn rain_popup_filter(w: u32) -> String {
+    let font = ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"]
+        .iter().find(|f| Path::new(f).exists());
+    match font {
+        Some(f) => format!(",drawtext=fontfile={}:textfile=popup-hujan.txt:reload=1:fontsize={}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=16:x=(w-text_w)/2:y={}",
+            f, if w >= 720 { 44 } else { 34 }, if w >= 720 { 240 } else { 180 }),
+        None => String::new(),
+    }
+}
+/// Pendamping sapaan Hujan (hujan_sapa.py): baca chat broadcast
+/// Hujan, sapa penonton baru, bacakan nama+komentar, popup
+/// like/subscribe sekali per kunjungan, tulis PCM TTS ke FIFO.
+/// Dimulai SEBELUM ffmpeg Hujan (rendezvous FIFO), dihentikan
+/// bersama Hujan. Gagal start pendamping tidak menggagalkan live:
+/// ffmpeg tetap membuka FIFO yang dibuat panel... (lihat rain_start)
+fn rain_sapa_pids() -> Vec<u32> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            if let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() {
+                if pid != std::process::id()
+                    && proc_cmdline(pid).contains("hujan_sapa.py") {
+                    out.push(pid);
+                }
+            }
+        }
+    }
+    out
+}
+fn rain_sapa_start(st: &Arc<State>, b: &Bakso) {
+    // Pendamping yatim warisan restart panel diadopsi, jangan dobel
+    // (dua penulis FIFO = TTS dobel).
+    if let Some(pid) = rain_sapa_pids().into_iter().next() {
+        let key = format!("app:{}", RAIN_SAPA_APP);
+        st.adopted.lock().unwrap().insert(key.clone(), pid);
+        proc_pid_write(&st.home, &key, pid);
+        return;
+    }
+    let dir = rain_dir(st);
+    let _ = fs::create_dir_all(&dir);
+    let target = dir.join("hujan_sapa.py");
+    if fs::read_to_string(&target).map(|old| old != HUJAN_SAPA_PY).unwrap_or(true) {
+        let tmp = dir.join(".hujan_sapa.py.tmp");
+        if fs::write(&tmp, HUJAN_SAPA_PY).is_ok() {
+            let _ = fs::rename(&tmp, &target);
+        }
+    }
+    let _ = fs::write(dir.join("popup-hujan.txt"), "");
+    let envs = vec![
+        ("YT_HANDLE".to_string(), b.handle.clone()),
+        ("BAKSO_VIDEO_ID".to_string(), b.video_id.clone()),
+        ("HUJAN_TTS_VOICE".to_string(), bakso_tts_voice(&b.tts_voice)),
+        ("HUJAN_TTS_FIFO".to_string(), "tts-hujan.pcm".to_string()),
+        ("HUJAN_POPUP_FILE".to_string(), "popup-hujan.txt".to_string()),
+    ];
+    match start_proc_env(st, &format!("app:{}", RAIN_SAPA_APP),
+        "nice -n 15 python3 hujan_sapa.py",
+        &dir.to_string_lossy(), &envs) {
+        Ok(()) => elog(st, "pendamping sapaan Hujan jalan: sapa penonton baru, TTS nama+komentar, popup like/subscribe sekali per kunjungan, ducking volume hujan"),
+        Err(e) => elog(st, &format!("pendamping sapaan Hujan belum jalan: {}", e)),
+    }
+}
+fn rain_sapa_stop(st: &Arc<State>) {
+    let key = format!("app:{}", RAIN_SAPA_APP);
+    st.supervisor_off.lock().unwrap().insert(key.clone());
+    let mut child = st.procs.lock().unwrap().remove(&key);
+    let adopted = st.adopted.lock().unwrap().remove(&key);
+    if let Some(c) = child.as_ref() { kill_group(c.id(), "TERM"); }
+    if let Some(pid) = adopted { kill_group(pid, "TERM"); }
+    for pid in rain_sapa_pids() { kill_group(pid, "TERM"); }
+    if let Some(c) = child.as_mut() {
+        for _ in 0..25 {
+            if c.try_wait().map(|v| v.is_some()).unwrap_or(true) { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = c.kill();
+    }
+    let _ = fs::remove_file(proc_pid_path(&st.home, &key));
 }
 /// Keputusan murni restart-sekali rantai audio: hanya bila
 /// Hujan memang harus jalan (enabled, bukan Stop manual),
@@ -4908,32 +5003,32 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
     // ultrafast (nice+10 di bawah) supaya Bakso naik dari 700k;
     // tanpa Bakso tetap -c:v copy 1300k. Audio stereo AAC128k
     // tidak diturunkan, suara hujan tidak dikorbankan.
-    let (filter, map_video, video_args) = if legacy {
-        // Sumber lama belum tentu 720x1280/H.264: selalu encode
-        // mengikuti planner, tidak pernah 1300k melewati anggaran.
-        let (w, h) = if plan.hujan_video_kbps >= 1300 { (720, 1280) } else { (540, 960) };
-        (format!("[0:v]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},fps=10,setsar=1[v];{}",
-            w, h, w, h, rain_audio_chain_filter_input(
-                if legacy_tanpa_audio { "[3:a]" } else { "[0:a]" })),
-         "[v]".to_string(),
-         format!("-c:v libx264 -preset ultrafast -tune zerolatency -b:v {}k -maxrate {}k -bufsize {}k -pix_fmt yuv420p -bf 0 -g 40 -keyint_min 40 -sc_threshold 0",
-            plan.hujan_video_kbps, plan.hujan_video_kbps, plan.hujan_video_kbps))
-    } else if plan.hujan_video_kbps >= 1300 {
-        (rain_audio_chain_filter().to_string(), "0:v".to_string(),
-         "-c:v copy".to_string())
-    } else {
-        (format!("[0:v]scale=540:960:force_original_aspect_ratio=increase,crop=540:960,fps=10,setsar=1[v];{}",
-            rain_audio_chain_filter()),
-         "[v]".to_string(),
-         format!("-c:v libx264 -preset ultrafast -tune zerolatency -b:v {}k -maxrate {}k -bufsize {}k -pix_fmt yuv420p -bf 0 -g 40 -keyint_min 40 -sc_threshold 0",
-            plan.hujan_video_kbps, plan.hujan_video_kbps, plan.hujan_video_kbps))
-    };
+    // v1.0.194 sapaan/TTS/popup Hujan: video selalu di-encode
+    // ultrafast (popup drawtext tidak bisa -c copy), ukuran
+    // mengikuti planner (540x960 saat berebut, 720x1280 saat
+    // Hujan sendiri), audio rantai hujan di-ducking sidechain
+    // oleh TTS dari FIFO pendamping hujan_sapa.py.
+    let (w, h, fps) = if plan.hujan_video_kbps >= 1300 {
+        (720, 1280, 20)
+    } else { (540, 960, 10) };
+    let tts_idx = if legacy_tanpa_audio { 4 } else { 3 };
+    let audio_in = if legacy_tanpa_audio { "[3:a]" } else { "[0:a]" };
+    let rantai = rain_audio_chain_filter_input(audio_in)
+        .replace(",alimiter=limit=0.89[a]", "[rainmix]");
+    let filter = format!("[0:v]scale={}:{}:force_original_aspect_ratio=increase,crop={}:{},fps={},setsar=1{}[v];{}{}",
+        w, h, w, h, fps, rain_popup_filter(w), rantai,
+        rain_ducking_filter(tts_idx));
+    let map_video = "[v]".to_string();
+    let video_args = format!("-c:v libx264 -preset ultrafast -tune zerolatency -b:v {}k -maxrate {}k -bufsize {}k -pix_fmt yuv420p -bf 0 -g {} -keyint_min {} -sc_threshold 0",
+        plan.hujan_video_kbps, plan.hujan_video_kbps, plan.hujan_video_kbps,
+        fps * 2, fps * 2);
     let anull = if legacy_tanpa_audio {
         " -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=44100"
     } else { "" };
-    let masukan = format!("-fflags +genpts {} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=424242 -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=478563{} -filter_complex \"{}\" -map {} -map \"[a]\" {} -c:a aac -b:a 64k -ar 44100 -ac 2 -max_muxing_queue_size 2048 -avoid_negative_ts make_zero", sumber, anull, filter, map_video, video_args);
+    let masukan = format!("-fflags +genpts {} -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=424242 -f lavfi -i anoisesrc=color=pink:amplitude=0.9:sample_rate=44100:seed=478563{} -f s16le -ar 44100 -ac 2 -i tts-hujan.pcm -filter_complex \"{}\" -map {} -map \"[a]\" {} -c:a aac -b:a 64k -ar 44100 -ac 2 -max_muxing_queue_size 2048 -avoid_negative_ts make_zero", sumber, anull, filter, map_video, video_args);
     let cmd = rain_ffmpeg_command(&masukan, &keluaran);
     keepalive_hujan_stop(st); // satu stream key Hujan: keepalive mati dulu
+    rain_sapa_start(st, &b); // pendamping FIFO dulu, ffmpeg menyusul
     let r = start_proc_env(st, &format!("app:{}", RAIN_APP),
         // stderr ffmpeg disensor: pesan error RTMP mencetak URL
         // utuh termasuk stream key ke log aplikasi.
@@ -4961,6 +5056,7 @@ fn rain_start(st: &Arc<State>) -> Result<(), String> {
             else { "loop bawaan" },
             plan.hujan_video_kbps, plan.terencana_kbps, plan.budget_kbps));
     } else {
+        rain_sapa_stop(st);
         keepalive_hujan_start(st, &b); // anti black screen Hujan gagal start
     }
     r
@@ -5003,6 +5099,7 @@ fn rain_stop(st: &Arc<State>) -> u64 {
         std::thread::sleep(Duration::from_millis(20));
     }
     let _ = fs::remove_file(proc_pid_path(&st.home, &key));
+    rain_sapa_stop(st);
     let ms = t0.elapsed().as_millis() as u64;
     elog(st, &format!("Hujan ASMR stop selesai dalam {} ms ({} pid ditangani)", ms, pids.len()));
     ms
@@ -5607,6 +5704,12 @@ fn rain_supervisor(st: Arc<State>) {
                     Err(e) => elog(&st, &format!("restart planner Hujan belum diantre: {}", e)),
                 }
                 continue;
+            }
+            // Pendamping sapaan mati sendiri: hidupkan lagi tanpa
+            // merestart live Hujan.
+            if !proc_running(&st, &format!("app:{}", RAIN_SAPA_APP))
+                && rain_sapa_pids().is_empty() {
+                rain_sapa_start(&st, &b);
             }
             // Duplikat ffmpeg berebut key: sisakan tertua.
             let mut pids = rain_ffmpeg_pids();
@@ -15352,7 +15455,7 @@ mod tests {
         // 40 dan suara Hujan v1.0.141 memakai sesi 39 di atas delay
         // v1.0.139; pohon gabungan memakai sesi 41 supaya tidak
         // tertukar dengan salah satu pohon sumber.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"),
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"),
             "v1.0.150 kualitas gambar harus sesi 48 di atas egress v1.0.149 sesi 46");
         assert!(BAKSO_MAIN_PY.contains("setsar=1"),
             "setsar kanvas-egress harus ikut pohon gabungan");
@@ -15369,7 +15472,7 @@ mod tests {
         // 1 detik, render tidak turun, fallback preset hanya dari
         // sinyal CPU dan papan menu diperbesar.
         for wajib in [
-            "SESSION_VERSION = 75",
+            "SESSION_VERSION = 76",
             "ENCODER_PRESETS = (\"veryfast\", \"superfast\", \"ultrafast\")",
             "aq-mode=2:aq-strength=0.8:psy-rd=0.6",
             "deblock=-1,-1",
@@ -15439,7 +15542,7 @@ mod tests {
         // Bakso segar stabil 120 detik (NPC/uji/Hujan tidak ikut).
         // Di pohon v1.0.150 sesi game adalah 47.
         for wajib in [
-            "SESSION_VERSION = 75",
+            "SESSION_VERSION = 76",
             "\"Ruko Neon\", 14, 10_000_000",
             "\"Istana Bakso\", 25, 1_500_000_000",
             "UPGRADE_MIN_VIEWERS = 5",
@@ -15467,7 +15570,7 @@ mod tests {
         // Rp15rb dan Bakso Mercon Rp18rb harus menu resmi di
         // katalog game + panel, parser, dan papan menu.
         for wajib in [
-            "SESSION_VERSION = 75",
+            "SESSION_VERSION = 76",
             "(\"bakso pedas\", \"Bakso Pedas\", 15000, \"pedas\")",
             "(\"bakso mercon\", \"Bakso Mercon\", 18000, \"mercon\")",
             "('bakso-pedas', 'Bakso Pedas', 15000)",
@@ -15491,7 +15594,7 @@ mod tests {
         // Beranak menu resmi di atas Jumbo, dan Bakso Jumbo
         // minimal Rp45rb termasuk migrasi harga lama.
         for wajib in [
-            "SESSION_VERSION = 75",
+            "SESSION_VERSION = 76",
             "(\"bakso beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"beranak\", \"Bakso Beranak\", 50000, \"beranak\")",
             "(\"bakso jumbo\", \"Bakso Jumbo\", 45000, \"jumbo\")",
@@ -15624,7 +15727,7 @@ mod tests {
         assert!(f.contains("volume=0.30"));
         assert!(f.contains("tremolo=f=11") && f.contains("tremolo=f=13"));
         assert!(!f.contains("volume=0.08"));
-        let cmd_baru = "ffmpeg -i hujan-loop.mp4 -f lavfi -i anoisesrc=seed=424242 -f lavfi -i anoisesrc=seed=478563{} -filter_complex join=inputs=2:channel_layout=stereo,volume=0.30";
+        let cmd_baru = "ffmpeg -i hujan-loop.mp4 -f lavfi -i anoisesrc=seed=424242 -f lavfi -i anoisesrc=seed=478563 -f s16le -i tts-hujan.pcm -filter_complex join=inputs=2:channel_layout=stereo,volume=0.30,sidechaincompress";
         let cmd_lama = "ffmpeg -i hujan-loop.mp4 -f lavfi -i anoisesrc=seed=424242 -filter_complex volume=0.08,pan=stereo";
         assert!(rain_cmdline_audio_chain_current(cmd_baru));
         assert!(!rain_cmdline_audio_chain_current(cmd_lama));
@@ -15706,7 +15809,7 @@ mod tests {
         // tidak lolos target 550k; perintah baru lolos.
         let lama = "ffmpeg -stream_loop -1 -re -i sumber-live.mp4 -f lavfi -i anullsrc -c:v libx264 -b:v 1300k";
         assert!(!rain_cmdline_planner_current(lama, 550));
-        let baru = "ffmpeg -i daftar-sumber-hujan.txt -i anoisesrc=seed=424242 -i anoisesrc=seed=478563{} -filter_complex [0:v]scale=540:960[v];join=inputs=2:channel_layout=stereo,volume=0.30 -b:v 550k";
+        let baru = "ffmpeg -i daftar-sumber-hujan.txt -i anoisesrc=seed=424242 -i anoisesrc=seed=478563 -f s16le -i tts-hujan.pcm -filter_complex [0:v]scale=540:960[v];join=inputs=2:channel_layout=stereo,volume=0.30,sidechaincompress -b:v 550k";
         assert!(rain_cmdline_planner_current(baru, 550));
         // Duplikasi key Hujan/Bakso/Telegram ditolak tanpa key di pesan.
         let mut b = Bakso::default();
@@ -16321,7 +16424,7 @@ mod tests {
         // Game: kaki sekunder gagal tidak restart sesi, retry 30dtk.
         assert!(!BAKSO_MAIN_PY.contains("kaki RTMP tujuan gagal berulang (slave tee), restart sesi"));
         assert!(BAKSO_MAIN_PY.contains("recovery_wait_time=30"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75")); assert!(BAKSO_MAIN_PY.contains("_harga_tween")); assert!(BAKSO_MAIN_PY.contains("animate = False"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76")); assert!(BAKSO_MAIN_PY.contains("_harga_tween")); assert!(BAKSO_MAIN_PY.contains("animate = False"));
     }
     #[test]
     fn metric_cpu_sandbox_vs_efektif_throttling_per_proses() {
@@ -16374,7 +16477,7 @@ mod tests {
         assert!(src.contains("from_millis(1500)"));
         assert!(BAKSO_MAIN_PY.contains("CACHE_BUDGET = _cache_budget()"));
         assert!(BAKSO_MAIN_PY.contains("trim(0.90)"));
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"));
     }
     #[test]
     fn bitrate_menghitung_total_egress_termasuk_hujan() {
@@ -16418,7 +16521,7 @@ mod tests {
         assert_eq!(egress_budget_berikutnya(3100, 1.0, 100.0, 18.0, 0, 180, 2800.0, 2934), 3300);
         assert_eq!(egress_budget_berikutnya(3400, 1.0, 100.0, 18.0, 0, 600, 2800.0, 2934), 3400);
         assert_eq!(egress_budget_berikutnya(2600, 0.5, 100.0, 18.0, 0, 0, 2800.0, 2934), 2600);
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"));
         // Egress unik/detik: delta/dt nyata, sehat tidak turun,
         // lantai 700k, masa tenang 120 dtk, watchdog veto sehat.
         assert!(BAKSO_MAIN_PY.contains("/ (_now - _decision_unique_at[0])"));
@@ -16436,7 +16539,7 @@ mod tests {
         // Kas 14:11 lag+burik sesudah v1.0.153: asumsi lama
         // polling/cache/preset cukup dibantah; kerja tersembunyi
         // encode HLS kedua + animasi latar tiap frame dipangkas.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"));
         assert!(BAKSO_MAIN_PY.contains("def _base_layer"));
         assert!(BAKSO_MAIN_PY.contains("BAKSO_BASE_CACHE"));
         assert!(BAKSO_MAIN_PY.contains("tee-copy, tanpa encode kedua"));
@@ -16496,7 +16599,7 @@ mod tests {
                       "egress_cadangan_kbps", "720x1280@20fps"] {
             assert!(src.contains(wajib), "kehilangan {}", wajib);
         }
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"));
         assert!(BAKSO_MAIN_PY.contains("\"-b:a\", \"96k\""));
         assert!(BAKSO_MAIN_PY.contains("viewers_youtube"));
         // Es Teh Jumbo menu resmi Rp10.000: frasa persis Kas
@@ -16568,7 +16671,7 @@ mod tests {
             assert!(!LIVE_SCENES_PY.contains(terlarang), "mode lama scene: {}", terlarang);
             assert!(!ui.contains(terlarang), "mode lama UI: {}", terlarang);
         }
-        for wajib in ["SESSION_VERSION = 75", "OUT_W, OUT_H = 720, 1280",
+        for wajib in ["SESSION_VERSION = 76", "OUT_W, OUT_H = 720, 1280",
                       "PORTRAIT_FULL = True", "portrait_full_filter",
                       "_chin_overlay_update", "_chin_strips",
                       "portrait-full-720x1280", "_prerender = None",
@@ -16595,7 +16698,7 @@ mod tests {
         // fade-slide 0,8 dtk dari RAM cache oleh writer thread;
         // steady tetap 1fps, input panel wallclock supaya frame
         // transisi tampil saat tiba, bukan slot 1fps berikutnya.
-        for wajib in ["SESSION_VERSION = 75",
+        for wajib in ["SESSION_VERSION = 76",
                       "_chin_strips",
                       "_CHIN_STATE",
                       "dagu dikomposit strip RAM",
@@ -16613,7 +16716,7 @@ mod tests {
         // Game native
         // 720x1280 full lebar tanpa scale/crop/stretch, dagu
         // atas-bawah tetap, RAM cache + transisi v170 tetap.
-        for wajib in ["SESSION_VERSION = 75", "game full lebar",
+        for wajib in ["SESSION_VERSION = 76", "game full lebar",
                       "scale/pad/crop/stretch", "_chin_strips",
                       "flags=fast_bilinear"] {
             assert!(BAKSO_MAIN_PY.contains(wajib),
@@ -16640,7 +16743,7 @@ mod tests {
         assert_eq!(bakso_saweria_qr_or_default("https://saweria.co/hozinking"), "hozinking");
         assert_eq!(bakso_saweria_qr_or_default("nama-custom"), "nama-custom");
         for wajib in [
-            "SESSION_VERSION = 75",
+            "SESSION_VERSION = 76",
             "SAWERIA_QR_DEFAULT_URL = \"https://saweria.co/hozinking\"",
             "_QR_X, _QR_Y = 512, 396",
             "DONASI SAWERIA",
@@ -16742,7 +16845,7 @@ mod tests {
         // pipe terblokir filter overlay dagu ffmpeg; adaptif
         // salah diagnosis write sebagai egress -> restart
         // bitrate + preset beruntun = celah ingest/buffering.
-        for wajib in ["SESSION_VERSION = 75", "_chin_strips",
+        for wajib in ["SESSION_VERSION = 76", "_chin_strips",
                       "flags=fast_bilinear",
                       "buruk = slave_fails_60 >= 3",
                       "cpu_bad_streak >= 5",
@@ -16771,7 +16874,7 @@ mod tests {
         // penonton aktif (1/5)" tidak usah dikasih tahu penonton.
         // Tampilan live memakai _upgrade_status_live netral;
         // logika/log internal tetap _upgrade_status utuh.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"));
         assert!(BAKSO_MAIN_PY.contains("def _upgrade_status_live(self, t):"));
         assert!(BAKSO_MAIN_PY.contains("Berikutnya: {nxt['name']}"));
         // HUD + banner memakai versi live, bukan status mentah.
@@ -16790,7 +16893,7 @@ mod tests {
         // ditempel terakhir mulai y1184. Banner sekarang
         // y1102-1170 (margin 14px di atas dagu), teks
         // y1116, sprite ditempel y1094+dy.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"));
         for wajib in ["rounded_rectangle([48, 1102, 640, 1170]",
                       "ellipse([64, 1117, 102, 1155]",
                       "int((1094 + dy) * S)",
@@ -16815,7 +16918,7 @@ mod tests {
         // bertumpuk): pil CTA menggantikan pil petunjuk lama
         // di zona banner y1114-1170, target bareng di papan
         // ruko existing, saran judul satu baris di panel.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"));
         for wajib in ["Ketik 1 = Bakso Biasa",
                       "rounded_rectangle([80, 1114, 640, 1170]",
                       "Target bareng:",
@@ -16842,7 +16945,7 @@ mod tests {
         // ke y904 bila menabrak papan/LED; cadangan penonton
         // chat unik aktif hanya bila count platform basi,
         // syarat >=5 stabil 120 detik tetap, log sebab ada.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"));
         for wajib in ["ly = 904",
                       "(390, 768, 628, 852)",
                       "_chat_unique_active",
@@ -16867,7 +16970,7 @@ mod tests {
         // channel berhenti. Jalur nama diprioritaskan, cache
         // dicek walau cooldown, retry+fallback lokal khusus
         // nama/donasi, sapaan gagal antre tidak hangus.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"));
         for wajib in ["_TTS_PRIO", "PriorityQueue(maxsize=16)",
                       "kind=\"nama\"", "kind=\"donasi\"",
                       "_tts_disk_get", "_tts_disk_put",
@@ -16886,7 +16989,7 @@ mod tests {
         // kilat 3 menit, VIP acak, menu misteri target bersama,
         // peringkat sesi, hujan pesanan saat sepi. Satu event
         // aktif, elemen existing, anti-spam hitung event.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"));
         for wajib in ["_ev_tick", "_ev_start", "_ev_end", "_ev_order",
                       "_ev_pill_text", "_sesi_add", "_sesi_top",
                       "RONDE KILAT 3 MENIT", "t + 180",
@@ -16907,7 +17010,7 @@ mod tests {
         // gambar-ulang papan paling akhir v180 dihapus,
         // stock_property_hud hanya sekali sebelum pelanggan;
         // label digeser y904 bila menabrak papan/LED.
-        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 75"));
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"));
         assert_eq!(BAKSO_MAIN_PY.matches("self.stock_property_hud(img, d, t)").count(), 1,
             "papan tidak boleh digambar ulang sesudah karakter");
         for wajib in ["v1.0.183 papan stok/ruko TIDAK digambar ulang",
@@ -17237,6 +17340,35 @@ mod tests {
         assert!(gpu_tg_owner_ok("", 2043313429, 2043313429, "private"));
         assert!(!gpu_tg_owner_ok("", 99999, 99999, "private"));
         assert_eq!(TG_OWNER_USERNAME, "libownengine_so");
+    }
+
+    #[test]
+    fn v194_hujan_sapa_tts_popup_ducking() {
+        assert!(BAKSO_MAIN_PY.contains("SESSION_VERSION = 76"));
+        assert_eq!(RAIN_AUDIO_CHAIN_VERSION, 3);
+        // Ducking: sidechain TTS menurunkan hujan, TTS di atas.
+        let d = rain_ducking_filter(3);
+        assert!(d.contains("[3:a]") && d.contains("sidechaincompress")
+            && d.contains("attack=120") && d.contains("release=900")
+            && d.contains("[ducked][tts]amix"));
+        // Cmdline lama tanpa ducking tidak lolos rantai sekarang.
+        assert!(!rain_cmdline_audio_chain_current(
+            "seed=478563 join=inputs=2:channel_layout=stereo volume=0.30"));
+        assert!(rain_cmdline_audio_chain_current(
+            "seed=478563 join=inputs=2:channel_layout=stereo volume=0.30 sidechaincompress tts-hujan.pcm"));
+        // Pendamping tertanam: sapa baru, nama+komentar, popup
+        // like/subscribe sekali per kunjungan (bukan selamanya).
+        for k in ["Selamat datang", "berkata:", "VISIT_GAP",
+                  "class VisitTracker", "class Popup",
+                  "POPUP_SECONDS = 3.0", "claim_kind",
+                  "detect_rain_vid", "sidechain"] {
+            assert!(HUJAN_SAPA_PY.contains(k), "hujan_sapa hilang: {}", k);
+        }
+        let s = include_str!("main.rs");
+        for k in ["rain_sapa_start", "rain_sapa_stop", "rain_sapa_pids",
+                  "popup-hujan.txt", "drawtext", "reload=1"] {
+            assert!(s.contains(k), "v194 hilang: {}", k);
+        }
     }
 
 }
