@@ -245,6 +245,30 @@ core, RAM ±124 MB.
   dst. — proses panel dari start.sh sering ber-PATH sempit) dan diperbarui
   real-time tanpa refresh; setelah pasang, binary diverifikasi benar-benar
   ketemu, kalau tidak statusnya gagal, bukan "belum terpasang" diam-diam.
+- **Bot WA Baileys (v1.0.195, PERCOBAAN)** — tab **Bot WA**: install
+  source bot Node dari **URL repo GitHub publik**
+  (`https://github.com/pemilik/repo`, boleh `/tree/<branch>`) atau
+  **upload zip source**. `node_modules`/`.git` tidak perlu ikut:
+  panel menjalankan `npm install` sendiri dengan log tampil, entry
+  dideteksi dari `package.json` `main`/`scripts.start` atau
+  `index.js`. Start/Stop/Restart/auto-start (crash dihidupkan lagi
+  backoff 4–60 detik, Stop manual dihormati), log langsung bisa
+  disalin dengan nomor/kode/token tersensor, proses nice +15 supaya
+  live Warung Bakso tetap prioritas CPU. **Tautkan nomor** dari panel:
+  isi nomor lalu **Tautkan pakai Kode** (kode pairing tampil besar)
+  atau **Tautkan pakai QR**; runner Baileys bawaan panel memakai
+  `@whiskeysockets/baileys` dari `node_modules` bot (dipasang
+  `--no-save` bila belum ada, `package.json` bot tidak diubah).
+  Sesi WhatsApp disimpan terpisah di `wa-sessions/<id>/` (folder 700,
+  berkas 600, tidak tampil di file manager/API agen/zip) dan kode bot
+  memakainya lewat env `HOZIN_WA_SESSION`
+  (`useMultiFileAuthState(process.env.HOZIN_WA_SESSION)`). Status
+  tertaut tampil dengan nomor ter-mask (4 awal/akhir). Sesi ikut
+  backup Telegram **hanya terenkripsi** password admin
+  (`secrets.enc`); source bot ikut arsip tanpa `node_modules`,
+  `.env`, dan folder sesi di dalam source. Node.js belum terpasang:
+  tab Bot WA menawarkannya lewat resep Node.js 20 panel. Repo
+  private belum didukung (tanpa token GitHub).
 - **Warung Bakso Live (YouTube Shorts + TikTok)** — 720x1280 24fps (v1.0.68 darurat buffering: live masih buffering terus sesudah v1.0.67; profil 30fps superfast 2200k + web 540x960 selalu-encode terlalu berat untuk CPU sandbox + total uplink 2,71Mbps dekat batas, dan adaptif restart ffmpeg berulang membuat celah ingest; sekarang 24fps, main superfast 1600k threads=2, web 360x640 ultrafast 250k, total ~1,96Mbps, rtmp_buffer 1000ms, adaptif hanya restart speed <0,6x 10 statistik jeda 180 dtk; anti-black-screen v1.0.57: exception render/event tidak mematikan live, frame hitam diganti frame bagus terakhir, hot-reload gagal/ack hilang tidak me-restart game selama frame segar, penurunan bitrate tidak restart untuk speed rendah sesaat, halaman web menampilkan gambar terakhir selama menyambung ulang; papan stok/ruko di fasad gerobak digambar sebelum pelanggan sejak v1.0.56: papan tidak lagi menutupi pelanggan yang antre/duduk; audit CPU v1.0.55: 60fps membuat CPU sandbox 98,1% dari kuota 1,25 core -> buffering; 30fps unik + konversi warna ffmpeg sekali sebelum split RTMP/web + cache RAM besar untuk sprite/teks/HUD/TTS menurunkan CPU jauh tanpa burik, SSIM main 0,992), bitrate adaptif 500-2200k mulai 2200k (v1.0.65 darurat stabil: v1.0.64 veryfast ganda 2800k+550k terbukti burik+patah+buffering di sandbox saat ramai — render 41% core + encode 72% core melewati kuota 1,25 core dan total uplink 3,49Mbps; sekarang main superfast/animation/High 2200k VBV 1 detik lookahead 0 audio 64k + web superfast maks 400k, total maks ~2,71Mbps, encode ganda terukur ~1,97x di 1 core, warna BT.709; Uji Ramai manual saja, banner uji tidak menimpa chat asli; pembaca chat konteks Innertube halaman + SOCS + deteksi dua URL + stiker; adaptif turun <0,85x 5 statistik/<0,65x 2 statistik); dari menu Pasang Aplikasi: isi
   stream key YouTube (tersimpan mode 600 di `bakso.conf`, tidak ditampilkan
   lagi, tidak masuk log/file manager/API agen) + video ID opsional untuk
@@ -801,6 +825,11 @@ Tidak ada dependensi crate sama sekali — hanya standard library Rust.
 - Satu port publik: semua situs berbagi port panel lewat `/s/nama/` atau
   Host/domain. HTTPS diserahkan ke tunnel/reverse proxy di depannya.
 - Backup Telegram memakai `curl` + `tar` di server (dipasang install.sh).
+- Bot WA PERCOBAAN sampai nomor benar-benar tertaut di sandbox:
+  koneksi WhatsApp butuh WebSocket keluar (wss) yang tidak diblokir
+  jaringan; bila putus, panel menampilkan kode putusnya. Sesi yang
+  disimpan bot di dalam source sendiri (bukan `HOZIN_WA_SESSION`)
+  tidak ikut perlindungan folder sesi panel dan tidak ikut backup.
 - Panel berjalan sebagai root dan memang memberi akses penuh ke server —
   jaga passwordnya, jangan bagikan alamat panel ke orang lain.
 
