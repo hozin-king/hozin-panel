@@ -254,6 +254,7 @@ struct State {
     login_fails: Mutex<HashMap<String, (u32, Instant)>>, // ip -> (gagal, kunci sampai)
     telegram: Mutex<Telegram>,
     gpu: Mutex<Gpu>, // v1.0.184 GPU sewaan SSH + Ollama + Telegram AI
+    wa: Mutex<WaState>, // v1.0.195 Bot WA Baileys: job install/pairing + cache Node
     agent: Mutex<Agent>,
     port: u16,
     update: Mutex<UpdateInfo>,
@@ -1747,6 +1748,19 @@ fn autostart_all(st: Arc<State>) {
             Err(e) => elog(&st, &format!("PERINGATAN auto-start aplikasi '{}' gagal: {}", a.name, e)),
         }
     }
+    // v1.0.195 Bot WA auto-start: yang sudah jalan diadopsi apa
+    // adanya; Stop manual dihormati; dependency dipasang bila perlu.
+    for b in wa_load(&st).into_iter().filter(|b| b.autostart) {
+        if manual_off_contains(&st, &wa_key(&b.id)) { continue; }
+        if proc_running(&st, &wa_key(&b.id)) {
+            elog(&st, &format!("bot WA '{}' tetap jalan dari sebelum update/restart, pemantauan diambil alih panel baru", b.name));
+            continue;
+        }
+        match wa_start(&st, &b.id) {
+            Ok(m) => elog(&st, &format!("auto-start bot WA '{}': {}", b.name, m)),
+            Err(e) => elog(&st, &format!("PERINGATAN auto-start bot WA '{}' gagal: {}", b.name, e)),
+        }
+    }
 }
 
 
@@ -1845,6 +1859,7 @@ fn app_is_live(name: &str, command: &str) -> bool {
 /// non-live/panel/WordPress/backup mengalah ke RAM/cache/jeda.
 fn app_cpu_nice(name: &str, command: &str) -> i32 {
     if name == RAIN_APP || name == KEEPALIVE_APP || name == KEEPALIVE_HUJAN_APP { return 15; }
+    if name.starts_with("wa-") { return 15; } // v1.0.195 Bot WA mengalah ke live Bakso
     if app_is_live(name, command) { return -5; }
     10
 }
@@ -6801,6 +6816,25 @@ fn autostart_supervisor(st: Arc<State>) {
                 Err(e) => elog(&st, &format!("PERINGATAN supervisor aplikasi '{}' gagal: {}", a.name, e)),
             }
         }
+        // v1.0.195 Bot WA auto-start: crash dihidupkan lagi dengan
+        // backoff yang sama (4->8->16->32->60 detik); Stop manual,
+        // pairing, dan install dependency tidak dilawan supervisor.
+        for b in wa_load(&st).into_iter().filter(|b| b.autostart) {
+            let key = wa_key(&b.id);
+            if proc_running(&st, &key) { fails.remove(&key); continue; }
+            if off.contains(&key) || manual_off_contains(&st, &key)
+                || proc_running(&st, &wa_pair_key(&b.id))
+                || wa_job(&st, &b.id).starts_with("install")
+                || wa_job(&st, &b.id).starts_with("pair") { continue; }
+            if next_try.get(&key).map(|t| Instant::now() < *t).unwrap_or(false) { continue; }
+            let f = fails.entry(key.clone()).or_insert(0);
+            next_try.insert(key.clone(), Instant::now() + backoff(*f));
+            *f += 1;
+            match wa_start(&st, &b.id) {
+                Ok(m) => elog(&st, &format!("supervisor: bot WA auto-start '{}' dihidupkan lagi ({})", b.name, m)),
+                Err(e) => elog(&st, &format!("PERINGATAN supervisor bot WA '{}' gagal: {}", b.name, e)),
+            }
+        }
     }
 }
 
@@ -10318,28 +10352,36 @@ fn secrets_export_text(st: &Arc<State>) -> Result<String, String> {
     let tg_txt = tg_conf_text(&tg, &|field, plain| secret_encrypt_with(&kek, field, plain))?;
     let gpu = st.gpu.lock().unwrap().clone();
     let gpu_txt = gpu_conf_text(&gpu, &|field, plain| secret_encrypt_with(&kek, field, plain))?;
-    Ok(format!("hozin-panel-secrets-v1\nalg={}\nadmin_salt={}\nadmin_m={}\nadmin_t={}\nadmin_p={}\nbackup_salt={}\n===bakso.conf===\n{}===telegram.conf===\n{}===gpu.conf===\n{}",
-        alg, salt, m, t, p, hex(&bsalt), bakso_txt, tg_txt, gpu_txt))
+    // v1.0.195 sesi Bot WA ikut HANYA terenkripsi KEK password admin
+    // (bundle base64 dienkripsi utuh); tidak pernah plaintext di arsip.
+    let wa_bundle = wa_sessions_bundle(st)?;
+    let wa_enc = if wa_bundle.is_empty() { String::new() }
+        else { secret_encrypt_with(&kek, "wa_sessions", &wa_bundle)? };
+    Ok(format!("hozin-panel-secrets-v1\nalg={}\nadmin_salt={}\nadmin_m={}\nadmin_t={}\nadmin_p={}\nbackup_salt={}\n===bakso.conf===\n{}===telegram.conf===\n{}===gpu.conf===\n{}===wa-sessions===\nwa_sessions_enc={}\n",
+        alg, salt, m, t, p, hex(&bsalt), bakso_txt, tg_txt, gpu_txt, wa_enc))
 }
 /// Buka secrets.enc dengan password admin -> (bakso.conf, telegram.conf)
 /// plaintext HANYA di memori. Salah password gagal di tag AEAD.
-fn secrets_import_text(text: &str, password: &str) -> Result<(String, String, String), String> {
+fn secrets_import_text(text: &str, password: &str) -> Result<(String, String, String, String), String> {
     let mut meta: HashMap<String, String> = HashMap::new();
     let mut section = "";
     let mut bakso_txt = String::new();
     let mut tg_txt = String::new();
     let mut gpu_txt = String::new();
+    let mut wa_txt = String::new();
     for line in text.lines() {
         match line {
             "===bakso.conf===" => { section = "bakso"; continue; }
             "===telegram.conf===" => { section = "telegram"; continue; }
             "===gpu.conf===" => { section = "gpu"; continue; }
+            "===wa-sessions===" => { section = "wa"; continue; }
             _ => {}
         }
         match section {
             "bakso" => { bakso_txt.push_str(line); bakso_txt.push('\n'); }
             "telegram" => { tg_txt.push_str(line); tg_txt.push('\n'); }
             "gpu" => { gpu_txt.push_str(line); gpu_txt.push('\n'); }
+            "wa" => { wa_txt.push_str(line); wa_txt.push('\n'); }
             _ => {
                 if let Some((k, v)) = line.split_once('=') { meta.insert(k.into(), v.into()); }
             }
@@ -10432,7 +10474,16 @@ fn secrets_import_text(text: &str, password: &str) -> Result<(String, String, St
         }
         out
     };
-    Ok((bakso_plain, tg_plain, gpu_plain))
+    let wa_plain = {
+        let enc = wa_txt.lines()
+            .find_map(|l| l.strip_prefix("wa_sessions_enc=")).unwrap_or("");
+        if enc.is_empty() { String::new() } else {
+            let (plain, _) = secret_decrypt_with(&kek, "wa_sessions", enc)
+                .map_err(|_| "password admin salah atau backup diubah".to_string())?;
+            plain
+        }
+    };
+    Ok((bakso_plain, tg_plain, gpu_plain, wa_plain))
 }
 
 fn do_backup(st: &Arc<State>) -> Result<String, String> {
@@ -10486,8 +10537,15 @@ fn do_backup(st: &Arc<State>) -> Result<String, String> {
         .arg("--exclude=*.log")
         .arg("--exclude=*/node_modules/*")
         .arg("--exclude=*/.git/*")
+        .arg("--exclude=wa-sessions")
+        .arg("--exclude=wa-sessions/*")
+        .arg("--exclude=*/.env")
+        .arg("--exclude=*/.env.*")
+        .arg("--exclude=*/creds.json")
+        .arg("--exclude=*/auth_info/*")
+        .arg("--exclude=*/auth_info_baileys/*")
         .arg("-C").arg(&st.home);
-    for item in ["sites", "sites.tsv", "apps.tsv"] {
+    for item in ["sites", "sites.tsv", "apps.tsv", "wa-bots", "wa-bots.tsv"] {
         if st.home.join(item).exists() { tar.arg(item); }
     }
     tar.arg("-C").arg(&stage).arg("db").arg("secrets.enc");
@@ -10564,6 +10622,7 @@ fn do_restore(st: &Arc<State>, archive: &Path, password: &str) -> Result<String,
         let l = line.trim_start_matches("./");
         let ok = l == "sites" || l.starts_with("sites/") || l == "sites.tsv"
             || l == "apps.tsv" || l == "db" || l.starts_with("db/")
+            || l == "wa-bots" || l.starts_with("wa-bots/") || l == "wa-bots.tsv"
             || l == "secrets.enc";
         if !ok || l.contains("..") {
             return Err(format!("Arsip ditolak, berisi jalur tidak dikenal: {}", line));
@@ -10572,7 +10631,7 @@ fn do_restore(st: &Arc<State>, archive: &Path, password: &str) -> Result<String,
     // Backup terenkripsi: password admin diverifikasi DULU dari
     // secrets.enc di arsip; salah password = tidak ada yang
     // diekstrak/ditimpa.
-    let mut secrets_plain: Option<(String, String, String)> = None;
+    let mut secrets_plain: Option<(String, String, String, String)> = None;
     if String::from_utf8_lossy(&list.stdout).lines()
         .any(|l| l.trim_start_matches("./") == "secrets.enc") {
         let out = Command::new("tar").arg("-xzOf").arg(archive).arg("secrets.enc").output()
@@ -10587,7 +10646,7 @@ fn do_restore(st: &Arc<State>, archive: &Path, password: &str) -> Result<String,
     let snap = st.home.join(format!("restore-snapshot-{}.tar.gz", now()));
     let mut tar = Command::new("tar");
     tar.arg("-czf").arg(&snap).arg("-C").arg(&st.home);
-    for item in ["sites", "sites.tsv", "apps.tsv"] {
+    for item in ["sites", "sites.tsv", "apps.tsv", "wa-bots", "wa-bots.tsv"] {
         if st.home.join(item).exists() { tar.arg(item); }
     }
     let _ = tar.output();
@@ -10629,7 +10688,7 @@ fn do_restore(st: &Arc<State>, archive: &Path, password: &str) -> Result<String,
     let php_keys: Vec<String> = st.procs.lock().unwrap().keys()
         .filter(|k| k.starts_with("php:")).cloned().collect();
     for k in php_keys { let _ = stop_proc(st, &k); }
-    if let Some((bakso_txt, tg_txt, gpu_txt)) = secrets_plain {
+    if let Some((bakso_txt, tg_txt, gpu_txt, wa_bundle)) = secrets_plain {
         // Rahasia dibuka di memori, lalu disimpan ulang terenkripsi
         // kunci perangkat VPS ini. Berkas secrets.enc hasil ekstrak
         // dihapus supaya tidak tertinggal di panel-data.
@@ -10638,6 +10697,12 @@ fn do_restore(st: &Arc<State>, archive: &Path, password: &str) -> Result<String,
         tg_load_text(st, &tg_txt, false);
         tg_save(st);
         if !gpu_txt.is_empty() { gpu_load_text(st, &gpu_txt, false); gpu_save(st); }
+        if !wa_bundle.is_empty() {
+            match wa_sessions_restore(st, &wa_bundle) {
+                Ok(n) => db_note.push_str(&format!(" + sesi Bot WA ({} berkas)", n)),
+                Err(e) => db_note.push_str(&format!(" (restore sesi Bot WA gagal: {})", e)),
+            }
+        }
         let _ = fs::remove_file(st.home.join("secrets.enc"));
         db_note.push_str(" + stream key/token (terenkripsi ulang kunci perangkat ini)");
     }
@@ -11520,7 +11585,8 @@ fn agent_path(st: &Arc<State>, p: &str) -> Result<PathBuf, String> {
     if !norm.starts_with(&base) { return Err("Agen hanya boleh mengakses folder panel".into()); }
     if norm.ends_with("password.hash") || norm.ends_with("panel-secret.key") || norm.ends_with("secrets.enc") || norm.ends_with("telegram.conf") || norm.ends_with("agent.conf")
         || norm.ends_with("wordpress.conf") || norm.ends_with("otp.conf") || norm.ends_with("bakso.conf") || norm.ends_with("wp-config.php")
-        || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.ends_with("network-totals.conf") || norm.ends_with("sandbox-uptime.conf") || norm.ends_with("saweria-pending.jsonl") || norm.ends_with("bakso-viewers.db") || norm.ends_with("bakso-viewers.db-wal") || norm.ends_with("bakso-viewers.db-shm") || norm.to_string_lossy().contains("/mariadb-data/") {
+        || norm.ends_with("wordpress-db-ca.pem") || norm.ends_with("wordpress-db-ca-test.pem") || norm.ends_with("panel.conf") || norm.ends_with("network-totals.conf") || norm.ends_with("sandbox-uptime.conf") || norm.ends_with("saweria-pending.jsonl") || norm.ends_with("bakso-viewers.db") || norm.ends_with("bakso-viewers.db-wal") || norm.ends_with("bakso-viewers.db-shm") || norm.to_string_lossy().contains("/mariadb-data/")
+        || norm.starts_with(st.home.join("wa-sessions")) || norm.ends_with("wa-bots.tsv") {
         return Err("File rahasia panel tidak bisa diakses agen".into());
     }
     Ok(norm)
@@ -11791,10 +11857,14 @@ fn is_secret(st: &Arc<State>, p: &str) -> bool {
         || canon == st.home.join("agent.conf") || canon == st.home.join("wordpress.conf") || canon == st.home.join("otp.conf") || canon == st.home.join("bakso.conf")
         || canon == st.home.join("wordpress-db-ca.pem") || canon == st.home.join("wordpress-db-ca-test.pem") || canon == st.home.join("panel.conf") || canon == st.home.join("sessions.conf") || canon == st.home.join("github-webhook.conf") || canon == st.home.join("network-totals.conf") || canon == st.home.join("sandbox-uptime.conf") || canon == st.home.join("saweria-pending.jsonl") || canon == st.home.join("bakso-uji-auto.conf") || canon == st.home.join("bakso-viewers.db") || canon == st.home.join("bakso-viewers.db-wal") || canon == st.home.join("bakso-viewers.db-shm")
         || canon.starts_with(st.home.join("mariadb-data"))
+        || canon.starts_with(st.home.join("wa-sessions"))
+        || canon == st.home.join("wa-bots.tsv")
         || p.ends_with("password.hash") || p.ends_with("panel-secret.key") || p.ends_with("panel-secret.key.old") || p.ends_with("secrets.enc") || p.ends_with("telegram.conf")
         || p.ends_with("agent.conf") || p.ends_with("wordpress.conf") || p.ends_with("otp.conf") || p.ends_with("bakso.conf")
         || p.ends_with("wordpress-db-ca.pem") || p.ends_with("wordpress-db-ca-test.pem") || p.ends_with("panel.conf") || p.ends_with("sessions.conf") || p.ends_with("github-webhook.conf") || p.ends_with("network-totals.conf") || p.ends_with("sandbox-uptime.conf") || p.ends_with("saweria-pending.jsonl") || p.ends_with("bakso-uji-auto.conf") || p.ends_with("bakso-viewers.db") || p.ends_with("bakso-viewers.db-wal") || p.ends_with("bakso-viewers.db-shm")
         || p.ends_with("wp-config.php") || p.contains("/mariadb-data/")
+        || p.contains("/wa-sessions/") || p.ends_with("/wa-sessions")
+        || p.ends_with("wa-bots.tsv")
 }
 
 // ---------- Zip / Unzip (python3 zipfile, tanpa dependensi baru) ----------
@@ -11840,9 +11910,9 @@ if mode == "zip":
             z.write(src, os.path.basename(src)); count = 1
         else:
             for base, dirs, files in os.walk(src):
-                dirs[:] = [d for d in dirs if d != "mariadb-data" and not os.path.islink(os.path.join(base, d))]
+                dirs[:] = [d for d in dirs if d not in ("mariadb-data", "wa-sessions") and not os.path.islink(os.path.join(base, d))]
                 for fn in files:
-                    if fn in SECRET: continue
+                    if fn in SECRET or fn == "wa-bots.tsv": continue
                     full = os.path.join(base, fn)
                     if os.path.islink(full): continue
                     z.write(full, os.path.relpath(full, parent)); count += 1
@@ -11862,6 +11932,7 @@ else:
             if stat.S_ISLNK(i.external_attr >> 16): raise SystemExit("Zip berisi symlink, ditolak: " + i.filename)
             if parts and parts[-1] in SECRET: raise SystemExit("Zip berisi file rahasia panel, ditolak: " + i.filename)
             if "mariadb-data" in parts: raise SystemExit("Zip berisi mariadb-data, ditolak")
+            if "wa-sessions" in parts: raise SystemExit("Zip berisi folder sesi Bot WA, ditolak")
             target = os.path.join(dest, *parts) if parts else dest
             if os.path.lexists(target) and not i.is_dir():
                 raise SystemExit("Sudah ada, tidak ditimpa: " + "/".join(parts))
@@ -12317,6 +12388,1108 @@ fn login_fails_load(st: &Arc<State>) {
         }
     }
 }
+// ---------- Bot WA Baileys (v1.0.195, PERCOBAAN) ----------
+// Source bot Node di panel-data/wa-bots/<id>/ (boleh dilihat file
+// manager), sesi WhatsApp TERPISAH di panel-data/wa-sessions/<id>/
+// (folder 700, berkas 600, disembunyikan dari file manager/API
+// agen/zip; ikut backup hanya sebagai bundle terenkripsi KEK
+// password admin di secrets.enc). Bot memakai sesi itu lewat env
+// HOZIN_WA_SESSION. Proses bot = app:wa-<id> (adopsi/manual-off/
+// supervisor pola existing), nice +15: Warung Bakso tetap prioritas
+// CPU sandbox; bot tidak menyentuh live Bakso/Hujan.
+// Tautkan nomor: runner Baileys bawaan panel (pair-runner.cjs di
+// folder sesi) memakai @whiskeysockets/baileys dari node_modules
+// bot (dipasang --no-save bila belum ada). Kode pairing/QR ditulis
+// runner ke status.json mode 600 di folder sesi, hanya dibaca
+// endpoint panel yang sudah login; tidak masuk log panel/chat.
+#[derive(Clone, Default)]
+struct WaBot { id: String, name: String, entry_kind: String, entry: String,
+    source: String, autostart: bool, created: u64, linked_masked: String }
+#[derive(Default)]
+struct WaState { jobs: HashMap<String, String>,
+    node_cache: Option<(Instant, bool, String, bool)> }
+fn wa_bots_dir(st: &Arc<State>) -> PathBuf { let d = st.home.join("wa-bots"); let _ = fs::create_dir_all(&d); d }
+fn wa_sessions_dir(st: &Arc<State>) -> PathBuf {
+    let d = st.home.join("wa-sessions"); let _ = fs::create_dir_all(&d);
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700)); }
+    d
+}
+fn wa_id_ok(id: &str) -> bool { plugin_id_ok(id) }
+fn wa_bot_dir(st: &Arc<State>, id: &str) -> PathBuf { wa_bots_dir(st).join(id) }
+fn wa_session_dir(st: &Arc<State>, id: &str) -> PathBuf {
+    let d = wa_sessions_dir(st).join(id); let _ = fs::create_dir_all(&d);
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt; let _ = fs::set_permissions(&d, fs::Permissions::from_mode(0o700)); }
+    d
+}
+fn wa_key(id: &str) -> String { format!("app:wa-{}", id) }
+fn wa_pair_key(id: &str) -> String { format!("app:wa-pair-{}", id) }
+fn wa_registry_path(st: &Arc<State>) -> PathBuf { st.home.join("wa-bots.tsv") }
+fn wa_clean_field(s: &str) -> String {
+    s.replace(['\t', '\n', '\r'], " ").trim().chars().take(160).collect()
+}
+fn wa_load(st: &Arc<State>) -> Vec<WaBot> {
+    fs::read_to_string(wa_registry_path(st)).unwrap_or_default().lines()
+        .filter_map(|l| { let v: Vec<&str> = l.split('\t').collect();
+            if v.len() >= 2 && wa_id_ok(v[0]) { Some(WaBot {
+                id: v[0].into(), name: v[1].into(),
+                entry_kind: v.get(2).copied().unwrap_or("").into(),
+                entry: v.get(3).copied().unwrap_or("").into(),
+                source: v.get(4).copied().unwrap_or("").into(),
+                autostart: v.get(5).copied().unwrap_or("") == "auto",
+                created: v.get(6).and_then(|x| x.parse().ok()).unwrap_or(0),
+                linked_masked: v.get(7).copied().unwrap_or("").into(),
+            }) } else { None } }).collect()
+}
+fn wa_save(st: &Arc<State>, bots: &[WaBot]) {
+    let txt: Vec<String> = bots.iter().map(|b| format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        b.id, wa_clean_field(&b.name), b.entry_kind, wa_clean_field(&b.entry),
+        wa_clean_field(&b.source), if b.autostart { "auto" } else { "" },
+        b.created, wa_clean_field(&b.linked_masked))).collect();
+    let _ = fs::write(wa_registry_path(st),
+        if txt.is_empty() { String::new() } else { txt.join("\n") + "\n" });
+    #[cfg(unix)]
+    { use std::os::unix::fs::PermissionsExt;
+      let _ = fs::set_permissions(wa_registry_path(st), fs::Permissions::from_mode(0o600)); }
+}
+fn wa_find(st: &Arc<State>, id: &str) -> Option<WaBot> {
+    if !wa_id_ok(id) { return None; }
+    wa_load(st).into_iter().find(|b| b.id == id)
+}
+fn wa_upsert(st: &Arc<State>, bot: WaBot) {
+    let mut bots = wa_load(st);
+    match bots.iter_mut().find(|b| b.id == bot.id) {
+        Some(old) => *old = bot,
+        None => bots.push(bot),
+    }
+    wa_save(st, &bots);
+}
+fn wa_slug(name: &str) -> String {
+    let mut s = String::new();
+    for c in name.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() { s.push(c); }
+        else if !s.ends_with('-') && !s.is_empty() { s.push('-'); }
+        if s.len() >= 40 { break; }
+    }
+    let s = s.trim_matches('-').to_string();
+    if s.is_empty() { "bot-wa".into() } else { s }
+}
+fn wa_unique_id(st: &Arc<State>, name: &str) -> String {
+    let base = wa_slug(name);
+    let bots = wa_load(st);
+    if !bots.iter().any(|b| b.id == base) && !wa_bot_dir(st, &base).exists() { return base; }
+    for n in 2..100 {
+        let id = format!("{}-{}", base, n);
+        if !bots.iter().any(|b| b.id == id) && !wa_bot_dir(st, &id).exists() { return id; }
+    }
+    format!("{}-{}", base, now() % 100000)
+}
+fn wa_mask_number(digits: &str) -> String {
+    let d: String = digits.chars().filter(|c| c.is_ascii_digit()).collect();
+    if d.len() < 8 { return String::new(); }
+    format!("{}…{}", &d[..4], &d[d.len() - 4..])
+}
+fn wa_normalize_number(input: &str) -> Result<String, String> {
+    let mut d: String = input.chars().filter(|c| c.is_ascii_digit()).collect();
+    if let Some(rest) = d.strip_prefix('0') { d = format!("62{}", rest); }
+    else if d.starts_with('8') { d = format!("62{}", d); }
+    if !(10..=15).contains(&d.len()) {
+        return Err("Nomor tidak valid. Isi nomor WhatsApp format internasional, contoh 62812xxxxxxx (tanpa + dan spasi).".into());
+    }
+    Ok(d)
+}
+/// Sensor log bot sebelum tampil: nomor panjang jadi 4 awal/akhir,
+/// kode pairing, token/base64 panjang, dan baris kredensial tidak
+/// pernah tampil utuh di panel.
+fn wa_redact_log(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let low = line.to_lowercase();
+        if low.contains("creds.json") && (low.contains("noise") || low.contains("private"))
+            || low.contains("\"noiseKey\"") || low.contains("signedIdentityKey") {
+            out.push_str("[baris kredensial disensor]\n"); continue;
+        }
+        let mut s = String::with_capacity(line.len());
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            // Kode pairing XXXX-XXXX (huruf besar/angka).
+            if i + 9 <= chars.len() && chars[i + 4] == '-'
+                && chars[i..i + 4].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && chars[i + 5..i + 9].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && chars[i..i + 9].iter().any(|c| c.is_ascii_alphabetic()) {
+                s.push_str("••••-••••"); i += 9; continue;
+            }
+            if chars[i].is_ascii_digit() {
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() { i += 1; }
+                let run: String = chars[start..i].iter().collect();
+                if run.len() >= 9 { s.push_str(&wa_mask_number(&run)); }
+                else { s.push_str(&run); }
+                continue;
+            }
+            if chars[i].is_ascii_alphanumeric() || "+/=_-".contains(chars[i]) {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric() || "+/=_-".contains(chars[i])) { i += 1; }
+                let run: String = chars[start..i].iter().collect();
+                let looks_secret = run.len() >= 40
+                    && run.chars().any(|c| c.is_ascii_digit())
+                    && run.chars().any(|c| c.is_ascii_alphabetic());
+                if looks_secret { s.push_str("[token disensor]"); } else { s.push_str(&run); }
+                continue;
+            }
+            s.push(chars[i]); i += 1;
+        }
+        out.push_str(&s); out.push('\n');
+    }
+    out
+}
+fn wa_log_path(st: &Arc<State>, id: &str) -> PathBuf {
+    st.home.join("logs").join(format!("app-wa-{}.log", id))
+}
+fn wa_log_append(st: &Arc<State>, id: &str, msg: &str) {
+    let _ = fs::create_dir_all(st.home.join("logs"));
+    if let Ok(f) = OpenOptions::new().create(true).append(true).open(wa_log_path(st, id)) {
+        let _ = writeln!(&f, "[panel {}] {}", now(), msg);
+    }
+}
+fn wa_node_info(st: &Arc<State>) -> (bool, String, bool) {
+    {
+        let wa = st.wa.lock().unwrap();
+        if let Some((t, ok, ver, npm)) = &wa.node_cache {
+            if t.elapsed() < Duration::from_secs(60) { return (*ok, ver.clone(), *npm); }
+        }
+    }
+    let node = which_path("node").or_else(|| which_path("nodejs"));
+    let ver = node.as_ref().and_then(|p| Command::new(p).arg("--version")
+        .env("PATH", full_path()).output().ok())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let npm = which("npm");
+    let ok = node.is_some();
+    st.wa.lock().unwrap().node_cache = Some((Instant::now(), ok, ver.clone(), npm));
+    (ok, ver, npm)
+}
+fn wa_entry_detect(dir: &Path) -> Option<(String, String)> {
+    let pkg = fs::read_to_string(dir.join("package.json")).unwrap_or_default();
+    if !pkg.is_empty() {
+        let main = json_str(&pkg, "main");
+        let main_clean = main.trim().trim_start_matches("./").to_string();
+        if !main_clean.is_empty() && !main_clean.contains("..")
+            && dir.join(&main_clean).is_file() {
+            return Some(("file".into(), main_clean));
+        }
+        if let Some(si) = pkg.find("\"scripts\"") {
+            let start = json_str(&pkg[si..], "start");
+            if !start.trim().is_empty() { return Some(("npm".into(), "start".into())); }
+        }
+        if !main_clean.is_empty() && !main_clean.contains("..") {
+            // main menunjuk berkas yang belum ada (build belum jalan):
+            // tetap catat supaya error start jujur, bukan tebakan lain.
+            return Some(("file".into(), main_clean));
+        }
+    }
+    for cand in ["index.js", "app.js", "main.js", "bot.js", "server.js",
+                 "src/index.js", "src/main.js", "index.cjs", "index.mjs"] {
+        if dir.join(cand).is_file() { return Some(("file".into(), cand.into())); }
+    }
+    None
+}
+fn wa_pkg_field(dir: &Path, key: &str) -> String {
+    let pkg = fs::read_to_string(dir.join("package.json")).unwrap_or_default();
+    if pkg.len() > 262144 { return String::new(); }
+    json_str(&pkg, key)
+}
+fn wa_main_files(dir: &Path) -> Vec<String> {
+    let mut items = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| (!e.path().is_dir(), e.file_name().to_string_lossy().to_lowercase()));
+        for e in entries.into_iter().take(60) {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if e.path().is_dir() { items.push(format!("{}/", name)); }
+            else {
+                let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+                items.push(format!("{} ({} KB)", name, size.div_ceil(1024)));
+            }
+        }
+    }
+    items
+}
+fn wa_own_session_warning(dir: &Path) -> bool {
+    // Sesi yang disimpan bot di dalam source tidak ikut perlindungan
+    // folder sesi panel; beri peringatan jujur di UI.
+    dir.join("creds.json").exists()
+        || ["auth_info", "auth_info_baileys", "session", "sessions"].iter()
+            .any(|d| dir.join(d).join("creds.json").exists())
+}
+fn wa_linked_masked(st: &Arc<State>, bot: &WaBot) -> String {
+    let creds = fs::read_to_string(wa_session_dir(st, &bot.id).join("creds.json"))
+        .unwrap_or_default();
+    if creds.contains("\"registered\":true") || creds.contains("\"registered\": true") {
+        if let Some(pos) = creds.find("@s.whatsapp.net") {
+            let before = &creds[..pos];
+            let digits: String = before.chars().rev()
+                .take_while(|c| c.is_ascii_digit() || *c == ':')
+                .collect::<String>().chars().rev().collect();
+            let digits = digits.split(':').next().unwrap_or("");
+            let masked = wa_mask_number(digits);
+            if !masked.is_empty() { return masked; }
+        }
+        if !bot.linked_masked.is_empty() { return bot.linked_masked.clone(); }
+        return "tertaut".into();
+    }
+    String::new()
+}
+fn wa_job(st: &Arc<State>, id: &str) -> String {
+    st.wa.lock().unwrap().jobs.get(id).cloned().unwrap_or_default()
+}
+fn wa_job_set(st: &Arc<State>, id: &str, job: &str) {
+    let mut wa = st.wa.lock().unwrap();
+    if job.is_empty() { wa.jobs.remove(id); }
+    else { wa.jobs.insert(id.to_string(), job.to_string()); }
+}
+/// Jalankan perintah install (npm/curl) nice +15, keluaran ke log
+/// bot, batas waktu; grup proses dibunuh bila lewat batas.
+fn wa_run_logged(st: &Arc<State>, id: &str, cmd: &str, cwd: &Path, timeout_secs: u64)
+    -> Result<(), String> {
+    wa_log_append(st, id, &format!("$ {}", cmd));
+    let _ = fs::create_dir_all(st.home.join("logs"));
+    let log = OpenOptions::new().create(true).append(true).open(wa_log_path(st, id))
+        .map_err(|e| e.to_string())?;
+    let log2 = log.try_clone().map_err(|e| e.to_string())?;
+    let mut c = Command::new("sh");
+    c.arg("-c").arg(cmd).current_dir(cwd)
+        .env("PATH", full_path()).env("CI", "true")
+        .env("npm_config_audit", "false").env("npm_config_fund", "false")
+        .stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(log2));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            c.pre_exec(|| {
+                extern "C" { fn setsid() -> i32; }
+                if setsid() < 0 { return Err(std::io::Error::last_os_error()); }
+                Ok(())
+            });
+        }
+    }
+    let mut child = c.spawn().map_err(|e| format!("perintah tidak jalan: {}", e))?;
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() { return Ok(()); }
+                return Err(format!("perintah gagal ({})", exit_reason(&status)));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_group(pid, "KILL");
+                    let _ = child.kill(); let _ = child.wait();
+                    return Err(format!("perintah lewat batas {} detik, dihentikan", timeout_secs));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+fn wa_needs_npm_install(dir: &Path) -> bool {
+    dir.join("package.json").is_file() && !dir.join("node_modules").is_dir()
+}
+fn wa_npm_install(st: &Arc<State>, id: &str, with_baileys: bool) -> Result<(), String> {
+    let dir = wa_bot_dir(st, id);
+    let (node_ok, _ver, npm_ok) = wa_node_info(st);
+    if !node_ok || !npm_ok {
+        return Err("Node.js/npm belum terpasang di sandbox. Tekan tombol Pasang Node.js di tab Bot WA (resep Node.js 20 panel), lalu coba lagi.".into());
+    }
+    if wa_needs_npm_install(&dir) {
+        wa_log_append(st, id, "package.json ada dan node_modules belum ada: npm install jalan (nice +15, tidak mengganggu live)…");
+        wa_run_logged(st, id,
+            "nice -n 15 npm install --omit=dev --no-audit --no-fund", &dir, 900)?;
+        wa_log_append(st, id, "npm install selesai.");
+    }
+    if with_baileys {
+        let has_baileys = dir.join("node_modules/@whiskeysockets/baileys").is_dir();
+        let has_qrcode = dir.join("node_modules/qrcode").is_dir();
+        if !has_baileys || !has_qrcode {
+            wa_log_append(st, id, "memasang @whiskeysockets/baileys + qrcode untuk tautkan nomor (--no-save, package.json bot tidak diubah)…");
+            wa_run_logged(st, id,
+                "nice -n 15 npm install --no-save --no-audit --no-fund @whiskeysockets/baileys qrcode",
+                &dir, 900)?;
+            wa_log_append(st, id, "Baileys untuk pairing siap.");
+        }
+    }
+    Ok(())
+}
+fn wa_no_proxy_envs() -> Vec<(String, String)> {
+    // WebSocket Baileys tidak memakai http_proxy; proxy env +
+    // NODE_USE_ENV_PROXY terbukti merusak wss (EPROTO). Proses WA
+    // jalan direct; bila jaringan sandbox memblokir wss, runner
+    // melaporkan kode putusnya dengan jujur.
+    ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+     "all_proxy", "ALL_PROXY"].iter()
+        .map(|k| (k.to_string(), String::new()))
+        .chain([("NODE_USE_ENV_PROXY".to_string(), "0".to_string())])
+        .collect()
+}
+fn wa_start_now(st: &Arc<State>, bot: &WaBot) -> Result<String, String> {
+    let dir = wa_bot_dir(st, &bot.id);
+    let (entry_kind, entry) = wa_entry_detect(&dir)
+        .ok_or("Entry point tidak ketemu: tidak ada package.json main/scripts.start dan tidak ada index.js/app.js/main.js. Cek isi source bot.")?;
+    if entry_kind == "file" && !dir.join(&entry).is_file() {
+        return Err(format!("Berkas entry '{}' tidak ada di source bot (package.json main menunjuk ke sana). Build dulu atau perbaiki main.", entry));
+    }
+    let mut bot2 = bot.clone();
+    bot2.entry_kind = entry_kind.clone(); bot2.entry = entry.clone();
+    wa_upsert(st, bot2);
+    let session = wa_session_dir(st, &bot.id);
+    let cmd = if entry_kind == "npm" {
+        "nice -n 15 npm start --silent".to_string()
+    } else {
+        format!("nice -n 15 node {}", shell_quote(&entry))
+    };
+    let mut envs = vec![
+        ("HOZIN_WA_SESSION".to_string(), session.to_string_lossy().into_owned()),
+        ("WA_SESSION_DIR".to_string(), session.to_string_lossy().into_owned()),
+        ("HOZIN_WA_BOT_ID".to_string(), bot.id.clone()),
+    ];
+    envs.extend(wa_no_proxy_envs());
+    match start_proc_env(st, &wa_key(&bot.id), &cmd, &dir.to_string_lossy(), &envs) {
+        Ok(()) => {
+            wa_log_append(st, &bot.id, &format!(
+                "bot jalan ({}), sesi dari HOZIN_WA_SESSION, nice +15 supaya live Bakso tetap prioritas.", cmd));
+            elog(st, &format!("bot WA '{}' jalan", bot.name));
+            Ok(format!("Bot {} jalan", bot.name))
+        }
+        Err(e) if e.to_lowercase().contains("sudah jalan") =>
+            Ok(format!("Bot {} sudah jalan, tidak dobel", bot.name)),
+        Err(e) => Err(e),
+    }
+}
+/// Start bot; bila dependency belum terpasang, install jalan di
+/// thread latar (log tampil) lalu bot distart otomatis.
+fn wa_start(st: &Arc<State>, id: &str) -> Result<String, String> {
+    let bot = wa_find(st, id).ok_or("Bot tidak ada")?;
+    if proc_running(st, &wa_key(id)) {
+        return Ok(format!("Bot {} sudah jalan, tidak dobel", bot.name));
+    }
+    if proc_running(st, &wa_pair_key(id)) {
+        return Err("Proses tautkan nomor sedang jalan untuk bot ini. Selesaikan/batalkan pairing dulu, baru Start bot.".into());
+    }
+    let job = wa_job(st, id);
+    if job.starts_with("install") || job.starts_with("pair") {
+        return Err(format!("Bot sedang {} — tunggu selesai, lihat log bot.", job));
+    }
+    let (node_ok, _v, npm_ok) = wa_node_info(st);
+    if !node_ok {
+        return Err("Node.js belum terpasang di sandbox. Tekan tombol Pasang Node.js di tab Bot WA dulu.".into());
+    }
+    let dir = wa_bot_dir(st, id);
+    if wa_needs_npm_install(&dir) {
+        if !npm_ok { return Err("npm belum terpasang; pasang Node.js dari tab Bot WA dulu.".into()); }
+        wa_job_set(st, id, "install dependency");
+        let st2 = st.clone(); let id2 = id.to_string();
+        std::thread::spawn(move || {
+            let r = wa_npm_install(&st2, &id2, false)
+                .and_then(|_| wa_find(&st2, &id2).ok_or("Bot terhapus".to_string()))
+                .and_then(|b| wa_start_now(&st2, &b));
+            match r {
+                Ok(m) => wa_log_append(&st2, &id2, &m),
+                Err(e) => {
+                    wa_log_append(&st2, &id2, &format!("GAGAL start: {}", e));
+                    elog(&st2, &format!("bot WA {} gagal start: {}", id2, e));
+                }
+            }
+            wa_job_set(&st2, &id2, "");
+        });
+        return Ok("Dependency dipasang dulu (npm install, lihat log bot), sesudah itu bot jalan otomatis.".into());
+    }
+    wa_start_now(st, &bot)
+}
+fn wa_stop(st: &Arc<State>, id: &str) -> Result<String, String> {
+    let bot = wa_find(st, id).ok_or("Bot tidak ada")?;
+    manual_off_set(st, &wa_key(id), true);
+    let _ = stop_proc(st, &wa_key(id));
+    wa_log_append(st, id, "bot dihentikan manual dari panel; supervisor tidak menghidupkan lagi sampai Start manual.");
+    elog(st, &format!("bot WA '{}' dihentikan manual", bot.name));
+    Ok(format!("Bot {} berhenti", bot.name))
+}
+fn wa_restart(st: &Arc<State>, id: &str) -> Result<String, String> {
+    let _ = stop_proc(st, &wa_key(id));
+    for _ in 0..40 {
+        if !proc_running(st, &wa_key(id)) { break; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    manual_off_set(st, &wa_key(id), false);
+    wa_start(st, id)
+}
+const WA_PAIR_RUNNER: &str = r#"'use strict';
+// Runner tautkan nomor Baileys bawaan Hozin Panel (v1.0.195).
+// Kode pairing/QR hanya ditulis ke status.json mode 600 di folder
+// sesi; stdout tidak memuat nomor, kode, atau QR.
+process.umask(0o077);
+const fs = require('fs');
+const path = require('path');
+const botDir = process.env.HOZIN_WA_BOT_DIR || process.cwd();
+const sessionDir = process.env.HOZIN_WA_SESSION;
+const mode = process.env.HOZIN_WA_PAIR_MODE || 'code';
+const number = (process.env.HOZIN_WA_PAIR_NUMBER || '').replace(/\D/g, '');
+if (!sessionDir) { console.log('HOZIN_WA_SESSION kosong'); process.exit(2); }
+fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+try { fs.chmodSync(sessionDir, 0o700); } catch (e) {}
+const statusPath = path.join(sessionDir, 'status.json');
+let status = { state: 'mulai', code: '', qr: '', masked: '', msg: '', updated: Math.floor(Date.now() / 1000) };
+function writeStatus(patch) {
+  status = Object.assign({}, status, patch, { updated: Math.floor(Date.now() / 1000) });
+  const tmp = statusPath + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(status), { mode: 0o600 });
+  fs.renameSync(tmp, statusPath);
+  try { fs.chmodSync(statusPath, 0o600); } catch (e) {}
+}
+function chmodSweep() {
+  try {
+    for (const f of fs.readdirSync(sessionDir)) {
+      try { fs.chmodSync(path.join(sessionDir, f), 0o600); } catch (e) {}
+    }
+  } catch (e) {}
+}
+function loadPkg(name) {
+  try { return require(path.join(botDir, 'node_modules', name)); }
+  catch (e) { return require(name); }
+}
+let baileys;
+try { baileys = loadPkg('@whiskeysockets/baileys'); }
+catch (e) {
+  writeStatus({ state: 'gagal', msg: 'Paket @whiskeysockets/baileys tidak ketemu di node_modules bot. Tekan Install dependency lalu coba lagi.' });
+  console.log('baileys tidak ketemu');
+  process.exit(3);
+}
+const makeWASocket = baileys.default || baileys.makeWASocket;
+const useMultiFileAuthState = baileys.useMultiFileAuthState;
+const DisconnectReason = baileys.DisconnectReason || {};
+const Browsers = baileys.Browsers;
+const silent = { level: 'silent', trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {}, child() { return silent; } };
+let attempts = 0;
+let codeRequested = false;
+const deadline = Date.now() + 5 * 60 * 1000;
+async function start() {
+  attempts += 1;
+  const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+  let version;
+  try {
+    if (baileys.fetchLatestBaileysVersion) {
+      const v = await baileys.fetchLatestBaileysVersion();
+      version = v && v.version;
+    }
+  } catch (e) {}
+  const sock = makeWASocket({
+    auth: state,
+    version,
+    logger: silent,
+    printQRInTerminal: false,
+    browser: Browsers ? Browsers.ubuntu('Chrome') : undefined,
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+  });
+  sock.ev.on('creds.update', async () => { await saveCreds(); chmodSweep(); });
+  if (mode === 'code' && number && !state.creds.registered && !codeRequested) {
+    codeRequested = true;
+    setTimeout(async () => {
+      try {
+        const code = await sock.requestPairingCode(number);
+        const pretty = String(code).replace(/(.{4})(?=.)/g, '$1-');
+        writeStatus({ state: 'kode', code: pretty, qr: '', msg: 'Masukkan kode ini di WhatsApp: Perangkat tertaut > Tautkan dengan nomor telepon.' });
+        console.log('kode pairing dibuat (tampil di panel)');
+      } catch (e) {
+        writeStatus({ state: 'gagal', msg: 'Minta kode pairing gagal: ' + String(e && e.message || e).slice(0, 160) });
+        console.log('minta kode pairing gagal');
+      }
+    }, 3000);
+  }
+  sock.ev.on('connection.update', async (u) => {
+    const { connection, lastDisconnect, qr } = u || {};
+    if (qr && mode === 'qr') {
+      try {
+        const QRCode = loadPkg('qrcode');
+        const dataUrl = await QRCode.toDataURL(qr, { width: 320, margin: 2 });
+        writeStatus({ state: 'qr', qr: dataUrl, code: '', msg: 'Pindai QR ini dari WhatsApp: Perangkat tertaut > Tautkan perangkat.' });
+        console.log('QR pairing dibuat (tampil di panel)');
+      } catch (e) {
+        writeStatus({ state: 'gagal', msg: 'Paket qrcode tidak ketemu untuk menggambar QR. Pakai kode pairing saja.' });
+      }
+    }
+    if (connection === 'open') {
+      const jid = (sock.user && sock.user.id) || '';
+      const digits = String(jid).split(':')[0].split('@')[0].replace(/\D/g, '');
+      const masked = digits.length >= 8 ? digits.slice(0, 4) + '…' + digits.slice(-4) : '';
+      writeStatus({ state: 'tertaut', code: '', qr: '', masked, msg: 'Nomor tertaut. Sesi tersimpan aman; sekarang Start bot.' });
+      console.log('nomor tertaut, sesi tersimpan');
+      chmodSweep();
+      setTimeout(() => process.exit(0), 1200);
+    }
+    if (connection === 'close') {
+      const code = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
+        ? lastDisconnect.error.output.statusCode : 0;
+      if (code === DisconnectReason.loggedOut) {
+        writeStatus({ state: 'gagal', code: '', qr: '', msg: 'Sesi ditolak/logout oleh WhatsApp. Hapus sesi (Putuskan tautan) lalu tautkan ulang.' });
+        console.log('sesi logout');
+        setTimeout(() => process.exit(4), 500);
+        return;
+      }
+      const reason = (lastDisconnect && lastDisconnect.error && lastDisconnect.error.message)
+        ? String(lastDisconnect.error.message).replace(/\d{9,}/g, '…').slice(0, 140) : '';
+      if (Date.now() > deadline || attempts >= 8) {
+        writeStatus({ state: 'gagal', code: '', qr: '', msg: 'Pairing gagal: koneksi WhatsApp putus' + (code ? ' (kode ' + code + ')' : '') + (reason ? ': ' + reason : '') + '. Cek jaringan sandbox lalu tautkan lagi.' });
+        console.log('pairing lewat waktu');
+        setTimeout(() => process.exit(5), 500);
+        return;
+      }
+      writeStatus({ state: status.code ? 'kode' : (status.qr ? 'qr' : 'menyambung'), msg: 'Koneksi putus' + (code ? ' (kode ' + code + ')' : '') + ', menyambung ulang untuk menyelesaikan tautan…' });
+      console.log('menyambung ulang pairing');
+      setTimeout(() => { start().catch((e) => {
+        writeStatus({ state: 'gagal', msg: String(e && e.message || e).slice(0, 160) });
+        process.exit(6);
+      }); }, Math.min(15000, 2000 * attempts));
+    }
+  });
+}
+writeStatus({ state: 'menyambung', msg: mode === 'qr' ? 'Menyiapkan QR…' : 'Menyiapkan kode pairing…' });
+setTimeout(() => {
+  if (status.state !== 'tertaut') {
+    writeStatus({ state: 'gagal', code: '', qr: '', msg: 'Pairing lewat 5 menit. Coba lagi.' });
+  }
+  process.exit(0);
+}, 5 * 60 * 1000 + 5000);
+start().catch((e) => {
+  writeStatus({ state: 'gagal', msg: String(e && e.message || e).slice(0, 200) });
+  console.log('runner pairing gagal');
+  process.exit(6);
+});
+"#;
+fn wa_pair_start(st: &Arc<State>, id: &str, mode: &str, number_raw: &str)
+    -> Result<String, String> {
+    let bot = wa_find(st, id).ok_or("Bot tidak ada")?;
+    if proc_running(st, &wa_pair_key(id)) {
+        return Err("Pairing sedang jalan untuk bot ini; lihat kode/QR di kartu bot.".into());
+    }
+    let job = wa_job(st, id);
+    if job.starts_with("install") {
+        return Err("Dependency sedang dipasang; tunggu selesai lalu tautkan.".into());
+    }
+    let number = if mode == "code" { wa_normalize_number(number_raw)? } else { String::new() };
+    let (node_ok, _v, npm_ok) = wa_node_info(st);
+    if !node_ok || !npm_ok {
+        return Err("Node.js/npm belum terpasang di sandbox. Tekan tombol Pasang Node.js di tab Bot WA dulu.".into());
+    }
+    // Bot yang jalan memakai sesi yang sama: hentikan dulu supaya
+    // tidak ada dua koneksi WhatsApp berebut sesi.
+    if proc_running(st, &wa_key(id)) {
+        let _ = stop_proc(st, &wa_key(id));
+        wa_log_append(st, id, "bot dihentikan sementara untuk tautkan nomor (satu sesi satu koneksi). Start lagi sesudah tertaut.");
+    }
+    wa_job_set(st, id, "pairing");
+    let st2 = st.clone(); let id2 = id.to_string();
+    let mode2 = mode.to_string(); let name2 = bot.name.clone();
+    std::thread::spawn(move || {
+        let r = (|| -> Result<String, String> {
+            wa_npm_install(&st2, &id2, true)?;
+            let session = wa_session_dir(&st2, &id2);
+            let runner = session.join("pair-runner.cjs");
+            fs::write(&runner, WA_PAIR_RUNNER).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            { use std::os::unix::fs::PermissionsExt;
+              let _ = fs::set_permissions(&runner, fs::Permissions::from_mode(0o600)); }
+            let _ = fs::remove_file(session.join("status.json"));
+            let dir = wa_bot_dir(&st2, &id2);
+            let cmd = format!("nice -n 15 node {}", shell_quote(&runner.to_string_lossy()));
+            let mut envs = vec![
+                ("HOZIN_WA_SESSION".to_string(), session.to_string_lossy().into_owned()),
+                ("HOZIN_WA_BOT_DIR".to_string(), dir.to_string_lossy().into_owned()),
+                ("HOZIN_WA_PAIR_MODE".to_string(), mode2.clone()),
+                ("HOZIN_WA_PAIR_NUMBER".to_string(), number.clone()),
+            ];
+            envs.extend(wa_no_proxy_envs());
+            start_proc_env(&st2, &wa_pair_key(&id2), &cmd,
+                &dir.to_string_lossy(), &envs)?;
+            wa_log_append(&st2, &id2, &format!(
+                "tautkan nomor dimulai (mode {}); kode/QR tampil di panel, tidak di log.",
+                if mode2 == "qr" { "QR" } else { "kode pairing" }));
+            Ok("pairing jalan".into())
+        })();
+        match r {
+            Ok(_) => {
+                // Tunggu runner selesai (maks ~6 menit) lalu catat hasil.
+                for _ in 0..1800 {
+                    if !proc_running(&st2, &wa_pair_key(&id2)) { break; }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                let linked = wa_find(&st2, &id2)
+                    .map(|b| wa_linked_masked(&st2, &b)).unwrap_or_default();
+                if !linked.is_empty() {
+                    if let Some(mut b) = wa_find(&st2, &id2) {
+                        b.linked_masked = linked.clone(); wa_upsert(&st2, b);
+                    }
+                    elog(&st2, &format!("bot WA '{}' tertaut nomor {}", name2, linked));
+                    wa_log_append(&st2, &id2, &format!("nomor tertaut: {}", linked));
+                } else {
+                    wa_log_append(&st2, &id2, "pairing selesai tanpa tautan (lihat status di kartu bot).");
+                }
+            }
+            Err(e) => {
+                wa_log_append(&st2, &id2, &format!("GAGAL tautkan nomor: {}", e));
+                elog(&st2, &format!("bot WA {} gagal pairing: {}", id2, e));
+            }
+        }
+        wa_job_set(&st2, &id2, "");
+    });
+    Ok(if mode == "qr" {
+        "Menyiapkan QR (install Baileys dulu bila belum ada, lihat log). QR tampil di kartu bot.".into()
+    } else {
+        "Menyiapkan kode pairing (install Baileys dulu bila belum ada, lihat log). Kode tampil besar di kartu bot.".into()
+    })
+}
+fn wa_pair_capture_from_log(tail: &str) -> (String, bool) {
+    // Source bot dengan pairing sendiri: tangkap kode XXXX-XXXX
+    // terakhir dan tanda terhubung dari log-nya.
+    let mut code = String::new();
+    let mut connected = false;
+    for line in tail.lines() {
+        let low = line.to_lowercase();
+        if low.contains("connection open") || low.contains("terhubung ke whatsapp")
+            || low.contains("whatsapp terhubung") || low.contains("connected to whatsapp") {
+            connected = true;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i + 9 <= chars.len() {
+            if chars[i + 4] == '-'
+                && chars[i..i + 4].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && chars[i + 5..i + 9].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+                && chars[i..i + 9].iter().any(|c| c.is_ascii_alphabetic()) {
+                code = chars[i..i + 9].iter().collect();
+                i += 9;
+            } else { i += 1; }
+        }
+    }
+    (code, connected)
+}
+fn wa_json_field(txt: &str, key: &str) -> String {
+    // Cari "key": persis; json_str biasa bisa cocok dengan NILAI
+    // string yang sama dengan nama key (mis. "state":"qr" membuat
+    // field qr terbaca kosong).
+    let pat = format!("\"{}\":", key);
+    match txt.find(&pat) {
+        Some(i) => json_str(&txt[i..], key),
+        None => String::new(),
+    }
+}
+fn wa_pair_status_json(st: &Arc<State>, id: &str) -> String {
+    let bot = match wa_find(st, id) { Some(b) => b, None =>
+        return "{\"ok\":false,\"error\":\"Bot tidak ada\"}".into() };
+    let session = wa_session_dir(st, id);
+    let txt = fs::read_to_string(session.join("status.json")).unwrap_or_default();
+    let mut state = wa_json_field(&txt, "state");
+    let mut code = wa_json_field(&txt, "code");
+    let mut qr = wa_json_field(&txt, "qr");
+    let mut masked = wa_json_field(&txt, "masked");
+    let mut msg = wa_json_field(&txt, "msg");
+    let updated = json_num(&txt, "updated") as u64;
+    if (state == "kode" || state == "qr") && updated > 0 && now().saturating_sub(updated) > 300 {
+        state = "kedaluwarsa".into(); code.clear(); qr.clear();
+        msg = "Kode/QR sudah lewat 5 menit. Tautkan lagi untuk kode baru.".into();
+    }
+    let linked = wa_linked_masked(st, &bot);
+    if !linked.is_empty() {
+        state = "tertaut".into(); code.clear(); qr.clear();
+        if masked.is_empty() { masked = linked.clone(); }
+        if msg.is_empty() { msg = "Nomor tertaut. Sesi tersimpan aman.".into(); }
+    }
+    // Tangkap pairing dari log bot sendiri bila runner panel tidak aktif.
+    let tail = tail_log(st, &wa_key(id), 120);
+    let (log_code, log_connected) = wa_pair_capture_from_log(&tail);
+    if code.is_empty() && qr.is_empty() && linked.is_empty() && !log_code.is_empty()
+        && proc_running(st, &wa_key(id)) {
+        state = "kode".into(); code = log_code;
+        msg = "Kode pairing dari log bot sendiri. Masukkan di WhatsApp: Perangkat tertaut > Tautkan dengan nomor telepon.".into();
+    }
+    if linked.is_empty() && log_connected && state.is_empty() {
+        state = "menyambung".into();
+        msg = "Log bot menunjukkan terhubung; status tertaut pasti sesudah sesi panel terbaca.".into();
+    }
+    format!("{{\"ok\":true,\"state\":\"{}\",\"code\":\"{}\",\"qr\":\"{}\",\"masked\":\"{}\",\"msg\":\"{}\",\"pairing\":{},\"running\":{},\"job\":\"{}\"}}",
+        jesc(&state), jesc(&code), jesc(&qr), jesc(&masked), jesc(&msg),
+        proc_running(st, &wa_pair_key(id)), proc_running(st, &wa_key(id)),
+        jesc(&wa_job(st, id)))
+}
+fn wa_list_json(st: &Arc<State>) -> String {
+    let (node_ok, node_ver, npm_ok) = wa_node_info(st);
+    let install_state = st.install_state.lock().unwrap()
+        .get("node").cloned().unwrap_or_default();
+    let items: Vec<String> = wa_load(st).iter().map(|b| {
+        let dir = wa_bot_dir(st, &b.id);
+        let linked = wa_linked_masked(st, b);
+        format!("{{\"id\":\"{}\",\"name\":\"{}\",\"entry_kind\":\"{}\",\"entry\":\"{}\",\"source\":\"{}\",\"autostart\":{},\"running\":{},\"pid\":{},\"pairing\":{},\"job\":\"{}\",\"linked\":\"{}\",\"needs_install\":{},\"has_package\":{},\"pkg_name\":\"{}\",\"pkg_version\":\"{}\",\"own_session_warning\":{},\"manual_off\":{}}}",
+            jesc(&b.id), jesc(&b.name), jesc(&b.entry_kind), jesc(&b.entry),
+            jesc(&b.source), b.autostart, proc_running(st, &wa_key(&b.id)),
+            proc_pid(st, &wa_key(&b.id)), proc_running(st, &wa_pair_key(&b.id)),
+            jesc(&wa_job(st, &b.id)), jesc(&linked),
+            wa_needs_npm_install(&dir), dir.join("package.json").is_file(),
+            jesc(&wa_pkg_field(&dir, "name")), jesc(&wa_pkg_field(&dir, "version")),
+            wa_own_session_warning(&dir), manual_off_contains(st, &wa_key(&b.id)))
+    }).collect();
+    format!("{{\"ok\":true,\"node_ok\":{},\"node_version\":\"{}\",\"npm_ok\":{},\"node_install_state\":\"{}\",\"items\":[{}]}}",
+        node_ok, jesc(&node_ver), npm_ok, jesc(&install_state), items.join(","))
+}
+const WA_ZIP_MAX_UPLOAD: usize = 50 * 1024 * 1024;
+fn wa_extract_archive(st: &Arc<State>, id: &str, archive: &Path, kind: &str)
+    -> Result<String, String> {
+    // Ekstrak aman zip/tar.gz: tolak traversal, symlink/hardlink,
+    // zip/tar bomb; node_modules/.git dilewati (panel npm install).
+    let dest_tmp = wa_bots_dir(st).join(format!(".tmp-{}-{}", id, std::process::id()));
+    let _ = fs::remove_dir_all(&dest_tmp);
+    fs::create_dir_all(&dest_tmp).map_err(|e| e.to_string())?;
+    let script = r#"
+import os, sys, zipfile, tarfile, stat
+kind, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]
+MAX_TOTAL = 200*1024*1024
+MAX_FILES = 5000
+def parts_of(name):
+    name = name.replace("\\", "/")
+    if name.startswith("/") or name.startswith("~"):
+        raise SystemExit("path tidak aman: " + name)
+    parts = [x for x in name.split("/") if x not in ("", ".")]
+    if ".." in parts:
+        raise SystemExit("path tidak aman: " + name)
+    return parts
+def skip(parts):
+    return "node_modules" in parts or ".git" in parts
+entries = []
+if kind == "zip":
+    z = zipfile.ZipFile(src)
+    for i in z.infolist():
+        parts = parts_of(i.filename)
+        if not parts or skip(parts):
+            continue
+        if stat.S_ISLNK(i.external_attr >> 16):
+            raise SystemExit("symlink ditolak: " + i.filename)
+        entries.append((parts, i.file_size, i.is_dir(), ("zip", i)))
+else:
+    t = tarfile.open(src, "r:gz")
+    for m in t.getmembers():
+        parts = parts_of(m.name)
+        if not parts or skip(parts):
+            continue
+        if m.issym() or m.islnk():
+            raise SystemExit("symlink/hardlink ditolak: " + m.name)
+        if not (m.isfile() or m.isdir()):
+            continue
+        entries.append((parts, m.size, m.isdir(), ("tar", m)))
+if len(entries) > MAX_FILES:
+    raise SystemExit("terlalu banyak berkas (maks 5000, node_modules tidak dihitung)")
+total = sum(e[1] for e in entries if not e[2])
+if total > MAX_TOTAL:
+    raise SystemExit("isi source terlalu besar (maks 200 MB setelah dibuka, tanpa node_modules)")
+# Satu folder pembungkus (zip GitHub / zip folder) dibuka.
+roots = set(e[0][0] for e in entries)
+strip = 0
+if len(roots) == 1:
+    root = next(iter(roots))
+    inner = [e[0][1:] for e in entries if len(e[0]) > 1]
+    if inner and not any(len(e[0]) == 1 and not e[2] for e in entries):
+        strip = 1
+count = 0
+for parts, size, is_dir, ref in entries:
+    rel = parts[strip:]
+    if not rel:
+        continue
+    target = os.path.join(dst, *rel)
+    if is_dir:
+        os.makedirs(target, exist_ok=True)
+        continue
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    if ref[0] == "zip":
+        data = z.read(ref[1])
+    else:
+        f = t.extractfile(ref[1])
+        data = f.read() if f else b""
+    with open(target, "wb") as w:
+        w.write(data)
+    count += 1
+print(count)
+"#;
+    let out = Command::new("python3").arg("-c").arg(script)
+        .arg(kind).arg(archive).arg(&dest_tmp)
+        .env("PATH", full_path()).stdin(Stdio::null()).output()
+        .map_err(|e| format!("python3 tidak jalan: {}", e))?;
+    if !out.status.success() {
+        let _ = fs::remove_dir_all(&dest_tmp);
+        let e = String::from_utf8_lossy(&out.stderr);
+        let last = e.lines().rev().find(|l| !l.trim().is_empty())
+            .unwrap_or("ekstrak gagal").trim().to_string();
+        return Err(format!("Source ditolak: {}", last));
+    }
+    let count = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let dest = wa_bot_dir(st, id);
+    let _ = fs::remove_dir_all(&dest);
+    fs::rename(&dest_tmp, &dest).map_err(|e| e.to_string())?;
+    Ok(count)
+}
+fn wa_register_after_extract(st: &Arc<State>, id: &str, name: &str, source: &str)
+    -> Result<WaBot, String> {
+    let dir = wa_bot_dir(st, id);
+    let (entry_kind, entry) = wa_entry_detect(&dir).unwrap_or_default();
+    let bot = WaBot { id: id.to_string(), name: name.to_string(),
+        entry_kind, entry, source: source.to_string(), autostart: false,
+        created: now(), linked_masked: String::new() };
+    wa_upsert(st, bot.clone());
+    let _ = wa_session_dir(st, id);
+    Ok(bot)
+}
+fn wa_install_zip(st: &Arc<State>, name: &str, body: &[u8]) -> Result<String, String> {
+    if body.len() > WA_ZIP_MAX_UPLOAD {
+        return Err("Zip source terlalu besar (maks 50 MB). node_modules tidak perlu diupload; panel menjalankan npm install.".into());
+    }
+    if body.len() < 4 || &body[..2] != b"PK" { return Err("Berkas bukan zip source bot".into()); }
+    let name = if name.trim().is_empty() { "Bot WA" } else { name.trim() };
+    let id = wa_unique_id(st, name);
+    let tmp_zip = wa_bots_dir(st).join(format!(".upload-{}.zip", id));
+    fs::write(&tmp_zip, body).map_err(|e| e.to_string())?;
+    let r = wa_extract_archive(st, &id, &tmp_zip, "zip");
+    let _ = fs::remove_file(&tmp_zip);
+    let count = r?;
+    let bot = wa_register_after_extract(st, &id, name, "upload zip")?;
+    wa_log_append(st, &id, &format!(
+        "source dari upload zip terpasang: {} berkas, entry {} {}. node_modules/.git dilewati bila ada di zip.",
+        count, bot.entry_kind, bot.entry));
+    if wa_own_session_warning(&wa_bot_dir(st, &id)) {
+        wa_log_append(st, &id, "PERINGATAN: source berisi folder sesi/creds.json sendiri. Sesi itu tidak seaman folder sesi panel; pakai env HOZIN_WA_SESSION di kode bot.");
+    }
+    elog(st, &format!("bot WA '{}' dipasang dari upload zip ({} berkas)", name, count));
+    security_alert_internal(st, "config", "Bot WA dipasang dari upload zip",
+        &format!("{} ({}), {} berkas.", name, id, count));
+    Ok(format!("Bot {} terpasang dari zip ({} berkas). Entry: {}. Lanjut: tautkan nomor, lalu Start.",
+        name, count,
+        if bot.entry.is_empty() { "belum ketemu, cek package.json/index.js".to_string() }
+        else { bot.entry.clone() }))
+}
+fn wa_github_parse(url: &str) -> Result<(String, String, String), String> {
+    let u = url.trim().trim_end_matches('/');
+    let rest = u.strip_prefix("https://github.com/")
+        .or_else(|| u.strip_prefix("http://github.com/"))
+        .or_else(|| u.strip_prefix("www.github.com/"))
+        .or_else(|| u.strip_prefix("github.com/"))
+        .ok_or("URL harus repo GitHub: https://github.com/pemilik/repo")?;
+    if rest.contains(['?', '#', '@', ':', '\\']) || rest.contains("..") {
+        return Err("URL GitHub tidak valid (tanpa query/token/port). Contoh: https://github.com/pemilik/repo".into());
+    }
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 { return Err("URL harus berisi pemilik dan repo: https://github.com/pemilik/repo".into()); }
+    let owner = parts[0].to_string();
+    let repo = parts[1].trim_end_matches(".git").to_string();
+    let valid = |s: &str| !s.is_empty() && s.len() <= 100
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        && !s.starts_with('.') && !s.starts_with('-');
+    if !valid(&owner) || !valid(&repo) {
+        return Err("Nama pemilik/repo GitHub tidak valid.".into());
+    }
+    let branch = if parts.len() == 2 { String::new() }
+        else if parts.len() >= 4 && parts[2] == "tree" {
+            let b = parts[3..].join("/");
+            if b.chars().any(|c| !(c.is_ascii_alphanumeric() || "-_./".contains(c))) {
+                return Err("Nama branch tidak valid.".into());
+            }
+            b
+        } else {
+            return Err("URL repo saja atau /tree/<branch>. Contoh: https://github.com/pemilik/repo atau .../tree/main".into());
+        };
+    Ok((owner, repo, branch))
+}
+fn wa_install_github(st: &Arc<State>, name: &str, url: &str) -> Result<String, String> {
+    let (owner, repo, branch) = wa_github_parse(url)?;
+    let name_owned = if name.trim().is_empty() { repo.clone() } else { name.trim().to_string() };
+    let name = name_owned.as_str();
+    let id = wa_unique_id(st, name);
+    let source = format!("github.com/{}/{}{}", owner, repo,
+        if branch.is_empty() { String::new() } else { format!(" ({})", branch) });
+    // Entri placeholder supaya kartu + log install langsung tampil.
+    let bot = WaBot { id: id.clone(), name: name.to_string(),
+        entry_kind: String::new(), entry: String::new(), source: source.clone(),
+        autostart: false, created: now(), linked_masked: String::new() };
+    wa_upsert(st, bot);
+    let _ = wa_session_dir(st, &id);
+    wa_job_set(st, &id, "install dari GitHub");
+    wa_log_append(st, &id, &format!("install dari {} dimulai…", source));
+    let st2 = st.clone(); let id2 = id.clone(); let name2 = name.to_string();
+    std::thread::spawn(move || {
+        let r = (|| -> Result<String, String> {
+            let tarball = if branch.is_empty() {
+                format!("https://github.com/{}/{}/archive/HEAD.tar.gz", owner, repo)
+            } else {
+                format!("https://github.com/{}/{}/archive/refs/heads/{}.tar.gz",
+                    owner, repo, branch)
+            };
+            let tmp_tar = wa_bots_dir(&st2).join(format!(".github-{}.tar.gz", id2));
+            let _ = fs::remove_file(&tmp_tar);
+            let cmd = format!(
+                "nice -n 15 curl -fsSL --max-time 300 --max-filesize 104857600 -o {} {}",
+                shell_quote(&tmp_tar.to_string_lossy()), shell_quote(&tarball));
+            let dl = wa_run_logged(&st2, &id2, &cmd, &wa_bots_dir(&st2), 330);
+            if let Err(e) = dl {
+                let _ = fs::remove_file(&tmp_tar);
+                return Err(format!(
+                    "Unduh repo gagal ({}). Repo private/tidak ada/branch salah tidak bisa diunduh tanpa token; panel hanya mendukung repo publik. Cek URL lalu coba lagi.", e));
+            }
+            let count = wa_extract_archive(&st2, &id2, &tmp_tar, "tar");
+            let _ = fs::remove_file(&tmp_tar);
+            let count = count?;
+            let bot = wa_register_after_extract(&st2, &id2, &name2, &source)?;
+            wa_log_append(&st2, &id2, &format!(
+                "source GitHub terpasang: {} berkas, entry {} {}.",
+                count, bot.entry_kind, bot.entry));
+            if wa_own_session_warning(&wa_bot_dir(&st2, &id2)) {
+                wa_log_append(&st2, &id2, "PERINGATAN: repo berisi folder sesi/creds.json. Jangan pakai sesi dari repo; pakai HOZIN_WA_SESSION dan tautkan nomor sendiri.");
+            }
+            if wa_needs_npm_install(&wa_bot_dir(&st2, &id2)) {
+                wa_npm_install(&st2, &id2, false)?;
+            }
+            Ok(format!("install GitHub selesai: {} berkas", count))
+        })();
+        match r {
+            Ok(m) => {
+                wa_log_append(&st2, &id2, &m);
+                elog(&st2, &format!("bot WA '{}' terpasang dari {}", name2, source));
+                security_alert_internal(&st2, "config",
+                    "Bot WA dipasang dari GitHub",
+                    &format!("{} ({}), {}.", name2, id2, source));
+            }
+            Err(e) => {
+                wa_log_append(&st2, &id2, &format!("GAGAL install GitHub: {}", e));
+                elog(&st2, &format!("bot WA {} gagal install GitHub: {}", id2, e));
+                wa_job_set(&st2, &id2, &format!("gagal: {}", e.chars().take(120).collect::<String>()));
+                return;
+            }
+        }
+        wa_job_set(&st2, &id2, "");
+    });
+    Ok(format!("Install {} dari GitHub jalan di latar; log tampil di kartu bot. Sesudah selesai: tautkan nomor, lalu Start.", name))
+}
+fn wa_delete(st: &Arc<State>, id: &str, with_session: bool) -> Result<String, String> {
+    let bot = wa_find(st, id).ok_or("Bot tidak ada")?;
+    let _ = stop_proc(st, &wa_key(id));
+    let _ = stop_proc(st, &wa_pair_key(id));
+    manual_off_set(st, &wa_key(id), false);
+    let _ = fs::remove_dir_all(wa_bot_dir(st, id));
+    if with_session {
+        let _ = fs::remove_dir_all(wa_sessions_dir(st).join(id));
+    }
+    let bots: Vec<WaBot> = wa_load(st).into_iter().filter(|b| b.id != id).collect();
+    wa_save(st, &bots);
+    wa_job_set(st, id, "");
+    elog(st, &format!("bot WA '{}' dihapus{}", bot.name,
+        if with_session { " beserta sesinya" } else { " (sesi dipertahankan)" }));
+    Ok(format!("Bot {} dihapus{}", bot.name,
+        if with_session { " beserta sesi WhatsApp-nya" }
+        else { ". Sesi WhatsApp dipertahankan; pasang bot dengan id sama untuk memakai lagi, atau hapus sesi terpisah." }))
+}
+fn wa_unlink(st: &Arc<State>, id: &str) -> Result<String, String> {
+    let bot = wa_find(st, id).ok_or("Bot tidak ada")?;
+    let _ = stop_proc(st, &wa_key(id));
+    let _ = stop_proc(st, &wa_pair_key(id));
+    let session = wa_sessions_dir(st).join(id);
+    let _ = fs::remove_dir_all(&session);
+    let _ = wa_session_dir(st, id);
+    if let Some(mut b) = wa_find(st, id) { b.linked_masked.clear(); wa_upsert(st, b); }
+    wa_log_append(st, id, "tautan diputus lokal: sesi di panel dihapus. Di WhatsApp HP, hapus juga perangkat tertaut bila masih tampil.");
+    elog(st, &format!("bot WA '{}' diputus tautannya (sesi lokal dihapus)", bot.name));
+    Ok(format!("Sesi bot {} dihapus dari panel. Tautkan ulang untuk memakai lagi.", bot.name))
+}
+fn wa_install_deps_async(st: &Arc<State>, id: &str) -> Result<String, String> {
+    let bot = wa_find(st, id).ok_or("Bot tidak ada")?;
+    if proc_running(st, &wa_key(id)) {
+        return Err("Bot sedang jalan; Stop dulu sebelum install dependency ulang.".into());
+    }
+    let job = wa_job(st, id);
+    if job.starts_with("install") { return Err("Install sedang jalan; lihat log bot.".into()); }
+    wa_job_set(st, id, "install dependency");
+    let st2 = st.clone(); let id2 = id.to_string();
+    std::thread::spawn(move || {
+        // Paksa install ulang: hapus node_modules hanya bila package.json ada.
+        let dir = wa_bot_dir(&st2, &id2);
+        let r = if dir.join("package.json").is_file() {
+            let _ = fs::remove_dir_all(dir.join("node_modules"));
+            wa_npm_install(&st2, &id2, false)
+        } else {
+            Err("Tidak ada package.json; bot ini tidak punya dependency npm.".into())
+        };
+        match r {
+            Ok(()) => wa_log_append(&st2, &id2, "install dependency selesai."),
+            Err(e) => wa_log_append(&st2, &id2, &format!("GAGAL install dependency: {}", e)),
+        }
+        wa_job_set(&st2, &id2, "");
+    });
+    Ok(format!("Install dependency bot {} jalan; log tampil di kartu bot.", bot.name))
+}
+// Bundle sesi untuk backup terenkripsi: baris id<TAB>relpath<TAB>base64.
+fn wa_sessions_bundle(st: &Arc<State>) -> Result<String, String> {
+    let base = wa_sessions_dir(st);
+    let mut lines = Vec::new();
+    let mut total: u64 = 0;
+    if let Ok(rd) = fs::read_dir(&base) {
+        for e in rd.flatten() {
+            let id = e.file_name().to_string_lossy().into_owned();
+            if !wa_id_ok(&id) || !e.path().is_dir() { continue; }
+            let mut stack = vec![e.path()];
+            while let Some(d) = stack.pop() {
+                if let Ok(rd2) = fs::read_dir(&d) {
+                    for f in rd2.flatten() {
+                        let p = f.path();
+                        let md = match fs::symlink_metadata(&p) { Ok(m) => m, Err(_) => continue };
+                        if md.file_type().is_symlink() { continue; }
+                        if md.is_dir() { stack.push(p); continue; }
+                        if !md.is_file() { continue; }
+                        let rel = p.strip_prefix(e.path()).unwrap_or(&p)
+                            .to_string_lossy().replace('\\', "/");
+                        if rel == "status.json" || rel == "pair-runner.cjs" { continue; }
+                        total += md.len();
+                        if total > 16 * 1024 * 1024 {
+                            return Err("Sesi Bot WA terlalu besar untuk backup terenkripsi (>16 MB); backup dibatalkan supaya tidak diam-diam kehilangan sesi. Putuskan bot yang tidak dipakai lalu coba lagi.".into());
+                        }
+                        let data = fs::read(&p).map_err(|e2| e2.to_string())?;
+                        lines.push(format!("{}\t{}\t{}", id, rel, base64_encode(&data)));
+                    }
+                }
+            }
+        }
+    }
+    lines.sort();
+    Ok(lines.join("\n"))
+}
+fn wa_sessions_restore(st: &Arc<State>, bundle: &str) -> Result<usize, String> {
+    let mut count = 0usize;
+    for line in bundle.lines() {
+        let v: Vec<&str> = line.split('\t').collect();
+        if v.len() != 3 || !wa_id_ok(v[0]) { continue; }
+        let rel = v[1];
+        if rel.starts_with('/') || rel.split('/').any(|p| p == ".." || p.is_empty()) {
+            return Err("Bundle sesi backup berisi path tidak aman; restore sesi ditolak.".into());
+        }
+        let data = unb64url(&v[2].replace('+', "-").replace('/', "_").trim_end_matches('='))
+            .ok_or("Bundle sesi backup rusak (base64).")?;
+        let dest = wa_session_dir(st, v[0]).join(rel);
+        if let Some(parent) = dest.parent() { let _ = fs::create_dir_all(parent); }
+        fs::write(&dest, &data).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        { use std::os::unix::fs::PermissionsExt;
+          let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)); }
+        count += 1;
+    }
+    Ok(count)
+}
+
+
 // ---------- Plugin (v1.0.188) ----------
 // Plugin = folder di panel-data/plugins/<id>/ berisi plugin.json
 // (id, name, version, description, entry, ui) + berkas Python/HTML.
@@ -12525,6 +13698,14 @@ fn sensitive_event(req: &Req, f: &HashMap<String, String>,
         "/api/agent-settings" => ("token/config", "Izin API agen diubah"),
         "/api/agent-token" => ("token", "Token API agen dibuat/diganti"),
         "/api/agent-token/revoke" => ("hapus/token", "Token API agen dicabut"),
+        "/api/wa/upload" => ("config", "Bot WA dipasang dari upload zip"),
+        "/api/wa/github" => ("config", "Bot WA dipasang dari URL GitHub"),
+        "/api/wa/action" => ("config", "Aksi Bot WA diminta"),
+        "/api/wa/autostart" => ("config", "Auto-start Bot WA diubah"),
+        "/api/wa/delete" => ("hapus/config", "Bot WA dihapus"),
+        "/api/wa/pair" => ("config", "Tautkan nomor Bot WA diminta"),
+        "/api/wa/pair-stop" => ("config", "Pairing Bot WA dibatalkan"),
+        "/api/wa/unlink" => ("hapus/config", "Sesi Bot WA diputus/dihapus"),
         "/api/plugins/upload" => ("plugin/config", "Plugin diunggah/dipasang"),
         "/api/plugins/example" => ("plugin/config", "Plugin contoh dipasang"),
         "/api/plugins/toggle" => ("plugin/config", "Plugin diaktifkan/dinonaktifkan"),
@@ -14719,6 +15900,110 @@ add_action('init', function () {{
             elog(st, "token agen dicabut");
             json(stream, 200, "{\"ok\":true}".into());
         }
+        ("GET", "/api/wa") => { json(stream, 200, wa_list_json(st)); }
+        ("POST", "/api/wa/upload") => {
+            let name = q.get("name").cloned().unwrap_or_default();
+            match wa_install_zip(st, &name, &req.body) {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("POST", "/api/wa/github") => {
+            let name = f.get("name").cloned().unwrap_or_default();
+            let url = f.get("url").cloned().unwrap_or_default();
+            match wa_install_github(st, &name, &url) {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("POST", "/api/wa/action") => {
+            let id = f.get("id").cloned().unwrap_or_default();
+            let action = f.get("action").cloned().unwrap_or_default();
+            let r = match action.as_str() {
+                "start" => wa_start(st, &id),
+                "stop" => wa_stop(st, &id),
+                "restart" => wa_restart(st, &id),
+                "install-deps" => wa_install_deps_async(st, &id),
+                _ => Err("Aksi tidak dikenal".into()),
+            };
+            match r {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("POST", "/api/wa/autostart") => {
+            let id = f.get("id").cloned().unwrap_or_default();
+            let on = f.get("autostart").map(|v| v == "1").unwrap_or(false);
+            match wa_find(st, &id) {
+                Some(mut b) => {
+                    b.autostart = on; wa_upsert(st, b);
+                    if on { manual_off_set(st, &wa_key(&id), false); }
+                    elog(st, &format!("auto-start bot WA {} {}", id,
+                        if on { "diaktifkan" } else { "dimatikan" }));
+                    json(stream, 200, "{\"ok\":true}".into());
+                }
+                None => err(stream, 404, "Bot tidak ada"),
+            }
+        }
+        ("POST", "/api/wa/delete") => {
+            let id = f.get("id").cloned().unwrap_or_default();
+            let with_session = f.get("session").map(|v| v == "1").unwrap_or(false);
+            match wa_delete(st, &id, with_session) {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("POST", "/api/wa/pair") => {
+            let id = f.get("id").cloned().unwrap_or_default();
+            let mode = f.get("mode").cloned().unwrap_or_else(|| "code".into());
+            let number = f.get("number").cloned().unwrap_or_default();
+            if mode != "code" && mode != "qr" { err(stream, 400, "Mode pairing harus code atau qr"); return; }
+            match wa_pair_start(st, &id, &mode, &number) {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("POST", "/api/wa/pair-stop") => {
+            let id = f.get("id").cloned().unwrap_or_default();
+            let _ = stop_proc(st, &wa_pair_key(&id));
+            wa_job_set(st, &id, "");
+            wa_log_append(st, &id, "pairing dibatalkan dari panel.");
+            json(stream, 200, "{\"ok\":true,\"msg\":\"Pairing dibatalkan\"}".into());
+        }
+        ("POST", "/api/wa/unlink") => {
+            let id = f.get("id").cloned().unwrap_or_default();
+            match wa_unlink(st, &id) {
+                Ok(m) => json(stream, 200, format!("{{\"ok\":true,\"msg\":\"{}\"}}", jesc(&m))),
+                Err(e) => err(stream, 400, &e),
+            }
+        }
+        ("GET", "/api/wa/log") => {
+            let id = q.get("id").cloned().unwrap_or_default();
+            if wa_find(st, &id).is_none() { err(stream, 404, "Bot tidak ada"); return; }
+            let raw = tail_log(st, &wa_key(&id), 250);
+            json(stream, 200, format!("{{\"ok\":true,\"log\":\"{}\"}}",
+                jesc(&wa_redact_log(&raw))));
+        }
+        ("GET", "/api/wa/files") => {
+            let id = q.get("id").cloned().unwrap_or_default();
+            match wa_find(st, &id) {
+                Some(b) => {
+                    let dir = wa_bot_dir(st, &id);
+                    let items: Vec<String> = wa_main_files(&dir).iter()
+                        .map(|x| format!("\"{}\"", jesc(x))).collect();
+                    json(stream, 200, format!(
+                        "{{\"ok\":true,\"entry_kind\":\"{}\",\"entry\":\"{}\",\"pkg_name\":\"{}\",\"pkg_version\":\"{}\",\"items\":[{}]}}",
+                        jesc(&b.entry_kind), jesc(&b.entry),
+                        jesc(&wa_pkg_field(&dir, "name")),
+                        jesc(&wa_pkg_field(&dir, "version")), items.join(",")));
+                }
+                None => err(stream, 404, "Bot tidak ada"),
+            }
+        }
+        ("GET", "/api/wa/pair-status") => {
+            let id = q.get("id").cloned().unwrap_or_default();
+            json(stream, 200, wa_pair_status_json(st, &id));
+        }
         ("GET", "/api/plugins") => { json(stream, 200, plugin_list_json(st)); }
         ("POST", "/api/plugins/upload") => {
             match plugin_install_zip(st, &req.body) {
@@ -15275,6 +16560,7 @@ fn main() {
         login_fails: Mutex::new(HashMap::new()),
         telegram: Mutex::new(Telegram::default()),
         gpu: Mutex::new(Gpu::default()),
+        wa: Mutex::new(WaState::default()),
         agent: Mutex::new(Agent::default()),
         port,
         update: Mutex::new(UpdateInfo::default()),
@@ -16029,7 +17315,7 @@ mod tests {
         let enc_tg = tg_conf_text(&tg, &|f, plain| secret_encrypt_with(&kek, f, plain)).unwrap();
         let export = format!("hozin-panel-secrets-v1\nalg={}\nadmin_salt={}\nadmin_m={}\nadmin_t={}\nadmin_p={}\nbackup_salt=00112233445566778899aabbccddeeff\n===bakso.conf===\n{}===telegram.conf===\n{}",
             alg, salt, m, t, p, enc_bakso, enc_tg);
-        let (plain_bakso, _, _) = secrets_import_text(&export, "password-admin-uji").unwrap();
+        let (plain_bakso, _, _, _) = secrets_import_text(&export, "password-admin-uji").unwrap();
         assert!(plain_bakso.contains("abcd-stream-key-rahasia-wxyz"));
         assert!(secrets_import_text(&export, "password-salah").is_err());
         assert!(secrets_import_text(&export, "").is_err());
@@ -17369,6 +18655,118 @@ mod tests {
                   "popup-hujan.txt", "drawtext", "reload=1"] {
             assert!(s.contains(k), "v194 hilang: {}", k);
         }
+    }
+
+    #[test]
+    fn v195_bot_wa_baileys() {
+        // URL GitHub: repo, .git, /tree/branch sah; host lain,
+        // query/token, path blob ditolak.
+        assert_eq!(wa_github_parse("https://github.com/pemilik/bot-wa").unwrap(),
+            ("pemilik".into(), "bot-wa".into(), "".into()));
+        assert_eq!(wa_github_parse("https://github.com/pemilik/bot-wa.git/").unwrap().1, "bot-wa");
+        assert_eq!(wa_github_parse("https://github.com/pemilik/bot-wa/tree/main").unwrap().2, "main");
+        for bad in ["https://gitlab.com/a/b", "https://github.com/a",
+                    "https://github.com/a/b?token=x", "https://github.com/a/b/blob/main/index.js",
+                    "https://github.com/../b", "javascript:alert(1)"] {
+            assert!(wa_github_parse(bad).is_err(), "{}", bad);
+        }
+        // Nomor: 08.. -> 62.., mask 4 awal/akhir saja.
+        assert_eq!(wa_normalize_number("0812-3456-7890").unwrap(), "6281234567890");
+        assert_eq!(wa_normalize_number("+62 812 3456 7890").unwrap(), "6281234567890");
+        assert!(wa_normalize_number("123").is_err());
+        assert_eq!(wa_mask_number("6281234567890"), "6281…7890");
+        // Log tampil tersensor: nomor penuh, kode pairing, token panjang.
+        let r = wa_redact_log("terhubung 6281234567890@s.whatsapp.net kode ABCD-1234 token abcdefghijklmnopqrstuvwxyz0123456789ABCD");
+        assert!(!r.contains("6281234567890"), "{}", r);
+        assert!(r.contains("6281…7890"), "{}", r);
+        assert!(!r.contains("ABCD-1234"), "{}", r);
+        assert!(!r.contains("abcdefghijklmnopqrstuvwxyz0123456789ABCD"), "{}", r);
+        // Tangkap kode pairing dari log bot sendiri.
+        let (code, conn) = wa_pair_capture_from_log("pairing code: WXYZ-9876\nconnection open");
+        assert_eq!(code, "WXYZ-9876"); assert!(conn);
+        // Entry: main > scripts.start > index.js.
+        let dir = std::env::temp_dir().join(format!("wa-entry-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir); let _ = fs::create_dir_all(&dir);
+        fs::write(dir.join("index.js"), "//x").unwrap();
+        assert_eq!(wa_entry_detect(&dir).unwrap(), ("file".into(), "index.js".into()));
+        fs::write(dir.join("package.json"),
+            "{\"name\":\"b\",\"scripts\":{\"start\":\"node index.js\"}}").unwrap();
+        assert_eq!(wa_entry_detect(&dir).unwrap().0, "npm");
+        fs::write(dir.join("main.js"), "//x").unwrap();
+        fs::write(dir.join("package.json"),
+            "{\"name\":\"b\",\"main\":\"main.js\",\"scripts\":{\"start\":\"node index.js\"}}").unwrap();
+        assert_eq!(wa_entry_detect(&dir).unwrap(), ("file".into(), "main.js".into()));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(wa_slug("Bot WA Kas!"), "bot-wa-kas");
+        assert_eq!(app_cpu_nice("wa-bot-wa", "node index.js"), 15);
+        // Runner pairing: kode + QR, status 600, tanpa log rahasia.
+        for k in ["requestPairingCode", "useMultiFileAuthState", "toDataURL",
+                  "0o600", "HOZIN_WA_SESSION", "tertaut"] {
+            assert!(WA_PAIR_RUNNER.contains(k), "runner hilang: {}", k);
+        }
+        let src = include_str!("main.rs");
+        for k in ["/api/wa/upload", "/api/wa/github", "/api/wa/pair",
+                  "wa-sessions", "HOZIN_WA_SESSION", "wa_sessions_bundle",
+                  "npm install --omit=dev", "--no-save"] {
+            assert!(src.contains(k), "v195 hilang: {}", k);
+        }
+        let ui = include_str!("ui.html");
+        assert!(ui.contains("['botwa','Bot WA']") && ui.contains("async function botwa()"));
+        assert!(ui.contains("PERCOBAAN"));
+        // Regresi: nilai state "qr" tidak boleh menelan field qr.
+        let stj = "{\"state\":\"qr\",\"code\":\"\",\"qr\":\"data:image/png;base64,abc\"}";
+        assert_eq!(wa_json_field(stj, "qr"), "data:image/png;base64,abc");
+        assert_eq!(wa_json_field(stj, "state"), "qr");
+        // Bundle sesi backup: roundtrip + sesi tersembunyi dari
+        // file manager/agent (is_secret + agent_path).
+        let home = std::env::temp_dir().join(format!("wa-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home); let _ = fs::create_dir_all(&home);
+        let st = Arc::new(State {
+            home: home.clone(), pass_hash: Mutex::new(String::new()),
+            sessions: Mutex::new(HashMap::new()), sites: Mutex::new(Vec::new()),
+            apps: Mutex::new(Vec::new()), procs: Mutex::new(HashMap::new()),
+            adopted: Mutex::new(HashMap::new()),
+            proc_last_exit: Mutex::new(HashMap::new()),
+            install_state: Mutex::new(HashMap::new()),
+            install_lock: Mutex::new(()), login_fails: Mutex::new(HashMap::new()),
+            telegram: Mutex::new(Telegram::default()),
+            gpu: Mutex::new(Gpu::default()), wa: Mutex::new(WaState::default()),
+            agent: Mutex::new(Agent::default()), port: 0,
+            update: Mutex::new(UpdateInfo::default()),
+            wp: Mutex::new(Wp::default()), wp_show_pass: Mutex::new(false),
+            otp: Mutex::new(Otp::default()),
+            otp_pending: Mutex::new(HashMap::new()),
+            bakso: Mutex::new(Bakso::default()),
+            rain_action: Mutex::new(RainActionState::default()),
+            rain_health: Mutex::new(RainHealth::default()),
+            bakso_uji_until: Mutex::new(0), preview_viewers: Mutex::new(0),
+            web_viewers: Mutex::new(HashMap::new()),
+            web_downloads: Mutex::new(0), stats_cache: Mutex::new(None),
+            supervisor_off: Mutex::new(HashSet::new()),
+            manual_off: Mutex::new(HashSet::new()),
+            net: Mutex::new(net_load(&home)),
+            github_webhook_last: Mutex::new(0),
+            github_deliveries: Mutex::new(Vec::new()),
+            last_updated: Mutex::new((String::new(), 0)),
+        });
+        let sess = wa_session_dir(&st, "bot-uji");
+        fs::write(sess.join("creds.json"), "{\"registered\":true,\"me\":{\"id\":\"6281234567890:1@s.whatsapp.net\"}}").unwrap();
+        fs::write(sess.join("status.json"), "{\"code\":\"ABCD-1234\"}").unwrap();
+        let bundle = wa_sessions_bundle(&st).unwrap();
+        assert!(bundle.contains("creds.json"));
+        assert!(!bundle.contains("status.json"), "kode pairing tidak ikut backup");
+        assert!(!bundle.contains("6281234567890"), "bundle base64, bukan plaintext");
+        let _ = fs::remove_dir_all(&sess);
+        assert_eq!(wa_sessions_restore(&st, &bundle).unwrap(), 1);
+        assert!(sess.join("creds.json").exists());
+        assert!(is_secret(&st, &sess.join("creds.json").to_string_lossy()));
+        assert!(is_secret(&st, &wa_sessions_dir(&st).to_string_lossy()));
+        assert!(agent_path(&st, "wa-sessions/bot-uji/creds.json").is_err());
+        assert!(agent_path(&st, "wa-bots.tsv").is_err());
+        let bot = WaBot { id: "bot-uji".into(), name: "Bot Uji".into(),
+            ..Default::default() };
+        assert_eq!(wa_linked_masked(&st, &bot), "6281…7890");
+        let _ = fs::remove_dir_all(&home);
     }
 
 }

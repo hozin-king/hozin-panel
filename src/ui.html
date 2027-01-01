@@ -403,7 +403,7 @@ async function loginOtp(){
   catch(e){$('lerr').textContent=e.message}
 }
 async function logout(){await api('POST','/api/logout');setLive(false);showLogin()}
-const TABS=[['beranda','Beranda'],['katalog','Katalog Live'],['streamkey','Stream Key'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['backup','Backup Telegram'],['gpu','GPU Sewaan'],['plugin','Plugin'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
+const TABS=[['beranda','Beranda'],['katalog','Katalog Live'],['streamkey','Stream Key'],['file','File'],['terminal','Terminal'],['pasang','Pasang Aplikasi'],['situs','Situs Web'],['aplikasi','Aplikasi'],['botwa','Bot WA'],['backup','Backup Telegram'],['gpu','GPU Sewaan'],['plugin','Plugin'],['agen','Agen Stella'],['sistem','Sistem'],['log','Log']];
 let cur='';
 // v1.0.189: render tab async tidak boleh saling menimpa. Dulu
 // klik Sistem lalu GPU Sewaan: fetch Sistem selesai belakangan
@@ -430,7 +430,7 @@ function tab(t){
       +esc((e&&e.message)||e)+'</p><button onclick="tab(\''+t+'\')">Coba lagi</button></div>',t);
   };
   try{
-    const r=({beranda,katalog,streamkey,file,terminal,pasang,situs,aplikasi,backup,gpu,plugin,agen,sistem,log}[t])();
+    const r=({beranda,katalog,streamkey,file,terminal,pasang,situs,aplikasi,botwa,backup,gpu,plugin,agen,sistem,log}[t])();
     if(r&&typeof r.catch==='function')r.catch(gagal);
   }catch(e){gagal(e)}
   restoreScroll(t);restoreOpenLog(t)}
@@ -580,6 +580,7 @@ async function poll(){
     setUpdBadge(u);
     if(cur==='pasang')pollPasang();
     if(cur==='gpu')gpuPoll();
+    if(cur==='botwa')waPoll();
     if(cur==='streamkey')pollStreamKey();
     if(cur==='log'){
       const j=await apiJ('GET','/api/logs');
@@ -2602,6 +2603,157 @@ if(fxFine&&!fxReduced){
     tab(restoredTab());startPoll();
   }else showLogin();
 })();
+
+// ---- Bot WA Baileys (v1.0.195, PERCOBAAN) ----
+let waOpenLog='',waPairCache={};
+async function botwa(){
+  const _g=tabGuard('botwa');if(!_g())return;
+  let j;try{j=await apiJ('GET','/api/wa')}catch(e){if(_g())setMain('<div class="card"><b>Bot WA</b><p class="bad">Gagal memuat: '+esc(e.message)+'</p><button onclick="tab(\'botwa\')">Coba lagi</button></div>','botwa');return}
+  const nodeCard=j.node_ok
+    ?`<p><span class="ok">● Node.js ${esc(j.node_version||'terpasang')}</span>${j.npm_ok?' · npm siap':' · <span class="bad">npm belum ketemu</span>'}</p>`
+    :`<p><span class="bad">○ Node.js belum terpasang di sandbox</span> — bot WA belum bisa jalan/tautkan nomor. Pasang dulu (resep Node.js 20 panel, antre dengan pemasangan lain).</p>
+      <button onclick="waInstallNode()" ${j.node_install_state==='running'?'disabled':''}>${j.node_install_state==='running'?'Memasang Node.js…':'Pasang Node.js'}</button>
+      <span id="wa-node-msg" class="muted">${j.node_install_state==='error'?'Pemasangan terakhir gagal, lihat Log pasang di menu Pasang Aplikasi.':''}</span>`;
+  const rows=j.items.map(b=>waBotCard(b)).join('');
+  setMain(`<div class="card"><b>Bot WA Baileys</b> <span class="muted">PERCOBAAN — terbukti sesudah Kas menautkan nomor sendiri</span>
+    <p class="muted">Upload zip source bot Node/Baileys atau install dari URL repo GitHub publik. <code>node_modules</code> tidak perlu diupload: panel menjalankan <code>npm install</code> (log tampil). Entry dideteksi dari <code>package.json</code> main/scripts.start atau <code>index.js</code>. Bot jalan nice +15, live Warung Bakso tetap prioritas CPU.</p>
+    ${nodeCard}
+    <div class="grid" style="margin-top:10px">
+      <input id="wa-name" placeholder="nama bot (contoh: Bot WA Kas)">
+      <input id="wa-url" placeholder="URL repo GitHub: https://github.com/pemilik/repo">
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button onclick="waInstallGithub()">Install dari GitHub</button>
+      <input type="file" id="wa-file" accept=".zip" style="max-width:260px">
+      <button class="alt" onclick="waUpload()">Upload Zip Source</button>
+    </div>
+    <p class="muted">Repo private belum didukung (tanpa token). Sesi WhatsApp disimpan panel terpisah dari source (folder khusus 700/600, tidak tampil di File/API agen, ikut backup Telegram hanya terenkripsi password admin). Kode bot memakai sesi itu lewat env <code>HOZIN_WA_SESSION</code>: <code>useMultiFileAuthState(process.env.HOZIN_WA_SESSION)</code>. Berkas <code>.env</code> dan folder sesi di dalam source tidak ikut backup.</p>
+    <div id="wa-msg"></div></div>
+    ${rows||'<div class="card">Belum ada bot WA. Install dari GitHub atau upload zip source di atas.</div>'}`
+  ,'botwa');
+  for(const b of j.items){waPairRefresh(b.id)}
+  if(waOpenLog)waLog(waOpenLog,true);
+}
+function waBotCard(b){
+  const status=b.job?`<span>⏳ ${esc(b.job)}</span>`
+    :b.running?`<span class="ok">● jalan</span> <small>pid ${b.pid}</small>`
+    :`<span class="bad">○ berhenti</span>${b.manual_off?' <small>(Stop manual)</small>':''}`;
+  const linked=b.linked?`<span class="ok">● tertaut ${esc(b.linked)}</span>`
+    :'<span class="bad">○ belum tertaut</span>';
+  return `<div class="card"><b>${esc(b.name)}</b> <small>${esc(b.id)} · ${esc(b.source||'')}</small>
+    <p>${status} · ${linked}${b.entry?` · entry <code>${esc(b.entry_kind==='npm'?'npm start':b.entry)}</code>`:' · <span class="bad">entry belum ketemu</span>'}${b.needs_install?' · dependency belum dipasang':''}${b.pkg_name?` · ${esc(b.pkg_name)}${b.pkg_version?' v'+esc(b.pkg_version):''}`:''}</p>
+    ${b.own_session_warning?'<p class="bad">Source berisi folder sesi/creds.json sendiri: sesi itu tidak seaman folder sesi panel. Pindahkan kode bot ke env HOZIN_WA_SESSION.</p>':''}
+    <div class="row">
+      <button onclick="waAction('${esc(b.id)}','start')">Start</button>
+      <button class="alt" onclick="waAction('${esc(b.id)}','restart')">Restart</button>
+      <button class="alt" onclick="waAction('${esc(b.id)}','stop')">Stop</button>
+      <button class="alt" onclick="waAutostart('${esc(b.id)}',${b.autostart?'false':'true'})">Auto-start: ${b.autostart?'aktif':'mati'}</button>
+      <button class="alt" onclick="waAction('${esc(b.id)}','install-deps')">Install dependency</button>
+      <button class="alt" onclick="waFiles('${esc(b.id)}')">Berkas utama</button>
+      <button class="alt" onclick="waLog('${esc(b.id)}')">Log bot</button>
+    </div>
+    <div class="grid" style="margin-top:10px">
+      <input id="wa-num-${esc(b.id)}" inputmode="tel" placeholder="nomor WA, contoh 62812xxxxxxx">
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button onclick="waPair('${esc(b.id)}','code')">Tautkan pakai Kode</button>
+      <button class="alt" onclick="waPair('${esc(b.id)}','qr')">Tautkan pakai QR</button>
+      <button class="alt" onclick="waPairStop('${esc(b.id)}')">Batalkan pairing</button>
+      ${b.linked?`<button class="alt" onclick="waUnlink('${esc(b.id)}','${esc(b.name)}')">Putuskan tautan</button>`:''}
+      <button class="alt" onclick="waDelete('${esc(b.id)}','${esc(b.name)}')">Hapus bot</button>
+    </div>
+    <div id="wa-pair-${esc(b.id)}"></div>
+    <div id="wa-files-${esc(b.id)}"></div>
+    <div id="wa-log-${esc(b.id)}"></div>
+  </div>`;
+}
+async function waInstallNode(){
+  try{await apiJ('POST','/api/install',{id:'node'});toast('Pasang Node.js jalan, log di menu Pasang Aplikasi');setTimeout(botwa,1500)}
+  catch(e){toast(e.message)}
+}
+async function waInstallGithub(){
+  const url=$('wa-url').value.trim();if(!url){toast('Isi URL repo GitHub dulu');return}
+  $('wa-msg').textContent='Memulai install dari GitHub…';
+  try{const j=await apiJ('POST','/api/wa/github',{name:$('wa-name').value.trim(),url});toast(j.msg);botwa()}
+  catch(e){$('wa-msg').textContent='Gagal: '+e.message}
+}
+async function waUpload(){
+  const f=$('wa-file').files[0];if(!f){toast('Pilih zip source bot dulu');return}
+  const name=$('wa-name').value.trim()||f.name.replace(/\.zip$/i,'');
+  $('wa-msg').textContent='Mengunggah '+f.name+'…';
+  try{const r=await api('POST','/api/wa/upload?name='+encodeURIComponent(name),f,true);const j=await parseJ(r);
+    if(!j.ok)throw new Error(j.error||'gagal');toast(j.msg);botwa();
+  }catch(e){$('wa-msg').textContent='Gagal: '+e.message}
+}
+async function waAction(id,action){
+  try{const j=await apiJ('POST','/api/wa/action',{id,action});toast(j.msg);waOpenLog=id;botwa()}
+  catch(e){toast(e.message);waOpenLog=id;botwa()}
+}
+async function waAutostart(id,on){
+  try{await apiJ('POST','/api/wa/autostart',{id,autostart:on?'1':'0'});toast('Auto-start '+(on?'diaktifkan':'dimatikan'));botwa()}
+  catch(e){toast(e.message)}
+}
+async function waPair(id,mode){
+  const number=($('wa-num-'+id)||{}).value||'';
+  if(mode==='code'&&!number.trim()){toast('Isi nomor WhatsApp dulu');return}
+  try{const j=await apiJ('POST','/api/wa/pair',{id,mode,number});toast(j.msg);waOpenLog=id;waPairRefresh(id);setTimeout(()=>waLog(id,true),800)}
+  catch(e){toast(e.message)}
+}
+async function waPairStop(id){
+  try{const j=await apiJ('POST','/api/wa/pair-stop',{id});toast(j.msg);waPairRefresh(id)}
+  catch(e){toast(e.message)}
+}
+async function waPairRefresh(id){
+  const box=$('wa-pair-'+id);if(!box)return;
+  let j;try{j=await apiJ('GET','/api/wa/pair-status?id='+encodeURIComponent(id))}catch(e){return}
+  const key=JSON.stringify([j.state,j.code,j.masked,j.msg,j.pairing]);
+  if(waPairCache[id]===key&&!j.qr)return;waPairCache[id]=key;
+  let html='';
+  if(j.code)html+=`<p class="muted">Kode pairing (masukkan di WhatsApp &gt; Perangkat tertaut &gt; Tautkan dengan nomor telepon):</p>
+    <p style="font-size:34px;letter-spacing:3px;margin:6px 0"><b>${esc(j.code)}</b></p>
+    <button class="alt" onclick="navigator.clipboard&&navigator.clipboard.writeText('${esc(j.code)}');toast('Kode disalin')">Salin kode</button>`;
+  if(j.qr)html+=`<p class="muted">Pindai QR dari WhatsApp &gt; Perangkat tertaut &gt; Tautkan perangkat:</p>
+    <img alt="QR tautkan WhatsApp" src="${esc(j.qr)}" style="width:260px;height:260px;background:#fff;border-radius:10px">`;
+  if(j.msg)html+=`<p class="${j.state==='tertaut'?'ok':j.state==='gagal'||j.state==='kedaluwarsa'?'bad':'muted'}">${esc(j.msg)}${j.masked&&j.state==='tertaut'?' Nomor: '+esc(j.masked):''}</p>`;
+  if(j.pairing&&!j.code&&!j.qr)html+='<p class="muted">Pairing jalan… kode/QR muncul di sini.</p>';
+  box.innerHTML=html;
+}
+async function waFiles(id){
+  const box=$('wa-files-'+id);if(!box)return;
+  try{const j=await apiJ('GET','/api/wa/files?id='+encodeURIComponent(id));
+    box.innerHTML=`<p class="muted">Entry: <code>${esc(j.entry_kind==='npm'?'npm start':(j.entry||'belum ketemu'))}</code>${j.pkg_name?' · package '+esc(j.pkg_name)+(j.pkg_version?' v'+esc(j.pkg_version):''):''}</p><pre>${esc(j.items.join('\n')||'(folder kosong)')}</pre>`;
+  }catch(e){box.innerHTML='<p class="bad">Gagal: '+esc(e.message)+'</p>'}
+}
+async function waLog(id,keep){
+  waOpenLog=id;
+  const box=$('wa-log-'+id);if(!box)return;
+  try{const j=await apiJ('GET','/api/wa/log?id='+encodeURIComponent(id));
+    const preId='wa-logpre-'+id;
+    const old=$(preId);const stick=!old||old.scrollTop+old.clientHeight>=old.scrollHeight-40;
+    box.innerHTML=`<p><b>Log bot</b> <span class="muted">(nomor/kode/token disensor)</span> ${copyBtnFor(preId)}</p><pre id="${preId}">${esc(cleanLogText(j.log||'(kosong)'))}</pre>`;
+    const pre=$(preId);if(pre&&stick)pre.scrollTop=pre.scrollHeight;
+  }catch(e){if(!keep)box.innerHTML='<p class="bad">Gagal: '+esc(e.message)+'</p>'}
+}
+async function waDelete(id,name){
+  if(await konfirmasiHapus('Hapus bot WA?','Source bot dihapus dari panel dan prosesnya dihentikan. Sesi WhatsApp DIPERTAHANKAN (bisa dipakai lagi bila bot dipasang ulang dengan nama/id sama).',name,'Ya, hapus bot',()=>apiJ('POST','/api/wa/delete',{id,session:'0'}))){toast('Bot terhapus, sesi dipertahankan');botwa()}
+}
+async function waUnlink(id,name){
+  if(await konfirmasiHapus('Putuskan tautan?','Sesi WhatsApp bot ini dihapus dari panel. Bot tidak bisa jalan sampai nomor ditautkan ulang. Di HP, hapus juga perangkat tertaut bila masih tampil.',name,'Ya, putuskan',()=>apiJ('POST','/api/wa/unlink',{id}))){toast('Sesi dihapus');botwa()}
+}
+async function waPoll(){
+  if(cur!=='botwa')return;
+  try{
+    const j=await apiJ('GET','/api/wa');
+    for(const b of j.items)waPairRefresh(b.id);
+    if(waOpenLog)waLog(waOpenLog,true);
+    // Status jalan/job berubah: render ulang hanya bila tidak ada
+    // isian nomor yang sedang diketik.
+    const typing=[...document.querySelectorAll('input[id^="wa-num-"]')].some(i=>i.value);
+    const sig=j.items.map(b=>[b.id,b.running,b.job,b.linked].join(':')).join('|')+j.node_ok;
+    if(window._waSig&&window._waSig!==sig&&!typing)botwa();
+    window._waSig=sig;
+  }catch(e){}
+}
 
 // ---- Plugin (v1.0.188) ----
 async function plugin(){
